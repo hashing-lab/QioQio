@@ -283,7 +283,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::ModeCapsulePlan => "规划只读",
             TextKey::ModeSwitchedFmt => "模式已切换为 {mode}（场景={scenario}）。",
             TextKey::ModeActiveFmt => "当前模式: {mode}（场景={scenario}）。",
-            TextKey::ModeUsage => "用法: /mode [normal|plan|software-dev|code-audit|cyber|general-collab-proposal|next|status]",
+            TextKey::ModeUsage => "用法: /mode [normal|plan|software-dev|code-audit|zero-day-audit|cyber|general-collab-proposal|next|status]",
             TextKey::ModeUnknownPrefix => "未知交互模式:",
             TextKey::ModeSavedProjectFmt => "已将项目默认场景 '{scenario}' 保存至 .qioqio/profile.toml。",
             TextKey::PlanModeEnabled => "已启用 Plan Mode（只读规划模式）。写工具已屏蔽；方案将写入 core:plan 等待 /approve 批准后放行。",
@@ -368,6 +368,7 @@ impl MessageCatalog for ZhCnCatalog {
             TextKey::UiConfirmRejected => "已拒绝确认，未应用任何变更",
             TextKey::UiConfirmUnknownId => "没有挂起的确认使用该 id",
             TextKey::UiPasteLabelAmbiguousFmt => "粘贴胶囊 “{label}” 出现了多次；请修改消息后再提交",
+            TextKey::ScenarioZeroDayAudit => "零日审计",
         })
     }
 }

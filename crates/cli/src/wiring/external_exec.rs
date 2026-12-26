@@ -366,6 +366,42 @@ pub(super) async fn finalize_external_sandbox(
     Ok(())
 }
 
+async fn find_recent_external_permission_deny(
+    session: &Arc<dyn SessionState>,
+    agent_id: &AgentId,
+) -> Option<String> {
+    let log = session.event_log();
+    let events = match session.head_event().await.ok().flatten() {
+        Some(head) => log.lineage(&head).await.unwrap_or_default(),
+        None => log.all_events().await.unwrap_or_default(),
+    };
+    for ev in events.iter().rev() {
+        if &ev.agent_id != agent_id {
+            continue;
+        }
+        match &ev.payload {
+            EventPayload::HookDecision {
+                plugin_id,
+                decision,
+                reason,
+                ..
+            } if plugin_id == "acp_permission"
+                && matches!(decision.as_str(), "deny" | "block") =>
+            {
+                return Some(
+                    reason
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "ACP permission policy denied tool action".to_owned()),
+                );
+            }
+            EventPayload::UserInput { .. } | EventPayload::ModelResponse { .. } => break,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) async fn execute_external_with_guards(
     profile: &ProfileConfig,
     exec: &dyn AgentExecutor,
@@ -437,6 +473,41 @@ pub(crate) async fn execute_external_with_guards(
         total_usage.accumulate(&attempt_outcome.usage);
         attempt_outcome.steps = total_steps;
         attempt_outcome.usage = total_usage;
+
+        if attempt_outcome.verified && attempt_outcome.final_output.trim().is_empty() {
+            let deny_reason =
+                find_recent_external_permission_deny(&exec_ctx.session, &attempt_outcome.agent_id)
+                    .await;
+            let reason = match deny_reason {
+                Some(deny) => format!(
+                    "external executor returned empty final output after permission denial: {deny}"
+                ),
+                None => "external executor returned empty final output (no deliverable emitted)"
+                    .to_owned(),
+            };
+            attempt_outcome.verified = false;
+            attempt_outcome.termination = RunTermination::Blocked {
+                reason: reason.clone(),
+            };
+            let _ = exec_ctx
+                .session
+                .append_event(EventEnvelope::new(
+                    None,
+                    attempt_outcome.agent_id.clone(),
+                    attempt_outcome.executor_kind.clone(),
+                    EventPayload::VerificationResult {
+                        verifier: "external_output_guard".to_owned(),
+                        passed: false,
+                        summary: reason.clone(),
+                        diagnostics: vec![reason],
+                    },
+                ))
+                .await;
+            let _ = exec_ctx
+                .session
+                .set_status(qioqio_core::SessionStatus::Failed)
+                .await;
+        }
 
         if run_m07 && attempt_outcome.verified {
             if let Err(err) = run_m07_for_external(profile, &exec_ctx, &mut attempt_outcome).await {

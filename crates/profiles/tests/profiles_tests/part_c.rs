@@ -350,3 +350,40 @@ model = "cli-overlay-worker"
         .is_err()
     );
 }
+
+#[test]
+fn role_binding_accepts_acp_template_shorthand_and_preserves_explicit_override() {
+    // 1. CLI `--set roles.reviewer.executor=acp:antigravity` expands cleanly to
+    //    `executor = ExecutorKindTag::Acp`, `acp_template = Some("antigravity")`, resolving to official `agy acp`.
+    let mut cli_ov = CliOverrides::default();
+    cli_ov
+        .apply_expr("roles.reviewer.executor=acp:antigravity")
+        .expect("acp:<template> shorthand CLI override must parse");
+    let loaded = ProfileLoader::load(None, None, None, Some(&cli_ov))
+        .expect("acp:antigravity shorthand must deserialize and validate");
+    let reviewer = &loaded.roles["reviewer"];
+    assert_eq!(reviewer.executor, qioqio_core::ExecutorKindTag::Acp);
+    assert_eq!(reviewer.acp_template.as_deref(), Some("antigravity"));
+    let resolved = reviewer.resolve_acp(&loaded.acp_templates).unwrap();
+    assert_eq!(resolved.acp_command.as_deref(), Some("agy"));
+    assert_eq!(resolved.effective_acp_args(), &["acp".to_owned()]);
+
+    // 2. Explicit `acp_template` overrides shorthand template when both are specified.
+    let mut cli_both = CliOverrides::default();
+    cli_both
+        .apply_expr("roles.reviewer.executor=acp:codex")
+        .unwrap();
+    cli_both
+        .apply_expr("roles.reviewer.acp_template=antigravity")
+        .unwrap();
+    let loaded_both = ProfileLoader::load(None, None, None, Some(&cli_both)).unwrap();
+    assert_eq!(
+        loaded_both.roles["reviewer"].acp_template.as_deref(),
+        Some("antigravity")
+    );
+
+    // 3. Empty template after `acp:` MUST fail cleanly.
+    let mut cli_bad = CliOverrides::default();
+    cli_bad.apply_expr("roles.reviewer.executor=acp:").unwrap();
+    assert!(ProfileLoader::load(None, None, None, Some(&cli_bad)).is_err());
+}

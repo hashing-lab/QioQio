@@ -14,12 +14,16 @@ pub enum SummaryQuickAddTarget {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SummaryPanelExpandState {
+    pub mission_queue_collapsed: bool,
     pub schedules_collapsed: bool,
     pub next_steps_collapsed: bool,
     pub milestones_collapsed: bool,
+    pub mission_queue_expanded: bool,
     pub schedules_expanded: bool,
     pub next_steps_expanded: bool,
     pub milestones_expanded: bool,
+    /// Active unit id currently targeted by the inline Mission Steer box.
+    pub mission_steer_unit_id: Option<String>,
     /// 是否展开「待办清单」下的已完成条目分组。
     pub completed_todos_expanded: bool,
     pub quick_add_target: Option<SummaryQuickAddTarget>,
@@ -31,6 +35,13 @@ impl SummaryPanelExpandState {
     /// 折叠或展开整个分区（收起为单行标题或展开内容）。
     pub fn toggle_section_collapsed(&mut self, section: SummarySectionKind) {
         match section {
+            SummarySectionKind::MissionQueue => {
+                self.mission_queue_collapsed = !self.mission_queue_collapsed;
+                if self.mission_queue_collapsed {
+                    self.mission_queue_expanded = false;
+                    self.mission_steer_unit_id = None;
+                }
+            }
             SummarySectionKind::Schedule => {
                 self.schedules_collapsed = !self.schedules_collapsed;
                 if self.schedules_collapsed {
@@ -63,11 +74,22 @@ impl SummaryPanelExpandState {
     /// 展开或收起某分区的超出条目（采用单分区手风琴策略：展开一个分区时自动收起其他分区的超长列表，保证面板永不溢出无需滚动）。
     pub fn toggle_section_expanded(&mut self, section: SummarySectionKind) {
         match section {
+            SummarySectionKind::MissionQueue => {
+                let next = !self.mission_queue_expanded;
+                self.mission_queue_expanded = next;
+                if next {
+                    self.mission_queue_collapsed = false;
+                    self.schedules_expanded = false;
+                    self.next_steps_expanded = false;
+                    self.milestones_expanded = false;
+                }
+            }
             SummarySectionKind::Schedule => {
                 let next = !self.schedules_expanded;
                 self.schedules_expanded = next;
                 if next {
                     self.schedules_collapsed = false;
+                    self.mission_queue_expanded = false;
                     self.next_steps_expanded = false;
                     self.milestones_expanded = false;
                 }
@@ -77,6 +99,7 @@ impl SummaryPanelExpandState {
                 self.next_steps_expanded = next;
                 if next {
                     self.next_steps_collapsed = false;
+                    self.mission_queue_expanded = false;
                     self.schedules_expanded = false;
                     self.milestones_expanded = false;
                 }
@@ -86,6 +109,7 @@ impl SummaryPanelExpandState {
                 self.milestones_expanded = next;
                 if next {
                     self.milestones_collapsed = false;
+                    self.mission_queue_expanded = false;
                     self.schedules_expanded = false;
                     self.next_steps_expanded = false;
                 }
@@ -95,11 +119,12 @@ impl SummaryPanelExpandState {
     }
 }
 
-/// 摘要面板可开关的 5 大模块标识。
+/// 摘要面板可开关的模块标识。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SummarySectionKind {
     Diff,
     CurrentTask,
+    MissionQueue,
     Schedule,
     NextSteps,
     Milestones,
@@ -301,6 +326,7 @@ impl DesktopStore {
         match section {
             SummarySectionKind::Diff => s.diff = !s.diff,
             SummarySectionKind::CurrentTask => s.current_task = !s.current_task,
+            SummarySectionKind::MissionQueue => s.mission_queue = !s.mission_queue,
             SummarySectionKind::Schedule => s.schedule = !s.schedule,
             SummarySectionKind::NextSteps => s.next_steps = !s.next_steps,
             SummarySectionKind::Milestones => s.milestones = !s.milestones,

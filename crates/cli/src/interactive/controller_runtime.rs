@@ -19,8 +19,8 @@ use crate::mock_script::ScriptedMockLlm;
 use crate::wiring::llm::RoleLlmWithGuard;
 use crate::wiring::{
     assemble_plugins_and_tools_with_handles, build_llm_for_role_with_guard,
-    build_m06_sandbox_config, build_sandbox_provider_with_proxy, open_blackboard_store,
-    resolve_blackboard_path,
+    build_m06_sandbox_config_with_session, build_sandbox_provider_with_proxy,
+    grant_session_dir_path_scopes, open_blackboard_store, resolve_blackboard_path,
 };
 
 #[allow(clippy::too_many_arguments)]
@@ -421,7 +421,14 @@ impl ActorState {
             .effective_enabled()
             .iter()
             .any(|id| id == "m14_frontier_ledger");
-        if m14_active {
+        let sink_active = m14_active
+            || self
+                .profile
+                .plugins
+                .effective_enabled()
+                .iter()
+                .any(|id| id == "m17_radix_control");
+        if sink_active {
             let raw_sink = self.session_dir.join("frontier_sink.jsonl");
             let sink_path = if raw_sink.is_relative() {
                 std::env::current_dir()?.join(raw_sink)
@@ -471,11 +478,21 @@ impl ActorState {
             self.base_ctx.sandbox = sb_provider.clone();
             self.persistent_sandbox = Arc::new(
                 PersistentSandboxPlugin::new(
-                    build_m06_sandbox_config(&self.profile, &self.base_ctx.workspace_root, false),
+                    build_m06_sandbox_config_with_session(
+                        &self.profile,
+                        &self.base_ctx.workspace_root,
+                        Some(&self.session_dir),
+                        false,
+                    ),
                     sb_provider,
                     mq,
                 )
                 .with_proxy_observer(proxy_source, self.proxy_reg_tx.clone()),
+            );
+            grant_session_dir_path_scopes(
+                &self.session_id,
+                &self.profile,
+                Some(&self.session_dir),
             );
         }
 
@@ -527,6 +544,7 @@ impl ActorState {
             self.wire_m02_evolution();
             self.orchestrator = assembled.orchestrator;
             self.output_compressor = assembled.output_compressor;
+            self.rate_limit_tracker = assembled.rate_limit_tracker;
             assembled
                 .telemetry
                 .set_shared_guards(Arc::clone(&self.shared_guards));
@@ -604,6 +622,7 @@ impl ActorState {
                 self.mock_script.as_ref(),
                 &mut self.role_llms,
                 Some(&self.llm_trace),
+                Some(&self.rate_limit_tracker),
             )?;
         } else if rebuild_executors
             && let (Some(plugins), Some(tool_registry)) =
@@ -630,6 +649,7 @@ impl ActorState {
                 self.mock_script.as_ref(),
                 &mut self.role_llms,
                 Some(&self.llm_trace),
+                Some(&self.rate_limit_tracker),
             )?;
         }
 

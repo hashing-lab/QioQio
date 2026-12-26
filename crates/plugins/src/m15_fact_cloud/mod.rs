@@ -8,9 +8,15 @@
 //!   `fact_revise`, `fact_feedback`) with deterministic host anti-false-disproof gates and `M10`
 //!   secret redaction on write.
 
+pub mod curator;
 pub mod tools;
 #[cfg(test)]
 mod tests;
+
+pub use curator::{
+    FactCurationReport, FactCuratorMode, SessionHarvestInput, curate_facts_dir,
+    curate_session_facts, harvest_session_candidates,
+};
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -19,8 +25,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin,
-    HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionId, Tool,
+    AgentRunOutcome, AgentStartContext, BlackboardEntryKind, ChatMessage, CoreError, CoreResult,
+    Durability, EventPayload, HarnessPlugin, HookDecision, ModelHookContext, PluginContext,
+    PluginMetadata, SessionId, Tool,
 };
 use qioqio_facts::{
     FactKind, FactQuery, FactSearchHit, FactStore, M14HarvestOptions, QueryStatus, Visibility,
@@ -36,7 +43,12 @@ use crate::state_bridge::{
 
 pub const PLUGIN_ID: &str = "m15_fact_cloud";
 
+fn default_curator_timeout_ms() -> u64 {
+    15_000
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FactCloudPluginConfig {
     pub facts_dir: PathBuf,
     pub read_vaults: Vec<String>,
@@ -49,6 +61,10 @@ pub struct FactCloudPluginConfig {
     pub untrusted_repo: bool,
     /// When true, performs a read-only harvest from an M14 `blackboard.db` at session completion.
     pub auto_harvest_m14_on_stop: bool,
+    #[serde(default)]
+    pub curator_mode: FactCuratorMode,
+    #[serde(default = "default_curator_timeout_ms")]
+    pub curator_timeout_ms: u64,
 }
 
 impl Default for FactCloudPluginConfig {
@@ -63,6 +79,8 @@ impl Default for FactCloudPluginConfig {
             subject_hint: None,
             untrusted_repo: false,
             auto_harvest_m14_on_stop: false,
+            curator_mode: FactCuratorMode::Off,
+            curator_timeout_ms: default_curator_timeout_ms(),
         }
     }
 }
@@ -73,6 +91,8 @@ pub struct FactCloudPlugin {
     store: Arc<OnceLock<Result<FactStore, String>>>,
     catalog_pending: Arc<StdMutex<BTreeSet<SessionId>>>,
     redactor: Arc<Redactor>,
+    curator_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
+    curated_sessions: Arc<StdMutex<BTreeSet<String>>>,
 }
 
 impl FactCloudPlugin {
@@ -89,6 +109,8 @@ impl FactCloudPlugin {
             store: Arc::new(OnceLock::new()),
             catalog_pending: Arc::new(StdMutex::new(BTreeSet::new())),
             redactor: Arc::new(Redactor::new(&[])),
+            curator_tasks: Arc::new(StdMutex::new(Vec::new())),
+            curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
         }
     }
 
@@ -107,7 +129,78 @@ impl FactCloudPlugin {
             store: Arc::new(cell),
             catalog_pending: Arc::new(StdMutex::new(BTreeSet::new())),
             redactor: Arc::new(Redactor::new(&[])),
+            curator_tasks: Arc::new(StdMutex::new(Vec::new())),
+            curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
         }
+    }
+
+    pub fn with_curator_mode(mut self, mode: FactCuratorMode) -> Self {
+        self.config.curator_mode = mode;
+        self
+    }
+
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
+    fn try_claim_curate_session(&self, session_id: &str) -> bool {
+        let mut guard = self
+            .curated_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.insert(session_id.to_owned())
+    }
+
+    pub async fn curate_now(
+        &self,
+        session_id: Option<&str>,
+        dry_run: bool,
+    ) -> CoreResult<FactCurationReport> {
+        let store = match self.store.get() {
+            Some(Ok(s)) => s.clone(),
+            Some(Err(e)) => return Err(CoreError::plugin(PLUGIN_ID, e.clone())),
+            None => FactStore::open_dir(&self.config.facts_dir)
+                .map_err(|e| CoreError::plugin(PLUGIN_ID, e.to_string()))?,
+        };
+        let redactor = Arc::clone(&self.redactor);
+        let sid = session_id.map(str::to_owned);
+        tokio::task::spawn_blocking(move || {
+            curate_session_facts(&store, sid.as_deref(), &redactor, dry_run)
+        })
+        .await
+        .map_err(|e| CoreError::plugin(PLUGIN_ID, e.to_string()))?
+        .map_err(|e| CoreError::plugin(PLUGIN_ID, e))
+    }
+
+    /// Awaits all tracked `OnStopAsync` curator background tasks up to `timeout`.
+    /// Returns `true` if all tasks finished within the timeout.
+    pub async fn flush_pending_curator(&self, timeout: std::time::Duration) -> bool {
+        let handles: Vec<tokio::task::JoinHandle<()>> = {
+            let mut guard = self
+                .curator_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        };
+        if handles.is_empty() {
+            return true;
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut all_ok = true;
+        for mut handle in handles {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                handle.abort();
+                all_ok = false;
+                continue;
+            }
+            if tokio::time::timeout(remaining, &mut handle).await.is_err() {
+                handle.abort();
+                all_ok = false;
+            }
+        }
+        all_ok
     }
 
     fn arm_catalog_pending(&self, session_id: &SessionId) {
@@ -154,6 +247,114 @@ impl FactCloudPlugin {
         match res {
             Ok(s) => Ok(s),
             Err(e) => Err(e.clone()),
+        }
+    }
+
+    async fn collect_session_harvest_input(
+        &self,
+        ctx: &PluginContext,
+        outcome: &AgentRunOutcome,
+    ) -> SessionHarvestInput {
+        let subject = self
+            .config
+            .subject_hint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                let canon = std::fs::canonicalize(&ctx.workspace_root)
+                    .unwrap_or_else(|_| ctx.workspace_root.clone());
+                canon
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+
+        // Gather recent substantive assistant responses from the active lineage so that a short
+        // post-retry close-out turn can still harvest grounded citations from the full report.
+        let mut earlier_responses = Vec::new();
+        let events = match outcome.head_event_id.as_ref() {
+            Some(head) => ctx.event_log.lineage(head).await.unwrap_or_default(),
+            None => match ctx.event_log.head().await.ok().flatten() {
+                Some(head) => ctx.event_log.lineage(&head).await.unwrap_or_default(),
+                None => Vec::new(),
+            },
+        };
+        for ev in events {
+            if let EventPayload::ModelResponse { content, .. } = ev.payload {
+                let trimmed = content.trim();
+                if trimmed.len() >= 40 && trimmed != outcome.final_output.trim() {
+                    earlier_responses.push(trimmed.to_owned());
+                }
+            }
+        }
+        if earlier_responses.len() > 8 {
+            earlier_responses = earlier_responses.split_off(earlier_responses.len() - 8);
+        }
+
+        let mut blackboard_findings = Vec::new();
+        if let Ok(entries) = ctx
+            .blackboard
+            .list(qioqio_core::BlackboardQuery::default())
+            .await
+        {
+            for entry in entries {
+                if entry.kind != BlackboardEntryKind::Finding {
+                    continue;
+                }
+                let Some(obj) = entry.value.as_object() else {
+                    continue;
+                };
+                let title = obj
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&entry.key)
+                    .to_owned();
+                let claim = obj
+                    .get("claim")
+                    .or_else(|| obj.get("summary"))
+                    .or_else(|| obj.get("description"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let Some(claim) = claim else {
+                    continue;
+                };
+                let mut locs = Vec::new();
+                for k in ["evidence", "evidence_refs", "citations", "locators"] {
+                    if let Some(arr) = obj.get(k).and_then(serde_json::Value::as_array) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                locs.push(s.to_owned());
+                            }
+                        }
+                    } else if let Some(s) = obj.get(k).and_then(serde_json::Value::as_str) {
+                        locs.push(s.to_owned());
+                    }
+                }
+                if let Some(loc) = obj.get("locator").and_then(serde_json::Value::as_str) {
+                    locs.push(loc.to_owned());
+                }
+                blackboard_findings.push((title, claim, locs));
+            }
+        }
+
+        SessionHarvestInput {
+            session_id: ctx.session_id.to_string(),
+            agent_id: ctx.agent_id.to_string(),
+            vault: self.config.write_vault.clone(),
+            subject,
+            work_dir: ctx.work_dir.clone(),
+            final_output: outcome.final_output.clone(),
+            earlier_responses,
+            blackboard_findings,
         }
     }
 
@@ -318,58 +519,133 @@ impl HarnessPlugin for FactCloudPlugin {
     async fn after_agent(
         &self,
         ctx: &PluginContext,
-        _outcome: &mut AgentRunOutcome,
+        outcome: &mut AgentRunOutcome,
     ) -> CoreResult<()> {
         self.clear_catalog_pending(&ctx.session_id);
-        if !self.config.auto_harvest_m14_on_stop {
-            return Ok(());
-        }
-        let explicit_bb = ctx
+        // Intermediate planning turns (`skip_stop_verify = true`) share the session_id with the
+        // main worker/reviewer turn; do not prematurely claim or curate the session before final stop.
+        if ctx
             .metadata
-            .get("m14_blackboard_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("QIOQIO_BLACKBOARD_PATH")
-                    .filter(|s| !s.is_empty())
-                    .map(PathBuf::from)
-            });
-        let candidate_bb = match explicit_bb {
-            Some(p) => Some(p),
-            None if !self.config.untrusted_repo => {
-                let p = ctx.work_dir.join(".qioqio").join("blackboard.db");
-                p.exists().then_some(p)
-            }
-            None => None,
-        };
-        let Some(bb_path) = candidate_bb else {
-            return Ok(());
-        };
-        if !bb_path.exists() {
-            return Ok(());
-        }
-        if self.config.untrusted_repo
-            && (is_nested_inside(&bb_path, &ctx.workspace_root)
-                || is_nested_inside(&bb_path, &ctx.work_dir))
+            .get("skip_stop_verify")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
         {
             return Ok(());
         }
-        if let Ok(store) = self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
-            let _ = harvest_from_m14_blackboard(
-                store,
-                &bb_path,
-                &M14HarvestOptions {
-                    target_vault: self.config.write_vault.clone(),
-                    subject: self.config.subject_hint.clone().unwrap_or_default(),
-                    component: String::new(),
-                    version_range: String::new(),
-                    visibility: Visibility::Private,
-                    activate_invariants: false,
-                    session_label: ctx.session_id.to_string(),
-                },
-            );
+        if self.config.auto_harvest_m14_on_stop {
+            let explicit_bb = ctx
+                .metadata
+                .get("m14_blackboard_path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("QIOQIO_BLACKBOARD_PATH")
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                });
+            let candidate_bb = match explicit_bb {
+                Some(p) => Some(p),
+                None if !self.config.untrusted_repo => {
+                    let p = ctx.work_dir.join(".qioqio").join("blackboard.db");
+                    p.exists().then_some(p)
+                }
+                None => None,
+            };
+            if let Some(bb_path) = candidate_bb
+                && bb_path.exists()
+                && !(self.config.untrusted_repo
+                    && (is_nested_inside(&bb_path, &ctx.workspace_root)
+                        || is_nested_inside(&bb_path, &ctx.work_dir)))
+                && let Ok(store) = self.open_store_checked(&ctx.workspace_root, &ctx.work_dir)
+            {
+                let _ = harvest_from_m14_blackboard(
+                    store,
+                    &bb_path,
+                    &M14HarvestOptions {
+                        target_vault: self.config.write_vault.clone(),
+                        subject: self.config.subject_hint.clone().unwrap_or_default(),
+                        component: String::new(),
+                        version_range: String::new(),
+                        visibility: Visibility::Private,
+                        activate_invariants: false,
+                        session_label: ctx.session_id.to_string(),
+                    },
+                );
+            }
+        }
+
+        match self.config.curator_mode {
+            FactCuratorMode::Off => {}
+            FactCuratorMode::Inline => {
+                let sid = ctx.session_id.to_string();
+                if self.try_claim_curate_session(&sid)
+                    && let Ok(store) = self.open_store_checked(&ctx.workspace_root, &ctx.work_dir)
+                {
+                    let store_cloned = store.clone();
+                    let redactor = Arc::clone(&self.redactor);
+                    let harvest_input = self.collect_session_harvest_input(ctx, outcome).await;
+                    let timeout =
+                        std::time::Duration::from_millis(self.config.curator_timeout_ms.max(100));
+                    let fut = tokio::task::spawn_blocking(move || {
+                        let _ = harvest_session_candidates(&store_cloned, &harvest_input, &redactor);
+                        curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
+                    });
+                    if let Err(err) = tokio::time::timeout(timeout, fut).await {
+                        tracing::warn!(error = %err, "M15 inline fact curation timed out");
+                    }
+                }
+            }
+            FactCuratorMode::OnStopAsync => {
+                let sid = ctx.session_id.to_string();
+                if self.try_claim_curate_session(&sid)
+                    && let Ok(store) = self.open_store_checked(&ctx.workspace_root, &ctx.work_dir)
+                {
+                    let store_cloned = store.clone();
+                    let redactor = Arc::clone(&self.redactor);
+                    let harvest_input = self.collect_session_harvest_input(ctx, outcome).await;
+                    let timeout =
+                        std::time::Duration::from_millis(self.config.curator_timeout_ms.max(100));
+                    let handle = tokio::spawn(async move {
+                        let fut = tokio::task::spawn_blocking(move || {
+                            let harvested = harvest_session_candidates(
+                                &store_cloned,
+                                &harvest_input,
+                                &redactor,
+                            )
+                            .unwrap_or(0);
+                            curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
+                                .map(|rep| (harvested, rep))
+                        });
+                        match tokio::time::timeout(timeout, fut).await {
+                            Ok(Ok(Ok((harvested, rep)))) => {
+                                tracing::debug!(
+                                    harvested,
+                                    staged = rep.staged_scanned,
+                                    approved = rep.approved_count,
+                                    deduped = rep.deduplicated_count,
+                                    pruned = rep.pruned_count,
+                                    "M15 OnStopAsync curation completed"
+                                );
+                            }
+                            Ok(Ok(Err(err))) => {
+                                tracing::warn!(error = %err, "M15 OnStopAsync curation failed");
+                            }
+                            Ok(Err(err)) => {
+                                tracing::warn!(error = %err, "M15 OnStopAsync join error");
+                            }
+                            Err(_) => {
+                                tracing::warn!("M15 OnStopAsync curation timed out");
+                            }
+                        }
+                    });
+                    if let Ok(mut guard) = self.curator_tasks.lock() {
+                        guard.retain(|h| !h.is_finished());
+                        guard.push(handle);
+                    }
+                }
+            }
         }
         Ok(())
     }

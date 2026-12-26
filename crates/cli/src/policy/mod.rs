@@ -47,7 +47,8 @@ pub use scenario_switch::{
     scenario_guidelines, scenario_restriction_rank, scenario_short_badge,
 };
 pub use session_wrappers::{
-    AutoApproveHitlApprover, EventEnrichingSession, SafetyObservingDispatcher, StdinHitlApprover,
+    AutoApproveHitlApprover, BoundedStdinHitlApprover, EventEnrichingSession,
+    NonInteractiveDenyHitlApprover, SafetyObservingDispatcher, StdinHitlApprover,
 };
 pub use telemetry::{
     ContextBreakdown, DEFAULT_AUTOCOMPACT_TRIGGER_PCT, DEFAULT_CONTEXT_WINDOW_TOKENS,

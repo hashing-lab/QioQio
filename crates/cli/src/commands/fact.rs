@@ -157,6 +157,13 @@ pub enum FactCommand {
     Pull(Box<FactPullArgs>),
     /// Launch a local loopback-only interactive web UI for browsing, graphing, and curating facts
     Ui(FactUiArgs),
+    /// Deduplicate, redact, prune ungrounded staged records, and promote verified facts (accepts global --json)
+    Curate {
+        #[arg(long = "session-id")]
+        session_id: Option<String>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Args)]

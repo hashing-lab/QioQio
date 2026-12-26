@@ -94,6 +94,9 @@ impl InteractionMode {
             Self::Normal => tr(locale, TextKey::ModeCapsuleNormal).to_owned(),
             Self::PlanMode => tr(locale, TextKey::ModeCapsulePlan).to_owned(),
             Self::Auto => "Auto".to_owned(),
+            Self::Scenario(id) if id == "zero-day-audit" => {
+                tr(locale, TextKey::ScenarioZeroDayAudit).to_owned()
+            }
             Self::Scenario(id) => id.clone(),
         }
     }
@@ -134,7 +137,7 @@ pub fn is_untrusted_env() -> bool {
 pub fn is_untrusted_profile(profile: &ProfileConfig) -> bool {
     matches!(
         profile.scenario.id.as_str(),
-        "code-audit" | "cyber" | "pentest-ctf"
+        "code-audit" | "cyber" | "pentest-ctf" | "zero-day-audit"
     ) || profile.sandbox.read_only_rootfs
 }
 
@@ -280,6 +283,44 @@ fn builtin_scenario_preset(scenario_id: &str) -> ProfileConfig {
             p.plugins.enabled = qioqio_profiles::default_plugins_for_scenario("code-audit");
             p.plugins.config.m07_deterministic_verifier.enforce_frontier_completeness = true;
             p.plugins.config.m11_multi_agent_orchestrator.enable_frontier_pump = true;
+        }
+        "zero-day-audit" => {
+            p.scenario.topology = TopologyKind::BlackboardSwarm;
+            p.scenario.driver = DriverKind::Session;
+            p.scenario.default_role = "reviewer".to_owned();
+            p.scenario.verification_required = true;
+            p.sandbox.kind = SandboxKind::Local;
+            p.sandbox.network_allowed = false;
+            p.sandbox.read_only_rootfs = true;
+            p.sandbox.writable_paths.clear();
+            p.safety.hitl_required_actions = vec!["file_write".to_owned(), "shell_exec".to_owned()];
+            p.plugins.enabled = qioqio_profiles::default_plugins_for_scenario("zero-day-audit");
+            p.plugins.config.m01_exact_search.enable_ast_grep = true;
+            p.plugins.config.m01_exact_search.enable_diff_seed = true;
+            p.plugins.config.m02_progressive_skills.force_enable = vec!["zero-day-audit".to_owned()];
+            p.plugins.config.m02_progressive_skills.quarantine_workspace_skills = true;
+            p.plugins.config.m05_context_hygiene.compaction_max_tokens = Some(80_000);
+            p.plugins.config.m05_context_hygiene.compaction_trigger_pct = 50;
+            p.plugins.config.m13_output_compressor.min_spill_bytes = 24_576;
+            p.plugins.config.m15_fact_cloud.read_vaults = vec![
+                "global".to_owned(),
+                "domain/code-audit".to_owned(),
+                "domain/zero-day-audit".to_owned(),
+                "engagement/zero-day-audit".to_owned(),
+            ];
+            p.plugins.config.m15_fact_cloud.write_vault = "engagement/zero-day-audit".to_owned();
+            p.plugins.config.m15_fact_cloud.curator_mode =
+                qioqio_profiles::schema::plugins::FactCuratorMode::OnStopAsync;
+            p.plugins.config.m15_fact_cloud.auto_harvest_m14_on_stop = false;
+            p.plugins.config.m15_fact_cloud.allow_agent_writes = false;
+            p.plugins.config.m17_radix_control = Some(qioqio_profiles::M17RadixControlConfig {
+                extractor_mode: qioqio_profiles::RadixExtractorMode::Generic,
+                objective_mode: qioqio_profiles::schema::plugins::RadixObjectiveMode::Coverage,
+                target_goals: 0,
+                max_compactions_before_yield: 4,
+                trace_enabled: true,
+                ..Default::default()
+            });
         }
         "cyber" => {
             p.scenario.topology = TopologyKind::BlackboardSwarm;

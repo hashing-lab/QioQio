@@ -13,8 +13,9 @@ use qioqio_daemon::{
     PendingHitlItem, SessionCapability, SessionContextSnapshot, WebhookConfig, WsServerConfig,
     start_daemon,
 };
+use qioqio_plugins::state_bridge::PauseState;
 use qioqio_profiles::{CliOverrides, QioqioHome};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot, watch};
 
 use crate::auth::scanner::ScannerEnv;
 use crate::auth::store::collect_active_secret_literals;
@@ -75,13 +76,23 @@ pub struct ControllerDaemonBackend {
     ctrl: InteractiveSessionController,
     status: Arc<StdRwLock<SessionStatus>>,
     pending_hitl: Arc<AsyncMutex<HashMap<String, (PendingHitlItem, PendingHitlReply)>>>,
+    pause_tx: Option<watch::Sender<PauseState>>,
 }
 
 impl ControllerDaemonBackend {
     pub fn new(
         ctrl: InteractiveSessionController,
+        event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
+        hitl_rx: mpsc::Receiver<HitlUiRequest>,
+    ) -> (Arc<Self>, mpsc::UnboundedReceiver<BackendNotification>) {
+        Self::new_with_exit_notify(ctrl, event_rx, hitl_rx, None)
+    }
+
+    pub fn new_with_exit_notify(
+        ctrl: InteractiveSessionController,
         mut event_rx: mpsc::UnboundedReceiver<ControllerEvent>,
         mut hitl_rx: mpsc::Receiver<HitlUiRequest>,
+        exit_on_turn_end: Option<Arc<tokio::sync::Notify>>,
     ) -> (Arc<Self>, mpsc::UnboundedReceiver<BackendNotification>) {
         let (notify_tx, notify_rx) = mpsc::unbounded_channel();
         let status = Arc::new(StdRwLock::new(SessionStatus::Active));
@@ -91,12 +102,16 @@ impl ControllerDaemonBackend {
         let ev_tx = notify_tx.clone();
         let ev_status = Arc::clone(&status);
         tokio::spawn(async move {
+            let mut saw_running = false;
             while let Some(ev) = event_rx.recv().await {
                 match ev {
                     ControllerEvent::EventObserved(envelope) => {
                         let _ = ev_tx.send(BackendNotification::Event(envelope));
                     }
                     ControllerEvent::StatusChanged(ui_state) => {
+                        if matches!(ui_state, RunUiState::Running) {
+                            saw_running = true;
+                        }
                         let mapped = match ui_state {
                             RunUiState::Idle | RunUiState::Running => SessionStatus::Active,
                             RunUiState::AwaitingApproval => SessionStatus::Paused,
@@ -105,6 +120,13 @@ impl ControllerDaemonBackend {
                             *g = mapped;
                         }
                         let _ = ev_tx.send(BackendNotification::StatusChanged(mapped));
+                        if matches!(ui_state, RunUiState::Idle)
+                            && saw_running
+                            && let Some(notify) = &exit_on_turn_end
+                        {
+                            saw_running = false;
+                            notify.notify_one();
+                        }
                     }
                     ControllerEvent::InterceptionRequested(banner) => {
                         let _ = ev_tx.send(BackendNotification::ActionableAlert {
@@ -170,11 +192,13 @@ impl ControllerDaemonBackend {
         });
 
         let session_id = ctrl.session_id().clone();
+        let pause_tx = super::assembly::get_session_pause_sender(&session_id);
         let backend = Arc::new(Self {
             session_id,
             ctrl,
             status,
             pending_hitl,
+            pause_tx,
         });
         (backend, notify_rx)
     }
@@ -210,6 +234,13 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
         prompt: String,
         attachments: Vec<qioqio_daemon::AttachmentRef>,
     ) -> DaemonResult<()> {
+        if prompt.trim().is_empty() && attachments.is_empty() {
+            return self
+                .ctrl
+                .resume_continue()
+                .await
+                .map_err(|e| DaemonError::Backend(e.to_string()));
+        }
         let mut full = prompt;
         for att in attachments {
             let trimmed = att.path.trim();
@@ -366,7 +397,48 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
         }
     }
 
+    async fn pause(&self, release_lock: bool) -> DaemonResult<()> {
+        if let Ok(mut g) = self.status.write() {
+            *g = SessionStatus::Paused;
+        }
+        if let Some(tx) = &self.pause_tx {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let _ = tx.send(PauseState {
+                paused: true,
+                release_lock,
+                cancelled: false,
+                reason: Some("daemon_pause".to_owned()),
+                updated_at_ms: Some(now_ms),
+            });
+        }
+        Ok(())
+    }
+
+    async fn resume(&self) -> DaemonResult<()> {
+        if let Ok(mut g) = self.status.write() {
+            *g = SessionStatus::Active;
+        }
+        if let Some(tx) = &self.pause_tx {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            let _ = tx.send(PauseState {
+                paused: false,
+                release_lock: false,
+                cancelled: false,
+                reason: None,
+                updated_at_ms: Some(now_ms),
+            });
+        }
+        Ok(())
+    }
+
     async fn shutdown(&self) -> DaemonResult<()> {
+        super::assembly::clear_session_pause_sender(&self.session_id);
         self.ctrl
             .shutdown()
             .await
@@ -426,9 +498,14 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
 
     let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
     let overrides = CliOverrides {
+        model: args.model.clone(),
+        provider: args.provider.clone(),
         context_window: args.context_window,
         compaction_trigger_pct: args.compaction_trigger_pct,
         compaction_token_threshold: args.compaction_token_threshold,
+        max_steps: args.max_steps,
+        max_tokens: args.max_tokens,
+        max_wall_secs: args.max_wall_secs,
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
@@ -445,8 +522,8 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         &mut profile,
         args.model_profile.is_some(),
         has_overlays,
-        false,
-        false,
+        args.model.is_some(),
+        args.provider.is_some(),
         false,
         args.mock_script.is_some() || is_offline_env(),
     )?;
@@ -456,6 +533,15 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         args.compaction_trigger_pct.is_some(),
         args.compaction_token_threshold.is_some(),
     )?;
+    if let Some(steps) = args.max_steps {
+        profile.safety.budget.max_steps = steps;
+    }
+    if let Some(tokens) = args.max_tokens {
+        profile.safety.budget.max_tokens = tokens;
+    }
+    if let Some(secs) = args.max_wall_secs {
+        profile.safety.budget.max_wall_secs = secs;
+    }
 
     let qioqio_home = QioqioHome::resolve(None);
     let locale = detect_locale(loaded.user_aux.language.as_deref());
@@ -481,7 +567,7 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         profile,
         workdir: args.workdir.clone(),
         session_dir,
-        resume: None,
+        resume: args.resume,
         initial_prompt: None,
         mock_script: args.mock_script.clone(),
         run_stop_without_writes: true,
@@ -493,6 +579,13 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         backend_hook: hook,
         untrusted_repo: args.untrusted_repo,
         explicit_profile: args.profile != "software-dev" || !args.profile_overlays.is_empty(),
+        session_id: args
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(SessionId::from_string),
+        resume_continue: args.resume_continue,
         ..ControllerSpawnOptions::default()
     };
 
@@ -506,7 +599,15 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         .session_id
         .clone()
         .unwrap_or_else(|| ctrl.session_id().as_str().to_owned());
-    let (backend, notify_rx) = ControllerDaemonBackend::new(ctrl.clone(), event_rx, hitl_rx);
+    let exit_notify = args
+        .exit_on_turn_end
+        .then(|| Arc::new(tokio::sync::Notify::new()));
+    let (backend, notify_rx) = ControllerDaemonBackend::new_with_exit_notify(
+        ctrl.clone(),
+        event_rx,
+        hitl_rx,
+        exit_notify.clone(),
+    );
 
     let ws_config = if let Some(raw_ws) = &args.ws {
         let addr: SocketAddr = raw_ws.parse()?;
@@ -567,14 +668,31 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
     }
 
     let shutdown_host = Arc::clone(&running.host);
+    let mut exit_triggered = false;
     tokio::select! {
         res = running.wait() => {
             res?;
+        }
+        _ = async {
+            if let Some(notify) = &exit_notify {
+                notify.notified().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => {
+            exit_triggered = true;
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            shutdown_host.trigger_shutdown();
+            let _ = ctrl.shutdown().await;
+            let _ = std::io::Write::flush(&mut std::io::stdout());
         }
         _ = tokio::signal::ctrl_c() => {
             shutdown_host.trigger_shutdown();
             let _ = ctrl.shutdown().await;
         }
+    }
+    if exit_triggered && args.stdio {
+        std::process::exit(0);
     }
     Ok(())
 }

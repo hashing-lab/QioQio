@@ -1111,14 +1111,8 @@ fn build_fresh_env_pool(
         );
     }
 
-    let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(3);
-    let rl_initial_ms: u64 = std::env::var("QIOQIO_LLM_429_BACKOFF_MS")
-        .ok()
-        .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(if cfg!(test) { 10 } else { 1_500 });
+    let single_tier = targets.len() == 1;
+    let (rl_retries, rl_initial, rl_max) = super::llm::transient_backoff_policy(false);
     let mut pool = FailoverProviderPool::new(
         "qioqio-env-llm-chain",
         targets,
@@ -1129,11 +1123,10 @@ fn build_fresh_env_pool(
     )?
     .with_breaker_threshold(spec.breaker_threshold)
     .with_fail_over_on_tier_rejection(true)
-    .with_rate_limit_backoff(
-        rl_retries,
-        Duration::from_millis(rl_initial_ms),
-        Duration::from_secs(if cfg!(test) { 1 } else { 12 }),
-    );
+    .with_rate_limit_backoff(rl_retries, rl_initial, rl_max);
+    if single_tier {
+        pool = pool.with_fail_open_on_all_cooldown(true);
+    }
     if let Some(tracker) = rate_limit_tracker {
         pool = pool.with_rate_limit_tracker(tracker);
     }

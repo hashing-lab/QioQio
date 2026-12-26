@@ -1,28 +1,32 @@
-//! Domain-agnostic typed state, conditional observations, anti-distortion
-//! identity reopen invariants, and atomic `radix_state.json` persistence.
+//! Domain-agnostic typed state, conditional observations, 4-D `(surface, vantage)` frontier,
+//! typed reopen invariants, pause-duration compensation, and atomic `radix_state.json` persistence.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex as StdMutex, RwLock};
+use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use super::observer::{
-    canonicalize_surface_with_aliases, clip_chars, normalize_identity_id, now_epoch_ms,
+    canonicalize_surface_with_aliases, contains_ident_token, normalize_identity_id, now_epoch_ms,
 };
 
-pub const RADIX_STATE_SCHEMA_VERSION: u32 = 1;
+pub use super::shared::RadixSharedState;
+
+pub const RADIX_STATE_SCHEMA_VERSION: u32 = 2;
 pub const MAX_RAW_SLICES: usize = 12;
 pub const MAX_RAW_SLICE_CHARS: usize = 1_000;
 const MAX_OBSERVATIONS: usize = 512;
 const MAX_FRONTIER_ENTRIES: usize = 512;
 const MAX_VERIFIED_ASSETS: usize = 256;
-const MAX_OBSERVED_RECALL_CUES: usize = 24;
+pub(crate) const MAX_OBSERVED_RECALL_CUES: usize = 24;
 const MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY: usize = 5;
+
+pub fn normalize_vantage(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase()
+}
 
 pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
     let id_l = id.trim().to_ascii_lowercase();
@@ -33,6 +37,14 @@ pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
         || id_l.starts_with("cred:session")
         || id_l.starts_with("cred:access_token")
         || id_l.starts_with("cred:token:")
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectiveMode {
+    #[default]
+    Reachability,
+    Coverage,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +68,12 @@ pub struct ConditionDim(pub String);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeClass {
-    Success, AccessDenied, BlockedByFilter, NotFound, ValidationError, TransientError,
+    Success,
+    AccessDenied,
+    BlockedByFilter,
+    NotFound,
+    ValidationError,
+    TransientError,
     #[default]
     Unknown,
 }
@@ -76,35 +93,74 @@ impl OutcomeClass {
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Success => "success", Self::AccessDenied => "access_denied",
+            Self::Success => "success",
+            Self::AccessDenied => "access_denied",
             Self::BlockedByFilter => "blocked_by_filter",
-            Self::NotFound => "not_found", Self::ValidationError => "validation_error",
-            Self::TransientError => "transient_error", Self::Unknown => "unknown",
+            Self::NotFound => "not_found",
+            Self::ValidationError => "validation_error",
+            Self::TransientError => "transient_error",
+            Self::Unknown => "unknown",
         }
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedObservation {
-    pub surface: String, pub identity: String, pub condition: String,
-    pub outcome_code: Option<u16>, pub outcome_class: OutcomeClass,
-    pub raw_evidence_ref: String, pub observed_at_step: usize, pub timestamp_ms: u64,
+    pub surface: String,
+    pub identity: String,
+    pub condition: String,
+    pub outcome_code: Option<u16>,
+    pub outcome_class: OutcomeClass,
+    pub raw_evidence_ref: String,
+    pub observed_at_step: usize,
+    pub timestamp_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum FrontierStatus { #[default] Unexplored, Reopened, Explored, Blocked }
+pub enum FrontierStatus {
+    #[default]
+    Unexplored,
+    Reopened,
+    Explored,
+    Blocked,
+    Deferred,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReopenTrigger {
+    NewIdentity { identity_id: String },
+    NewVantage { vantage: String },
+    NewSecretOrKey { key_id: String },
+    NewArtifact { artifact_ref: String },
+    EnvEpochBump { epoch_tag: String },
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrontierEntry {
-    pub surface: String, pub condition: String, pub priority: u8, pub status: FrontierStatus,
-    pub reopened_by_identity: Option<String>, pub last_outcome_class: Option<OutcomeClass>,
-    pub last_evidence_ref: Option<String>, pub attempts: u32,
+    pub surface: String,
+    pub condition: String,
+    #[serde(default)]
+    pub vantage: String,
+    pub priority: u8,
+    pub status: FrontierStatus,
+    pub reopened_by_identity: Option<String>,
+    pub last_outcome_class: Option<OutcomeClass>,
+    pub last_evidence_ref: Option<String>,
+    pub attempts: u32,
+    #[serde(default)]
+    pub reopen_count: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RadixStage { #[default] Stage1Fast, Stage2AdvisorActive, YieldSuggested }
+pub enum RadixStage {
+    #[default]
+    Stage1Fast,
+    Stage2AdvisorActive,
+    YieldSuggested,
+}
 
 impl RadixStage {
     pub fn as_str(self) -> &'static str {
@@ -116,20 +172,50 @@ impl RadixStage {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum YieldReason {
+    Stagnation { secs: u64 },
+    CompactionFatigue { count: usize },
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AdvisorHypothesis {
-    pub id: String, pub summary: String, pub target_surface: Option<String>,
-    pub suggested_identity: Option<String>, pub confidence: f32, pub delivered: bool,
+    pub id: String,
+    pub summary: String,
+    pub target_surface: Option<String>,
+    pub suggested_identity: Option<String>,
+    pub confidence: f32,
+    pub delivered: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProgressTelemetry {
-    pub progress_epoch: u64, pub last_progress_ms: u64, pub started_at_ms: u64,
-    pub total_steps: usize, pub stagnation_steps: usize, pub stagnation_secs: u64,
-    pub stage: RadixStage, pub stage2_entered_ms: Option<u64>, pub advisor_absorbed_ms: Option<u64>,
-    pub frontier_covered: usize, pub frontier_total: usize, pub verified_goals: usize,
-    pub target_goals: usize, pub advisor_invocations: u32, pub last_advisor_call_ms: Option<u64>,
-    pub requeue_count: u32, pub yield_requested: bool,
+    pub progress_epoch: u64,
+    pub last_progress_ms: u64,
+    pub started_at_ms: u64,
+    pub total_steps: usize,
+    pub stagnation_steps: usize,
+    pub stagnation_secs: u64,
+    pub stage: RadixStage,
+    pub stage2_entered_ms: Option<u64>,
+    pub advisor_absorbed_ms: Option<u64>,
+    pub frontier_covered: usize,
+    pub frontier_total: usize,
+    pub verified_goals: usize,
+    pub target_goals: usize,
+    pub advisor_invocations: u32,
+    pub last_advisor_call_ms: Option<u64>,
+    pub requeue_count: u32,
+    pub yield_requested: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub yield_reason: Option<YieldReason>,
+    #[serde(default)]
+    pub suspend_requested: bool,
+    #[serde(default)]
+    pub total_paused_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at_ms: Option<u64>,
     #[serde(default)]
     pub consecutive_goal_rejections: u32,
     #[serde(default)]
@@ -140,17 +226,26 @@ pub struct ProgressTelemetry {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadixHudSnapshot {
-    pub covered: usize, pub total: usize, pub uncovered_high_priority: usize,
-    pub reopen_candidates: usize, pub stage: RadixStage, pub next_priority_target: Option<String>,
-    pub verified_goals: usize, pub target_goals: usize, pub progress_epoch: u64,
+    pub covered: usize,
+    pub total: usize,
+    pub uncovered_high_priority: usize,
+    pub reopen_candidates: usize,
+    pub stage: RadixStage,
+    pub next_priority_target: Option<String>,
+    pub verified_goals: usize,
+    pub target_goals: usize,
+    pub progress_epoch: u64,
     pub yield_requested: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RadixState {
-    pub schema_version: u32, pub identities: Vec<IdentityScope>,
-    pub observations: Vec<ScopedObservation>, pub frontier: Vec<FrontierEntry>,
-    pub verified_assets: Vec<String>, pub telemetry: ProgressTelemetry,
+    pub schema_version: u32,
+    pub identities: Vec<IdentityScope>,
+    pub observations: Vec<ScopedObservation>,
+    pub frontier: Vec<FrontierEntry>,
+    pub verified_assets: Vec<String>,
+    pub telemetry: ProgressTelemetry,
     pub pending_advice: Vec<AdvisorHypothesis>,
     #[serde(skip)]
     pub primary_hosts: Vec<String>,
@@ -159,6 +254,182 @@ pub struct RadixState {
 impl Default for RadixState {
     fn default() -> Self {
         Self::new(now_epoch_ms(), 1, 0)
+    }
+}
+
+/// Shifts active `ProgressTelemetry` clocks forward by `delta_ms` upon resuming from a pause
+/// so stagnation, Stage-2, and yield timers never falsely expire due to paused wall time.
+pub fn compensate_paused_duration(state: &mut RadixState, delta_ms: u64) {
+    if delta_ms == 0 {
+        return;
+    }
+    let t = &mut state.telemetry;
+    t.last_progress_ms = t.last_progress_ms.saturating_add(delta_ms);
+    t.started_at_ms = t.started_at_ms.saturating_add(delta_ms);
+    if let Some(ref mut ms) = t.stage2_entered_ms {
+        *ms = ms.saturating_add(delta_ms);
+    }
+    if let Some(ref mut ms) = t.advisor_absorbed_ms {
+        *ms = ms.saturating_add(delta_ms);
+    }
+    if let Some(ref mut ms) = t.last_advisor_call_ms {
+        *ms = ms.saturating_add(delta_ms);
+    }
+    t.total_paused_ms = t.total_paused_ms.saturating_add(delta_ms);
+}
+
+const MAX_CODE_SURFACE_VERIFY_BYTES: u64 = 2 * 1024 * 1024;
+
+pub(crate) fn is_code_surface_ref(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("code://") {
+        return true;
+    }
+    if trimmed.contains("://") || trimmed.starts_with('/') {
+        return false;
+    }
+    if trimmed.contains("::") || trimmed.contains('#') {
+        return true;
+    }
+    if trimmed.contains('/') {
+        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        if let Some((_, ext)) = base.rsplit_once('.') {
+            return !ext.is_empty()
+                && ext.len() <= 12
+                && ext.chars().all(|c| c.is_ascii_alphanumeric());
+        }
+    }
+    false
+}
+
+pub(crate) fn normalize_code_match_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without_scheme = trimmed.strip_prefix("code://").unwrap_or(trimmed);
+    let norm = without_scheme.replace('\\', "/");
+    let clean = norm.trim_start_matches("./");
+    if let Some((path, sym)) = clean.split_once('#') {
+        format!("{path}::{sym}")
+    } else {
+        clean.to_owned()
+    }
+}
+
+pub(crate) fn surfaces_equivalent(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    if is_code_surface_ref(a) && is_code_surface_ref(b) {
+        let ka = normalize_code_match_key(a);
+        let kb = normalize_code_match_key(b);
+        !ka.is_empty() && ka == kb
+    } else {
+        false
+    }
+}
+
+fn strip_optional_line_suffix(path: &str) -> &str {
+    if let Some((prefix, rest)) = path.rsplit_once(':')
+        && !prefix.is_empty()
+        && !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        prefix
+    } else {
+        path
+    }
+}
+
+fn split_code_surface_path_and_symbol(raw: &str) -> Option<(String, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed.strip_prefix("code://").unwrap_or(trimmed);
+    if without_scheme.contains("://") {
+        return None;
+    }
+    let norm = without_scheme.replace('\\', "/");
+    let clean = norm.trim_start_matches("./");
+    let (raw_path, raw_sym) = if let Some((p, s)) = clean.split_once('#') {
+        (p, Some(s))
+    } else if let Some((p, s)) = clean.split_once("::") {
+        (p, Some(s))
+    } else {
+        (clean, None)
+    };
+    let path_str = strip_optional_line_suffix(raw_path.trim()).trim();
+    if path_str.is_empty() {
+        return None;
+    }
+    let sym = raw_sym.and_then(|s| {
+        let before_paren = s.trim().split('(').next().unwrap_or("");
+        let tail = before_paren
+            .rsplit_once([':', '.'])
+            .map_or(before_paren, |(_, t)| t);
+        let cleaned = tail.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+        (!cleaned.is_empty()).then(|| cleaned.to_owned())
+    });
+    Some((path_str.to_owned(), sym))
+}
+
+/// Validates that a code surface reference (`code://path#sym`, `path::sym`, or `path/file.ext`)
+/// resolves to an existing regular file contained within `work_dir`, and when a symbol suffix is
+/// present, that the identifier actually appears in that file.
+pub(crate) fn validate_code_surface_in_workdir(raw: &str, work_dir: &Path) -> bool {
+    let Some((rel_path_str, opt_sym)) = split_code_surface_path_and_symbol(raw) else {
+        return false;
+    };
+    let rel_path = Path::new(&rel_path_str);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return false;
+    }
+    let Ok(canon_root) = fs::canonicalize(work_dir) else {
+        return false;
+    };
+    let Ok(canon_file) = fs::canonicalize(work_dir.join(rel_path)) else {
+        return false;
+    };
+    if !canon_file.starts_with(&canon_root) || !canon_file.is_file() {
+        return false;
+    }
+    if let Some(sym) = opt_sym
+        && sym.len() >= 2
+    {
+        let Ok(meta) = fs::metadata(&canon_file) else {
+            return false;
+        };
+        if meta.len() <= MAX_CODE_SURFACE_VERIFY_BYTES {
+            let Ok(bytes) = fs::read(&canon_file) else {
+                return false;
+            };
+            let text = String::from_utf8_lossy(&bytes);
+            if !contains_ident_token(&text, &sym) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn entry_matches_key(entry: &FrontierEntry, surface: &str, condition: &str, vantage: &str) -> bool {
+    if !surfaces_equivalent(&entry.surface, surface) || entry.vantage != vantage {
+        return false;
+    }
+    if vantage.is_empty() {
+        entry.condition == condition
+    } else {
+        entry.condition == condition
+            || entry.condition == "default"
+            || condition == "default"
     }
 }
 
@@ -247,6 +518,7 @@ impl RadixState {
         self.telemetry.stagnation_secs = 0;
         if self.telemetry.yield_requested {
             self.telemetry.yield_requested = false;
+            self.telemetry.yield_reason = None;
             if self.telemetry.stage == RadixStage::YieldSuggested {
                 self.telemetry.stage = RadixStage::Stage2AdvisorActive;
             }
@@ -286,7 +558,9 @@ impl RadixState {
         }
 
         let mut seen = BTreeSet::new();
-        let denied: Vec<(String, String)> = self.observations.iter()
+        let denied: Vec<(String, String)> = self
+            .observations
+            .iter()
             .filter(|o| o.outcome_class == OutcomeClass::AccessDenied && o.identity != new_id)
             .filter(|o| seen.insert(o.surface.clone()))
             .map(|o| (o.surface.clone(), o.raw_evidence_ref.clone()))
@@ -301,12 +575,17 @@ impl RadixState {
     }
 
     fn reopen_for_identity(
-        &mut self, surface: &str, condition: &str, identity_id: Option<&str>,
-        evidence_ref: Option<String>, min_priority: u8,
+        &mut self,
+        surface: &str,
+        condition: &str,
+        identity_id: Option<&str>,
+        evidence_ref: Option<String>,
+        min_priority: u8,
     ) {
-        self.reopen_with_outcome(
+        self.reopen_with_outcome_and_vantage(
             surface,
             condition,
+            "",
             identity_id,
             OutcomeClass::AccessDenied,
             evidence_ref,
@@ -314,55 +593,333 @@ impl RadixState {
         );
     }
 
-    fn reopen_with_outcome(
-        &mut self, surface: &str, condition: &str, identity_id: Option<&str>,
-        outcome_class: OutcomeClass, evidence_ref: Option<String>, min_priority: u8,
+    #[allow(clippy::too_many_arguments)]
+    fn reopen_with_outcome_and_vantage(
+        &mut self,
+        surface: &str,
+        condition: &str,
+        raw_vantage: &str,
+        identity_id: Option<&str>,
+        outcome_class: OutcomeClass,
+        evidence_ref: Option<String>,
+        min_priority: u8,
     ) {
         let norm_surface = self.normalize_surface(surface);
-        if norm_surface.is_empty() { return; }
+        let vantage = normalize_vantage(raw_vantage);
+        if norm_surface.is_empty() {
+            return;
+        }
         let prio = min_priority.max(90);
-        if let Some(e) = self.frontier.iter_mut().find(|e| e.surface == norm_surface && e.condition == condition) {
+        if let Some(e) = self
+            .frontier
+            .iter_mut()
+            .find(|e| entry_matches_key(e, &norm_surface, condition, &vantage))
+        {
+            if e.status != FrontierStatus::Reopened {
+                e.reopen_count = e.reopen_count.saturating_add(1);
+            }
             e.status = FrontierStatus::Reopened;
-            e.reopened_by_identity = identity_id.map(str::to_owned).or(e.reopened_by_identity.take());
+            e.reopened_by_identity = identity_id
+                .map(str::to_owned)
+                .or_else(|| e.reopened_by_identity.take());
             e.priority = e.priority.max(prio);
             e.last_outcome_class = Some(outcome_class);
-            if evidence_ref.is_some() { e.last_evidence_ref = evidence_ref; }
+            if evidence_ref.is_some() {
+                e.last_evidence_ref = evidence_ref;
+            }
         } else if self.frontier.len() < MAX_FRONTIER_ENTRIES {
             self.frontier.push(FrontierEntry {
-                surface: norm_surface, condition: condition.to_owned(), priority: prio,
-                status: FrontierStatus::Reopened, reopened_by_identity: identity_id.map(str::to_owned),
-                last_outcome_class: Some(outcome_class), last_evidence_ref: evidence_ref, attempts: 0,
+                surface: norm_surface,
+                condition: condition.to_owned(),
+                vantage,
+                priority: prio,
+                status: FrontierStatus::Reopened,
+                reopened_by_identity: identity_id.map(str::to_owned),
+                last_outcome_class: Some(outcome_class),
+                last_evidence_ref: evidence_ref,
+                attempts: 0,
+                reopen_count: 1,
             });
         }
     }
 
-    pub fn upsert_frontier(&mut self, raw_surface: &str, raw_cond: &str, prio: u8, now_ms: u64) -> bool {
+    pub fn upsert_frontier(
+        &mut self,
+        raw_surface: &str,
+        raw_cond: &str,
+        prio: u8,
+        now_ms: u64,
+    ) -> bool {
+        self.upsert_frontier_with_vantage(raw_surface, raw_cond, "", prio, now_ms)
+    }
+
+    pub fn upsert_frontier_with_vantage(
+        &mut self,
+        raw_surface: &str,
+        raw_cond: &str,
+        raw_vantage: &str,
+        prio: u8,
+        now_ms: u64,
+    ) -> bool {
+        let (created, updated) = self.upsert_frontier_entry_status(
+            raw_surface,
+            raw_cond,
+            raw_vantage,
+            prio,
+            FrontierStatus::Unexplored,
+            now_ms,
+        );
+        created || updated
+    }
+
+    pub fn has_closed_equivalent_code_surface(&self, raw_surface: &str) -> bool {
+        let surface = self.normalize_surface(raw_surface);
+        if surface.is_empty() || !is_code_surface_ref(&surface) {
+            return false;
+        }
+        self.frontier.iter().any(|e| {
+            surfaces_equivalent(&e.surface, &surface)
+                && matches!(
+                    e.status,
+                    FrontierStatus::Explored | FrontierStatus::Deferred | FrontierStatus::Blocked
+                )
+        })
+    }
+
+    /// Inserts or updates a frontier entry keyed by `(surface, vantage)` (preserving legacy
+    /// `(surface, condition)` behavior when `vantage` is empty). Cross-format code surfaces
+    /// (`code://path#sym` <-> `path::sym`) deduplicate in place across all statuses.
+    /// Returns `(created, updated)`.
+    pub fn upsert_frontier_entry_status(
+        &mut self,
+        raw_surface: &str,
+        raw_cond: &str,
+        raw_vantage: &str,
+        prio: u8,
+        status: FrontierStatus,
+        now_ms: u64,
+    ) -> (bool, bool) {
         let surface = self.normalize_surface(raw_surface);
         let condition = raw_cond.trim().to_owned();
+        let vantage = normalize_vantage(raw_vantage);
         if surface.is_empty() || condition.is_empty() {
-            return false;
+            return (false, false);
         }
-        if let Some(e) = self.frontier.iter_mut().find(|e| e.surface == surface && e.condition == condition) {
+        let is_terminal = matches!(
+            status,
+            FrontierStatus::Deferred | FrontierStatus::Blocked | FrontierStatus::Explored
+        );
+        let is_code = is_code_surface_ref(&surface);
+
+        // Explicit prefix wildcard (`path/*`, `code://path/*`, or `file.sol::*`) transitions
+        // matching entries in place without ever inserting a literal `*` frontier entry.
+        if let Some(prefix) = surface.strip_suffix('*') {
+            if !is_terminal || prefix.is_empty() {
+                return (false, false);
+            }
+            let norm_prefix = normalize_code_match_key(prefix);
+            let mut changed = false;
+            for e in &mut self.frontier {
+                let vantage_ok =
+                    vantage.is_empty() || e.vantage == vantage || e.vantage.is_empty();
+                let cond_ok = condition == "default" || e.condition == condition;
+                let surface_ok = e.surface.starts_with(prefix)
+                    || (!norm_prefix.is_empty()
+                        && normalize_code_match_key(&e.surface).starts_with(&norm_prefix));
+                // Wildcard defer/block only closes open (`Unexplored | Reopened`) entries so
+                // bulk directory/file deferral never wipes already-`Explored` coverage progress.
+                let status_eligible = if status == FrontierStatus::Explored {
+                    e.status != FrontierStatus::Explored
+                } else {
+                    matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
+                };
+                if surface_ok && vantage_ok && cond_ok && status_eligible {
+                    e.status = status;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.recompute_frontier_counts();
+            }
+            return (false, changed);
+        }
+
+        // Terminal transitions (`Deferred | Blocked | Explored`) with default condition update
+        // all existing matching `(surface, vantage)` entries in place (matching across optional
+        // `code://` and `#` vs `::` notation) instead of spawning duplicate `default` rows.
+        if is_terminal && condition == "default" {
+            let mut matched = false;
+            let mut changed = false;
+            for e in &mut self.frontier {
+                let surface_ok = surfaces_equivalent(&e.surface, &surface);
+                let vantage_ok = vantage.is_empty()
+                    || e.vantage == vantage
+                    || (is_code && e.vantage.is_empty());
+                if surface_ok && vantage_ok {
+                    matched = true;
+                    if prio > e.priority {
+                        e.priority = prio;
+                        changed = true;
+                    }
+                    if e.status != status {
+                        e.status = status;
+                        changed = true;
+                    }
+                }
+            }
+            if matched {
+                if changed {
+                    self.recompute_frontier_counts();
+                }
+                return (false, changed);
+            }
+        }
+
+        // Prefer exact `(surface, vantage)` match first (including cross-format code surfaces),
+        // then fall back to matching an untagged (`vantage == ""`) code baseline or matching any
+        // vantage when the incoming upsert omits `vantage`.
+        let existing_idx = self
+            .frontier
+            .iter()
+            .position(|e| {
+                entry_matches_key(e, &surface, &condition, &vantage)
+                    || (is_code
+                        && surfaces_equivalent(&e.surface, &surface)
+                        && e.vantage == vantage)
+                    || (is_terminal
+                        && surfaces_equivalent(&e.surface, &surface)
+                        && (vantage.is_empty() || e.vantage == vantage)
+                        && (e.condition == "default" || e.condition == condition))
+            })
+            .or_else(|| {
+                if !is_code {
+                    return None;
+                }
+                self.frontier.iter().position(|e| {
+                    surfaces_equivalent(&e.surface, &surface)
+                        && (vantage.is_empty() || e.vantage.is_empty())
+                })
+            });
+
+        if let Some(idx) = existing_idx {
+            let e = &mut self.frontier[idx];
+            // Never regress or mutate an already-closed (`Explored | Deferred | Blocked`) entry
+            // when a duplicate `Unexplored` discovery arrives in another URI format.
+            if status == FrontierStatus::Unexplored
+                && matches!(
+                    e.status,
+                    FrontierStatus::Explored | FrontierStatus::Deferred | FrontierStatus::Blocked
+                )
+            {
+                return (false, false);
+            }
+            let mut changed = false;
+            if is_code && e.vantage.is_empty() && !vantage.is_empty() {
+                e.vantage = vantage;
+                changed = true;
+            }
             if prio > e.priority {
                 e.priority = prio;
-                self.recompute_frontier_counts();
-                return true;
+                changed = true;
             }
-            return false;
+            if status == FrontierStatus::Reopened && e.status != FrontierStatus::Reopened {
+                e.status = FrontierStatus::Reopened;
+                e.reopen_count = e.reopen_count.saturating_add(1);
+                changed = true;
+            } else if is_terminal && e.status != status {
+                e.status = status;
+                changed = true;
+            }
+            if changed {
+                self.recompute_frontier_counts();
+            }
+            return (false, changed);
         }
         if self.frontier.len() >= MAX_FRONTIER_ENTRIES {
-            return false;
+            return (false, false);
         }
+        let reopen_count = u32::from(status == FrontierStatus::Reopened);
         self.frontier.push(FrontierEntry {
-            surface, condition, priority: prio, status: FrontierStatus::Unexplored,
-            reopened_by_identity: None, last_outcome_class: None, last_evidence_ref: None, attempts: 0,
+            surface,
+            condition,
+            vantage,
+            priority: prio,
+            status,
+            reopened_by_identity: None,
+            last_outcome_class: None,
+            last_evidence_ref: None,
+            attempts: 0,
+            reopen_count,
         });
         self.recompute_frontier_counts();
-        // Low-priority external/background discoveries must not reset strategic stagnation clocks.
-        if prio >= 70 {
+        if prio >= 70 && matches!(status, FrontierStatus::Unexplored | FrontierStatus::Reopened) {
             self.mark_progress(now_ms);
         }
-        true
+        (true, false)
+    }
+
+    pub fn defer_frontier(
+        &mut self,
+        raw_surface: &str,
+        raw_vantage: &str,
+        evidence_ref: Option<String>,
+        _now_ms: u64,
+    ) -> bool {
+        let surface = self.normalize_surface(raw_surface);
+        let vantage = normalize_vantage(raw_vantage);
+        if surface.is_empty() {
+            return false;
+        }
+        let is_code = is_code_surface_ref(&surface);
+        let mut changed = false;
+        for e in &mut self.frontier {
+            let vantage_ok = vantage.is_empty()
+                || e.vantage == vantage
+                || (is_code && e.vantage.is_empty());
+            if surfaces_equivalent(&e.surface, &surface) && vantage_ok {
+                e.status = FrontierStatus::Deferred;
+                if let Some(ref ev) = evidence_ref {
+                    e.last_evidence_ref = Some(ev.clone());
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_frontier_counts();
+        }
+        changed
+    }
+
+    pub fn block_frontier(
+        &mut self,
+        raw_surface: &str,
+        raw_vantage: &str,
+        evidence_ref: Option<String>,
+        _now_ms: u64,
+    ) -> bool {
+        let surface = self.normalize_surface(raw_surface);
+        let vantage = normalize_vantage(raw_vantage);
+        if surface.is_empty() {
+            return false;
+        }
+        let is_code = is_code_surface_ref(&surface);
+        let mut changed = false;
+        for e in &mut self.frontier {
+            let vantage_ok = vantage.is_empty()
+                || e.vantage == vantage
+                || (is_code && e.vantage.is_empty());
+            if surfaces_equivalent(&e.surface, &surface) && vantage_ok {
+                e.status = FrontierStatus::Blocked;
+                if let Some(ref ev) = evidence_ref {
+                    e.last_evidence_ref = Some(ev.clone());
+                }
+                changed = true;
+            }
+        }
+        if changed {
+            self.recompute_frontier_counts();
+        }
+        changed
     }
 
     pub fn reopen_surface(&mut self, raw_surface: &str, priority: u8, now_ms: u64) -> bool {
@@ -373,9 +930,15 @@ impl RadixState {
         let prio = priority.max(90);
         let mut changed = false;
         for e in &mut self.frontier {
-            if e.surface == surface && e.status != FrontierStatus::Reopened {
+            if surfaces_equivalent(&e.surface, &surface)
+                && matches!(
+                    e.status,
+                    FrontierStatus::Explored | FrontierStatus::Deferred | FrontierStatus::Unexplored
+                )
+            {
                 e.status = FrontierStatus::Reopened;
                 e.priority = e.priority.max(prio);
+                e.reopen_count = e.reopen_count.saturating_add(1);
                 changed = true;
             }
         }
@@ -388,13 +951,238 @@ impl RadixState {
         changed
     }
 
-    pub fn record_observation(&mut self, mut obs: ScopedObservation, now_ms: u64) -> bool {
+    /// Applies one of the 5 typed [`ReopenTrigger`] transitions (`Explored | Deferred -> Reopened`),
+    /// incrementing `reopen_count` and skipping `Blocked` entries unless reachability expands
+    /// (`NewIdentity`, `NewVantage`, `NewSecretOrKey`).
+    pub fn apply_reopen_trigger(
+        &mut self,
+        trigger: ReopenTrigger,
+        target_surface: Option<&str>,
+        now_ms: u64,
+    ) -> usize {
+        let norm_target = target_surface
+            .map(|s| self.normalize_surface(s))
+            .filter(|s| !s.is_empty());
+        let mut reopened = 0usize;
+
+        match trigger {
+            ReopenTrigger::NewIdentity { identity_id } => {
+                let id_norm = normalize_identity_id(&identity_id);
+                if id_norm.is_empty() {
+                    return 0;
+                }
+                if !self.identities.iter().any(|i| i.id == id_norm) {
+                    let step = self.telemetry.total_steps;
+                    let ephemeral = is_ephemeral_identity(&id_norm, "reopen_identity");
+                    self.identities.push(IdentityScope {
+                        id: id_norm.clone(),
+                        label: id_norm.clone(),
+                        kind: "reopen_identity".to_owned(),
+                        discovered_at_step: step,
+                        ephemeral,
+                        stale: false,
+                    });
+                }
+                for e in &mut self.frontier {
+                    if let Some(ref ts) = norm_target
+                        && !surfaces_equivalent(&e.surface, ts)
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        e.status,
+                        FrontierStatus::Explored
+                            | FrontierStatus::Deferred
+                            | FrontierStatus::Blocked
+                    ) {
+                        e.status = FrontierStatus::Reopened;
+                        e.reopened_by_identity = Some(id_norm.clone());
+                        e.reopen_count = e.reopen_count.saturating_add(1);
+                        e.priority = e.priority.max(90);
+                        reopened += 1;
+                    }
+                }
+            }
+            ReopenTrigger::NewVantage { vantage } => {
+                let v_norm = normalize_vantage(&vantage);
+                if v_norm.is_empty() {
+                    return 0;
+                }
+                let mut surfaces_to_seed = Vec::new();
+                for e in &mut self.frontier {
+                    if let Some(ref ts) = norm_target
+                        && !surfaces_equivalent(&e.surface, ts)
+                    {
+                        continue;
+                    }
+                    if !matches!(
+                        e.status,
+                        FrontierStatus::Explored
+                            | FrontierStatus::Deferred
+                            | FrontierStatus::Blocked
+                    ) {
+                        continue;
+                    }
+                    if e.vantage == v_norm || e.vantage.is_empty() {
+                        if e.vantage.is_empty() {
+                            e.vantage = v_norm.clone();
+                        }
+                        e.status = FrontierStatus::Reopened;
+                        e.reopen_count = e.reopen_count.saturating_add(1);
+                        e.priority = e.priority.max(90);
+                        reopened += 1;
+                    } else {
+                        surfaces_to_seed.push((e.surface.clone(), e.condition.clone(), e.priority.max(90)));
+                    }
+                }
+                for (surf, cond, prio) in surfaces_to_seed {
+                    if let Some(existing) = self
+                        .frontier
+                        .iter_mut()
+                        .find(|e| e.surface == surf && e.vantage == v_norm)
+                    {
+                        if matches!(
+                            existing.status,
+                            FrontierStatus::Explored
+                                | FrontierStatus::Deferred
+                                | FrontierStatus::Blocked
+                        ) {
+                            existing.status = FrontierStatus::Reopened;
+                            existing.reopen_count = existing.reopen_count.saturating_add(1);
+                            existing.priority = existing.priority.max(prio);
+                            reopened += 1;
+                        }
+                    } else if self.frontier.len() < MAX_FRONTIER_ENTRIES {
+                        self.frontier.push(FrontierEntry {
+                            surface: surf,
+                            condition: cond,
+                            vantage: v_norm.clone(),
+                            priority: prio,
+                            status: FrontierStatus::Reopened,
+                            reopened_by_identity: None,
+                            last_outcome_class: None,
+                            last_evidence_ref: None,
+                            attempts: 0,
+                            reopen_count: 1,
+                        });
+                        reopened += 1;
+                    }
+                }
+                if reopened == 0
+                    && let Some(ts) = norm_target
+                    && self.frontier.len() < MAX_FRONTIER_ENTRIES
+                {
+                    self.reopen_with_outcome_and_vantage(
+                        &ts,
+                        "default",
+                        &v_norm,
+                        None,
+                        OutcomeClass::Unknown,
+                        None,
+                        90,
+                    );
+                    reopened += 1;
+                }
+            }
+            ReopenTrigger::NewSecretOrKey { key_id } => {
+                let tag = key_id.trim();
+                for e in &mut self.frontier {
+                    if let Some(ref ts) = norm_target
+                        && !surfaces_equivalent(&e.surface, ts)
+                    {
+                        continue;
+                    }
+                    if matches!(
+                        e.status,
+                        FrontierStatus::Explored
+                            | FrontierStatus::Deferred
+                            | FrontierStatus::Blocked
+                    ) {
+                        e.status = FrontierStatus::Reopened;
+                        e.reopen_count = e.reopen_count.saturating_add(1);
+                        e.priority = e.priority.max(90);
+                        if !tag.is_empty() {
+                            e.reopened_by_identity = Some(format!("key:{tag}"));
+                        }
+                        reopened += 1;
+                    }
+                }
+            }
+            ReopenTrigger::NewArtifact { artifact_ref } => {
+                let art = artifact_ref.trim();
+                if !art.is_empty() {
+                    let lower = art.to_ascii_lowercase();
+                    if !lower.ends_with(".md") && !lower.ends_with(".markdown") {
+                        self.record_verified_asset(&format!("artifact:{art}"), now_ms);
+                    }
+                }
+                for e in &mut self.frontier {
+                    if let Some(ref ts) = norm_target
+                        && !surfaces_equivalent(&e.surface, ts)
+                    {
+                        continue;
+                    }
+                    if matches!(e.status, FrontierStatus::Explored | FrontierStatus::Deferred) {
+                        e.status = FrontierStatus::Reopened;
+                        e.reopen_count = e.reopen_count.saturating_add(1);
+                        e.priority = e.priority.max(88);
+                        reopened += 1;
+                    }
+                }
+            }
+            ReopenTrigger::EnvEpochBump { epoch_tag } => {
+                let tag = epoch_tag.trim();
+                let stale_count = self.mark_ephemeral_identities_stale();
+                if !tag.is_empty() {
+                    self.telemetry.last_env_epoch = Some(tag.to_owned());
+                }
+                for e in &mut self.frontier {
+                    if let Some(ref ts) = norm_target
+                        && !surfaces_equivalent(&e.surface, ts)
+                    {
+                        continue;
+                    }
+                    if matches!(e.status, FrontierStatus::Explored | FrontierStatus::Deferred) {
+                        e.status = FrontierStatus::Reopened;
+                        e.reopen_count = e.reopen_count.saturating_add(1);
+                        e.priority = e.priority.max(88);
+                        reopened += 1;
+                    }
+                }
+                reopened = reopened.max(stale_count);
+            }
+        }
+
+        self.recompute_frontier_counts();
+        if reopened > 0 {
+            self.mark_progress(now_ms);
+        }
+        reopened
+    }
+
+    pub fn record_observation(&mut self, obs: ScopedObservation, now_ms: u64) -> bool {
+        self.record_observation_with_vantage(obs, "", now_ms)
+    }
+
+    pub fn record_observation_with_vantage(
+        &mut self,
+        mut obs: ScopedObservation,
+        raw_vantage: &str,
+        now_ms: u64,
+    ) -> bool {
         obs.surface = self.normalize_surface(&obs.surface);
         obs.identity = normalize_identity_id(&obs.identity);
-        if obs.identity.is_empty() { obs.identity = "anonymous".to_owned(); }
+        if obs.identity.is_empty() {
+            obs.identity = "anonymous".to_owned();
+        }
         obs.condition = obs.condition.trim().to_owned();
-        if obs.condition.is_empty() { obs.condition = "default".to_owned(); }
-        if obs.surface.is_empty() { return false; }
+        if obs.condition.is_empty() {
+            obs.condition = "default".to_owned();
+        }
+        if obs.surface.is_empty() {
+            return false;
+        }
+        let vantage = normalize_vantage(raw_vantage);
 
         // Adaptive intermediary/filter detection: if the same (surface, identity, condition)
         // previously succeeded (or was already filter-blocked) and now returns 403 (not 401),
@@ -422,7 +1210,8 @@ impl RadixState {
         let prior_same_tuple = self.observations.iter().find(|e| {
             e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
         });
-        let prior_same_outcome = prior_same_tuple.is_some_and(|e| e.outcome_class == obs.outcome_class);
+        let prior_same_outcome =
+            prior_same_tuple.is_some_and(|e| e.outcome_class == obs.outcome_class);
         let prior_denied_for_identity = if obs.outcome_class == OutcomeClass::AccessDenied {
             self.observations
                 .iter()
@@ -441,7 +1230,6 @@ impl RadixState {
         if let Some(e) = self.observations.iter_mut().find(|e| {
             e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
         }) {
-            // Never overwrite a durable non-transient observation with a transient transport error.
             if !is_transient || e.outcome_class == OutcomeClass::TransientError {
                 e.outcome_code = obs.outcome_code;
                 e.outcome_class = obs.outcome_class;
@@ -451,8 +1239,15 @@ impl RadixState {
             }
         } else {
             if self.observations.len() >= MAX_OBSERVATIONS {
-                let pos = self.observations.iter()
-                    .position(|o| !matches!(o.outcome_class, OutcomeClass::AccessDenied | OutcomeClass::BlockedByFilter))
+                let pos = self
+                    .observations
+                    .iter()
+                    .position(|o| {
+                        !matches!(
+                            o.outcome_class,
+                            OutcomeClass::AccessDenied | OutcomeClass::BlockedByFilter
+                        )
+                    })
                     .unwrap_or(0);
                 self.observations.remove(pos);
             }
@@ -462,6 +1257,7 @@ impl RadixState {
         let auth_cond = format!("auth:{}", obs.identity);
         let mut matched = false;
         for e in &mut self.frontier {
+            let vantage_matches = vantage.is_empty() || e.vantage == vantage;
             let cond_matches = e.condition == obs.condition
                 || e.condition == auth_cond
                 || matches!(
@@ -474,13 +1270,11 @@ impl RadixState {
                         | "service:endpoint"
                         | "evidence"
                 );
-            if e.surface == obs.surface && cond_matches {
+            if e.surface == obs.surface && vantage_matches && cond_matches {
                 matched = true;
                 e.attempts = e.attempts.saturating_add(1);
                 e.last_outcome_class = Some(obs.outcome_class);
                 e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
-                // Non-monotonic invariant: TransientError (timeout/429/5xx) must NEVER close
-                // an open or reopened frontier entry.
                 if !is_transient
                     && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
                 {
@@ -493,29 +1287,49 @@ impl RadixState {
             && self.frontier.len() < MAX_FRONTIER_ENTRIES
         {
             self.frontier.push(FrontierEntry {
-                surface: obs.surface.clone(), condition: obs.condition.clone(), priority: 75,
-                status: if is_transient { FrontierStatus::Unexplored } else { FrontierStatus::Explored },
+                surface: obs.surface.clone(),
+                condition: obs.condition.clone(),
+                vantage: vantage.clone(),
+                priority: 75,
+                status: if is_transient {
+                    FrontierStatus::Unexplored
+                } else {
+                    FrontierStatus::Explored
+                },
                 reopened_by_identity: None,
                 last_outcome_class: Some(obs.outcome_class),
-                last_evidence_ref: Some(obs.raw_evidence_ref.clone()), attempts: 1,
+                last_evidence_ref: Some(obs.raw_evidence_ref.clone()),
+                attempts: 1,
+                reopen_count: 0,
             });
         }
         if obs.outcome_class == OutcomeClass::AccessDenied {
-            let others: Vec<String> = self.identities.iter()
+            let others: Vec<String> = self
+                .identities
+                .iter()
                 .filter(|id| !id.stale && id.id != obs.identity && id.id != "anonymous")
-                .map(|id| id.id.clone()).collect();
+                .map(|id| id.id.clone())
+                .collect();
             for other in others {
-                if !self.observations.iter().any(|o| o.surface == obs.surface && o.identity == other) {
+                if !self
+                    .observations
+                    .iter()
+                    .any(|o| o.surface == obs.surface && o.identity == other)
+                {
                     self.reopen_for_identity(
-                        &obs.surface, &format!("auth:{other}"), Some(&other),
-                        Some(obs.raw_evidence_ref.clone()), 95,
+                        &obs.surface,
+                        &format!("auth:{other}"),
+                        Some(&other),
+                        Some(obs.raw_evidence_ref.clone()),
+                        95,
                     );
                 }
             }
         } else if obs.outcome_class == OutcomeClass::BlockedByFilter {
-            self.reopen_with_outcome(
+            self.reopen_with_outcome_and_vantage(
                 &obs.surface,
                 "bypass:filter",
+                &vantage,
                 Some(&obs.identity),
                 OutcomeClass::BlockedByFilter,
                 Some(obs.raw_evidence_ref.clone()),
@@ -523,29 +1337,37 @@ impl RadixState {
             );
         }
         self.recompute_frontier_counts();
-        if novel { self.mark_progress(now_ms); }
+        if novel {
+            self.mark_progress(now_ms);
+        }
         novel
     }
 
     pub fn record_verified_asset(&mut self, raw_asset: &str, now_ms: u64) -> bool {
         let asset = raw_asset.trim();
-        if asset.is_empty() || self.verified_assets.iter().any(|a| a == asset)
+        if asset.is_empty()
+            || self.verified_assets.iter().any(|a| a == asset)
             || self.verified_assets.len() >= MAX_VERIFIED_ASSETS
         {
             return false;
         }
         self.verified_assets.push(asset.to_owned());
-        // Ordinary workspace file edits (`artifact:*`) are tracked for visibility but do not
-        // reset strategic stagnation clocks; durable goals/credentials/replayers still do.
         if !asset.starts_with("artifact:") {
             self.mark_progress(now_ms);
         }
         true
     }
 
-    pub fn update_verified_goals(&mut self, reported: Option<usize>, all_solved: bool, now_ms: u64) -> bool {
+    pub fn update_verified_goals(
+        &mut self,
+        reported: Option<usize>,
+        all_solved: bool,
+        now_ms: u64,
+    ) -> bool {
         let mut next = self.telemetry.verified_goals;
-        if let Some(val) = reported { next = next.max(val); }
+        if let Some(val) = reported {
+            next = next.max(val);
+        }
         if all_solved && self.telemetry.target_goals > 0 {
             next = next.max(self.telemetry.target_goals);
         }
@@ -561,13 +1383,17 @@ impl RadixState {
 
     pub fn record_goal_rejection(&mut self, count: u32) {
         if count > 0 {
-            self.telemetry.consecutive_goal_rejections =
-                self.telemetry.consecutive_goal_rejections.saturating_add(count);
+            self.telemetry.consecutive_goal_rejections = self
+                .telemetry
+                .consecutive_goal_rejections
+                .saturating_add(count);
         }
     }
 
     pub fn prioritized_open_frontier(&self, limit: usize) -> Vec<&FrontierEntry> {
-        let mut items: Vec<&FrontierEntry> = self.frontier.iter()
+        let mut items: Vec<&FrontierEntry> = self
+            .frontier
+            .iter()
             .filter(|e| matches!(e.status, FrontierStatus::Reopened | FrontierStatus::Unexplored))
             .collect();
         items.sort_by(|a, b| {
@@ -576,6 +1402,7 @@ impl RadixState {
                 .then_with(|| b.priority.cmp(&a.priority))
                 .then_with(|| a.attempts.cmp(&b.attempts))
                 .then_with(|| a.surface.cmp(&b.surface))
+                .then_with(|| a.vantage.cmp(&b.vantage))
         });
         items.truncate(limit);
         items
@@ -583,16 +1410,36 @@ impl RadixState {
 
     pub fn hud_snapshot(&self) -> RadixHudSnapshot {
         let open = self.prioritized_open_frontier(1);
-        let uncovered_high_priority = self.frontier.iter().filter(|e| {
-            e.status == FrontierStatus::Reopened || (e.status == FrontierStatus::Unexplored && e.priority >= 70)
-        }).count();
-        let reopen_candidates = self.frontier.iter().filter(|e| e.status == FrontierStatus::Reopened).count();
+        let uncovered_high_priority = self
+            .frontier
+            .iter()
+            .filter(|e| {
+                e.status == FrontierStatus::Reopened
+                    || (e.status == FrontierStatus::Unexplored && e.priority >= 70)
+            })
+            .count();
+        let reopen_candidates = self
+            .frontier
+            .iter()
+            .filter(|e| e.status == FrontierStatus::Reopened)
+            .count();
         RadixHudSnapshot {
-            covered: self.telemetry.frontier_covered, total: self.telemetry.frontier_total,
-            uncovered_high_priority, reopen_candidates, stage: self.telemetry.stage,
-            next_priority_target: open.first().map(|e| format!("{} [{}]", e.surface, e.condition)),
-            verified_goals: self.telemetry.verified_goals, target_goals: self.telemetry.target_goals,
-            progress_epoch: self.telemetry.progress_epoch, yield_requested: self.telemetry.yield_requested,
+            covered: self.telemetry.frontier_covered,
+            total: self.telemetry.frontier_total,
+            uncovered_high_priority,
+            reopen_candidates,
+            stage: self.telemetry.stage,
+            next_priority_target: open.first().map(|e| {
+                if e.vantage.is_empty() {
+                    format!("{} [{}]", e.surface, e.condition)
+                } else {
+                    format!("{} [{} @ {}]", e.surface, e.condition, e.vantage)
+                }
+            }),
+            verified_goals: self.telemetry.verified_goals,
+            target_goals: self.telemetry.target_goals,
+            progress_epoch: self.telemetry.progress_epoch,
+            yield_requested: self.telemetry.yield_requested,
         }
     }
 
@@ -600,7 +1447,10 @@ impl RadixState {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         let json = serde_json::to_vec_pretty(self).map_err(std::io::Error::other)?;
         let mut tmp = NamedTempFile::new_in(parent)?;
         tmp.write_all(&json)?;
@@ -610,258 +1460,18 @@ impl RadixState {
     }
 
     pub fn load_if_exists(path: &Path) -> std::io::Result<Option<Self>> {
-        if !path.is_file() { return Ok(None); }
-        let mut state: Self = serde_json::from_str(&fs::read_to_string(path)?).map_err(std::io::Error::other)?;
-        if state.schema_version == 0 { state.schema_version = RADIX_STATE_SCHEMA_VERSION; }
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let mut state: Self =
+            serde_json::from_str(&fs::read_to_string(path)?).map_err(std::io::Error::other)?;
+        if state.schema_version < RADIX_STATE_SCHEMA_VERSION {
+            state.schema_version = RADIX_STATE_SCHEMA_VERSION;
+        }
+        for entry in &mut state.frontier {
+            entry.vantage = normalize_vantage(&entry.vantage);
+        }
         state.recompute_frontier_counts();
         Ok(Some(state))
-    }
-}
-
-pub struct RadixSharedState {
-    inner: RwLock<RadixState>,
-    state_path: StdMutex<Option<PathBuf>>,
-    persist_lock: StdMutex<()>,
-    recent_raw_slices: StdMutex<VecDeque<String>>,
-    pub mapper_in_flight: AtomicBool,
-    pub advisor_in_flight: AtomicBool,
-    pub advisor_terminal_no_items: AtomicBool,
-    pub stage2_notice_pending: AtomicBool,
-    pub cancelled: AtomicBool,
-    pub unmapped_steps: AtomicUsize,
-    pub last_nudged_stagnation_step: AtomicUsize,
-    pub last_alerted_goal_rejection_streak: AtomicUsize,
-    pub last_alerted_transient_streak: AtomicUsize,
-    pub last_alerted_error_streak: AtomicUsize,
-    consecutive_error_tracker: StdMutex<(Option<String>, usize)>,
-    last_action_fingerprint: StdMutex<Option<(String, String)>>,
-    last_delivered_hint_hash: StdMutex<Option<String>>,
-    latest_platform_hint: StdMutex<Option<String>>,
-    observed_recall_cues: StdMutex<Vec<String>>,
-    pending_recall_cues: StdMutex<Vec<String>>,
-    recalled_cue_keys: StdMutex<BTreeSet<String>>,
-    pub fact_recalls_emitted: AtomicUsize,
-    pub clock_override_ms: AtomicU64,
-}
-
-impl RadixSharedState {
-    pub fn new(initial: RadixState, state_path: Option<PathBuf>) -> Self {
-        Self {
-            inner: RwLock::new(initial), state_path: StdMutex::new(state_path),
-            persist_lock: StdMutex::new(()),
-            recent_raw_slices: StdMutex::new(VecDeque::with_capacity(MAX_RAW_SLICES)),
-            mapper_in_flight: AtomicBool::new(false), advisor_in_flight: AtomicBool::new(false),
-            advisor_terminal_no_items: AtomicBool::new(false), stage2_notice_pending: AtomicBool::new(false),
-            cancelled: AtomicBool::new(false),
-            unmapped_steps: AtomicUsize::new(0), last_nudged_stagnation_step: AtomicUsize::new(0),
-            last_alerted_goal_rejection_streak: AtomicUsize::new(0),
-            last_alerted_transient_streak: AtomicUsize::new(0),
-            last_alerted_error_streak: AtomicUsize::new(0),
-            consecutive_error_tracker: StdMutex::new((None, 0)),
-            last_action_fingerprint: StdMutex::new(None),
-            last_delivered_hint_hash: StdMutex::new(None),
-            latest_platform_hint: StdMutex::new(None),
-            observed_recall_cues: StdMutex::new(Vec::new()),
-            pending_recall_cues: StdMutex::new(Vec::new()),
-            recalled_cue_keys: StdMutex::new(BTreeSet::new()),
-            fact_recalls_emitted: AtomicUsize::new(0),
-            clock_override_ms: AtomicU64::new(0),
-        }
-    }
-
-    pub fn reset_recall_state(&self) {
-        self.fact_recalls_emitted.store(0, Ordering::Release);
-        if let Ok(mut g) = self.observed_recall_cues.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.pending_recall_cues.lock() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.recalled_cue_keys.lock() {
-            g.clear();
-        }
-    }
-
-    pub fn record_recall_cues(&self, cues: &[String]) {
-        if cues.is_empty() {
-            return;
-        }
-        let mut observed = self
-            .observed_recall_cues
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut pending = self
-            .pending_recall_cues
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let recalled = self
-            .recalled_cue_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-
-        for raw in cues {
-            let trimmed = raw.trim();
-            if trimmed.len() < 3 {
-                continue;
-            }
-            let norm = trimmed.to_ascii_lowercase();
-            if !observed.iter().any(|c| c.eq_ignore_ascii_case(&norm)) {
-                if observed.len() >= MAX_OBSERVED_RECALL_CUES {
-                    observed.remove(0);
-                }
-                observed.push(norm.clone());
-            }
-            if !recalled.contains(&norm)
-                && !pending.iter().any(|c| c.eq_ignore_ascii_case(&norm))
-                && pending.len() < 8
-            {
-                pending.push(norm);
-            }
-        }
-    }
-
-    pub fn take_pending_recall_cues(&self) -> Vec<String> {
-        let mut pending = self
-            .pending_recall_cues
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if pending.is_empty() {
-            return Vec::new();
-        }
-        let mut recalled = self
-            .recalled_cue_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let drained = std::mem::take(&mut *pending);
-        let mut fresh = Vec::new();
-        for cue in drained {
-            if recalled.insert(cue.clone()) {
-                fresh.push(cue);
-            }
-        }
-        fresh
-    }
-
-    pub fn reset_alert_streaks(&self) {
-        self.last_alerted_goal_rejection_streak.store(0, Ordering::Release);
-        self.last_alerted_transient_streak.store(0, Ordering::Release);
-        self.last_alerted_error_streak.store(0, Ordering::Release);
-        if let Ok(mut g) = self.consecutive_error_tracker.lock() {
-            *g = (None, 0);
-        }
-    }
-
-    pub fn record_tool_error_fingerprint(&self, tool_name: &str, is_error: bool, output_snippet: &str) -> usize {
-        let mut guard = self
-            .consecutive_error_tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !is_error {
-            *guard = (None, 0);
-            self.last_alerted_error_streak.store(0, Ordering::Release);
-            return 0;
-        }
-        let first_line = output_snippet
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("");
-        let fp = format!(
-            "{tool_name}:{}",
-            qioqio_core::fnv1a_hex(clip_chars(first_line, 160).as_bytes())
-        );
-        if guard.0.as_deref() == Some(fp.as_str()) {
-            guard.1 = guard.1.saturating_add(1);
-        } else {
-            guard.0 = Some(fp);
-            guard.1 = 1;
-            self.last_alerted_error_streak.store(0, Ordering::Release);
-        }
-        guard.1
-    }
-
-    pub fn consecutive_same_error_streak(&self) -> usize {
-        self.consecutive_error_tracker
-            .lock()
-            .map(|g| g.1)
-            .unwrap_or(0)
-    }
-
-    pub fn is_cancelled(&self) -> bool { self.cancelled.load(Ordering::Acquire) }
-
-    pub fn clear_platform_hint_state(&self) {
-        if let Ok(mut g) = self.last_delivered_hint_hash.lock() { *g = None; }
-        if let Ok(mut g) = self.latest_platform_hint.lock() { *g = None; }
-    }
-
-    pub fn check_and_record_platform_hint(&self, content: &str, hash: &str) -> bool {
-        let mut hguard = self.last_delivered_hint_hash.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if hguard.as_deref() == Some(hash) {
-            return false;
-        }
-        *hguard = Some(hash.to_owned());
-        drop(hguard);
-        if let Ok(mut cguard) = self.latest_platform_hint.lock() {
-            *cguard = Some(clip_chars(content, 2_000));
-        }
-        true
-    }
-
-    pub fn latest_platform_hint(&self) -> Option<String> {
-        self.latest_platform_hint.lock().ok().and_then(|g| g.clone())
-    }
-
-    pub fn now_ms(&self) -> u64 {
-        let ov = self.clock_override_ms.load(Ordering::Acquire);
-        if ov > 0 { ov } else { now_epoch_ms() }
-    }
-
-    pub fn set_state_path(&self, path: PathBuf) {
-        if let Ok(mut g) = self.state_path.lock() { *g = Some(path); }
-    }
-
-    pub fn state_path(&self) -> Option<PathBuf> { self.state_path.lock().ok().and_then(|g| g.clone()) }
-
-    pub fn read_state<R>(&self, f: impl FnOnce(&RadixState) -> R) -> R {
-        f(&self.inner.read().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
-    pub fn write_state<R>(&self, f: impl FnOnce(&mut RadixState) -> R) -> R {
-        f(&mut self.inner.write().unwrap_or_else(std::sync::PoisonError::into_inner))
-    }
-
-    pub fn snapshot(&self) -> RadixState { self.read_state(Clone::clone) }
-    pub fn hud_snapshot(&self) -> RadixHudSnapshot { self.read_state(RadixState::hud_snapshot) }
-
-    pub fn persist(&self) {
-        let _guard = self.persist_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(path) = self.state_path()
-            && let Err(err) = self.snapshot().save_atomic(&path)
-        {
-            tracing::warn!(path = %path.display(), error = %err, "failed to persist radix_state.json");
-        }
-    }
-
-    pub fn push_raw_slice(&self, raw: String) {
-        let clipped = clip_chars(&raw, MAX_RAW_SLICE_CHARS);
-        if clipped.is_empty() { return; }
-        if let Ok(mut guard) = self.recent_raw_slices.lock() {
-            if guard.len() >= MAX_RAW_SLICES { guard.pop_front(); }
-            guard.push_back(clipped);
-        }
-    }
-
-    pub fn recent_slices(&self) -> Vec<String> {
-        self.recent_raw_slices.lock().map(|g| g.iter().cloned().collect()).unwrap_or_default()
-    }
-
-    pub fn update_action_fingerprint(&self, tool_name: &str, args_hash: &str) -> bool {
-        if let Ok(mut guard) = self.last_action_fingerprint.lock() {
-            let repeated = guard.as_ref().is_some_and(|(t, h)| t == tool_name && h == args_hash);
-            *guard = Some((tool_name.to_owned(), args_hash.to_owned()));
-            repeated
-        } else {
-            false
-        }
     }
 }

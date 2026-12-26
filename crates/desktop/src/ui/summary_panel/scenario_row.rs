@@ -23,6 +23,7 @@ pub(super) fn scenario_icon(scenario_id: &str) -> LucideIcon {
     match normalize_desktop_scenario_id(scenario_id).as_str() {
         "software-dev" => LucideIcon::Code,
         "code-audit" => LucideIcon::Shield,
+        "zero-day-audit" => LucideIcon::ShieldAlert,
         "cyber" => LucideIcon::ShieldAlert,
         "general-collab-proposal" => LucideIcon::MessageCircle,
         "research-fast" => LucideIcon::Search,

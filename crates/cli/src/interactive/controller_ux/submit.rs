@@ -10,6 +10,12 @@ impl ActorState {
         raw: String,
     ) -> bool {
         if raw.trim().is_empty() {
+            if self.allow_resume_continue && active_turn.is_none() {
+                self.allow_resume_continue = false;
+                self.capture_turn_spawn_state("").await;
+                self.emit(ControllerEvent::StatusChanged(RunUiState::Running));
+                *active_turn = Some(self.spawn_turn(String::new()));
+            }
             return false;
         }
         if let Some(bang) = parse_bang_command(&raw) {

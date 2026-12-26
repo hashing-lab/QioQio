@@ -55,7 +55,7 @@ fn default_true() -> bool {
     true
 }
 
-/// 摘要面板五大模块的显隐配置（持久化至 `desktop.toml`）。
+/// 摘要面板模块显隐配置（持久化至 `desktop.toml`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SummarySectionVisibility {
@@ -69,6 +69,8 @@ pub struct SummarySectionVisibility {
     pub next_steps: bool,
     #[serde(default = "default_true")]
     pub milestones: bool,
+    #[serde(default = "default_true")]
+    pub mission_queue: bool,
 }
 
 impl Default for SummarySectionVisibility {
@@ -79,6 +81,145 @@ impl Default for SummarySectionVisibility {
             schedule: true,
             next_steps: true,
             milestones: true,
+            mission_queue: true,
+        }
+    }
+}
+
+/// UI projection row for a single Mission unit received from `qioqio-daemon` / `qioqiod`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionUnitUiRow {
+    pub unit_id: String,
+    pub title: String,
+    pub status: qioqio_daemon::protocol::UnitStatus,
+    pub epoch: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_lock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage: Option<String>,
+    pub verified_findings: usize,
+    pub candidate_findings: usize,
+    pub tokens_used: u64,
+    pub wall_secs_used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+impl From<qioqio_daemon::protocol::MissionUnitSummary> for MissionUnitUiRow {
+    fn from(u: qioqio_daemon::protocol::MissionUnitSummary) -> Self {
+        Self {
+            unit_id: u.unit_id,
+            title: u.title,
+            status: u.status,
+            epoch: u.epoch,
+            resource_lock: u.resource_lock,
+            vantage: u.vantage,
+            verified_findings: u.verified_findings,
+            candidate_findings: u.candidate_findings,
+            tokens_used: u.tokens_used,
+            wall_secs_used: u.wall_secs_used,
+            session_id: u.session_id,
+        }
+    }
+}
+
+/// UI projection row for a Cloud Web Worker task (`provenance` defaults to `"untrusted"`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudWorkerTaskUiRow {
+    pub task_id: String,
+    pub kind: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    pub artifact_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueued_mission_id: Option<String>,
+}
+
+impl CloudWorkerTaskUiRow {
+    /// Cloud Web Worker outputs and artifacts are always treated as untrusted unless explicitly verified locally.
+    #[must_use]
+    pub fn is_untrusted(&self) -> bool {
+        self.provenance
+            .as_deref()
+            .is_none_or(|p| p.trim().is_empty() || p.eq_ignore_ascii_case("untrusted"))
+    }
+}
+
+impl From<qioqio_daemon::protocol::CloudWorkerTaskSummary> for CloudWorkerTaskUiRow {
+    fn from(t: qioqio_daemon::protocol::CloudWorkerTaskSummary) -> Self {
+        Self {
+            task_id: t.task_id,
+            kind: t.kind,
+            status: t.status,
+            worker_id: t.worker_id,
+            provenance: t.provenance,
+            artifact_count: t.artifact_count,
+            enqueued_mission_id: t.enqueued_mission_id,
+        }
+    }
+}
+
+/// UI projection of `qioqio_daemon::protocol::MissionSummarySnapshot` (`mission_id: None` allows
+/// standalone `cloud_tasks`-only snapshots to render cleanly).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionSnapshotSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<qioqio_daemon::protocol::MissionStatus>,
+    pub active_slots: usize,
+    pub max_slots: usize,
+    pub queued_count: usize,
+    pub stalled_count: usize,
+    pub completed_count: usize,
+    pub total_tokens_used: u64,
+    pub mission_token_budget: u64,
+    pub wall_secs_used: u64,
+    pub mission_wall_budget_secs: u64,
+    #[serde(default)]
+    pub units: Vec<MissionUnitUiRow>,
+    #[serde(default)]
+    pub cloud_tasks: Vec<CloudWorkerTaskUiRow>,
+    pub updated_at_ms: u64,
+}
+
+impl MissionSnapshotSummary {
+    #[must_use]
+    pub fn has_mission(&self) -> bool {
+        self.mission_id.is_some() || !self.units.is_empty()
+    }
+
+    #[must_use]
+    pub fn is_budget_exhausted(&self) -> bool {
+        (self.mission_token_budget > 0 && self.total_tokens_used >= self.mission_token_budget)
+            || (self.mission_wall_budget_secs > 0
+                && self.wall_secs_used >= self.mission_wall_budget_secs)
+    }
+}
+
+impl From<qioqio_daemon::protocol::MissionSummarySnapshot> for MissionSnapshotSummary {
+    fn from(s: qioqio_daemon::protocol::MissionSummarySnapshot) -> Self {
+        Self {
+            mission_id: s.mission_id,
+            title: s.title,
+            status: s.status,
+            active_slots: s.active_slots,
+            max_slots: s.max_slots,
+            queued_count: s.queued_count,
+            stalled_count: s.stalled_count,
+            completed_count: s.completed_count,
+            total_tokens_used: s.total_tokens_used,
+            mission_token_budget: s.mission_token_budget,
+            wall_secs_used: s.wall_secs_used,
+            mission_wall_budget_secs: s.mission_wall_budget_secs,
+            units: s.units.into_iter().map(Into::into).collect(),
+            cloud_tasks: s.cloud_tasks.into_iter().map(Into::into).collect(),
+            updated_at_ms: s.updated_at_ms,
         }
     }
 }

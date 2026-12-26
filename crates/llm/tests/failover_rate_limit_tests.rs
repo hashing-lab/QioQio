@@ -648,3 +648,295 @@ async fn cross_process_key_cooldown_store_is_atomic_secret_free_bounded_and_fail
     assert_eq!(ok2.content, "rot-2-recovered");
     assert_eq!(p_rot2.request_count(), 1);
 }
+
+#[tokio::test]
+async fn http_429_code_1302_and_retry_after_header_retried_on_stream_and_complete() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let sse_ok = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_ok\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"custom-m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered-stream\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+    let json_ok = r#"{"id":"msg_c","type":"message","role":"assistant","model":"custom-m","content":[{"type":"text","text":"recovered-complete"}],"stop_reason":"end_turn","usage":{"input_tokens":8,"output_tokens":3}}"#;
+    let body_1302 = r#"{"type":"error","error":{"type":"rate_limit_error","code":"1302","message":"[1302][rate limit]"}}"#;
+    let body_503 = r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+
+    let server = tokio::spawn(async move {
+        let scripted = [
+            (
+                "429 Too Many Requests",
+                "application/json",
+                "Retry-After-Ms: 40\r\n",
+                body_1302,
+            ),
+            (
+                "503 Service Unavailable",
+                "application/json",
+                "Retry-After-Ms: 45\r\n",
+                body_503,
+            ),
+            ("200 OK", "text/event-stream", "", sse_ok),
+            (
+                "429 Too Many Requests",
+                "application/json",
+                "Retry-After-Ms: 35\r\n",
+                body_1302,
+            ),
+            ("200 OK", "application/json", "", json_ok),
+        ];
+        let mut hits = 0usize;
+        for (status, mime, extra_hdrs, body) in scripted {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut req_body = vec![0u8; content_len];
+                reader.read_exact(&mut req_body).await.unwrap();
+            }
+            let mut sock = reader.into_inner();
+            let raw = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(raw.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+            hits += 1;
+        }
+        hits
+    });
+
+    let provider = Arc::new(
+        GenaiLlmProvider::new(
+            GenaiProviderConfig::new("anth-429-test").with_endpoint(
+                EndpointOverride::new()
+                    .with_base_url(format!("http://{addr}/v1/"))
+                    .with_api_key("test-key")
+                    .with_adapter_kind("anthropic"),
+            ),
+        )
+        .unwrap(),
+    );
+    let tracker = Arc::new(RateLimitTracker::new());
+    let pool = FailoverProviderPool::from_providers(
+        "single-anth-pool",
+        vec![provider],
+        FailoverConfig::default(),
+    )
+    .unwrap()
+    .with_rate_limit_tracker(Arc::clone(&tracker))
+    .with_rate_limit_backoff(4, Duration::from_millis(5), Duration::from_millis(500));
+
+    let t0 = tokio::time::Instant::now();
+    let mut rx = pool.stream(base_request("custom-m")).await.unwrap();
+    let mut final_stream_text = String::new();
+    while let Some(item) = rx.recv().await {
+        if let LlmStreamChunk::Done(resp) = item.unwrap() {
+            final_stream_text = resp.content;
+        }
+    }
+    let stream_elapsed = t0.elapsed();
+    assert_eq!(final_stream_text, "recovered-stream");
+    assert!(
+        stream_elapsed >= Duration::from_millis(75),
+        "stream retry must honor Retry-After-Ms headers (40ms + 45ms), got {stream_elapsed:?}"
+    );
+    assert_eq!(tracker.consecutive_429(), 0);
+    assert_eq!(tracker.total_429(), 1);
+
+    let t1 = tokio::time::Instant::now();
+    let complete_resp = pool.complete(base_request("custom-m")).await.unwrap();
+    let complete_elapsed = t1.elapsed();
+    assert_eq!(complete_resp.content, "recovered-complete");
+    assert!(
+        complete_elapsed >= Duration::from_millis(30),
+        "complete retry must honor Retry-After-Ms header (35ms), got {complete_elapsed:?}"
+    );
+    assert_eq!(tracker.consecutive_429(), 0);
+    assert_eq!(tracker.total_429(), 2);
+
+    assert_eq!(server.await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn failover_pool_429_exhaustion_fails_cleanly_after_max_retries() {
+    let primary = Arc::new(MockLlmProvider::new("always-429"));
+    for i in 0..6 {
+        primary.push_rate_limit(format!("burst-{i}"));
+    }
+    let tracker = Arc::new(RateLimitTracker::new());
+    let pool = FailoverProviderPool::from_providers(
+        "exhaust-429",
+        vec![primary.clone()],
+        FailoverConfig {
+            cooldown: Duration::from_secs(30),
+            fail_over_on_all_model_errors: false,
+        },
+    )
+    .unwrap()
+    .with_rate_limit_tracker(Arc::clone(&tracker))
+    .with_rate_limit_backoff(3, Duration::from_millis(5), Duration::from_millis(20));
+
+    let err = pool.complete(base_request("m")).await.unwrap_err();
+    assert!(
+        err.to_string().contains("[transient:exhausted]"),
+        "expected clean exhaustion error, got: {err}"
+    );
+    assert_eq!(
+        primary.request_count(),
+        4,
+        "1 initial attempt + 3 retries = 4 total attempts"
+    );
+    assert_eq!(tracker.total_429(), 4);
+    assert_eq!(tracker.consecutive_429(), 4);
+}
+
+#[test]
+fn rate_limit_tracker_staggers_concurrent_backoff_slots_without_stampede() {
+    let tracker = RateLimitTracker::new();
+    tracker.observe_429();
+
+    let d0 = tracker.reserve_backoff_delay(Duration::from_millis(40), Duration::from_millis(500));
+    let d1 = tracker.reserve_backoff_delay(Duration::from_millis(40), Duration::from_millis(500));
+    let d2 = tracker.reserve_backoff_delay(Duration::from_millis(40), Duration::from_millis(500));
+    let d3 = tracker.reserve_backoff_delay(Duration::from_millis(40), Duration::from_millis(500));
+
+    assert!(d0 >= Duration::from_millis(35), "d0={d0:?}");
+    assert!(
+        d1 >= d0 + Duration::from_millis(8),
+        "d1={d1:?} must stagger after d0={d0:?}"
+    );
+    assert!(
+        d2 >= d1 + Duration::from_millis(8),
+        "d2={d2:?} must stagger after d1={d1:?}"
+    );
+    assert!(
+        d3 >= d2 + Duration::from_millis(8),
+        "d3={d3:?} must stagger after d2={d2:?}"
+    );
+
+    // Newly arriving caller during an active 429 window gets paced behind the staggered queue.
+    let paced = tracker.active_pacing_delay(Duration::from_millis(40), Duration::from_millis(500));
+    assert!(
+        paced >= d3,
+        "new arrival paced={paced:?} should queue behind active slot d3={d3:?}"
+    );
+
+    // Clean success clears active pacing immediately.
+    tracker.observe_success();
+    assert_eq!(
+        tracker.active_pacing_delay(Duration::from_millis(40), Duration::from_millis(500)),
+        Duration::ZERO
+    );
+}
+
+#[tokio::test]
+async fn anthropic_sse_overloaded_error_event_classifies_as_transient_and_retries() {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let sse_overloaded = concat!(
+        "event: error\n",
+        "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+    );
+    let sse_ok = concat!(
+        "event: message_start\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"custom-m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
+        "event: content_block_start\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+        "event: content_block_delta\n",
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"after-overloaded\"}}\n\n",
+        "event: content_block_stop\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+        "event: message_stop\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    let server = tokio::spawn(async move {
+        for body in [sse_overloaded, sse_ok] {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            if content_len > 0 {
+                let mut req_body = vec![0u8; content_len];
+                reader.read_exact(&mut req_body).await.unwrap();
+            }
+            let mut sock = reader.into_inner();
+            let raw = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(raw.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        }
+    });
+
+    let provider = Arc::new(
+        GenaiLlmProvider::new(
+            GenaiProviderConfig::new("anth-overloaded").with_endpoint(
+                EndpointOverride::new()
+                    .with_base_url(format!("http://{addr}/v1/"))
+                    .with_api_key("test-key")
+                    .with_adapter_kind("anthropic"),
+            ),
+        )
+        .unwrap(),
+    );
+    let pool = FailoverProviderPool::from_providers(
+        "overloaded-pool",
+        vec![provider],
+        FailoverConfig::default(),
+    )
+    .unwrap()
+    .with_rate_limit_backoff(2, Duration::from_millis(5), Duration::from_millis(50));
+
+    let mut rx = pool.stream(base_request("custom-m")).await.unwrap();
+    let mut final_text = String::new();
+    while let Some(item) = rx.recv().await {
+        if let LlmStreamChunk::Done(resp) = item.unwrap() {
+            final_text = resp.content;
+        }
+    }
+    assert_eq!(final_text, "after-overloaded");
+    server.await.unwrap();
+}

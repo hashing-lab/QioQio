@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use qioqio_core::{
-    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, ExecutionContext, TokenUsage,
-    WorktreeMergeQueue,
+    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, ChatMessage, ExecutionContext,
+    ExecutorKindTag, TokenUsage, WorktreeMergeQueue,
 };
 use qioqio_profiles::{ProfileConfig, TopologyKind};
 use serde_json::json;
@@ -43,6 +43,39 @@ where
     pub merge_queue: Option<&'a Arc<dyn WorktreeMergeQueue>>,
     pub mock_script: Option<&'a Arc<ScriptedMockLlm>>,
     pub llm_trace: &'a Arc<LlmTraceSink>,
+}
+
+/// Returns `true` when `OrchestratorWorker` / `BlackboardSwarm` should execute the scenario's
+/// external `default_role` directly (e.g. `zero-day-audit` / `code-audit` with
+/// `default_role = "reviewer"` and `--set roles.reviewer.executor=acp:antigravity`) instead of
+/// falling into `run_hybrid_orchestration` with un-overridden native `planner`/`worker` roles.
+pub(crate) fn should_run_external_default_role_directly(
+    profile: &ProfileConfig,
+    effective_default_role: &str,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+) -> bool {
+    if matches!(effective_default_role, "planner" | "worker") {
+        return false;
+    }
+    let default_is_external = profile
+        .roles
+        .get(effective_default_role)
+        .is_some_and(|b| b.executor != ExecutorKindTag::Native);
+    if !default_is_external {
+        return false;
+    }
+    let planner_or_worker_external = ["planner", "worker"].into_iter().any(|r| {
+        profile
+            .roles
+            .get(r)
+            .is_some_and(|b| b.executor != ExecutorKindTag::Native)
+    });
+    if planner_or_worker_external {
+        return false;
+    }
+    let mock_scripts_pw = mock_script
+        .is_some_and(|s| s.initial_has_role("planner") || s.initial_has_role("worker"));
+    !mock_scripts_pw
 }
 
 /// Conversational session driver supporting `Single`, `OrchestratorWorker`,
@@ -124,7 +157,13 @@ impl SessionDriver {
             }
 
             TopologyKind::OrchestratorWorker | TopologyKind::BlackboardSwarm => {
-                if has_external_role {
+                if has_external_role
+                    && !should_run_external_default_role_directly(
+                        profile,
+                        effective_default_role,
+                        mock_script,
+                    )
+                {
                     let ext_prompt = if restored_history.is_empty() {
                         prompt.to_owned()
                     } else {
@@ -205,10 +244,19 @@ impl SessionDriver {
                         effective_model_for_role(profile, effective_default_role).as_deref(),
                     );
                     base_ctx.agent_id = AgentId::from_string(effective_default_role.to_owned());
+                    let prompt_for_exec =
+                        if is_external_executor(exec.as_ref()) && !restored_history.is_empty() {
+                            crate::interactive::history::format_external_history_prompt(
+                                restored_history,
+                                prompt,
+                            )
+                        } else {
+                            prompt.to_owned()
+                        };
                     let mut task = make_agent_task(
                         profile,
                         effective_default_role,
-                        prompt.to_owned(),
+                        prompt_for_exec,
                         None,
                         false,
                     );
@@ -222,7 +270,19 @@ impl SessionDriver {
                         );
                     }
                     stamp_untrusted(&mut task);
-                    exec.execute(task, base_ctx).await?
+                    if is_external_executor(exec.as_ref()) {
+                        execute_external_with_guards(
+                            profile,
+                            exec.as_ref(),
+                            task,
+                            base_ctx,
+                            merge_queue,
+                            true,
+                        )
+                        .await?
+                    } else {
+                        exec.execute(task, base_ctx).await?
+                    }
                 }
             }
 
@@ -280,5 +340,64 @@ impl SessionDriver {
         };
 
         Ok(outcome)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_run_external_default_role_directly;
+    use qioqio_profiles::{CliOverrides, ProfileLoader, ProfileSource};
+
+    #[test]
+    fn blackboard_swarm_runs_overridden_default_reviewer_acp_directly() {
+        let scenario = ProfileSource::inline(
+            "zero_day_like",
+            r#"
+[scenario]
+id = "zero-day-audit"
+topology = "blackboard_swarm"
+default_role = "reviewer"
+"#,
+        );
+        let mut ov = CliOverrides::default();
+        ov.apply_expr("roles.reviewer.executor=acp:antigravity")
+            .unwrap();
+        let profile = ProfileLoader::load(None, Some(&scenario), None, Some(&ov)).unwrap();
+        assert!(should_run_external_default_role_directly(
+            &profile, "reviewer", None
+        ));
+
+        // Adding an explicit external worker override preserves multi-role hybrid orchestration.
+        let mut ov_hybrid = CliOverrides::default();
+        ov_hybrid
+            .apply_expr("roles.reviewer.executor=acp:antigravity")
+            .unwrap();
+        ov_hybrid
+            .apply_expr("roles.worker.executor=acp:codex")
+            .unwrap();
+        let profile_hybrid =
+            ProfileLoader::load(None, Some(&scenario), None, Some(&ov_hybrid)).unwrap();
+        assert!(!should_run_external_default_role_directly(
+            &profile_hybrid,
+            "reviewer",
+            None
+        ));
+
+        // When default_role is "worker" (e.g., software-dev) and reviewer is ACP, keep hybrid mode.
+        let sw_scenario = ProfileSource::inline(
+            "sw_like",
+            r#"
+[scenario]
+id = "software-dev"
+topology = "orchestrator_worker"
+default_role = "worker"
+"#,
+        );
+        let sw_profile = ProfileLoader::load(None, Some(&sw_scenario), None, Some(&ov)).unwrap();
+        assert!(!should_run_external_default_role_directly(
+            &sw_profile,
+            "worker",
+            None
+        ));
     }
 }

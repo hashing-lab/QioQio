@@ -177,6 +177,9 @@ pub struct M01ExactSearchConfig {
     pub max_results: usize,
     pub ast_grep_binary: String,
     pub enable_ast_grep: bool,
+    /// Opt-in flag enabling `seed_diff_surfaces` tool exposure (`zero-day-audit` etc.).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enable_diff_seed: bool,
 }
 
 impl Default for M01ExactSearchConfig {
@@ -187,6 +190,7 @@ impl Default for M01ExactSearchConfig {
             max_results: 200,
             ast_grep_binary: "sg".to_owned(),
             enable_ast_grep: true,
+            enable_diff_seed: false,
         }
     }
 }
@@ -980,6 +984,29 @@ fn default_m15_max_hint_chars() -> usize {
     1200
 }
 
+fn default_m15_curator_timeout_ms() -> u64 {
+    15_000
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m15_curator_mode(mode: &FactCuratorMode) -> bool {
+    *mode == FactCuratorMode::Off
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m15_curator_timeout_ms(timeout_ms: &u64) -> bool {
+    *timeout_ms == default_m15_curator_timeout_ms()
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactCuratorMode {
+    #[default]
+    Off,
+    Inline,
+    OnStopAsync,
+}
+
 /// Configuration for `M15` (`m15_fact_cloud`): local-first, domain-agnostic cross-session Fact Cloud.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1008,6 +1035,15 @@ pub struct M15FactCloudConfig {
     /// Optional automatic harvest from an `M14` `blackboard.db` on session completion.
     #[serde(default)]
     pub auto_harvest_m14_on_stop: bool,
+    /// Fact curator execution policy on session stop.
+    #[serde(default, skip_serializing_if = "is_default_m15_curator_mode")]
+    pub curator_mode: FactCuratorMode,
+    /// Timeout budget (milliseconds) for inline or on-stop async fact curation.
+    #[serde(
+        default = "default_m15_curator_timeout_ms",
+        skip_serializing_if = "is_default_m15_curator_timeout_ms"
+    )]
+    pub curator_timeout_ms: u64,
 }
 
 impl Default for M15FactCloudConfig {
@@ -1021,6 +1057,8 @@ impl Default for M15FactCloudConfig {
             allow_agent_writes: true,
             subject_hint: None,
             auto_harvest_m14_on_stop: false,
+            curator_mode: FactCuratorMode::Off,
+            curator_timeout_ms: default_m15_curator_timeout_ms(),
         }
     }
 }
@@ -1086,11 +1124,44 @@ pub enum RadixExtractorMode {
     Cyber,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadixObjectiveMode {
+    #[default]
+    Reachability,
+    Coverage,
+}
+
+fn default_m17_max_compactions_before_yield() -> usize {
+    4
+}
+
+fn default_m17_trace_enabled() -> bool {
+    true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m17_objective_mode(mode: &RadixObjectiveMode) -> bool {
+    *mode == RadixObjectiveMode::Reachability
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m17_max_compactions_before_yield(value: &usize) -> bool {
+    *value == default_m17_max_compactions_before_yield()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// Configuration for `M17` (`m17_radix_control`): Cybernetic Radix Control & Active SLAM.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct M17RadixControlConfig {
     pub extractor_mode: RadixExtractorMode,
+    #[serde(default, skip_serializing_if = "is_default_m17_objective_mode")]
+    pub objective_mode: RadixObjectiveMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1111,12 +1182,20 @@ pub struct M17RadixControlConfig {
     pub max_advisor_calls_per_stage: u32,
     pub max_stop_retries: usize,
     pub max_nudge_chars: usize,
+    #[serde(
+        default = "default_m17_max_compactions_before_yield",
+        skip_serializing_if = "is_default_m17_max_compactions_before_yield"
+    )]
+    pub max_compactions_before_yield: usize,
+    #[serde(default = "default_m17_trace_enabled", skip_serializing_if = "is_true")]
+    pub trace_enabled: bool,
 }
 
 impl Default for M17RadixControlConfig {
     fn default() -> Self {
         Self {
             extractor_mode: RadixExtractorMode::Generic,
+            objective_mode: RadixObjectiveMode::Reachability,
             state_path: None,
             sink_path: None,
             target_goals: 1,
@@ -1135,6 +1214,8 @@ impl Default for M17RadixControlConfig {
             max_advisor_calls_per_stage: 2,
             max_stop_retries: 3,
             max_nudge_chars: 1_500,
+            max_compactions_before_yield: default_m17_max_compactions_before_yield(),
+            trace_enabled: default_m17_trace_enabled(),
         }
     }
 }

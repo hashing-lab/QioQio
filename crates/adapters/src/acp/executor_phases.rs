@@ -43,6 +43,41 @@ pub(super) enum OuterConnectOutcome {
     TokenBudgetExceeded,
 }
 
+async fn find_current_turn_acp_permission_deny(
+    ctx: &ExecutionContext,
+) -> Option<String> {
+    let log = ctx.session.event_log();
+    let events = match ctx.session.head_event().await.ok().flatten() {
+        Some(head) => log.lineage(&head).await.unwrap_or_default(),
+        None => log.all_events().await.unwrap_or_default(),
+    };
+    for ev in events.iter().rev() {
+        if ev.agent_id != ctx.agent_id {
+            continue;
+        }
+        match &ev.payload {
+            EventPayload::HookDecision {
+                plugin_id,
+                decision,
+                reason,
+                ..
+            } if plugin_id == "acp_permission"
+                && matches!(decision.as_str(), "deny" | "block") =>
+            {
+                return Some(
+                    reason
+                        .clone()
+                        .filter(|r| !r.trim().is_empty())
+                        .unwrap_or_else(|| "ACP permission policy denied tool action".to_owned()),
+                );
+            }
+            EventPayload::UserInput { .. } | EventPayload::ModelResponse { .. } => break,
+            _ => {}
+        }
+    }
+    None
+}
+
 impl AcpAgentAdapter {
     /// Phase 1: env/MCP setup, cancel registration, stream channel + event drainer.
     #[allow(clippy::too_many_lines)]
@@ -415,7 +450,7 @@ impl AcpAgentAdapter {
             return Err(CoreError::Cancelled);
         }
 
-        let (verified, termination) = match stop_reason {
+        let (mut verified, mut termination) = match stop_reason {
             StopReason::EndTurn => (true, RunTermination::Completed),
             StopReason::MaxTokens => (
                 false,
@@ -457,6 +492,34 @@ impl AcpAgentAdapter {
                 },
             ))
             .await?;
+
+        if verified && final_output.trim().is_empty() {
+            let deny_reason = find_current_turn_acp_permission_deny(ctx).await;
+            let reason = match deny_reason {
+                Some(deny) => format!(
+                    "external ACP executor returned empty final output after permission denial: {deny}"
+                ),
+                None => "external ACP executor returned empty final output (no deliverable emitted)"
+                    .to_owned(),
+            };
+            verified = false;
+            termination = RunTermination::Blocked {
+                reason: reason.clone(),
+            };
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    executor_kind.clone(),
+                    EventPayload::VerificationResult {
+                        verifier: "acp_output_guard".to_owned(),
+                        passed: false,
+                        summary: reason.clone(),
+                        diagnostics: vec![reason],
+                    },
+                ))
+                .await?;
+        }
 
         if verified && !final_output.trim().is_empty() {
             let resolved_model = if task.model.trim().is_empty()

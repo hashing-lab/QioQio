@@ -397,6 +397,17 @@ pub async fn exec_fact(args: FactArgs) -> Result<Value> {
         FactCommand::Push(boxed) => crate::wiring::fact_sync::exec_fact_push(&store, *boxed).await,
         FactCommand::Pull(boxed) => crate::wiring::fact_sync::exec_fact_pull(&store, *boxed).await,
         FactCommand::Ui(ui_args) => crate::wiring::fact_ui::exec_fact_ui(store, ui_args).await,
+        FactCommand::Curate { session_id, dry_run } => {
+            let redactor = Redactor::new(&[]);
+            let report = qioqio_plugins::m15_fact_cloud::curator::curate_session_facts(
+                &store,
+                session_id.as_deref(),
+                &redactor,
+                dry_run,
+            )
+            .map_err(|e| anyhow::anyhow!(e))?;
+            Ok(serde_json::to_value(report)?)
+        }
     }
 }
 

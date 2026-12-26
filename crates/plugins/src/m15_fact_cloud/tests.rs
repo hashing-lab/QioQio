@@ -54,6 +54,7 @@ async fn m15_plugin_tools_end_to_end_and_before_agent_hint() {
         subject_hint: None,
         untrusted_repo: false,
         auto_harvest_m14_on_stop: false,
+        ..FactCloudPluginConfig::default()
     });
 
     let tools = plugin.tools();
@@ -228,6 +229,7 @@ async fn m15_blocks_workspace_nested_facts_dir_in_untrusted_repo_mode() {
         subject_hint: None,
         untrusted_repo: true,
         auto_harvest_m14_on_stop: false,
+        ..FactCloudPluginConfig::default()
     });
 
     // Read-only mode omits write tools
@@ -289,6 +291,7 @@ async fn m15_after_agent_auto_harvests_m14_blackboard_when_enabled() {
         subject_hint: Some("demo-parser".to_owned()),
         untrusted_repo: false,
         auto_harvest_m14_on_stop: true,
+        ..FactCloudPluginConfig::default()
     });
 
     let pctx = test_plugin_ctx(&ws);
@@ -400,6 +403,7 @@ async fn m15_read_only_mode_omits_write_tools_and_write_hints() {
         subject_hint: None,
         untrusted_repo: true,
         auto_harvest_m14_on_stop: true,
+        ..FactCloudPluginConfig::default()
     });
 
     let tool_names: Vec<String> = plugin.tools().into_iter().map(|t| t.spec().name).collect();
@@ -441,4 +445,220 @@ async fn m15_read_only_mode_omits_write_tools_and_write_hints() {
         .expect("non-empty anchor");
     assert!(anchor.contains("(read-only)"));
     assert!(!anchor.contains("write_vault"));
+}
+
+#[tokio::test]
+async fn m15_on_stop_async_harvests_and_curates_verified_session_deliverables_and_dedups_re_runs() {
+    use qioqio_core::{
+        AgentRunOutcome, EventEnvelope, EventPayload, FinishReason, RunTermination, TaskId,
+        TokenUsage,
+    };
+    use qioqio_facts::{FactQuery, FactStore, LifecycleState};
+    use std::time::Duration;
+
+    use super::FactCuratorMode;
+    use crate::m10_safety_guard::Redactor;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let facts_dir = tmp.path().join("qioqio_home/facts");
+    let ws = tmp.path().join("untrusted_repo");
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(
+        ws.join("src/parser.c"),
+        "int parse_packet(const unsigned char *buf, int len) {\n    if (len < 0) return -1;\n    return buf[0];\n}\n",
+    )
+    .unwrap();
+
+    let cfg = FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec![
+            "global".to_owned(),
+            "domain/zero-day-audit".to_owned(),
+            "engagement/zero-day-audit".to_owned(),
+        ],
+        write_vault: "engagement/zero-day-audit".to_owned(),
+        inject_session_hint: true,
+        max_hint_chars: 1200,
+        allow_agent_writes: false,
+        subject_hint: None,
+        untrusted_repo: true,
+        auto_harvest_m14_on_stop: false,
+        curator_mode: FactCuratorMode::OnStopAsync,
+        curator_timeout_ms: 5_000,
+    };
+
+    // Session 1: final_output is a brief close-out stub while an earlier lineage ModelResponse
+    // holds the substantive cited deliverable (including one valid citation, one hallucinated
+    // file citation that must be ignored, and one secret literal that must be redacted).
+    let plugin1 = FactCloudPlugin::new(cfg.clone())
+        .with_redactor(Arc::new(Redactor::new(&["SECRET_TOKEN_XYZ".to_owned()])));
+    let pctx1 = test_plugin_ctx(&ws);
+    let report_ev = pctx1
+        .session
+        .append_event(EventEnvelope::new(
+            None,
+            pctx1.agent_id.clone(),
+            ExecutorKind::Native,
+            EventPayload::ModelResponse {
+                model: "test-model".to_owned(),
+                content: concat!(
+                    "## Unchecked header index in parse_packet\n\n",
+                    "In `src/parser.c:1-4` (`parse_packet`), zero-length input passes `len < 0` ",
+                    "and dereferences `buf[0]` without checking `len == 0` (token=SECRET_TOKEN_XYZ).\n\n",
+                    "## Hallucinated section\n\n",
+                    "Non-existent reference `src/ghost.c:99` should be ignored cleanly.\n",
+                )
+                .to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            },
+        ))
+        .await
+        .unwrap();
+    let mut outcome1 = AgentRunOutcome {
+        task_id: TaskId::new(),
+        agent_id: pctx1.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        final_output: "Closure complete; full report delivered above.".to_owned(),
+        steps: 2,
+        usage: TokenUsage::default(),
+        head_event_id: Some(report_ev),
+        verified: true,
+        termination: RunTermination::Completed,
+    };
+
+    plugin1.after_agent(&pctx1, &mut outcome1).await.unwrap();
+    assert!(
+        plugin1.flush_pending_curator(Duration::from_secs(5)).await,
+        "OnStopAsync curator must flush cleanly within timeout"
+    );
+
+    // Inspect persisted SQLite FactStore: facts >= 1 Active, evidence_refs >= 1, curation_log >= 2.
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    let hits = store
+        .search(&FactQuery {
+            query: "parse_packet".to_owned(),
+            vaults: vec!["engagement/zero-day-audit".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        hits.verified_and_active.len(),
+        1,
+        "expected exactly 1 curated active fact, got: {hits:?}"
+    );
+    let fact = &hits.verified_and_active[0].fact;
+    assert_eq!(fact.vault, "engagement/zero-day-audit");
+    assert_eq!(fact.lifecycle, LifecycleState::Active);
+    assert!(
+        !fact.claim.contains("SECRET_TOKEN_XYZ"),
+        "secret literal must be redacted before persisting: {}",
+        fact.claim
+    );
+    let detail = store.get_detail(&fact.id, true, true).unwrap();
+    assert!(
+        detail
+            .evidence
+            .iter()
+            .any(|e| e.locator.contains("src/parser.c:1-4")),
+        "expected verified StaticCitation evidence_ref, got: {:?}",
+        detail.evidence
+    );
+    assert!(
+        detail.history.len() >= 2,
+        "expected create + approve curation_log rows, got: {:?}",
+        detail.history
+    );
+
+    // Hallucinated file must NOT be recorded.
+    let ghost = store
+        .search(&FactQuery {
+            query: "ghost".to_owned(),
+            vaults: vec!["engagement/zero-day-audit".to_owned()],
+            include_staged: true,
+            include_archived: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(ghost.total_matched, 0);
+
+    // Session 2: new plugin instance recalls Session 1's fact in before_model catalog + fact_search,
+    // and re-curating the identical finding deduplicates instead of creating duplicate active rows.
+    let plugin2 = FactCloudPlugin::new(cfg);
+    let pctx2 = test_plugin_ctx(&ws);
+    let mut start2 = AgentStartContext {
+        static_system_prefix: "System".to_owned(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::new(),
+        metadata: BTreeMap::new(),
+    };
+    plugin2.before_agent(&pctx2, &mut start2).await.unwrap();
+    let mut msgs2 = Vec::new();
+    let mut mask2 = None;
+    let mut mctx2 = ModelHookContext {
+        step: 0,
+        static_system_prefix: &start2.static_system_prefix,
+        messages: &mut msgs2,
+        tools: &[],
+        visible_tool_mask: &mut mask2,
+        pinned_constraints: &[],
+        role: "reviewer",
+    };
+    plugin2.before_model(&pctx2, &mut mctx2).await.unwrap();
+    assert_eq!(msgs2.len(), 1);
+    assert!(
+        msgs2[0].content.contains("1 active")
+            && msgs2[0].content.contains("engagement/zero-day-audit"),
+        "Session 2 Turn-1 catalog hint must reflect Session 1 curated fact: {}",
+        msgs2[0].content
+    );
+
+    let search_tool = plugin2
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "fact_search")
+        .unwrap();
+    let search_out = search_tool
+        .execute(json!({ "query": "parse_packet" }), &test_tool_ctx(&ws))
+        .await
+        .unwrap();
+    assert!(!search_out.is_error);
+    assert!(search_out.content.contains(&fact.id));
+
+    // Re-run Session 2 curation with identical cited finding -> must deduplicate, keeping 1 active row.
+    let mut outcome2 = AgentRunOutcome {
+        task_id: TaskId::new(),
+        agent_id: pctx2.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        final_output: concat!(
+            "## Unchecked header index in parse_packet\n\n",
+            "In `src/parser.c:1-4` (`parse_packet`), zero-length input passes `len < 0` ",
+            "and dereferences `buf[0]` without checking `len == 0`.\n",
+        )
+        .to_owned(),
+        steps: 1,
+        usage: TokenUsage::default(),
+        head_event_id: None,
+        verified: true,
+        termination: RunTermination::Completed,
+    };
+    plugin2.after_agent(&pctx2, &mut outcome2).await.unwrap();
+    assert!(plugin2.flush_pending_curator(Duration::from_secs(5)).await);
+
+    let hits_after = store
+        .search(&FactQuery {
+            query: "parse_packet".to_owned(),
+            vaults: vec!["engagement/zero-day-audit".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        hits_after.verified_and_active.len(),
+        1,
+        "re-curating identical finding must deduplicate against existing active fact"
+    );
 }

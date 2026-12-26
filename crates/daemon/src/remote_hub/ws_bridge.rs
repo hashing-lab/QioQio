@@ -373,7 +373,10 @@ fn enforce_client_frame_rbac(frame: &ClientFrame, role: DeviceRole) -> Result<()
         | ClientFrame::HitlDecision { .. }
         | ClientFrame::CancelCurrentTurn { .. }
         | ClientFrame::Rewind { .. }
-        | ClientFrame::Compact { .. } => {
+        | ClientFrame::Compact { .. }
+        | ClientFrame::Pause { .. }
+        | ClientFrame::Resume
+        | ClientFrame::MissionControl { .. } => {
             if role.can_interact() {
                 Ok(())
             } else {
@@ -471,5 +474,44 @@ impl FrameWriter for RbacWsFrameWriter {
             .await
             .map_err(|e| DaemonError::Protocol(format!("remote hub ws write: {e}")))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::enforce_client_frame_rbac;
+    use crate::protocol::ClientFrame;
+    use crate::remote_hub::pairing::DeviceRole;
+
+    #[test]
+    fn rbac_enforces_interact_role_on_pause_resume_and_mission_control() {
+        let frames = [
+            ClientFrame::Pause { release_lock: false },
+            ClientFrame::Pause { release_lock: true },
+            ClientFrame::Resume,
+            ClientFrame::MissionControl {
+                mission_id: "m1".to_owned(),
+                unit_id: None,
+                action: "pause".to_owned(),
+                release_lock: false,
+                message: None,
+                additional_tokens: None,
+                additional_wall_secs: None,
+            },
+        ];
+        for frame in &frames {
+            assert!(
+                enforce_client_frame_rbac(frame, DeviceRole::Viewer).is_err(),
+                "viewer must not mutate via {frame:?}"
+            );
+            assert!(
+                enforce_client_frame_rbac(frame, DeviceRole::Operator).is_ok(),
+                "operator should be allowed for {frame:?}"
+            );
+            assert!(
+                enforce_client_frame_rbac(frame, DeviceRole::Admin).is_ok(),
+                "admin should be allowed for {frame:?}"
+            );
+        }
     }
 }

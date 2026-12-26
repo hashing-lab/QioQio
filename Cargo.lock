@@ -7374,6 +7374,7 @@ dependencies = [
  "ipnet",
  "qioqio-adapters",
  "qioqio-assets",
+ "qioqio-cloud-worker",
  "qioqio-contract",
  "qioqio-core",
  "qioqio-daemon",
@@ -7401,7 +7402,38 @@ dependencies = [
  "tracing-subscriber",
  "unicode-segmentation",
  "unicode-width 0.2.3",
+ "uuid",
  "yaml_serde",
+]
+
+[[package]]
+name = "qioqio-cloud-worker"
+version = "0.8.0"
+dependencies = [
+ "async-trait",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "futures-util",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -7440,6 +7472,7 @@ dependencies = [
  "qioqio-core",
  "regex",
  "ring",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -7754,6 +7787,7 @@ dependencies = [
  "html5ever",
  "ipnet",
  "markup5ever_rcdom",
+ "qioqio-cloud-worker",
  "qioqio-core",
  "qioqio-sandbox",
  "regex",
@@ -7778,16 +7812,19 @@ name = "qioqiod"
 version = "0.8.0"
 dependencies = [
  "clap",
+ "qioqio-cloud-worker",
  "qioqio-core",
  "qioqio-daemon",
  "qioqio-gateway",
  "qioqio-gateway-core",
  "qioqio-gateway-daemon",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

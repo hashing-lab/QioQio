@@ -1854,6 +1854,7 @@ async fn m17_passive_fact_recall_fires_once_on_fingerprint_dedups_and_respects_b
             subject_hint: None,
             untrusted_repo: true,
             auto_harvest_m14_on_stop: false,
+            ..FactCloudPluginConfig::default()
         },
         store,
     ));
@@ -1978,6 +1979,7 @@ async fn m17_passive_fact_recall_fires_once_on_fingerprint_dedups_and_respects_b
             subject_hint: None,
             untrusted_repo: true,
             auto_harvest_m14_on_stop: false,
+            ..FactCloudPluginConfig::default()
         },
         blind_store,
     ));

@@ -97,6 +97,96 @@ pub struct SessionStatusSnapshot {
     pub context_limit_tokens: Option<u64>,
 }
 
+/// Lifecycle status of a thread-bound Mission in `qioqiod`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissionStatus {
+    #[default]
+    Pending,
+    Running,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Execution status of a single unit within a Mission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnitStatus {
+    #[default]
+    Queued,
+    Running,
+    Paused,
+    Suspended,
+    Succeeded,
+    Failed,
+    BudgetExhausted,
+    Cancelled,
+}
+
+/// Summary row for a single Mission unit projected over daemon IPC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionUnitSummary {
+    pub unit_id: String,
+    pub title: String,
+    pub status: UnitStatus,
+    pub epoch: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_lock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vantage: Option<String>,
+    pub verified_findings: usize,
+    pub candidate_findings: usize,
+    pub tokens_used: u64,
+    pub wall_secs_used: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+/// Summary row for a Cloud Web Worker task projected over daemon IPC.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudWorkerTaskSummary {
+    pub task_id: String,
+    pub kind: String,
+    /// `"queued" | "leased" | "completed" | "failed" | "cancelled"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<String>,
+    pub artifact_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueued_mission_id: Option<String>,
+}
+
+/// Authoritative Mission Queue + Cloud Web Worker summary snapshot pushed to attached clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MissionSummarySnapshot {
+    /// `None` when only standalone `cloud_tasks` exist without an active Mission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_id: Option<String>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<MissionStatus>,
+    pub active_slots: usize,
+    pub max_slots: usize,
+    pub queued_count: usize,
+    /// Count of `Paused | Suspended | BudgetExhausted` units.
+    pub stalled_count: usize,
+    pub completed_count: usize,
+    pub total_tokens_used: u64,
+    pub mission_token_budget: u64,
+    pub wall_secs_used: u64,
+    pub mission_wall_budget_secs: u64,
+    #[serde(default)]
+    pub units: Vec<MissionUnitSummary>,
+    #[serde(default)]
+    pub cloud_tasks: Vec<CloudWorkerTaskSummary>,
+    pub updated_at_ms: u64,
+}
+
 /// OS-neutral client-to-daemon NDJSON/WebSocket control frame.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -142,6 +232,25 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         request_id: Option<String>,
     },
+    Pause {
+        #[serde(default)]
+        release_lock: bool,
+    },
+    Resume,
+    MissionControl {
+        mission_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unit_id: Option<String>,
+        action: String,
+        #[serde(default)]
+        release_lock: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        additional_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        additional_wall_secs: Option<u64>,
+    },
     Detach,
     ShutdownDaemon,
     Ping {
@@ -163,6 +272,7 @@ pub enum ServerFrame {
         status_snapshot: SessionStatusSnapshot,
     },
     CompactResult(DaemonCompactOutcome),
+    MissionSummarySnapshot(MissionSummarySnapshot),
     EventDelta {
         seq: u64,
         event: EventEnvelope,

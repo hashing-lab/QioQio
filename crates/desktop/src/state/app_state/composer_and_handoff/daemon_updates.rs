@@ -677,6 +677,9 @@ impl DesktopStore {
                 );
             }
             HarnessUiDelta::ScheduleUpdated { .. } => {}
+            HarnessUiDelta::MissionSnapshotUpdated { snapshot } => {
+                self.apply_mission_snapshot(snapshot);
+            }
             HarnessUiDelta::Disconnected { reason } => {
                 // Clear transient transport / partial initial-sync state, but retain
                 // `pending_compaction_request_id` (outcome is unconfirmed) and

@@ -163,6 +163,7 @@ async fn run_chat_or_print(
 }
 
 async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
+    let resume_continue = cli.resume_continue;
     match cli.command {
         None => {
             return run_chat_or_print(cli.chat, log_sink).await;
@@ -171,15 +172,30 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             qioqio_cli::interactive::onboarding::run_setup_cli(args).await?;
         }
         Some(Commands::Run(mut args)) => {
-            let piped_stdin =
-                read_piped_stdin_if_requested(&args.prompt, args.positional_prompt.as_deref());
-            args.prompt = args.resolve_effective_prompt(piped_stdin.as_deref())?;
+            if resume_continue && args.resume.is_none() {
+                anyhow::bail!("--resume-continue requires --resume <events.jsonl>");
+            }
+            if resume_continue
+                && args.prompt.trim().is_empty()
+                && args.positional_prompt.is_none()
+            {
+                args.prompt = String::new();
+            } else {
+                let piped_stdin =
+                    read_piped_stdin_if_requested(&args.prompt, args.positional_prompt.as_deref());
+                args.prompt = args.resolve_effective_prompt(piped_stdin.as_deref())?;
+            }
             let as_json = args.json;
             let as_stream_json = args.stream_json;
             let outcome = if as_stream_json {
                 wiring::exec_run_stream_json(*args).await?
             } else {
-                let outcome = wiring::exec_run(*args).await?;
+                let outcome = if resume_continue {
+                    let resume_log = args.resume.clone();
+                    wiring::exec_run_with_resume_continue(*args, resume_log, true).await?
+                } else {
+                    wiring::exec_run(*args).await?
+                };
                 if as_json {
                     println!("{}", serde_json::to_string_pretty(&outcome)?);
                 } else {
@@ -683,6 +699,14 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 println!("{}", wiring::format_schedule_cli_text(&val, history_limit));
             }
         }
+        Some(Commands::Mission(args)) => {
+            let val = wiring::exec_mission(*args).await?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
+        Some(Commands::Worker(args)) => {
+            let val = wiring::exec_worker(*args).await?;
+            println!("{}", serde_json::to_string_pretty(&val)?);
+        }
         Some(Commands::BuildInfo(args)) => {
             print_cli_build_info(args.json)?;
         }
@@ -752,8 +776,16 @@ fn executable_file_stamp(path: &std::path::Path) -> Option<String> {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn runtime_shutdown_timeout() -> std::time::Duration {
+    let ms = std::env::var("QIOQIO_RUNTIME_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(50, 30_000))
+        .unwrap_or(2_000);
+    std::time::Duration::from_millis(ms)
+}
+
+async fn async_main() -> ExitCode {
     let log_sink = init_tracing();
     let cli = Cli::parse();
     match dispatch(cli, log_sink).await {
@@ -764,4 +796,26 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn main() -> ExitCode {
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(err) => {
+            eprintln!("error: failed to initialize async runtime: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let exit_code = rt.block_on(async_main());
+    // Flush stdout/stderr before bounded runtime teardown so headless callers (`--json`,
+    // `--stream-json`) always observe complete output prior to process exit.
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    // Use bounded shutdown instead of `Runtime::drop` (`shutdown_forever`) so a wedged
+    // third-party or cancelled blocking worker can never hang process exit indefinitely.
+    rt.shutdown_timeout(runtime_shutdown_timeout());
+    exit_code
 }

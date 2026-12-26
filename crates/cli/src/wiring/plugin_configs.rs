@@ -23,9 +23,14 @@ use qioqio_plugins::m14_frontier_ledger::{
     FrontierLedgerConfig, FrontierLedgerPlugin,
     SurfaceCanonicalizationMode as M14SurfaceCanonicalizationMode,
 };
-use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
+use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig, FactCuratorMode};
 use qioqio_plugins::m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin};
-use qioqio_plugins::m17_radix_control::{ExtractorMode, RadixControlConfig, RadixControlPlugin};
+use qioqio_plugins::m17_radix_control::{
+    ExtractorMode, ObjectiveMode, RadixControlConfig, RadixControlPlugin,
+};
+use qioqio_profiles::schema::plugins::{
+    FactCuratorMode as ProfileFactCuratorMode, RadixObjectiveMode,
+};
 use qioqio_profiles::{
     M07DeterministicVerifierConfig, NetworkPolicy, ProfileConfig, RadixExtractorMode,
     SurfaceCanonicalizationMode,
@@ -352,9 +357,138 @@ pub(crate) fn build_m08_config(profile: &ProfileConfig) -> CleanCriticConfig {
     }
 }
 
+fn canonicalize_dir_for_grant(raw: &Path) -> PathBuf {
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(raw))
+            .unwrap_or_else(|_| raw.to_path_buf())
+    };
+    if let Ok(canon) = std::fs::canonicalize(&abs) {
+        return canon;
+    }
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return abs;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return abs;
+        };
+        cur = parent;
+    }
+    let mut resolved = std::fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    resolved
+}
+
+fn is_safe_auto_writable_dir(dir: &Path) -> bool {
+    if !dir.is_absolute() || dir.parent().is_none() {
+        return false;
+    }
+    let home = qioqio_plugins::m06_sandbox_isolation::home_dir();
+    let canon_home = std::fs::canonicalize(&home).unwrap_or(home);
+    dir != canon_home
+}
+
+/// Resolves session-owned runtime directories (e.g. `--session-dir` outside `--workdir` and the
+/// parent directory of `$QIOQIO_FRONTIER_SINK`) that should be writable when the profile permits
+/// writes (`!profile.sandbox.writable_paths.is_empty()`).
+///
+/// Read-only profiles (`writable_paths = []`, e.g. `code-audit.toml`) always return empty so
+/// untrusted / read-only workspace boundaries are never widened.
+pub(crate) fn resolve_session_writable_dirs(
+    profile: &ProfileConfig,
+    session_dir: Option<&Path>,
+) -> Vec<PathBuf> {
+    if profile.sandbox.writable_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let enabled = profile.plugins.effective_enabled();
+    let m14_enabled = enabled.iter().any(|id| id == "m14_frontier_ledger");
+    let m17_enabled = enabled.iter().any(|id| id == "m17_radix_control");
+
+    let mut raw_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(sd) = session_dir {
+        raw_dirs.push(sd.to_path_buf());
+    }
+
+    if m14_enabled || m17_enabled {
+        let sink_path: Option<PathBuf> = if !m14_enabled {
+            std::env::var_os(qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    profile
+                        .plugins
+                        .config
+                        .m17_radix_control
+                        .as_ref()
+                        .and_then(|c| c.sink_path.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .or_else(|| {
+                    session_dir.map(|sd| {
+                        sd.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME)
+                    })
+                })
+        } else {
+            std::env::var_os(qioqio_plugins::m14_frontier_ledger::FRONTIER_SINK_ENV_VAR)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    session_dir.map(|sd| {
+                        sd.join(qioqio_plugins::state_bridge::consts::FRONTIER_SINK_FILENAME)
+                    })
+                })
+        };
+        if let Some(parent) = sink_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            raw_dirs.push(parent.to_path_buf());
+        }
+    }
+
+    if m14_enabled
+        && let Some(artifacts) =
+            std::env::var_os(qioqio_plugins::m14_frontier_ledger::ARTIFACTS_DIR_ENV_VAR)
+                .filter(|v| !v.is_empty())
+    {
+        raw_dirs.push(PathBuf::from(artifacts));
+    }
+
+    let mut out = Vec::new();
+    for raw in raw_dirs {
+        let canon = canonicalize_dir_for_grant(&raw);
+        if is_safe_auto_writable_dir(&canon) && !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    out
+}
+
 pub(crate) fn build_m06_sandbox_config(
     profile: &ProfileConfig,
     workspace_root: &Path,
+    teardown_on_exit: bool,
+) -> SandboxIsolationConfig {
+    build_m06_sandbox_config_with_session(profile, workspace_root, None, teardown_on_exit)
+}
+
+pub(crate) fn build_m06_sandbox_config_with_session(
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session_dir: Option<&Path>,
     teardown_on_exit: bool,
 ) -> SandboxIsolationConfig {
     use qioqio_plugins::m06_sandbox_isolation::{SandboxFallbackPolicy, home_dir};
@@ -381,11 +515,32 @@ pub(crate) fn build_m06_sandbox_config(
     // Denylist-only guard posture: writable stays the workspace (handle bookkeeping);
     // the OS layer re-binds the guard blacklist read-only over a writable host root,
     // so NO toolchain-cache allowlist is enumerated anywhere.
-    let writable_paths = if guard {
+    let mut writable_paths = if guard {
         vec![workspace_root.to_path_buf()]
     } else {
         profile_writable
     };
+    if !profile.sandbox.writable_paths.is_empty() {
+        let canon_ws = canonicalize_dir_for_grant(workspace_root);
+        let resolved_existing: Vec<PathBuf> = writable_paths
+            .iter()
+            .map(|p| {
+                if p.is_absolute() {
+                    canonicalize_dir_for_grant(p)
+                } else {
+                    canonicalize_dir_for_grant(&canon_ws.join(p))
+                }
+            })
+            .collect();
+        for dir in resolve_session_writable_dirs(profile, session_dir) {
+            let already_covered = resolved_existing
+                .iter()
+                .any(|existing| dir == *existing || dir.starts_with(existing));
+            if !already_covered && !writable_paths.contains(&dir) {
+                writable_paths.push(dir);
+            }
+        }
+    }
     let denied_paths = if guard {
         // Write-only blacklist for the OS layer; credential READS stay guarded at the
         // app layer (guard_write_check HITL) instead of being blocked for subprocesses.
@@ -585,6 +740,7 @@ pub(crate) fn build_m14_plugin(
 pub(crate) fn build_m15_plugin(
     profile: &ProfileConfig,
     untrusted_repo: bool,
+    redactor: Option<Arc<qioqio_plugins::m10_safety_guard::Redactor>>,
 ) -> Arc<FactCloudPlugin> {
     let m15 = &profile.plugins.config.m15_fact_cloud;
     let facts_dir = m15
@@ -612,8 +768,18 @@ pub(crate) fn build_m15_plugin(
         subject_hint: m15.subject_hint.clone(),
         untrusted_repo,
         auto_harvest_m14_on_stop: m15.auto_harvest_m14_on_stop,
+        curator_mode: match m15.curator_mode {
+            ProfileFactCuratorMode::Off => FactCuratorMode::Off,
+            ProfileFactCuratorMode::Inline => FactCuratorMode::Inline,
+            ProfileFactCuratorMode::OnStopAsync => FactCuratorMode::OnStopAsync,
+        },
+        curator_timeout_ms: m15.curator_timeout_ms.max(500),
     };
-    Arc::new(FactCloudPlugin::new(cfg))
+    let mut plugin = FactCloudPlugin::new(cfg);
+    if let Some(r) = redactor {
+        plugin = plugin.with_redactor(r);
+    }
+    Arc::new(plugin)
 }
 
 pub(crate) fn build_m16_plugin(
@@ -819,6 +985,16 @@ pub(crate) fn build_m17_plugin_with(
         RadixExtractorMode::Generic => ExtractorMode::Generic,
         RadixExtractorMode::Cyber => ExtractorMode::Cyber,
     };
+    let objective_mode = match m17_ref.objective_mode {
+        RadixObjectiveMode::Reachability => ObjectiveMode::Reachability,
+        RadixObjectiveMode::Coverage => ObjectiveMode::Coverage,
+    };
+    let untrusted_repo = profile.sandbox.read_only_rootfs
+        || matches!(
+            profile.scenario.id.as_str(),
+            "code-audit" | "cyber" | "pentest-ctf" | "zero-day-audit"
+        )
+        || parse_bool_env(&get_env, "QIOQIO_UNTRUSTED_REPO").unwrap_or(false);
     let target_goals = parse_usize_env("QIOQIO_RADIX_TARGET_GOALS").unwrap_or(m17_ref.target_goals);
     let initial_verified_goals = parse_usize_env("QIOQIO_RADIX_INITIAL_VERIFIED_GOALS")
         .unwrap_or(m17_ref.initial_verified_goals);
@@ -841,8 +1017,10 @@ pub(crate) fn build_m17_plugin_with(
 
     let cfg = RadixControlConfig {
         extractor_mode,
+        objective_mode,
         state_path,
         sink_path,
+        session_dir: session_dir.map(Path::to_path_buf),
         target_goals,
         initial_verified_goals,
         mapper_enabled: m17_ref.mapper_enabled,
@@ -859,6 +1037,9 @@ pub(crate) fn build_m17_plugin_with(
         max_advisor_calls_per_stage: m17_ref.max_advisor_calls_per_stage,
         max_stop_retries: m17_ref.max_stop_retries,
         max_nudge_chars: m17_ref.max_nudge_chars.max(256),
+        max_compactions_before_yield: m17_ref.max_compactions_before_yield.max(1),
+        trace_enabled: m17_ref.trace_enabled,
+        untrusted_repo,
         is_subagent: false,
     };
 
@@ -1427,6 +1608,20 @@ pub(crate) fn grant_profile_path_scopes(
     }
 }
 
+/// Grants session-scoped read + write tool access to `session_dir` and the resolved
+/// `$QIOQIO_FRONTIER_SINK` parent directory when the active profile permits writes.
+pub(crate) fn grant_session_dir_path_scopes(
+    session_id: &qioqio_core::SessionId,
+    profile: &ProfileConfig,
+    session_dir: Option<&Path>,
+) {
+    let dirs = resolve_session_writable_dirs(profile, session_dir);
+    if !dirs.is_empty() {
+        qioqio_tools::approved_write_scope::grant_session_writable_roots(session_id, dirs.clone());
+        qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, dirs);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -1586,5 +1781,80 @@ mod tests {
         assert_eq!(cfg.stage2_trigger_secs_multi, 300);
         assert_eq!(cfg.yield_stagnation_secs_single, 900);
         assert_eq!(cfg.yield_stagnation_secs_multi, 900);
+    }
+
+    #[test]
+    fn m06_sandbox_config_with_session_grants_external_session_and_sink_without_widening_readonly() {
+        let base = std::env::temp_dir().join(format!(
+            "qioqio_session_writable_test_{}_{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        let ws = base.join("ws");
+        let ext_session = base.join("sessions").join("run-1");
+        let custom_sink_dir = base.join("custom_sinks");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ext_session).unwrap();
+        std::fs::create_dir_all(&custom_sink_dir).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let canon_sess = std::fs::canonicalize(&ext_session).unwrap();
+        let canon_sink_dir = std::fs::canonicalize(&custom_sink_dir).unwrap();
+
+        // 1. Strict untrusted writable profile (`zero-day-audit` shape, using `["."]` so
+        //    temp-backed `ext_session` / `custom_sink_dir` are outside every profile root):
+        //    external session_dir and custom M17 frontier sink parent dir are both auto-granted
+        //    while denied_paths stay intact.
+        let mut profile = ProfileConfig::default();
+        profile.sandbox.mode = "strict_untrusted".to_owned();
+        profile.sandbox.read_only_rootfs = false;
+        profile.sandbox.writable_paths = vec![".".to_owned()];
+        profile.sandbox.denied_paths = vec![".env".to_owned(), "**/*.key".to_owned()];
+        profile.plugins.enabled = vec!["m06_sandbox_isolation".to_owned(), "m17_radix_control".to_owned()];
+        profile.plugins.config.m17_radix_control = Some(qioqio_profiles::M17RadixControlConfig {
+            sink_path: Some(custom_sink_dir.join("frontier_sink.jsonl").display().to_string()),
+            ..Default::default()
+        });
+
+        let cfg = build_m06_sandbox_config_with_session(&profile, &canon_ws, Some(&ext_session), true);
+        assert!(
+            cfg.writable_paths.contains(&canon_sess),
+            "external session_dir must be writable: {:?}",
+            cfg.writable_paths
+        );
+        assert!(
+            cfg.writable_paths.contains(&canon_sink_dir),
+            "custom M17 sink parent dir must be writable: {:?}",
+            cfg.writable_paths
+        );
+        assert_eq!(
+            cfg.denied_paths,
+            vec![PathBuf::from(".env"), PathBuf::from("**/*.key")],
+            "denied_paths must remain untouched"
+        );
+
+        // 2. Read-only profile (`code-audit` shape: writable_paths = []): must stay empty.
+        let mut ro_profile = profile.clone();
+        ro_profile.sandbox.read_only_rootfs = true;
+        ro_profile.sandbox.writable_paths.clear();
+        let ro_cfg =
+            build_m06_sandbox_config_with_session(&ro_profile, &canon_ws, Some(&ext_session), true);
+        assert!(
+            ro_cfg.writable_paths.is_empty(),
+            "read-only profile writable_paths must never be widened: {:?}",
+            ro_cfg.writable_paths
+        );
+
+        // 3. Session dir inside workspace_root is already covered and not duplicated.
+        let inner_sess = canon_ws.join(".qioqio/sessions/s1");
+        std::fs::create_dir_all(&inner_sess).unwrap();
+        profile.plugins.config.m17_radix_control = None;
+        let inner_cfg =
+            build_m06_sandbox_config_with_session(&profile, &canon_ws, Some(&inner_sess), true);
+        assert!(
+            !inner_cfg.writable_paths.contains(&inner_sess),
+            "workspace-internal session_dir should not be redundantly appended"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -1,14 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use async_trait::async_trait;
 use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
 use qioqio_core::{
-    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, DefaultSessionState, EngineConfig,
-    EventLog, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FollowUpTask,
-    JsonlTreeEventLog, LlmProvider, SessionId, SessionOwnerInfo, SessionState, SteeringMessage,
-    TaskId,
+    AgentExecutor, AgentId, AgentRunOutcome, AgentTask, BudgetLimits, BudgetUsage,
+    CoreResult, DefaultSessionState, Durability, EngineConfig, EventEnvelope, EventId, EventLog,
+    EventPayload, ExecutionContext, ExecutorKind, ExecutorKindTag, ExecutorRegistry, FollowUpTask,
+    HarnessPlugin, HookDecision, JsonlTreeEventLog, LlmProvider, ModelHookContext,
+    ModelStreamUpdate, PluginContext, PluginMetadata, Role, SessionId, SessionOwnerInfo,
+    SessionState, SessionStatus, SteeringMessage, TaskId, TokenUsage,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_profiles::{DriverKind, ProfileConfig};
@@ -19,9 +25,10 @@ use tokio::sync::oneshot;
 use crate::commands::{RunArgs, WorkModeArg};
 use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{
-    AutoApproveHitlApprover, EventEnrichingSession, LlmTraceSink, RubricNormalizingLlm,
-    SafetyObservingDispatcher, StdinHitlApprover, TracingLlmProvider,
-    collect_workspace_env_secrets, ensure_qioqio_git_excluded,
+    AutoApproveHitlApprover, BoundedStdinHitlApprover, EventEnrichingSession, LlmTraceSink,
+    NonInteractiveDenyHitlApprover, RubricNormalizingLlm, SafetyObservingDispatcher,
+    StdinHitlApprover, TracingLlmProvider, collect_workspace_env_secrets,
+    ensure_qioqio_git_excluded,
 };
 use crate::progress::ProgressReporter;
 use super::DEFAULT_STATIC_PREFIX;
@@ -119,9 +126,150 @@ pub(crate) fn engine_config_for_profile(profile: &ProfileConfig) -> EngineConfig
     }
 }
 
+pub(crate) struct SuppressInitialUserInputSession {
+    inner: Arc<dyn SessionState>,
+    suppressed_once: AtomicBool,
+}
+
+impl SuppressInitialUserInputSession {
+    pub(crate) fn new(inner: Arc<dyn SessionState>) -> Self {
+        Self {
+            inner,
+            suppressed_once: AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionState for SuppressInitialUserInputSession {
+    fn session_id(&self) -> &SessionId {
+        self.inner.session_id()
+    }
+
+    fn event_log(&self) -> Arc<dyn EventLog> {
+        self.inner.event_log()
+    }
+
+    fn observe_model_stream(&self, request_id: &EventId, update: ModelStreamUpdate) {
+        self.inner.observe_model_stream(request_id, update);
+    }
+
+    async fn status(&self) -> SessionStatus {
+        self.inner.status().await
+    }
+
+    async fn set_status(&self, status: SessionStatus) -> CoreResult<()> {
+        self.inner.set_status(status).await
+    }
+
+    async fn head_event(&self) -> CoreResult<Option<EventId>> {
+        self.inner.head_event().await
+    }
+
+    async fn append_event(&self, event: EventEnvelope) -> CoreResult<EventId> {
+        if let EventPayload::UserInput { ref content, .. } = event.payload
+            && content.is_empty()
+            && !self.suppressed_once.swap(true, Ordering::AcqRel)
+        {
+            return Ok(EventId::from_string("suppressed-resume-continue"));
+        }
+        self.inner.append_event(event).await
+    }
+
+    async fn rollback_to(&self, event_id: &EventId) -> CoreResult<()> {
+        self.inner.rollback_to(event_id).await
+    }
+
+    async fn enqueue_followup(&self, task: FollowUpTask) -> CoreResult<()> {
+        self.inner.enqueue_followup(task).await
+    }
+
+    async fn pop_followup(&self) -> CoreResult<Option<FollowUpTask>> {
+        self.inner.pop_followup().await
+    }
+
+    async fn push_steering(&self, msg: SteeringMessage) -> CoreResult<()> {
+        self.inner.push_steering(msg).await
+    }
+
+    async fn drain_steering(&self) -> CoreResult<Vec<SteeringMessage>> {
+        self.inner.drain_steering().await
+    }
+
+    async fn budget_limits(&self) -> BudgetLimits {
+        self.inner.budget_limits().await
+    }
+
+    async fn set_budget_limits(&self, limits: BudgetLimits) -> CoreResult<()> {
+        self.inner.set_budget_limits(limits).await
+    }
+
+    async fn budget_usage(&self) -> BudgetUsage {
+        self.inner.budget_usage().await
+    }
+
+    async fn record_usage(&self, usage: &TokenUsage) -> CoreResult<()> {
+        self.inner.record_usage(usage).await
+    }
+
+    async fn increment_step(&self) -> CoreResult<usize> {
+        self.inner.increment_step().await
+    }
+
+    async fn pinned_constraints(&self) -> Vec<String> {
+        self.inner.pinned_constraints().await
+    }
+
+    async fn pin_constraint(&self, rule: String) -> CoreResult<()> {
+        self.inner.pin_constraint(rule).await
+    }
+}
+
+pub(crate) struct ResumeContinuePlugin {
+    meta: PluginMetadata,
+}
+
+impl ResumeContinuePlugin {
+    pub(crate) fn new() -> Self {
+        Self {
+            meta: PluginMetadata {
+                id: "cli_resume_continue".to_owned(),
+                name: "resume_continue".to_owned(),
+                version: "0.1.0".to_owned(),
+                durability: Durability::Capability,
+                description: "Strips synthetic empty UserInput on exact-lineage resume-continue."
+                    .to_owned(),
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl HarnessPlugin for ResumeContinuePlugin {
+    fn metadata(&self) -> &PluginMetadata {
+        &self.meta
+    }
+
+    async fn before_model(
+        &self,
+        _ctx: &PluginContext,
+        model_ctx: &mut ModelHookContext<'_>,
+    ) -> CoreResult<HookDecision> {
+        if let Some(idx) = model_ctx.messages.iter().rposition(|m| {
+            m.role == Role::User
+                && m.content.is_empty()
+                && m.tool_calls.is_empty()
+                && m.plugin_context_source().is_none()
+        }) {
+            model_ctx.messages.remove(idx);
+        }
+        Ok(HookDecision::Continue)
+    }
+}
+
 pub async fn exec_run(args: RunArgs) -> Result<AgentRunOutcome> {
     let resume_log = args.resume.clone();
-    exec_run_inner(args, resume_log, None, true).await
+    exec_run_inner(args, resume_log, None, true, false).await
 }
 
 pub async fn exec_run_with_resume(
@@ -131,7 +279,18 @@ pub async fn exec_run_with_resume(
     // Conversational `chat --print` matches interactive `chat`: run M07 stop verification
     // only on turns that actually modified files, never on pure Q&A turns.
     let effective_resume = resume_log.or_else(|| args.resume.clone());
-    exec_run_inner(args, effective_resume, None, false).await
+    exec_run_inner(args, effective_resume, None, false, false).await
+}
+
+/// Resumes an existing `events.jsonl` lineage, optionally continuing directly (`resume_continue = true`)
+/// with an empty prompt and ZERO extra injected `UserInput` events or messages.
+pub async fn exec_run_with_resume_continue(
+    args: RunArgs,
+    resume_log: Option<PathBuf>,
+    resume_continue: bool,
+) -> Result<AgentRunOutcome> {
+    let effective_resume = resume_log.or_else(|| args.resume.clone());
+    exec_run_inner(args, effective_resume, None, true, resume_continue).await
 }
 
 pub(super) async fn exec_run_inner(
@@ -139,8 +298,10 @@ pub(super) async fn exec_run_inner(
     resume_log: Option<PathBuf>,
     stream_json: Option<oneshot::Sender<StreamJson>>,
     run_stop_without_writes: bool,
+    resume_continue: bool,
 ) -> Result<AgentRunOutcome> {
-    if args.prompt.trim().is_empty() {
+    let allow_empty_prompt = resume_continue && resume_log.is_some();
+    if args.prompt.trim().is_empty() && !allow_empty_prompt {
         bail!("--prompt must not be empty");
     }
     if !args.workdir.exists() {
@@ -223,6 +384,7 @@ pub(super) async fn exec_run_inner(
         fn drop(&mut self) {
             qioqio_tools::approved_write_scope::clear_session_writable_roots(&self.0);
             qioqio_tools::explicit_read_grants::clear_session_read_grants(&self.0);
+            super::assembly::clear_session_pause_sender(&self.0);
         }
     }
     let _path_grant_cleanup = SessionPathGrantCleanup(session_id.clone());
@@ -234,6 +396,32 @@ pub(super) async fn exec_run_inner(
     });
     std::fs::create_dir_all(&session_dir_raw)?;
     let session_dir = std::fs::canonicalize(&session_dir_raw).unwrap_or(session_dir_raw);
+    super::plugin_configs::grant_session_dir_path_scopes(&session_id, &profile, Some(&session_dir));
+    if !args.add_dirs.is_empty() && !profile.sandbox.writable_paths.is_empty() {
+        let mut extra_roots = Vec::new();
+        for extra in &args.add_dirs {
+            if let Ok(canon) = crate::interactive::add_dir::resolve_extra_dir(
+                &workspace_root,
+                &extra.to_string_lossy(),
+            ) {
+                let s = canon.to_string_lossy().into_owned();
+                if !profile.sandbox.writable_paths.contains(&s) {
+                    profile.sandbox.writable_paths.push(s.clone());
+                }
+                if !profile.safety.allowed_paths.contains(&s) {
+                    profile.safety.allowed_paths.push(s);
+                }
+                extra_roots.push(canon);
+            }
+        }
+        if !extra_roots.is_empty() {
+            qioqio_tools::approved_write_scope::grant_session_writable_roots(
+                &session_id,
+                extra_roots.clone(),
+            );
+            qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, extra_roots);
+        }
+    }
 
     let raw_log_path = session_dir.join("events.jsonl");
     let concrete_log = JsonlTreeEventLog::open_exclusive(
@@ -288,6 +476,8 @@ pub(super) async fn exec_run_inner(
         }
     }
     let session_budget = profile.safety.budget.to_budget_limits();
+    let run_wall_deadline = (session_budget.max_wall_secs > 0)
+        .then(|| std::time::Instant::now() + std::time::Duration::from_secs(session_budget.max_wall_secs));
     let base_session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         session_id.clone(),
         Arc::clone(&event_log),
@@ -347,6 +537,12 @@ pub(super) async fn exec_run_inner(
         Arc::clone(&liveness),
     );
     let session: Arc<dyn SessionState> = Arc::clone(&enriching_session) as Arc<dyn SessionState>;
+    let session: Arc<dyn SessionState> =
+        if resume_continue && resolved_resume_log.is_some() && args.prompt.trim().is_empty() {
+            Arc::new(SuppressInitialUserInputSession::new(session))
+        } else {
+            session
+        };
     let session = if let Some(sender) = stream_json {
         let (session, output) = StreamJson::observe(
             session,
@@ -437,10 +633,14 @@ pub(super) async fn exec_run_inner(
         None
     };
 
-    let hitl: Arc<dyn HitlApprover> = match args.work_mode {
-        WorkModeArg::Auto => Arc::new(AutoApproveHitlApprover),
-        WorkModeArg::Act | WorkModeArg::Plan => Arc::new(StdinHitlApprover),
-    };
+    let headless_json = args.json || args.stream_json;
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let hitl: Arc<dyn HitlApprover> = select_run_hitl_approver(
+        args.work_mode,
+        headless_json,
+        stdin_is_tty,
+        run_wall_deadline,
+    );
 
     let assembled = assemble_plugins_and_tools_with_handles(
         &profile,
@@ -462,6 +662,11 @@ pub(super) async fn exec_run_inner(
         None,
         Some(&session_dir),
     )?;
+    if let Some(deadline_handle) = &assembled.clean_critic_wall_deadline
+        && let Ok(mut guard) = deadline_handle.lock()
+    {
+        *guard = run_wall_deadline;
+    }
     if redact_enabled && let Some(m10) = &assembled.safety_guard {
         m10.redactor()
             .register_explicit_secrets(explicit_cred_secrets)
@@ -490,6 +695,10 @@ pub(super) async fn exec_run_inner(
     let _tool_registry_cleanup = ToolRegistryCleanup(Arc::clone(&tool_registry));
     let assembled_orchestrator = assembled.orchestrator;
     let assembled_frontier_ledger = assembled.frontier_ledger;
+    let assembled_fact_cloud = assembled.fact_cloud;
+    let assembled_radix_control = assembled.radix_control;
+    let assembled_mux_manager = assembled.mux_manager;
+    let session_rate_limit_tracker = Arc::clone(&assembled.rate_limit_tracker);
     let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
     let forced_skill_iron_rules = assembled.forced_skill_iron_rules;
     let forced_skill_synthesizer_rules = assembled.forced_skill_synthesizer_rules;
@@ -554,6 +763,12 @@ pub(super) async fn exec_run_inner(
                 hist as Arc<dyn qioqio_core::HarnessPlugin>,
                 &mut reg_guard,
             )?;
+            if resume_continue && args.prompt.trim().is_empty() {
+                plugins.mount(
+                    Arc::new(ResumeContinuePlugin::new()) as Arc<dyn qioqio_core::HarnessPlugin>,
+                    &mut reg_guard,
+                )?;
+            }
         }
         restored.active_history
     } else {
@@ -596,7 +811,7 @@ pub(super) async fn exec_run_inner(
                     &profile,
                     &role_name,
                     mock_script.as_ref(),
-                    None,
+                    Some(Arc::clone(&session_rate_limit_tracker)),
                 ) {
                     let effective_llm: Arc<dyn LlmProvider> =
                         if let Some(guard_cfg) = session_guard_cfg.as_ref() {
@@ -608,7 +823,7 @@ pub(super) async fn exec_run_inner(
                                 &profile,
                                 sup_fallback,
                                 false,
-                                None,
+                                Some(Arc::clone(&session_rate_limit_tracker)),
                             ) {
                                 Ok(sup_provider) => {
                                     let sup_llm = TracingLlmProvider::wrap(
@@ -820,7 +1035,7 @@ pub(super) async fn exec_run_inner(
 
     let untrusted_override = args.untrusted_repo || crate::interactive::mode_switch::is_untrusted_env();
 
-    let outcome = if profile.scenario.driver == DriverKind::Frontier
+    let run_outcome_res = if profile.scenario.driver == DriverKind::Frontier
         && m14_enabled
         && !has_external_role
         && let Some(orch) = assembled_orchestrator.as_ref()
@@ -1030,8 +1245,7 @@ pub(super) async fn exec_run_inner(
             handle.abort();
             let _ = handle.await;
         }
-        let _ = mcp_manager.shutdown_all().await;
-        run_res?
+        run_res
     } else {
         for rule in &forced_skill_iron_rules {
             let _ = base_ctx.session.pin_constraint(rule.clone()).await;
@@ -1091,13 +1305,128 @@ pub(super) async fn exec_run_inner(
             handle.abort();
             let _ = handle.await;
         }
-        let _ = mcp_manager.shutdown_all().await;
-        run_res?
+        run_res
     };
 
-    let _ = mcp_manager.shutdown_all().await;
+    // Unconditional bounded cleanup so lingering background subagents, PTY/mux sessions,
+    // M17 sidecars, MCP servers, or M15 curators never block process exit.
+    if let Some(orch) = &assembled_orchestrator {
+        let cancelled = orch.comm_hub().cancel_all_running();
+        if !cancelled.is_empty() {
+            let _ = orch
+                .comm_hub()
+                .wait_for(None, std::time::Duration::from_millis(500), false)
+                .await;
+        }
+    }
+    if let Some(m17) = &assembled_radix_control {
+        m17.abort_background_tasks();
+    }
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        assembled_mux_manager.cleanup_all(),
+    )
+    .await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        mcp_manager.shutdown_all(),
+    )
+    .await;
+    if let Some(m15) = &assembled_fact_cloud {
+        let cfg_timeout =
+            std::time::Duration::from_millis(m15.config().curator_timeout_ms.max(500));
+        let timeout = match run_wall_deadline {
+            Some(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                // Allow a brief bounded local-SQLite flush grace (up to 2s) so fast deterministic
+                // curation commits cleanly even right at wall deadline without hanging up to 15s.
+                remaining.max(Duration::from_secs(2)).min(cfg_timeout)
+            }
+            None => cfg_timeout,
+        };
+        let _ = m15.flush_pending_curator(timeout).await;
+    }
+
+    let mut outcome = run_outcome_res?;
+    reconcile_final_stop_verification(event_log.as_ref(), session.as_ref(), &mut outcome).await;
     progress.emit_finish_with_usage(outcome.verified, &outcome.termination, &outcome.usage);
     Ok(outcome)
+}
+
+const HEADLESS_PIPED_HITL_READ_TIMEOUT: Duration = Duration::from_millis(1_500);
+
+/// Selects the HITL approver for `qioqio-harness run`:
+/// - `--work-mode auto`: explicit auto-approval (hard denylist & sandbox still apply).
+/// - Headless `--json`/`--stream-json` on a TTY stdin: immediate non-interactive denial (never
+///   blocks on `/dev/pts/*` waiting for human input that cannot be prompted).
+/// - Headless `--json`/`--stream-json` on non-TTY stdin (pipe or `/dev/null`): bounded read so
+///   scripted `y\n` / immediate EOF works in <1ms while an open idle pipe fails closed promptly.
+/// - Interactive mode: standard stdin approver, bounded by `--max-wall-secs` when set.
+pub(crate) fn select_run_hitl_approver(
+    work_mode: WorkModeArg,
+    headless_json: bool,
+    stdin_is_terminal: bool,
+    wall_deadline: Option<Instant>,
+) -> Arc<dyn HitlApprover> {
+    match work_mode {
+        WorkModeArg::Auto => Arc::new(AutoApproveHitlApprover),
+        WorkModeArg::Act | WorkModeArg::Plan => {
+            if headless_json {
+                if stdin_is_terminal {
+                    Arc::new(NonInteractiveDenyHitlApprover)
+                } else {
+                    Arc::new(BoundedStdinHitlApprover::headless(
+                        HEADLESS_PIPED_HITL_READ_TIMEOUT,
+                        wall_deadline,
+                    ))
+                }
+            } else if wall_deadline.is_some() {
+                Arc::new(BoundedStdinHitlApprover::with_deadline(wall_deadline))
+            } else {
+                Arc::new(StdinHitlApprover)
+            }
+        }
+    }
+}
+
+/// Reconciles `outcome.verified` against the active lineage's final stop-gate pass (all
+/// `EventPayload::VerificationResult` events emitted after the last `ModelResponse`,
+/// `ExternalAgentOutput { is_final: true }`, or `UserInput`). Earlier retry turns that failed
+/// and were subsequently fixed on a later turn do not affect the final outcome, whereas any
+/// failing `VerificationResult` in the final stop-gate pass (such as `m08_clean_critic`
+/// skipping/allowing stop at `--max-wall-secs` with `passed: false`) truthfully flips
+/// `outcome.verified` to `false`.
+pub(crate) async fn reconcile_final_stop_verification(
+    event_log: &dyn EventLog,
+    session: &dyn SessionState,
+    outcome: &mut AgentRunOutcome,
+) {
+    if !outcome.verified {
+        return;
+    }
+    let events = match outcome.head_event_id.as_ref() {
+        Some(head) => event_log.lineage(head).await.unwrap_or_default(),
+        None => match event_log.head().await.ok().flatten() {
+            Some(head) => event_log.lineage(&head).await.unwrap_or_default(),
+            None => event_log.all_events().await.unwrap_or_default(),
+        },
+    };
+    let mut final_pass_failed = false;
+    for ev in events.iter().rev() {
+        match &ev.payload {
+            EventPayload::VerificationResult { passed: false, .. } => {
+                final_pass_failed = true;
+            }
+            EventPayload::ModelResponse { .. }
+            | EventPayload::ExternalAgentOutput { is_final: true, .. }
+            | EventPayload::UserInput { .. } => break,
+            _ => {}
+        }
+    }
+    if final_pass_failed {
+        outcome.verified = false;
+        let _ = session.set_status(qioqio_core::SessionStatus::Failed).await;
+    }
 }
 
 pub(crate) fn effective_model_for_role(profile: &ProfileConfig, role: &str) -> Option<String> {
@@ -1114,4 +1443,400 @@ pub(crate) fn is_external_executor(exec: &dyn AgentExecutor) -> bool {
         exec.kind(),
         ExecutorKind::Acp { .. } | ExecutorKind::GenericCli { .. }
     )
+}
+
+#[cfg(test)]
+mod resume_continue_tests {
+    use super::*;
+    use qioqio_core::ChatMessage;
+    use qioqio_profiles::BlackboardBackend;
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn suppress_initial_user_input_skips_first_user_input_only() {
+        let dir = TempDirGuard::new("qioqio_rc_sess");
+        let log_arc = Arc::new(JsonlTreeEventLog::open(dir.0.join("events.jsonl")).unwrap());
+        let log: Arc<dyn EventLog> = log_arc.clone();
+        let sid = SessionId::from_string("s-resume");
+        let base: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            sid.clone(),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let wrapped = SuppressInitialUserInputSession::new(base);
+        let agent = AgentId::from_string("worker");
+        wrapped
+            .append_event(EventEnvelope::new(
+                None,
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: String::new(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        wrapped
+            .append_event(EventEnvelope::new(
+                None,
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "m".to_owned(),
+                    content: "continued".to_owned(),
+                    tool_calls: Vec::new(),
+                    reasoning_content: None,
+                    opaque_state: None,
+                    finish_reason: qioqio_core::FinishReason::Stop,
+                    usage: TokenUsage::default(),
+                },
+            ))
+            .await
+            .unwrap();
+        wrapped
+            .append_event(EventEnvelope::new(
+                None,
+                agent,
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "follow-up".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .unwrap();
+
+        let events = log.all_events().await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0].payload, EventPayload::ModelResponse { .. }));
+        assert!(matches!(
+            &events[1].payload,
+            EventPayload::UserInput { content, .. } if content == "follow-up"
+        ));
+    }
+
+    #[tokio::test]
+    async fn resume_continue_plugin_removes_empty_trailing_user_even_before_plugin_context() {
+        let dir = TempDirGuard::new("qioqio_rc_plugin");
+        let log: Arc<dyn EventLog> =
+            Arc::new(JsonlTreeEventLog::open(dir.0.join("events.jsonl")).unwrap());
+        let sid = SessionId::from_string("s-rc");
+        let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+            sid.clone(),
+            Arc::clone(&log),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        let blackboard =
+            open_blackboard_store(BlackboardBackend::default(), &dir.0.join("bb.db")).unwrap();
+        let plugin = ResumeContinuePlugin::new();
+        let ctx = PluginContext {
+            session_id: sid,
+            agent_id: AgentId::from_string("worker"),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: dir.0.clone(),
+            work_dir: dir.0.clone(),
+            session,
+            event_log: log,
+            blackboard,
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: BTreeMap::new(),
+        };
+        let mut msgs = vec![
+            ChatMessage::user("prior user"),
+            ChatMessage::assistant("prior assistant"),
+            ChatMessage::user(""),
+            ChatMessage::plugin_context("cli_harness_introspection", "<harness_hud />"),
+        ];
+        let mut mask = None;
+        let mut hook_ctx = ModelHookContext {
+            step: 0,
+            static_system_prefix: "",
+            messages: &mut msgs,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            pinned_constraints: &[],
+            role: "worker",
+        };
+        plugin.before_model(&ctx, &mut hook_ctx).await.unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0].content, "prior user");
+        assert_eq!(msgs[1].content, "prior assistant");
+        assert_eq!(msgs[2].content, "<harness_hud />");
+
+        // Step 2+ after tool call: HarnessEngine re-clones `messages` still holding empty User("").
+        // ResumeContinuePlugin must strip it again on every step without `stripped_once`.
+        let mut step2_msgs = vec![
+            ChatMessage::user("prior user"),
+            ChatMessage::assistant("prior assistant"),
+            ChatMessage::user(""),
+            ChatMessage::plugin_context("cli_harness_introspection", "<harness_hud />"),
+            ChatMessage::assistant("calling read"),
+            ChatMessage::tool("call-1".into(), "read", "ok"),
+        ];
+        let mut step2_mask = None;
+        let mut step2_ctx = ModelHookContext {
+            step: 1,
+            static_system_prefix: "",
+            messages: &mut step2_msgs,
+            tools: &[],
+            visible_tool_mask: &mut step2_mask,
+            pinned_constraints: &[],
+            role: "worker",
+        };
+        plugin.before_model(&ctx, &mut step2_ctx).await.unwrap();
+        assert_eq!(step2_msgs.len(), 5);
+        assert!(!step2_msgs.iter().any(|m| m.role == Role::User && m.content.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn reconcile_final_stop_verification_handles_retry_recovery_and_wall_skip() {
+        use qioqio_core::{
+            FinishReason, HookStage, InMemoryEventLog, RunTermination, SessionStatus, TaskId,
+            TokenUsage,
+        };
+
+        // Case A: Turn 1 fails VerificationResult -> retry -> Turn 2 passes VerificationResult
+        // => final outcome MUST stay `verified == true`.
+        {
+            let log = Arc::new(InMemoryEventLog::new());
+            let sid = SessionId::from_string("sess-retry-pass");
+            let aid = AgentId::from_string("reviewer");
+            let sess = Arc::new(DefaultSessionState::new(
+                sid,
+                log.clone(),
+                BudgetLimits::default(),
+                Vec::new(),
+            ));
+            let ev1 = sess
+                .append_event(EventEnvelope::new(
+                    None,
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::ModelResponse {
+                        model: "m".to_owned(),
+                        content: "draft with bad citation".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        finish_reason: FinishReason::Stop,
+                        opaque_state: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            let ev2 = sess
+                .append_event(EventEnvelope::new(
+                    Some(ev1),
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::VerificationResult {
+                        verifier: "m08_clean_critic".to_owned(),
+                        passed: false,
+                        summary: "Broken citation".to_owned(),
+                        diagnostics: vec!["Broken citation".to_owned()],
+                    },
+                ))
+                .await
+                .unwrap();
+            let ev3 = sess
+                .append_event(EventEnvelope::new(
+                    Some(ev2),
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::HookDecision {
+                        stage: HookStage::OnStop,
+                        plugin_id: "m08_clean_critic".to_owned(),
+                        decision: "retry".to_owned(),
+                        reason: Some("fix citation".to_owned()),
+                    },
+                ))
+                .await
+                .unwrap();
+            let ev4 = sess
+                .append_event(EventEnvelope::new(
+                    Some(ev3),
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::ModelResponse {
+                        model: "m".to_owned(),
+                        content: "fixed final report".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        finish_reason: FinishReason::Stop,
+                        opaque_state: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            let ev5 = sess
+                .append_event(EventEnvelope::new(
+                    Some(ev4),
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::VerificationResult {
+                        verifier: "m08_clean_critic".to_owned(),
+                        passed: true,
+                        summary: "Clean critic verification passed".to_owned(),
+                        diagnostics: Vec::new(),
+                    },
+                ))
+                .await
+                .unwrap();
+
+            let mut outcome = AgentRunOutcome {
+                task_id: TaskId::new(),
+                agent_id: aid,
+                executor_kind: ExecutorKind::Native,
+                final_output: "fixed final report".to_owned(),
+                steps: 2,
+                usage: TokenUsage::default(),
+                head_event_id: Some(ev5),
+                verified: true,
+                termination: RunTermination::Completed,
+            };
+            reconcile_final_stop_verification(log.as_ref(), sess.as_ref(), &mut outcome).await;
+            assert!(
+                outcome.verified,
+                "earlier failed verification fixed on final turn must keep verified=true"
+            );
+        }
+
+        // Case B: Final turn emits VerificationResult { passed: false, summary: "...wall_budget_exhausted_skipping_critic..." }
+        // while allowing stop (`HookDecision::Continue`) => top-level outcome MUST become `verified == false`.
+        {
+            let log = Arc::new(InMemoryEventLog::new());
+            let sid = SessionId::from_string("sess-wall-skip");
+            let aid = AgentId::from_string("reviewer");
+            let sess = Arc::new(DefaultSessionState::new(
+                sid,
+                log.clone(),
+                BudgetLimits::default(),
+                Vec::new(),
+            ));
+            let ev1 = sess
+                .append_event(EventEnvelope::new(
+                    None,
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::ModelResponse {
+                        model: "m".to_owned(),
+                        content: "salvage report with broken citation".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: Vec::new(),
+                        usage: TokenUsage::default(),
+                        finish_reason: FinishReason::Stop,
+                        opaque_state: None,
+                    },
+                ))
+                .await
+                .unwrap();
+            let ev2 = sess
+                .append_event(EventEnvelope::new(
+                    Some(ev1),
+                    aid.clone(),
+                    ExecutorKind::Native,
+                    EventPayload::VerificationResult {
+                        verifier: "m08_clean_critic".to_owned(),
+                        passed: false,
+                        summary: "Clean critic skipped (wall_budget_exhausted_skipping_critic)"
+                            .to_owned(),
+                        diagnostics: vec![
+                            "Broken citation".to_owned(),
+                            "wall_budget_exhausted_skipping_critic".to_owned(),
+                        ],
+                    },
+                ))
+                .await
+                .unwrap();
+
+            let mut outcome = AgentRunOutcome {
+                task_id: TaskId::new(),
+                agent_id: aid,
+                executor_kind: ExecutorKind::Native,
+                final_output: "salvage report with broken citation".to_owned(),
+                steps: 1,
+                usage: TokenUsage::default(),
+                head_event_id: Some(ev2),
+                verified: true,
+                termination: RunTermination::Completed,
+            };
+            reconcile_final_stop_verification(log.as_ref(), sess.as_ref(), &mut outcome).await;
+            assert!(
+                !outcome.verified,
+                "final stop-gate failing VerificationResult must force outcome.verified=false"
+            );
+            assert_eq!(sess.status().await, SessionStatus::Failed);
+        }
+    }
+
+    #[tokio::test]
+    async fn headless_json_tty_and_expired_wall_hitl_approvers_fail_closed_without_blocking() {
+        use qioqio_plugins::m10_safety_guard::ApprovalRequest;
+
+        let req = ApprovalRequest {
+            session_id: SessionId::from_string("sess-hitl"),
+            agent_id: AgentId::from_string("reviewer"),
+            tool_name: "bash_pty".to_owned(),
+            arguments: json!({ "command": "rm -rf /tmp/scratch" }),
+            reason: "destructive_write".to_owned(),
+        };
+
+        // Case A: headless --json on a TTY stdin must immediately fail closed without reading stdin.
+        let tty_approver = select_run_hitl_approver(WorkModeArg::Act, true, true, None);
+        let t0 = Instant::now();
+        let resp = tty_approver.request_approval(req.clone()).await.unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "headless --json TTY HITL must return immediately, took {:?}",
+            t0.elapsed()
+        );
+        assert!(!resp.approved);
+        let note = resp.note.unwrap_or_default();
+        assert!(
+            note.contains("non-interactive --json mode cannot prompt for HITL approval"),
+            "unexpected denial note: {note}"
+        );
+
+        // Case B: expired wall deadline fails closed immediately even on piped/interactive approver.
+        let expired = Instant::now().checked_sub(Duration::from_secs(1));
+        let deadline_approver = select_run_hitl_approver(WorkModeArg::Act, true, false, expired);
+        let t1 = Instant::now();
+        let resp_deadline = deadline_approver.request_approval(req).await.unwrap();
+        assert!(t1.elapsed() < Duration::from_millis(200));
+        assert!(!resp_deadline.approved);
+
+        // Case C: `destructive_write` rm/rmdir/shred/truncate pattern is case-sensitive so
+        // uppercase identifiers/banners do not false-positive while lowercase commands still match.
+        let re = regex::Regex::new(r"\b(rm|rmdir|shred|truncate)\b").unwrap();
+        assert!(
+            !re.is_match("echo '=====RM _updateParams====='"),
+            "uppercase RM banner must not match destructive_write"
+        );
+        for cmd in [
+            "rm -rf /tmp/x",
+            "rmdir empty_dir",
+            "shred secret.key",
+            "truncate -s 0 file.log",
+        ] {
+            assert!(re.is_match(cmd), "expected destructive_write to match `{cmd}`");
+        }
+    }
 }

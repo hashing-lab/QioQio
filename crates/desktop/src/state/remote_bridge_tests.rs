@@ -203,6 +203,12 @@ fn host_catalog_includes_canonical_scenarios_and_filters_forbidden_ids() {
     assert_eq!(catalog.default_scenario, "minimal");
     assert_eq!(catalog.work_modes, vec!["act", "plan", "auto"]);
     assert_eq!(catalog.scenarios.len(), CANONICAL_DESKTOP_SCENARIOS.len());
+    assert!(
+        catalog
+            .scenarios
+            .iter()
+            .any(|s| s.id == "zero-day-audit" && !s.label.is_empty() && !s.description.is_empty())
+    );
     assert!(catalog.agents.iter().any(|a| a.id == "native" && a.available));
     assert!(catalog.agents.iter().any(|a| a.id == "claude_code" && a.available));
     assert!(catalog.models.iter().any(|m| m.id == "gpt-5"));

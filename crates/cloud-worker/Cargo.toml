@@ -1,0 +1,39 @@
+[package]
+name = "qioqio-cloud-worker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pull-based Cloud Web Worker broker: SQLite WAL task queue, SHA-256 token auth, Streamable HTTP + Legacy SSE MCP, and streaming artifact transfer"
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = { workspace = true }
+bytes = "1"
+chrono = { workspace = true }
+futures-util = { workspace = true }
+http = "1"
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio", "http1"] }
+rusqlite = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = { version = "1", features = ["std"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tracing = { workspace = true }
+url = "2.5"
+uuid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

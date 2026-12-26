@@ -135,6 +135,16 @@ fn format_server_frame(frame: &ServerFrame) -> Option<String> {
                 ))
             }
         }
+        ServerFrame::MissionSummarySnapshot(snap) => Some(format!(
+            "[mission={} status={:?} active={}/{} queued={} stalled={} completed={}]",
+            snap.mission_id.as_deref().unwrap_or("<none>"),
+            snap.status,
+            snap.active_slots,
+            snap.max_slots,
+            snap.queued_count,
+            snap.stalled_count,
+            snap.completed_count
+        )),
         ServerFrame::Error { code, message } => Some(format!("[error:{code}] {message}")),
         ServerFrame::Pong { .. } => None,
     }

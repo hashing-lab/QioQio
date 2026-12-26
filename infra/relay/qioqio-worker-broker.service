@@ -1,0 +1,28 @@
+[Unit]
+Description=QioQio Cloud Web Worker Broker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=qioqio
+Group=qioqio
+StateDirectory=qioqio-worker-broker
+ExecStart=/usr/local/bin/qioqio-harness worker broker-serve \
+  --bind 127.0.0.1:18086 \
+  --data-dir /var/lib/qioqio-worker-broker \
+  --public-base-url https://worker.example.com
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/qioqio-worker-broker
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

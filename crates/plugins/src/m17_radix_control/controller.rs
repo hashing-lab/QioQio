@@ -1,8 +1,10 @@
-//! Cybernetic `before_model` (KV-cache-preserving tail injection + stage clock)
-//! and `on_stop` (Active SLAM stop gate) controller for `m17_radix_control`.
+//! Cybernetic `before_model` (PauseGate, compaction fatigue yield, KV-cache-preserving tail
+//! injection + stage clock) and `on_stop` (`Reachability` / `Coverage` Active SLAM stop gate)
+//! controller for `m17_radix_control`.
 
 use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -10,89 +12,378 @@ use qioqio_core::{
     ChatMessage, CoreResult, HookDecision, LlmProvider, ModelHookContext, PluginContext,
     StopContext, fnv1a_hex,
 };
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::m10_safety_guard::canonicalize_with_nonexistent_tail;
+use crate::state_bridge::{
+    AssetSyncProvider, BridgeAssetInput, CompactionFatigueCounter, FactRecallProvider,
+    MAX_FACT_RECALL_CHARS, PauseState,
+};
 
 use super::advisor::maybe_spawn_advisor;
 use super::observer::clip_chars;
-use super::state::{FrontierStatus, RadixSharedState, RadixStage};
+use super::state::{
+    FrontierStatus, ObjectiveMode, OutcomeClass, RadixSharedState, RadixStage, YieldReason,
+    compensate_paused_duration,
+};
+use super::trace::trace_event_from_state;
 use super::{PLUGIN_ID, RadixControlConfig};
-use crate::state_bridge::{FactRecallProvider, MAX_FACT_RECALL_CHARS};
 
 const MAX_PASSIVE_FACT_RECALLS: usize = 4;
 
+fn is_nested_inside(candidate: &Path, root: &Path) -> bool {
+    if root.as_os_str().is_empty() {
+        return false;
+    }
+    let norm_root = canonicalize_with_nonexistent_tail(root).unwrap_or_else(|_| root.to_path_buf());
+    let Ok(norm_cand) = canonicalize_with_nonexistent_tail(candidate) else {
+        return true;
+    };
+    norm_cand == norm_root || norm_cand.starts_with(&norm_root)
+}
+
+pub(crate) fn collect_sync_assets(shared: &RadixSharedState) -> Vec<BridgeAssetInput> {
+    shared.read_state(|state| {
+        let mut items = Vec::new();
+        for entry in &state.frontier {
+            let status = match entry.status {
+                FrontierStatus::Explored => "verified",
+                FrontierStatus::Deferred => "deferred",
+                FrontierStatus::Blocked => "failed",
+                FrontierStatus::Unexplored | FrontierStatus::Reopened => "discovered",
+            };
+            let high_signal = entry.priority >= 75
+                || matches!(
+                    entry.status,
+                    FrontierStatus::Explored | FrontierStatus::Deferred | FrontierStatus::Reopened
+                );
+            if !high_signal {
+                continue;
+            }
+            items.push(BridgeAssetInput {
+                title: entry.surface.clone(),
+                kind: "surface".to_owned(),
+                status: status.to_owned(),
+                vantage: entry.vantage.clone(),
+                scope_dims: vec![entry.condition.clone()],
+                summary: entry.last_outcome_class.map(|o| {
+                    format!(
+                        "outcome={}; prio={}; attempts={}",
+                        o.as_str(),
+                        entry.priority,
+                        entry.attempts
+                    )
+                }),
+                location: None,
+                evidence_event_id: entry.last_evidence_ref.clone(),
+                source_unit_id: None,
+            });
+        }
+        for asset in &state.verified_assets {
+            items.push(BridgeAssetInput {
+                title: asset.clone(),
+                kind: "finding".to_owned(),
+                status: "verified".to_owned(),
+                vantage: String::new(),
+                scope_dims: Vec::new(),
+                summary: None,
+                location: None,
+                evidence_event_id: None,
+                source_unit_id: None,
+            });
+        }
+        items
+    })
+}
+
+fn resolve_handoff_target(
+    config: &RadixControlConfig,
+    shared: &RadixSharedState,
+    ctx: &PluginContext,
+) -> String {
+    if let Some(sdir) = config.session_dir.as_deref()
+        && (!config.untrusted_repo
+            || (!is_nested_inside(sdir, &ctx.workspace_root)
+                && !is_nested_inside(sdir, &ctx.work_dir)))
+    {
+        return sdir.join("HANDOFF.md").display().to_string();
+    }
+    if let Some(parent) = shared.state_path().and_then(|p| p.parent().map(Path::to_path_buf))
+        && (!config.untrusted_repo
+            || (!is_nested_inside(&parent, &ctx.workspace_root)
+                && !is_nested_inside(&parent, &ctx.work_dir)))
+    {
+        return parent.join("HANDOFF.md").display().to_string();
+    }
+    if !config.untrusted_repo {
+        return ctx.work_dir.join("HANDOFF.md").display().to_string();
+    }
+    "session HANDOFF.md (in session artifacts; do NOT write inside untrusted workspace)".to_owned()
+}
+
+async fn run_pause_gate(
+    config: &RadixControlConfig,
+    shared: &Arc<RadixSharedState>,
+    pause_rx: Option<&watch::Receiver<PauseState>>,
+    asset_sync: Option<&Arc<dyn AssetSyncProvider>>,
+    ctx: &PluginContext,
+) -> CoreResult<Option<HookDecision>> {
+    let Some(rx_ref) = pause_rx else {
+        return Ok(None);
+    };
+    let mut rx = rx_ref.clone();
+    let mut ps = rx.borrow_and_update().clone();
+    if !ps.paused {
+        return Ok(None);
+    }
+
+    let pause_started_ms = shared.now_ms();
+    loop {
+        if ps.cancelled || shared.is_cancelled() {
+            shared.emit_state_trace("pause", "", json!({ "action": "cancelled" }));
+            return Ok(Some(HookDecision::Block {
+                reason: "pause_gate:cancelled".to_owned(),
+            }));
+        }
+
+        if ps.release_lock {
+            if !config.is_subagent {
+                let paused_at = shared.now_ms();
+                shared.write_state(|state| {
+                    state.telemetry.suspend_requested = true;
+                    state.telemetry.paused_at_ms = Some(paused_at);
+                });
+                shared.persist();
+                if let Some(provider) = asset_sync {
+                    let items = collect_sync_assets(shared);
+                    if !items.is_empty() {
+                        let _ = provider.sync_frontier_assets(ctx, &items).await;
+                    }
+                }
+                shared.emit_state_trace(
+                    "suspend_release_lock",
+                    "",
+                    json!({
+                        "reason": ps.reason,
+                        "paused_at_ms": paused_at,
+                    }),
+                );
+            }
+            return Ok(Some(HookDecision::Block {
+                reason: "pause_gate:suspend_release_lock".to_owned(),
+            }));
+        }
+
+        shared.emit_state_trace(
+            "pause",
+            "",
+            json!({
+                "mode": "hot_suspend",
+                "reason": ps.reason,
+            }),
+        );
+
+        // Wait cleanly without holding any state mutex across `.await`.
+        // Register `notified` before checking `is_cancelled()` so a concurrent
+        // `notify_waiters()` cannot be missed between the check and `select!`.
+        loop {
+            let notified = shared.cancel_notify.notified();
+            tokio::pin!(notified);
+            if shared.is_cancelled() {
+                return Ok(Some(HookDecision::Block {
+                    reason: "pause_gate:cancelled".to_owned(),
+                }));
+            }
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        return Ok(None);
+                    }
+                    ps = rx.borrow().clone();
+                    if ps.cancelled || ps.release_lock || !ps.paused {
+                        break;
+                    }
+                }
+                _ = &mut notified => {
+                    if shared.is_cancelled() {
+                        return Ok(Some(HookDecision::Block {
+                            reason: "pause_gate:cancelled".to_owned(),
+                        }));
+                    }
+                }
+            }
+        }
+
+        if !ps.paused {
+            if !config.is_subagent {
+                let delta_ms = shared.now_ms().saturating_sub(pause_started_ms);
+                shared.write_state(|state| compensate_paused_duration(state, delta_ms));
+                shared.persist();
+                shared.emit_state_trace("resume", "", json!({ "delta_ms": delta_ms }));
+            }
+            return Ok(None);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn handle_before_model(
+pub async fn handle_before_model(
     config: &RadixControlConfig,
     shared: &Arc<RadixSharedState>,
     advisor_llm: Option<&Arc<dyn LlmProvider>>,
     advisor_model: Option<&str>,
     fact_recall: Option<&Arc<dyn FactRecallProvider>>,
+    pause_rx: Option<&watch::Receiver<PauseState>>,
+    compaction_counter: Option<&CompactionFatigueCounter>,
+    asset_sync: Option<&Arc<dyn AssetSyncProvider>>,
     ctx: &PluginContext,
     model_ctx: &mut ModelHookContext<'_>,
 ) -> CoreResult<HookDecision> {
+    if let Some(decision) = run_pause_gate(config, shared, pause_rx, asset_sync, ctx).await? {
+        return Ok(decision);
+    }
     if config.is_subagent {
         return Ok(HookDecision::Continue);
     }
 
     let now_ms = shared.now_ms();
-    let (entered_stage2, stage2_active_stalled, state_changed) = shared.write_state(|state| {
-        let stag_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
-        state.telemetry.stagnation_secs = stag_secs;
+    let fatigue_thresh = config.max_compactions_before_yield.max(1);
+    let compaction_count = compaction_counter
+        .map(CompactionFatigueCounter::count)
+        .unwrap_or(0);
+    let fatigue_triggered = compaction_count >= fatigue_thresh;
 
-        let stage2_thresh = if state.telemetry.target_goals >= 2 {
-            config.stage2_trigger_secs_multi
-        } else {
-            config.stage2_trigger_secs_single
-        };
-        let yield_thresh = if state.telemetry.target_goals >= 2 {
-            config.yield_stagnation_secs_multi
-        } else {
-            config.yield_stagnation_secs_single
-        };
+    let (entered_stage2, stage2_active_stalled, state_changed, fatigue_newly_triggered, traces) =
+        shared.write_state(|state| {
+            let stag_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
+            state.telemetry.stagnation_secs = stag_secs;
 
-        let mut entered_s2 = false;
-        let mut changed = false;
+            let stage2_thresh = if state.telemetry.target_goals >= 2 {
+                config.stage2_trigger_secs_multi
+            } else {
+                config.stage2_trigger_secs_single
+            };
+            let yield_thresh = if state.telemetry.target_goals >= 2 {
+                config.yield_stagnation_secs_multi
+            } else {
+                config.yield_stagnation_secs_single
+            };
 
-        let goal_rej_fast = state.telemetry.consecutive_goal_rejections >= 2;
-        if state.telemetry.stage == RadixStage::Stage1Fast
-            && (stag_secs >= stage2_thresh || goal_rej_fast)
-        {
-            state.telemetry.stage = RadixStage::Stage2AdvisorActive;
-            state.telemetry.stage2_entered_ms = Some(now_ms);
-            state.telemetry.advisor_absorbed_ms = None;
-            if !goal_rej_fast {
-                shared.stage2_notice_pending.store(true, Ordering::Release);
+            let mut entered_s2 = false;
+            let mut changed = false;
+            let mut newly_fatigued = false;
+            let mut evs = Vec::new();
+
+            if fatigue_triggered && !state.telemetry.yield_requested {
+                state.telemetry.stage = RadixStage::YieldSuggested;
+                state.telemetry.yield_requested = true;
+                state.telemetry.yield_reason = Some(YieldReason::CompactionFatigue {
+                    count: compaction_count,
+                });
+                changed = true;
+                newly_fatigued = true;
+                evs.push(trace_event_from_state(
+                    "compaction_fatigue",
+                    state,
+                    "",
+                    json!({
+                        "count": compaction_count,
+                        "threshold": fatigue_thresh,
+                    }),
+                ));
+                evs.push(trace_event_from_state(
+                    "yield",
+                    state,
+                    "",
+                    json!({
+                        "reason": "compaction_fatigue",
+                        "count": compaction_count,
+                    }),
+                ));
             }
-            entered_s2 = true;
-            changed = true;
-        }
 
-        if state.telemetry.stage == RadixStage::Stage2AdvisorActive
-            && state.telemetry.advisor_absorbed_ms.is_none()
-            && shared.advisor_terminal_no_items.load(Ordering::Acquire)
-            && !shared.advisor_in_flight.load(Ordering::Acquire)
-            && !state.pending_advice.iter().any(|h| !h.delivered)
-        {
-            state.telemetry.advisor_absorbed_ms = Some(now_ms);
-            changed = true;
-        }
+            let goal_rej_fast = state.telemetry.consecutive_goal_rejections >= 2;
+            if state.telemetry.stage == RadixStage::Stage1Fast
+                && (stag_secs >= stage2_thresh || goal_rej_fast)
+            {
+                state.telemetry.stage = RadixStage::Stage2AdvisorActive;
+                state.telemetry.stage2_entered_ms = Some(now_ms);
+                state.telemetry.advisor_absorbed_ms = None;
+                if !goal_rej_fast {
+                    shared.stage2_notice_pending.store(true, Ordering::Release);
+                }
+                entered_s2 = true;
+                changed = true;
+                evs.push(trace_event_from_state(
+                    "stage_transition",
+                    state,
+                    "",
+                    json!({ "from": "stage1_fast", "to": "stage2_advisor_active" }),
+                ));
+            }
 
-        if state.telemetry.stage == RadixStage::Stage2AdvisorActive
-            && state.telemetry.advisor_absorbed_ms.is_some()
-            && stag_secs >= yield_thresh
-            && !state.telemetry.yield_requested
-        {
-            state.telemetry.stage = RadixStage::YieldSuggested;
-            state.telemetry.yield_requested = true;
-            changed = true;
-        }
+            if state.telemetry.stage == RadixStage::Stage2AdvisorActive
+                && state.telemetry.advisor_absorbed_ms.is_none()
+                && shared.advisor_terminal_no_items.load(Ordering::Acquire)
+                && !shared.advisor_in_flight.load(Ordering::Acquire)
+                && !state.pending_advice.iter().any(|h| !h.delivered)
+            {
+                state.telemetry.advisor_absorbed_ms = Some(now_ms);
+                changed = true;
+            }
 
-        let s2_stalled = state.telemetry.stage == RadixStage::Stage2AdvisorActive
-            && stag_secs >= stage2_thresh;
-        (entered_s2, s2_stalled, changed)
-    });
+            if state.telemetry.stage == RadixStage::Stage2AdvisorActive
+                && state.telemetry.advisor_absorbed_ms.is_some()
+                && stag_secs >= yield_thresh
+                && !state.telemetry.yield_requested
+            {
+                state.telemetry.stage = RadixStage::YieldSuggested;
+                state.telemetry.yield_requested = true;
+                state.telemetry.yield_reason =
+                    Some(YieldReason::Stagnation { secs: stag_secs });
+                changed = true;
+                evs.push(trace_event_from_state(
+                    "yield",
+                    state,
+                    "",
+                    json!({
+                        "reason": "stagnation",
+                        "secs": stag_secs,
+                    }),
+                ));
+            }
+
+            let s2_stalled = state.telemetry.stage == RadixStage::Stage2AdvisorActive
+                && stag_secs >= stage2_thresh;
+            (entered_s2, s2_stalled, changed, newly_fatigued, evs)
+        });
 
     if state_changed {
         shared.persist();
+    }
+    for ev in &traces {
+        shared.emit_trace(ev);
+    }
+
+    if fatigue_newly_triggered || (fatigue_triggered && !shared.fatigue_directive_emitted.load(Ordering::Acquire)) {
+        if let Some(provider) = asset_sync {
+            let items = collect_sync_assets(shared);
+            if !items.is_empty() {
+                let _ = provider.sync_frontier_assets(ctx, &items).await;
+            }
+        }
+        if !shared.fatigue_directive_emitted.swap(true, Ordering::AcqRel) {
+            let target_path = resolve_handoff_target(config, shared, ctx);
+            let directive = format!(
+                "[Radix Clean-Epoch Yield] Compaction fatigue reached ({compaction_count} >= {fatigue_thresh}). Persist any remaining verified findings/assets to M16 (`asset_write`), write a concise epoch summary to `{target_path}`, and conclude cleanly so the next fresh epoch resumes with clean context."
+            );
+            let clipped = clip_chars(&directive, config.max_nudge_chars);
+            model_ctx
+                .messages
+                .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+            return Ok(HookDecision::Continue);
+        }
     }
 
     if entered_stage2 || stage2_active_stalled {
@@ -250,7 +541,6 @@ pub fn handle_before_model(
     }
 
     // Priority 4: Event-driven compact Fact Cloud recall when newly observed component cues match.
-    // Strictly silent (zero message mutation) if disabled or no new cues match authorized read vaults.
     if let Some(provider) = fact_recall
         && provider.is_recall_enabled()
         && shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS
@@ -333,7 +623,15 @@ fn build_stage2_notice(shared: &RadixSharedState) -> String {
                 } else {
                     "unexplored"
                 };
-                let _ = write!(out, "\n- [{tag}] {} [{}]", entry.surface, entry.condition);
+                if entry.vantage.is_empty() {
+                    let _ = write!(out, "\n- [{tag}] {} [{}]", entry.surface, entry.condition);
+                } else {
+                    let _ = write!(
+                        out,
+                        "\n- [{tag}] {} [{} @ {}]",
+                        entry.surface, entry.condition, entry.vantage
+                    );
+                }
             }
             append_primary_alias_note(&mut out, &state.primary_hosts);
         }
@@ -375,7 +673,15 @@ fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
                 }
                 _ => format!("prio={}", entry.priority),
             };
-            let _ = write!(out, "\n- ({tag}) {} [{}]", entry.surface, entry.condition);
+            if entry.vantage.is_empty() {
+                let _ = write!(out, "\n- ({tag}) {} [{}]", entry.surface, entry.condition);
+            } else {
+                let _ = write!(
+                    out,
+                    "\n- ({tag}) {} [{} @ {}]",
+                    entry.surface, entry.condition, entry.vantage
+                );
+            }
         }
         append_primary_alias_note(&mut out, &state.primary_hosts);
     }
@@ -398,19 +704,22 @@ pub async fn handle_on_stop(
         || (limits.max_tokens > 0 && usage.total_tokens >= limits.max_tokens)
         || (limits.max_wall_secs > 0 && usage.elapsed_secs >= limits.max_wall_secs);
     if budget_exhausted {
+        shared.stop_gate_rejected_last.store(false, Ordering::Release);
         return Ok(HookDecision::Continue);
     }
 
     let effective_cap = config.max_stop_retries.min(stop_ctx.max_stop_retries);
     if stop_ctx.stop_retry_count >= effective_cap {
+        shared.stop_gate_rejected_last.store(false, Ordering::Release);
         return Ok(HookDecision::Continue);
     }
 
     let feedback_opt = shared.read_state(|state| {
-        if state.telemetry.yield_requested {
+        if state.telemetry.yield_requested || state.telemetry.suspend_requested {
             return None;
         }
-        if state.telemetry.target_goals > 0
+        if config.objective_mode == ObjectiveMode::Reachability
+            && state.telemetry.target_goals > 0
             && state.telemetry.verified_goals >= state.telemetry.target_goals
         {
             return None;
@@ -419,13 +728,17 @@ pub async fn handle_on_stop(
         let mut candidates: Vec<&super::state::FrontierEntry> = state
             .frontier
             .iter()
-            .filter(|e| {
-                e.status == FrontierStatus::Reopened
-                    || (e.status == FrontierStatus::Unexplored
-                        && e.priority >= 70
-                        && !(e.last_outcome_class
-                            == Some(super::state::OutcomeClass::TransientError)
-                            && e.attempts >= 3))
+            .filter(|e| match config.objective_mode {
+                ObjectiveMode::Coverage => {
+                    matches!(e.status, FrontierStatus::Reopened | FrontierStatus::Unexplored)
+                }
+                ObjectiveMode::Reachability => {
+                    e.status == FrontierStatus::Reopened
+                        || (e.status == FrontierStatus::Unexplored
+                            && e.priority >= 70
+                            && !(e.last_outcome_class == Some(OutcomeClass::TransientError)
+                                && e.attempts >= 3))
+                }
             })
             .collect();
         if candidates.is_empty() {
@@ -439,31 +752,87 @@ pub async fn handle_on_stop(
                 .cmp(&a_reopen)
                 .then_with(|| b.priority.cmp(&a.priority))
                 .then_with(|| a.surface.cmp(&b.surface))
+                .then_with(|| a.vantage.cmp(&b.vantage))
         });
+        let total_remaining = candidates.len();
+        let mut group_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for entry in &candidates {
+            let group = entry
+                .surface
+                .split_once("::")
+                .or_else(|| entry.surface.split_once('#'))
+                .map_or(entry.surface.as_str(), |(prefix, _)| prefix);
+            *group_counts.entry(group).or_insert(0) += 1;
+        }
         candidates.truncate(5);
 
-        let mut out = format!(
-            "[Radix Stop Gate] Verified goals {}/{}; high-priority frontier remains unexplored/reopened. Probe these before stopping:",
-            state.telemetry.verified_goals, state.telemetry.target_goals
-        );
+        let mut out = if config.objective_mode == ObjectiveMode::Coverage {
+            format!(
+                "[Radix Stop Gate] Coverage mode active (verified_goals={}); {total_remaining} unexplored/reopened frontier entries remain. Probe them or append `{{\"record_kind\":\"defer\",\"uri\":\"<surface_or_prefix*>\"}}` / `\"block\"` to `$QIOQIO_FRONTIER_SINK` before stopping. When stopping after closure, your final response MUST re-emit (or reference the saved workspace path of) the complete self-contained deliverable rather than a brief close-out note:",
+                state.telemetry.verified_goals
+            )
+        } else {
+            format!(
+                "[Radix Stop Gate] Verified goals {}/{}; {total_remaining} high-priority frontier entries remain unexplored/reopened. Probe these before stopping (and include the complete self-contained deliverable in your final response):",
+                state.telemetry.verified_goals, state.telemetry.target_goals
+            )
+        };
         for entry in candidates {
             let tag = if entry.status == FrontierStatus::Reopened {
                 "REOPENED"
             } else {
                 "unexplored"
             };
-            let _ = write!(
-                out,
-                "\n- [{tag} p={}] {} [{}]",
-                entry.priority, entry.surface, entry.condition
-            );
+            if entry.vantage.is_empty() {
+                let _ = write!(
+                    out,
+                    "\n- [{tag} p={}] {} [{}]",
+                    entry.priority, entry.surface, entry.condition
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "\n- [{tag} p={}] {} [{} @ {}]",
+                    entry.priority, entry.surface, entry.condition, entry.vantage
+                );
+            }
+        }
+        if total_remaining > 5 {
+            let mut groups: Vec<(&str, usize)> = group_counts.into_iter().collect();
+            groups.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+            let shown: Vec<String> = groups
+                .iter()
+                .take(8)
+                .map(|(g, cnt)| format!("{g} ({cnt})"))
+                .collect();
+            let extra = groups.len().saturating_sub(8);
+            if extra > 0 {
+                let _ = write!(
+                    out,
+                    "\nRemaining groups ({total_remaining} total): {} (+{extra} more)",
+                    shown.join(", ")
+                );
+            } else {
+                let _ = write!(
+                    out,
+                    "\nRemaining groups ({total_remaining} total): {}",
+                    shown.join(", ")
+                );
+            }
         }
         append_primary_alias_note(&mut out, &state.primary_hosts);
         Some(clip_chars(&out, config.max_nudge_chars))
     });
 
     match feedback_opt {
-        Some(feedback) => Ok(HookDecision::Retry { feedback }),
-        None => Ok(HookDecision::Continue),
+        Some(feedback) => {
+            shared.stop_gate_rejected_last.store(true, Ordering::Release);
+            Ok(HookDecision::Retry { feedback })
+        }
+        None => {
+            shared.stop_gate_rejected_last.store(false, Ordering::Release);
+            Ok(HookDecision::Continue)
+        }
     }
 }

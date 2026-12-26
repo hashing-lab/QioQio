@@ -96,6 +96,8 @@ pub struct ControllerSpawnOptions {
     pub untrusted_repo: bool,
     pub explicit_profile: bool,
     pub add_dirs: Vec<PathBuf>,
+    pub session_id: Option<SessionId>,
+    pub resume_continue: bool,
 }
 
 impl Default for ControllerSpawnOptions {
@@ -106,6 +108,8 @@ impl Default for ControllerSpawnOptions {
             untrusted_repo: false,
             explicit_profile: false,
             add_dirs: Vec::new(),
+            session_id: None,
+            resume_continue: false,
         }
     }
 }
@@ -113,6 +117,7 @@ impl Default for ControllerSpawnOptions {
 #[derive(Clone, Debug)]
 pub enum ControllerCommand {
     SubmitInput(String),
+    ResumeContinue,
     CancelTurn,
     Shutdown,
     CycleMode,
@@ -262,6 +267,7 @@ impl InteractiveSessionController {
         self.actor_tx.send(ActorMessage::Command(cmd)).map_err(|_| anyhow!("controller already shut down"))
     }
     pub async fn submit_input(&self, input: impl Into<String>) -> Result<()> { self.send(ControllerCommand::SubmitInput(input.into())) }
+    pub async fn resume_continue(&self) -> Result<()> { self.send(ControllerCommand::ResumeContinue) }
     pub async fn cancel_turn(&self) -> Result<()> { self.send(ControllerCommand::CancelTurn) }
 
     pub async fn shutdown(&self) -> Result<()> {
@@ -477,6 +483,7 @@ pub(super) struct ActorState {
     pub(super) has_real_snapshot_provider: bool,
     pub(super) turn_snapshots: BTreeMap<String, SnapshotId>,
     pub(super) pending_bang_outputs: Vec<String>,
+    pub(super) allow_resume_continue: bool,
     pub(super) turn_started_at: Option<Instant>,
     pub(super) hud: SwarmHudState,
     pub(super) active_team_roles: Vec<String>,
@@ -490,6 +497,7 @@ pub(super) struct ActorState {
     pub(super) shared_compaction_supported: Arc<AtomicBool>,
     pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
     pub(super) shared_write_lock: Arc<StdRwLock<Option<Arc<qioqio_core::SessionWriteLock>>>>,
+    pub(super) rate_limit_tracker: Arc<qioqio_llm::RateLimitTracker>,
 }
 
 impl ActorState {

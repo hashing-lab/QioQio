@@ -151,8 +151,7 @@ impl Default for ScenarioMetaConfig {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RoleBinding {
     pub executor: ExecutorKindTag,
     pub model: Option<String>,
@@ -175,6 +174,113 @@ pub struct RoleBinding {
     /// over the referenced `acp_template` default; complements the
     /// `QIOQIO_ACP_PERSISTENT_SESSION` env toggle from C1.
     pub persistent_session: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RoleBindingWire {
+    executor: String,
+    model: Option<String>,
+    reasoning_effort: Option<ReasoningEffort>,
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+    acp_template: Option<String>,
+    acp_command: Option<String>,
+    acp_args: Option<Vec<String>>,
+    cli_command: Option<String>,
+    cli_args: Vec<String>,
+    adapter_name: Option<String>,
+    env: BTreeMap<String, String>,
+    visible_tools: Option<Vec<String>>,
+    role_prompt: Option<String>,
+    acp_permission_policy: Option<AcpPermissionPolicyConfig>,
+    mcp_injection_mode: Option<AcpMcpInjectionMode>,
+    persistent_session: Option<bool>,
+}
+
+impl Default for RoleBindingWire {
+    fn default() -> Self {
+        Self {
+            executor: "native".to_owned(),
+            model: None,
+            reasoning_effort: None,
+            temperature: None,
+            max_tokens: None,
+            acp_template: None,
+            acp_command: None,
+            acp_args: None,
+            cli_command: None,
+            cli_args: Vec::new(),
+            adapter_name: None,
+            env: BTreeMap::new(),
+            visible_tools: None,
+            role_prompt: None,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+            persistent_session: None,
+        }
+    }
+}
+
+fn parse_role_executor_spec(raw: &str) -> Result<(ExecutorKindTag, Option<String>), String> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "native" => Ok((ExecutorKindTag::Native, None)),
+        "acp" => Ok((ExecutorKindTag::Acp, None)),
+        "generic_cli" => Ok((ExecutorKindTag::GenericCli, None)),
+        other => {
+            if let Some(rest) = other
+                .strip_prefix("acp:")
+                .or_else(|| other.strip_prefix("ACP:"))
+            {
+                let tpl = rest.trim();
+                if tpl.is_empty() {
+                    return Err(
+                        "invalid executor shorthand 'acp:': expected non-empty template name after 'acp:'"
+                            .to_owned(),
+                    );
+                }
+                Ok((ExecutorKindTag::Acp, Some(tpl.to_owned())))
+            } else {
+                Err(format!(
+                    "unknown variant `{other}`, expected one of `native`, `acp`, `acp:<template>`, `generic_cli`"
+                ))
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for RoleBinding {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = RoleBindingWire::deserialize(deserializer)?;
+        let (executor, shorthand_template) =
+            parse_role_executor_spec(&wire.executor).map_err(serde::de::Error::custom)?;
+        let explicit_template = wire
+            .acp_template
+            .filter(|t| !t.trim().is_empty());
+        Ok(Self {
+            executor,
+            model: wire.model,
+            reasoning_effort: wire.reasoning_effort,
+            temperature: wire.temperature,
+            max_tokens: wire.max_tokens,
+            acp_template: explicit_template.or(shorthand_template),
+            acp_command: wire.acp_command,
+            acp_args: wire.acp_args,
+            cli_command: wire.cli_command,
+            cli_args: wire.cli_args,
+            adapter_name: wire.adapter_name,
+            env: wire.env,
+            visible_tools: wire.visible_tools,
+            role_prompt: wire.role_prompt,
+            acp_permission_policy: wire.acp_permission_policy,
+            mcp_injection_mode: wire.mcp_injection_mode,
+            persistent_session: wire.persistent_session,
+        })
+    }
 }
 
 impl Default for RoleBinding {

@@ -766,6 +766,15 @@ async fn handle_actor_msg(
             cancel_and_drain(active_turn, state, obs_rx).await;
             true
         }
+        ActorMessage::Command(ControllerCommand::ResumeContinue) => {
+            if state.allow_resume_continue && active_turn.is_none() {
+                state.allow_resume_continue = false;
+                state.capture_turn_spawn_state("").await;
+                state.emit(ControllerEvent::StatusChanged(RunUiState::Running));
+                *active_turn = Some(state.spawn_turn(String::new()));
+            }
+            false
+        }
         ActorMessage::Command(ControllerCommand::SubmitInput(raw)) => {
             state
                 .handle_submit_input(active_turn, obs_rx, proxy_reg_rx, raw)

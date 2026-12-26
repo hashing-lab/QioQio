@@ -39,6 +39,7 @@ async fn run_bwrap_exec(
         .current_dir(cwd)
         .env_clear()
         .envs(env_map)
+        .kill_on_drop(true)
         .stdin(if stdin_data.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -345,40 +346,231 @@ pub async fn run_sandboxed_exec(
         .map(Duration::from_millis)
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_EXEC_TIMEOUT_SECS));
 
+    let (_lifetime, mut owner) = tokio::sync::oneshot::channel::<()>();
     let started = Instant::now();
-    let out = tokio::task::spawn_blocking(move || -> CoreResult<_> {
-        let _pins = pins;
-        let mut child = if stdin_owned.is_some() {
-            sandbox.spawn_piped(&policy, cmd)
-        } else {
-            sandbox.spawn(&policy, cmd)
-        }
-        .map_err(|e| map_sandbox_error(e, fail_closed, &prog_owned))?;
+    let (raw_out, raw_err, out_trunc, err_trunc, exit_code, timed_out) =
+        tokio::task::spawn_blocking(move || -> CoreResult<_> {
+            use std::io::Read as _;
 
-        if let Some(input) = stdin_owned
-            && let Some(mut stdin_writer) = child.take_stdin()
-        {
-            let _ = stdin_writer.write_all(input.as_bytes());
-            drop(stdin_writer);
-        }
+            let _pins = pins;
+            let mut child = if stdin_owned.is_some() {
+                sandbox.spawn_piped(&policy, cmd)
+            } else {
+                sandbox.spawn(&policy, cmd)
+            }
+            .map_err(|e| map_sandbox_error(e, fail_closed, &prog_owned))?;
 
-        child
-            .wait_with_output_capped(timeout, read_cap)
-            .map_err(CoreError::Io)
-    })
-    .await
-    .map_err(|e| CoreError::Sandbox(format!("sandboxed exec task failed: {e}")))??;
+            if let Some(input) = stdin_owned
+                && let Some(mut stdin_writer) = child.take_stdin()
+            {
+                std::thread::spawn(move || {
+                    let _ = stdin_writer.write_all(input.as_bytes());
+                    let _ = stdin_writer.flush();
+                    drop(stdin_writer);
+                });
+            }
+
+            let spawn_capped_reader = |reader: Option<Box<dyn std::io::Read + Send>>| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut trunc = false;
+                    if let Some(mut r) = reader {
+                        let mut chunk = [0u8; 4096];
+                        loop {
+                            match r.read(&mut chunk) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    let room = read_cap.saturating_sub(buf.len());
+                                    if room > 0 {
+                                        let take = room.min(n);
+                                        buf.extend_from_slice(&chunk[..take]);
+                                        if take < n {
+                                            trunc = true;
+                                        }
+                                    } else {
+                                        trunc = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    (buf, trunc)
+                })
+            };
+            let out_thread =
+                spawn_capped_reader(child.take_stdout().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+            let err_thread =
+                spawn_capped_reader(child.take_stderr().map(|r| Box::new(r) as Box<dyn std::io::Read + Send>));
+
+            let mut timed_out = false;
+            let mut cancelled = false;
+            loop {
+                if !matches!(
+                    owner.try_recv(),
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                ) {
+                    cancelled = true;
+                    let _ = child.terminate_tree_bounded(Duration::from_millis(500));
+                    break;
+                }
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.terminate_tree_bounded(Duration::from_millis(500));
+                    break;
+                }
+                if child.has_exited().map_err(CoreError::Io)?
+                    && out_thread.is_finished()
+                    && err_thread.is_finished()
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+
+            if cancelled {
+                return Err(CoreError::Cancelled);
+            }
+
+            let exit_code = if timed_out {
+                -1
+            } else {
+                child
+                    .wait_with_output(Duration::from_millis(500))
+                    .ok()
+                    .and_then(|o| o.status)
+                    .and_then(|s| s.code())
+                    .unwrap_or(-1)
+            };
+
+            if timed_out {
+                let drain_until = Instant::now() + Duration::from_millis(50);
+                while (!out_thread.is_finished() || !err_thread.is_finished())
+                    && Instant::now() < drain_until
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            let (raw_out, out_trunc) = if timed_out && !out_thread.is_finished() {
+                (Vec::new(), false)
+            } else {
+                out_thread.join().unwrap_or_default()
+            };
+            let (raw_err, err_trunc) = if timed_out && !err_thread.is_finished() {
+                (Vec::new(), false)
+            } else {
+                err_thread.join().unwrap_or_default()
+            };
+            Ok((raw_out, raw_err, out_trunc, err_trunc, exit_code, timed_out))
+        })
+        .await
+        .map_err(|e| CoreError::Sandbox(format!("sandboxed exec task failed: {e}")))??;
 
     let (stdout, stderr, truncated) =
-        truncate_combined_utf8(out.stdout, out.stderr, out.truncated, max_output_bytes);
-    let exit_code = out.status.and_then(|s| s.code()).unwrap_or(-1);
+        truncate_combined_utf8(raw_out, raw_err, out_trunc || err_trunc, max_output_bytes);
 
     Ok(ExecOutput {
         exit_code,
         stdout,
         stderr,
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-        timed_out: out.timed_out,
+        timed_out,
         truncated,
     })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod cancel_tests {
+    use super::*;
+
+    #[test]
+    fn dropping_run_sandboxed_exec_reaps_child_and_unblocks_runtime_drop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().to_path_buf();
+        let pid_file = work_dir.join("child.pid");
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let pid_opt = rt.block_on(async {
+            let wd = work_dir.clone();
+            let pf = pid_file.clone();
+            let task = tokio::spawn(async move {
+                let cfg = LocalSandboxConfig {
+                    fail_closed: false,
+                    network_mode: OsNetworkMode::Offline,
+                    force_unsupported_for_test: false,
+                    deny_write_only: false,
+                };
+                let inputs = SandboxPolicyInputs {
+                    workspace_root: &wd,
+                    work_dir: &wd,
+                    writable_paths: std::slice::from_ref(&wd),
+                    denied_paths: &[],
+                    extra_read_paths: &[],
+                    network_allowed: false,
+                    read_only_rootfs: false,
+                    tmp_dir: None,
+                    cfg: &cfg,
+                };
+                let cmd = format!("echo $$ > '{}'; exec sleep 30", pf.display());
+                run_sandboxed_exec(
+                    "sh",
+                    &["-c".to_owned(), cmd],
+                    &wd,
+                    &BTreeMap::new(),
+                    None,
+                    Some(30_000),
+                    Some(8192),
+                    &inputs,
+                    None,
+                )
+                .await
+            });
+
+            let pid = tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if let Ok(text) = tokio::fs::read_to_string(&pid_file).await
+                        && let Ok(pid) = text.trim().parse::<u32>()
+                    {
+                        break Some(pid);
+                    }
+                    if task.is_finished() {
+                        break None;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap_or(None);
+
+            task.abort();
+            let _ = task.await;
+            pid
+        });
+
+        // Runtime drop MUST complete rapidly (well under the 30s child sleep), proving no
+        // spawn_blocking worker remains wedged after cancellation.
+        let drop_start = Instant::now();
+        drop(rt);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(4),
+            "tokio Runtime::drop blocked for {:?} after cancelling run_sandboxed_exec",
+            drop_start.elapsed()
+        );
+
+        if let Some(pid) = pid_opt {
+            let proc_entry = PathBuf::from(format!("/proc/{pid}"));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while proc_entry.exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(
+                !proc_entry.exists(),
+                "cancelled sandboxed child pid {pid} leaked after drop"
+            );
+        }
+    }
 }

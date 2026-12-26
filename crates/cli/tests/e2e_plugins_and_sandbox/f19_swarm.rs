@@ -369,3 +369,79 @@ adapter_name = "mock-acp"
         .run();
     assert_failure_diagnostic(&out, "ACP worker JSON-RPC error must propagate cleanly");
 }
+
+#[test]
+fn t2_f19_blackboard_swarm_honors_default_role_reviewer_acp_shorthand_override() {
+    let dir = TestDir::new("f19_zda_reviewer_acp");
+    let sess_dir = dir.mkdir("session");
+    let mock_acp = mock_acp_agent_path();
+    let overlay = write_overlay_toml(
+        &dir,
+        "mock_tpl.toml",
+        &format!(
+            r#"
+[acp_templates.mock_rev_tpl]
+adapter_name = "mock-acp-reviewer"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "echo"]
+supports_mcp_injection = true
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+"#,
+            mock_acp.display()
+        ),
+    );
+
+    // Passing `--set roles.reviewer.executor=acp:mock_rev_tpl` on `zero-day-audit`
+    // (`topology = blackboard_swarm`, `default_role = reviewer`) MUST dispatch `reviewer`
+    // directly through ACP without spawning un-overridden native `planner` or `worker` roles.
+    let (_, val) = HarnessCmd::new(&dir)
+        .args(["run", "--profile", "zero-day-audit", "--profile-overlay"])
+        .arg(&overlay)
+        .args([
+            "--set",
+            "roles.reviewer.executor=acp:mock_rev_tpl",
+            "--prompt",
+            "audit via ACP reviewer",
+            "--workdir",
+        ])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_dir)
+        .arg("--json")
+        .run_json();
+    assert_eq!(
+        val.pointer("/termination/kind").and_then(Value::as_str),
+        Some("completed"),
+        "expected completed run via ACP reviewer, got: {val}"
+    );
+    assert_eq!(
+        val.get("agent_id").and_then(Value::as_str),
+        Some("reviewer"),
+        "expected reviewer agent_id, got: {val}"
+    );
+    assert_eq!(
+        val.pointer("/executor_kind/kind").and_then(Value::as_str),
+        Some("acp"),
+        "expected ACP executor_kind, got: {val}"
+    );
+
+    let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+    assert!(
+        events.iter().any(|e| {
+            e.get("agent_id").and_then(Value::as_str) == Some("reviewer")
+                && e.pointer("/executor_kind/kind").and_then(Value::as_str) == Some("acp")
+        }),
+        "events.jsonl must record reviewer running on ACP: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| {
+            matches!(
+                e.get("agent_id").and_then(Value::as_str),
+                Some("planner" | "worker")
+            )
+        }),
+        "must NOT dispatch un-overridden native planner/worker turns: {events:?}"
+    );
+}

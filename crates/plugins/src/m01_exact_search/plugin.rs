@@ -12,7 +12,8 @@ use serde_json::Value;
 use crate::state_bridge::FrontierSinkHandle;
 
 use super::surface_seed::{
-    DEFAULT_SEED_MAX_FILES, SeedCodeSurfacesTool, seed_code_surfaces_via_sink,
+    DEFAULT_SEED_MAX_FILES, SeedCodeSurfacesTool, SeedDiffSurfacesTool,
+    resolve_diff_text_from_args, seed_code_surfaces_via_sink_relative, seed_diff_surfaces,
 };
 use super::tools::{AstGrepTool, AuditedRgTool};
 
@@ -30,6 +31,8 @@ pub struct ExactSearchConfig {
     pub enable_ast_grep: bool,
     #[serde(default)]
     pub enable_surface_seed: bool,
+    #[serde(default)]
+    pub enable_diff_seed: bool,
     pub default_max_results: usize,
     pub timeout_ms: u64,
     pub allow_outside_workdir: bool,
@@ -42,6 +45,7 @@ impl Default for ExactSearchConfig {
             ast_grep_binary: None,
             enable_ast_grep: true,
             enable_surface_seed: false,
+            enable_diff_seed: false,
             default_max_results: 100,
             timeout_ms: 15_000,
             allow_outside_workdir: false,
@@ -106,6 +110,9 @@ impl HarnessPlugin for ExactSearchPlugin {
         if self.config.enable_surface_seed && self.frontier_sink.is_some() {
             tools.push(Arc::new(SeedCodeSurfacesTool));
         }
+        if self.config.enable_diff_seed && self.frontier_sink.is_some() {
+            tools.push(Arc::new(SeedDiffSurfacesTool));
+        }
         tools
     }
 
@@ -116,9 +123,36 @@ impl HarnessPlugin for ExactSearchPlugin {
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
+        if call.name == "seed_diff_surfaces" {
+            let Some(sink) = &self.frontier_sink else {
+                return Ok(ToolOutput::err(
+                    "seed_diff_surfaces requires a FrontierSinkHandle (M14 or M17) to be mounted on this session",
+                ));
+            };
+            let diff_text = resolve_diff_text_from_args(&call.arguments, &tool_ctx.work_dir).await?;
+            let report = seed_diff_surfaces(
+                &tool_ctx.work_dir,
+                &diff_text,
+                sink.as_ref(),
+                ctx.blackboard.as_ref(),
+                &ctx.agent_id,
+            )
+            .await?;
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&report)?));
+        }
         if call.name != "seed_code_surfaces" {
             return next.call(call).await;
         }
+        let has_diff_arg = call
+            .arguments
+            .get("diff_text")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || call
+                .arguments
+                .get("diff_ref")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
         let sub = call
             .arguments
             .get("path")
@@ -154,18 +188,36 @@ impl HarnessPlugin for ExactSearchPlugin {
             .unwrap_or(DEFAULT_SEED_MAX_FILES);
         let Some(sink) = &self.frontier_sink else {
             return Ok(ToolOutput::err(
-                "seed_code_surfaces requires M14 FrontierSinkHandle to be mounted on this session",
+                "seed_code_surfaces requires FrontierSinkHandle (M14 or M17) to be mounted on this session",
             ));
         };
-        let report = seed_code_surfaces_via_sink(
+        let report = seed_code_surfaces_via_sink_relative(
             ctx.blackboard.as_ref(),
             sink.as_ref(),
             &root,
+            &tool_ctx.work_dir,
             max_files,
             Some(call.call_id.as_str()),
             &ctx.agent_id,
         )
         .await?;
+        if has_diff_arg {
+            let diff_text = resolve_diff_text_from_args(&call.arguments, &tool_ctx.work_dir).await?;
+            let diff_report = seed_diff_surfaces(
+                &tool_ctx.work_dir,
+                &diff_text,
+                sink.as_ref(),
+                ctx.blackboard.as_ref(),
+                &ctx.agent_id,
+            )
+            .await?;
+            return Ok(ToolOutput::ok(serde_json::to_string_pretty(
+                &serde_json::json!({
+                    "code": report,
+                    "diff": diff_report,
+                }),
+            )?));
+        }
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&report)?))
     }
 }

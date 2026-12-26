@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::time::Instant;
 
 use qioqio_core::{ChatMessage, CoreError, CoreResult, LlmRequest, ReasoningEffort};
 use serde::Deserialize;
@@ -40,10 +41,45 @@ pub(super) fn extract_json_block(raw: &str) -> &str {
     trimmed
 }
 
+fn normalized_rubric_scales(rubric: &Rubric) -> (f64, bool) {
+    let unit_threshold = rubric.pass_threshold > 0.0 && rubric.pass_threshold <= 1.0;
+    let unit_floors = rubric
+        .criteria
+        .iter()
+        .all(|c| c.min_score.is_none_or(|f| f <= 1.0));
+    if unit_threshold && unit_floors {
+        (rubric.pass_threshold * 10.0, true)
+    } else {
+        (rubric.pass_threshold, false)
+    }
+}
+
+fn normalize_critic_scores(
+    rubric: &Rubric,
+    verdict: Option<&str>,
+    scores: &BTreeMap<String, f64>,
+) -> BTreeMap<String, f64> {
+    let (effective_threshold, _) = normalized_rubric_scales(rubric);
+    let is_explicit_pass = verdict.is_some_and(|v| v.trim().eq_ignore_ascii_case("pass"));
+    let all_unit_scale = !scores.is_empty()
+        && scores.values().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        && scores.values().any(|v| *v > 0.0);
+
+    if effective_threshold > 1.0 && is_explicit_pass && all_unit_scale {
+        scores
+            .iter()
+            .map(|(k, v)| (k.clone(), (v * 10.0).clamp(0.0, 10.0)))
+            .collect()
+    } else {
+        scores.clone()
+    }
+}
+
 pub(super) fn compute_weighted_score(
     rubric: &Rubric,
     scores: &BTreeMap<String, f64>,
 ) -> (f64, bool) {
+    let (effective_threshold, rubric_is_unit_scale) = normalized_rubric_scales(rubric);
     let mut weight_sum = 0.0_f64;
     let mut weighted_acc = 0.0_f64;
     let mut floors_ok = true;
@@ -54,10 +90,15 @@ pub(super) fn compute_weighted_score(
             .copied()
             .unwrap_or(0.0)
             .clamp(0.0, 10.0);
-        if let Some(floor) = crit.min_score
-            && val < floor
-        {
-            floors_ok = false;
+        if let Some(raw_floor) = crit.min_score {
+            let floor = if rubric_is_unit_scale {
+                raw_floor * 10.0
+            } else {
+                raw_floor
+            };
+            if val < floor {
+                floors_ok = false;
+            }
         }
         weighted_acc += val * crit.weight;
         weight_sum += crit.weight;
@@ -71,7 +112,7 @@ pub(super) fn compute_weighted_score(
         0.0
     };
 
-    let passed = floors_ok && weighted >= rubric.pass_threshold;
+    let passed = floors_ok && weighted >= effective_threshold;
     (weighted, passed)
 }
 
@@ -81,6 +122,7 @@ pub(super) async fn score_anonymized_candidate(
     rubric_json: &str,
     dissent_score_delta: f64,
     panel: &[CriticPanelMember],
+    deadline: Option<Instant>,
 ) -> CoreResult<(CandidateScore, Vec<DissentRecord>)> {
     if panel.is_empty() {
         return Err(CoreError::plugin(
@@ -112,6 +154,20 @@ pub(super) async fn score_anonymized_candidate(
 
     let mut evals = Vec::with_capacity(panel.len());
     for (idx, member) in panel.iter().enumerate() {
+        let remaining = if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(CoreError::BudgetExceeded(
+                    "wall_budget_exhausted_skipping_critic: wall-clock deadline reached before critic call"
+                        .to_owned(),
+                ));
+            }
+            Some(rem)
+        } else {
+            None
+        };
+        let timeout_ms = remaining
+            .map(|rem| u64::try_from(rem.as_millis().max(1)).unwrap_or(u64::MAX));
         let req = LlmRequest {
             model: member.model.clone(),
             static_system_prefix: CLEAN_CRITIC_STATIC_PREFIX.to_owned(),
@@ -122,10 +178,21 @@ pub(super) async fn score_anonymized_candidate(
             cache_hint: None,
             temperature: Some(0.0),
             max_tokens: None,
-            timeout_ms: None,
+            timeout_ms,
         };
 
-        let resp = member.provider.complete(req).await?;
+        let resp = if let Some(rem) = remaining {
+            tokio::time::timeout(rem, member.provider.complete(req))
+                .await
+                .map_err(|_| {
+                    CoreError::BudgetExceeded(
+                        "wall_budget_exhausted_skipping_critic: critic call timed out at wall-clock deadline"
+                            .to_owned(),
+                    )
+                })??
+        } else {
+            member.provider.complete(req).await?
+        };
         let json_slice = extract_json_block(&resp.content);
         let parsed: CriticRawResponse = serde_json::from_str(json_slice).map_err(|e| {
             CoreError::plugin(
@@ -137,7 +204,9 @@ pub(super) async fn score_anonymized_candidate(
             )
         })?;
 
-        let (weighted, rubric_pass) = compute_weighted_score(rubric, &parsed.scores);
+        let normalized_scores =
+            normalize_critic_scores(rubric, parsed.verdict.as_deref(), &parsed.scores);
+        let (weighted, rubric_pass) = compute_weighted_score(rubric, &normalized_scores);
         let explicit_pass = match parsed.verdict.as_deref().map(str::to_lowercase).as_deref() {
             Some("pass") => true,
             Some("fail") => false,
@@ -152,7 +221,7 @@ pub(super) async fn score_anonymized_candidate(
 
         evals.push(MemberEval {
             critic_label: format!("Critic {}", idx + 1),
-            scores: parsed.scores,
+            scores: normalized_scores,
             weighted,
             verdict_pass,
             summary: parsed.summary,
@@ -160,10 +229,11 @@ pub(super) async fn score_anonymized_candidate(
         });
     }
 
+    let (effective_threshold, _) = normalized_rubric_scales(rubric);
     let mean_weighted = evals.iter().map(|e| e.weighted).sum::<f64>() / (evals.len() as f64);
     let pass_votes = evals.iter().filter(|e| e.verdict_pass).count();
     let fail_votes = evals.len().saturating_sub(pass_votes);
-    let majority_verdict_pass = pass_votes > fail_votes && mean_weighted >= rubric.pass_threshold;
+    let majority_verdict_pass = pass_votes > fail_votes && mean_weighted >= effective_threshold;
 
     let mut per_criterion_avg = BTreeMap::new();
     for crit in &rubric.criteria {
@@ -179,8 +249,9 @@ pub(super) async fn score_anonymized_candidate(
         let verdict_disagrees = ev.verdict_pass != majority_verdict_pass;
         let score_deviates = (ev.weighted - mean_weighted).abs() > dissent_score_delta;
         let has_notes = ev.dissent_notes.is_some();
+        let report_notes = has_notes && (evals.len() > 1 || !ev.verdict_pass);
 
-        if verdict_disagrees || score_deviates || has_notes {
+        if verdict_disagrees || score_deviates || report_notes {
             let rationale = ev
                 .dissent_notes
                 .clone()

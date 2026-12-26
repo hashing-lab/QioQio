@@ -32,6 +32,7 @@ pub mod frontier_sweep;
 pub mod llm;
 pub mod llm_chain;
 pub(crate) mod mcp_loader;
+pub mod mission_cmd;
 pub(crate) mod model_override;
 pub mod orchestration;
 pub mod plugin_configs;
@@ -41,6 +42,7 @@ pub mod remote_cmd;
 pub mod schedule_cmd;
 pub(crate) mod stream_json;
 pub(crate) mod timeout_scale;
+pub mod worker_cmd;
 
 #[cfg(test)]
 mod tests;
@@ -92,7 +94,9 @@ pub use schedule_cmd::{
 pub use compact_cmd::exec_compact;
 pub(crate) use debate::run_coordinated_group_debate;
 pub use eval_cmd::exec_eval;
-pub use exec_run::{exec_run, exec_run_with_resume};
+pub use exec_run::{exec_run, exec_run_with_resume, exec_run_with_resume_continue};
+pub use mission_cmd::exec_mission;
+pub use worker_cmd::exec_worker;
 pub use stream_json::{exec_run_stream_json, exec_run_stream_json_with_resume};
 pub(crate) use exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
 pub(crate) use external_exec::{
@@ -100,13 +104,15 @@ pub(crate) use external_exec::{
     external_writable_paths_cover_workspace,
 };
 #[allow(unused_imports)]
-pub(crate) use llm::{build_llm_for_role, build_llm_for_role_with_guard};
+pub(crate) use llm::{
+    build_llm_for_role, build_llm_for_role_with_guard, build_llm_for_role_with_guard_and_tracker,
+};
 pub(crate) use orchestration::run_hybrid_orchestration;
 #[allow(unused_imports)]
 pub(crate) use plugin_configs::{
     SandboxProxySource, apply_sandbox_mode_override, build_local_sandbox_config,
-    build_m06_sandbox_config, build_sandbox_provider, build_sandbox_provider_with_proxy,
-    resolve_sandbox_mode,
+    build_m06_sandbox_config, build_m06_sandbox_config_with_session, build_sandbox_provider,
+    build_sandbox_provider_with_proxy, grant_session_dir_path_scopes, resolve_sandbox_mode,
 };
 pub use profile::{load_effective_profile, load_effective_profile_5layer, resolve_profiles_dir};
 #[cfg(test)]

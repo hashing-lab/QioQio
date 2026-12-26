@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock};
 
 use anyhow::{Result, anyhow};
 use qioqio_core::{
@@ -34,12 +34,16 @@ use qioqio_plugins::m12_temporary_scaffolds::{
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_plugins::m17_radix_control::RadixControlPlugin;
-use qioqio_plugins::state_bridge::{DigestAnchorProvider, FactRecallProvider, StopGateProvider};
+use qioqio_plugins::state_bridge::{
+    AssetSyncProvider, BridgeSinkRecord, BridgeSinkReport, CompactionFatigueCounter,
+    DigestAnchorProvider, FactRecallProvider, FrontierSinkHandle, PauseState, StopGateProvider,
+};
 use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
-    AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CodeModeConfig, DeferredToolMask, EditTool,
-    GlobTool, LsTool, MuxConfig, MuxSessionManager, MuxSessionTool, ReadTool, ScreenshotTool,
-    ToolSearchTool, WebEgressPolicy, WebToolsConfig, WriteTool, register_web_research_tools,
+    AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CloudWorkerToolsConfig, CodeModeConfig,
+    DeferredToolMask, EditTool, GlobTool, LsTool, MuxConfig, MuxSessionManager, MuxSessionTool,
+    ReadTool, ScreenshotTool, ToolSearchTool, WebEgressPolicy, WebToolsConfig, WriteTool,
+    register_cloud_worker_tools, register_mission_tools, register_web_research_tools,
 };
 
 use crate::interactive::hosted_state::HostedSessionState;
@@ -57,7 +61,8 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::frontier_sweep::{FrontierSweepRunner, FrontierSweepTool};
 use super::plugin_configs::{
-    bake_frontier_static_skills, bake_static_skills_bundle, build_m06_sandbox_config,
+    bake_frontier_static_skills, bake_static_skills_bundle, build_m06_sandbox_config_with_session,
+    resolve_session_writable_dirs,
     build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
     build_m16_plugin, build_m17_plugin, regex_escape_pattern,
@@ -75,6 +80,80 @@ fn env_enables_asset_space() -> bool {
                     "1" | "true" | "yes" | "on"
                 )
             })
+}
+
+fn env_flag_enabled(key: &str) -> bool {
+    std::env::var(key).ok().is_some_and(|raw| {
+        matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+type PauseSenderMap = StdMutex<HashMap<qioqio_core::SessionId, tokio::sync::watch::Sender<PauseState>>>;
+
+fn pause_senders() -> &'static PauseSenderMap {
+    static MAP: OnceLock<PauseSenderMap> = OnceLock::new();
+    MAP.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+pub(crate) fn register_session_pause_sender(
+    session_id: &qioqio_core::SessionId,
+    tx: tokio::sync::watch::Sender<PauseState>,
+) {
+    if let Ok(mut guard) = pause_senders().lock() {
+        guard.insert(session_id.clone(), tx);
+    }
+}
+
+pub(crate) fn get_session_pause_sender(
+    session_id: &qioqio_core::SessionId,
+) -> Option<tokio::sync::watch::Sender<PauseState>> {
+    pause_senders()
+        .lock()
+        .ok()
+        .and_then(|guard| guard.get(session_id).cloned())
+}
+
+pub(crate) fn clear_session_pause_sender(session_id: &qioqio_core::SessionId) {
+    if let Ok(mut guard) = pause_senders().lock() {
+        guard.remove(session_id);
+    }
+}
+
+struct FanoutFrontierSinkHandle {
+    primary: Arc<dyn FrontierSinkHandle>,
+    secondary: Arc<dyn FrontierSinkHandle>,
+}
+
+#[async_trait::async_trait]
+impl FrontierSinkHandle for FanoutFrontierSinkHandle {
+    async fn ingest_records(
+        &self,
+        store: &dyn BlackboardStore,
+        records: &[BridgeSinkRecord],
+        default_dims: &[&str],
+        evidence_event_id: Option<&str>,
+        author: &qioqio_core::AgentId,
+    ) -> qioqio_core::CoreResult<BridgeSinkReport> {
+        let report = self
+            .primary
+            .ingest_records(store, records, default_dims, evidence_event_id, author)
+            .await?;
+        let _ = self
+            .secondary
+            .ingest_records(store, records, default_dims, evidence_event_id, author)
+            .await;
+        Ok(report)
+    }
 }
 
 fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
@@ -179,8 +258,11 @@ pub(crate) struct AssembledPlugins {
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
+    pub fact_cloud: Option<Arc<qioqio_plugins::FactCloudPlugin>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub radix_control: Option<Arc<RadixControlPlugin>>,
+    #[allow(dead_code)]
+    pub pause_tx: tokio::sync::watch::Sender<PauseState>,
     pub frontier_worker_static_prefix: String,
     pub forced_skill_iron_rules: Vec<String>,
     pub forced_skill_synthesizer_rules: Vec<String>,
@@ -188,6 +270,9 @@ pub(crate) struct AssembledPlugins {
     pub static_skill_cmd_guard: Option<Arc<dyn HarnessPlugin>>,
     pub telemetry: Arc<HarnessTelemetryCollector>,
     pub scenario_switch: Arc<ScenarioSwitchController>,
+    pub rate_limit_tracker: Arc<RateLimitTracker>,
+    pub mux_manager: Arc<MuxSessionManager>,
+    pub clean_critic_wall_deadline: Option<Arc<std::sync::Mutex<Option<std::time::Instant>>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -352,14 +437,19 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
     let mut output_compressor_opt: Option<Arc<OutputCompressorPlugin>> = None;
     let mut context_hygiene_opt: Option<Arc<ContextHygienePlugin>> = None;
+    let mut clean_critic_wall_deadline: Option<Arc<std::sync::Mutex<Option<std::time::Instant>>>> =
+        None;
     let mut baked_frontier_opt = None;
     let spill_registry = Arc::new(qioqio_plugins::SpillRegistry::new());
     let rate_limit_tracker = Arc::new(RateLimitTracker::new());
+    let compaction_counter = CompactionFatigueCounter::new();
+    let (pause_tx, pause_rx) = tokio::sync::watch::channel(PauseState::default());
+    register_session_pause_sender(session.session_id(), pause_tx.clone());
     let effective_untrusted = crate::interactive::mode_switch::is_untrusted_env()
         || profile.sandbox.read_only_rootfs
         || matches!(
             profile.scenario.id.as_str(),
-            "code-audit" | "cyber" | "pentest-ctf"
+            "code-audit" | "cyber" | "pentest-ctf" | "zero-day-audit"
         );
 
     let runtime_redactor = match shared_redactor {
@@ -491,19 +581,36 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         match plugin_id.as_str() {
             "m01_exact_search" => {
                 let m01 = &catalog_config.m01_exact_search;
+                let enable_surface_seed = (!is_hosted || m17_enabled)
+                    && (frontier_ledger_opt.is_some() || radix_control_opt.is_some());
                 let mut m01_plugin = ExactSearchPlugin::new(ExactSearchConfig {
                     rg_binary: PathBuf::from(&m01.rg_binary),
                     ast_grep_binary: m01
                         .enable_ast_grep
                         .then(|| PathBuf::from(&m01.ast_grep_binary)),
                     enable_ast_grep: m01.enable_ast_grep,
-                    enable_surface_seed: !is_hosted && frontier_ledger_opt.is_some(),
+                    enable_surface_seed,
+                    enable_diff_seed: m01.enable_diff_seed,
                     default_max_results: m01.max_results,
                     timeout_ms: 15_000,
                     allow_outside_workdir: false,
                 });
-                if let Some(m14) = &frontier_ledger_opt {
-                    m01_plugin = m01_plugin.with_frontier_sink(m14.sink_handle());
+                match (&frontier_ledger_opt, &radix_control_opt) {
+                    (Some(m14), Some(m17)) => {
+                        m01_plugin = m01_plugin.with_frontier_sink(Arc::new(
+                            FanoutFrontierSinkHandle {
+                                primary: m14.sink_handle(),
+                                secondary: m17.frontier_sink_handle(),
+                            },
+                        ));
+                    }
+                    (Some(m14), None) => {
+                        m01_plugin = m01_plugin.with_frontier_sink(m14.sink_handle());
+                    }
+                    (None, Some(m17)) => {
+                        m01_plugin = m01_plugin.with_frontier_sink(m17.frontier_sink_handle());
+                    }
+                    (None, None) => {}
                 }
                 mount_maybe_standby(&pm, &mut reg, Arc::new(m01_plugin), is_standby)?;
             }
@@ -639,13 +746,34 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m15_fact_cloud" => {
-                let untrusted_repo = profile.sandbox.read_only_rootfs
+                let untrusted_repo = effective_untrusted
+                    || profile.sandbox.read_only_rootfs
                     || matches!(
                         profile.scenario.id.trim(),
-                        "code-audit" | "cyber" | "pentest-ctf"
+                        "code-audit" | "cyber" | "pentest-ctf" | "zero-day-audit"
                     )
                     || std::env::var_os("QIOQIO_UNTRUSTED_REPO").is_some();
-                let plugin = build_m15_plugin(profile, untrusted_repo);
+                let m15_redactor = if profile.plugins.config.m10_safety_guard.redact_secrets_in_output {
+                    if let Some(guard) = &safety_guard_opt {
+                        Some(guard.shared_redactor())
+                    } else {
+                        let mut lits = collect_workspace_env_secrets(workspace_root);
+                        for s in &secret_literals {
+                            if !lits.contains(s) {
+                                lits.push(s.clone());
+                            }
+                        }
+                        for s in super::llm_chain::collect_env_llm_chain_secrets() {
+                            if !lits.contains(&s) {
+                                lits.push(s);
+                            }
+                        }
+                        Some(Arc::new(qioqio_plugins::m10_safety_guard::Redactor::new(&lits)))
+                    }
+                } else {
+                    None
+                };
+                let plugin = build_m15_plugin(profile, untrusted_repo, m15_redactor);
                 fact_cloud_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -691,7 +819,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 } else {
                     None
                 };
-                let plugin = build_m17_plugin(
+                let asset_sync = asset_space_opt
+                    .as_ref()
+                    .map(|m16| Arc::clone(m16) as Arc<dyn AssetSyncProvider>);
+                let built = build_m17_plugin(
                     profile,
                     workspace_root,
                     session_dir,
@@ -700,6 +831,21 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     llm_trace,
                     fact_recall,
                 );
+                let plugin = match Arc::try_unwrap(built) {
+                    Ok(mut p) => {
+                        p = p
+                            .with_pause_receiver(pause_rx.clone())
+                            .with_compaction_counter(compaction_counter.clone());
+                        if let Some(sync) = asset_sync {
+                            p = p.with_asset_sync(sync);
+                        }
+                        if let Some(sg) = &safety_guard_opt {
+                            p = p.with_redactor(sg.shared_redactor());
+                        }
+                        Arc::new(p)
+                    }
+                    Err(arc) => arc,
+                };
                 radix_control_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -760,6 +906,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m17) as Arc<dyn DigestAnchorProvider>);
                 }
+                if m17_enabled || radix_control_opt.is_some() {
+                    m05_plugin = m05_plugin.with_compaction_counter(compaction_counter.clone());
+                }
                 let plugin = Arc::new(m05_plugin);
                 context_hygiene_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
@@ -768,8 +917,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 if let Some(plugin) = sandbox_plugin_override.take() {
                     pm.mount(plugin, &mut reg)?;
                 } else {
-                    let cfg =
-                        build_m06_sandbox_config(profile, workspace_root, teardown_on_exit);
+                    let cfg = build_m06_sandbox_config_with_session(
+                        profile,
+                        workspace_root,
+                        session_dir,
+                        teardown_on_exit,
+                    );
                     pm.mount(
                         Arc::new(SandboxIsolationPlugin::new(
                             cfg,
@@ -849,15 +1002,20 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let verify_citations = cfg.verify_citations_on_stop;
                 let strict_citations = cfg.strict_line_symbol_match;
                 let inner = CleanCriticPlugin::new(cfg, panel);
+                clean_critic_wall_deadline = Some(inner.wall_deadline_handle());
                 let plugin: Arc<dyn HarnessPlugin> = if deterministic_ledger_mode {
                     Arc::new(inner)
                 } else {
-                    Arc::new(ConditionalCleanCriticPlugin::new(
+                    let mut wrapped = ConditionalCleanCriticPlugin::new(
                         inner,
                         mock_script.cloned(),
                         verify_citations,
                         strict_citations,
-                    ))
+                    );
+                    if let Some(rc) = &radix_control_opt {
+                        wrapped = wrapped.with_radix_state(rc.shared_state());
+                    }
+                    Arc::new(wrapped)
                 };
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -869,7 +1027,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             }
             "m10_safety_guard" => {
                 let m10 = &profile.plugins.config.m10_safety_guard;
-                let allowed_paths: Vec<PathBuf> = profile
+                let mut allowed_paths: Vec<PathBuf> = profile
                     .safety
                     .allowed_paths
                     .iter()
@@ -881,14 +1039,21 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         }
                     })
                     .collect();
-                let writable_paths: Option<Vec<PathBuf>> = Some(
-                    profile
-                        .sandbox
-                        .writable_paths
-                        .iter()
-                        .map(PathBuf::from)
-                        .collect(),
-                );
+                let mut m10_writable: Vec<PathBuf> = profile
+                    .sandbox
+                    .writable_paths
+                    .iter()
+                    .map(PathBuf::from)
+                    .collect();
+                for dir in resolve_session_writable_dirs(profile, session_dir) {
+                    if !allowed_paths.contains(&dir) {
+                        allowed_paths.push(dir.clone());
+                    }
+                    if !m10_writable.contains(&dir) {
+                        m10_writable.push(dir);
+                    }
+                }
+                let writable_paths: Option<Vec<PathBuf>> = Some(m10_writable);
                 let mut sensitive_globs = m10
                     .use_default_sensitive_globs
                     .then(default_sensitive_file_globs)
@@ -926,8 +1091,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         }
                         "destructive_write" => {
                             require_approval_on_patch_delete = true;
+                            // Case-sensitive for lowercase Unix destructive utilities so uppercase
+                            // identifiers/banners (e.g. `echo '=====RM _updateParams====='`) do not
+                            // trigger false-positive HITL gates.
                             hitl_command_patterns
-                                .push(r"(?i)\b(rm|rmdir|shred|truncate)\b".to_owned());
+                                .push(r"\b(rm|rmdir|shred|truncate)\b".to_owned());
                             hitl_command_patterns
                                 .push(r"(?i)\bgit\s+(clean|reset\s+--hard)\b".to_owned());
                             hitl_command_patterns.push(r"(?i)\b(mkfs|dd\s+if=)\b".to_owned());
@@ -1277,6 +1445,28 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(SwitchScenarioTool::new(Arc::clone(
         &scenario_switch,
     ))))?;
+    if profile.scenario.id == "zero-day-audit"
+        || is_hosted
+        || env_flag_enabled("QIOQIO_ENABLE_MISSION_TOOLS")
+        || env_non_empty("QIOQIO_MISSIONS_DB").is_some()
+    {
+        let mission_client =
+            super::mission_cmd::build_local_mission_client(None, workspace_root);
+        register_mission_tools(&mut reg, mission_client)?;
+    }
+    if env_flag_enabled("QIOQIO_ENABLE_CLOUD_WORKER_TOOLS")
+        || env_non_empty("QIOQIO_CLOUD_WORKER_URL").is_some()
+        || env_non_empty("QIOQIO_CLOUD_WORKER_ADMIN_TOKEN").is_some()
+    {
+        let cw_cfg = CloudWorkerToolsConfig {
+            broker_url: env_non_empty("QIOQIO_CLOUD_WORKER_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:18086".to_owned()),
+            admin_token: env_non_empty("QIOQIO_CLOUD_WORKER_ADMIN_TOKEN").unwrap_or_default(),
+            isolated_artifacts_dir: super::worker_cmd::resolve_worker_data_dir(None),
+            ..CloudWorkerToolsConfig::default()
+        };
+        register_cloud_worker_tools(&mut reg, cw_cfg)?;
+    }
     let allow_frontier_sweep = profile.scenario.id == "deep-research"
         || (!is_hosted && matches!(profile.scenario.id.as_str(), "minimal" | "infinity"));
     if allow_frontier_sweep
@@ -1364,7 +1554,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         orchestrator: orchestrator_opt,
         blackboard_plugin: blackboard_plugin_opt,
         frontier_ledger: frontier_ledger_opt,
+        fact_cloud: fact_cloud_opt,
         radix_control: radix_control_opt,
+        pause_tx,
         frontier_worker_static_prefix: baked.static_prefix,
         forced_skill_iron_rules: baked.iron_rules,
         forced_skill_synthesizer_rules: baked.synthesizer_rules,
@@ -1372,6 +1564,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         static_skill_cmd_guard: baked.cmd_guard,
         telemetry,
         scenario_switch,
+        rate_limit_tracker,
+        mux_manager,
+        clean_critic_wall_deadline,
     })
 }
 

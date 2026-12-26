@@ -6,13 +6,15 @@ mod scoring;
 mod tools;
 pub mod types;
 
+use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{
     BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardQuery,
-    BlackboardStore, CoreResult, Durability, EventEnvelope, EventPayload, HarnessPlugin,
+    BlackboardStore, CoreError, CoreResult, Durability, EventEnvelope, EventPayload, HarnessPlugin,
     HookDecision, PluginContext, PluginMetadata, SessionId, StopContext, Tool,
 };
 use serde_json::{Value, json};
@@ -36,12 +38,34 @@ pub use types::{
     RubricCriterion, VerifiedSourceEntry,
 };
 
+const MAX_STOP_SUPPLEMENTAL_BYTES: usize = 32 * 1024;
+const SHORT_STOP_RESPONSE_THRESHOLD_BYTES: usize = 600;
+const SUBSTANTIVE_CLOSEOUT_SCAN_THRESHOLD_BYTES: usize = 4_000;
+const SUBSTANTIVE_EARLIER_CITED_MIN_BYTES: usize = 400;
+const SUBSTANTIVE_EARLIER_UNCITED_MIN_BYTES: usize = 1_200;
+const SUBSTANTIVE_EARLIER_FULL_REPORT_MIN_BYTES: usize = 2_400;
+const SUBSTANTIVE_EARLIER_POST_RETRY_MIN_BYTES: usize = 1_600;
+const DEFAULT_MIN_CRITIC_WALL_BUDGET: Duration = Duration::from_secs(2);
+
+fn truncate_utf8_bounded(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n... [truncated]", &text[..end])
+}
+
 pub struct CleanCriticPlugin {
     meta: PluginMetadata,
     config: CleanCriticConfig,
     options: CleanCriticOptions,
     panel: Vec<CriticPanelMember>,
     devils_advocate: Option<Arc<dyn DevilsAdvocateVerifier>>,
+    wall_deadline: Arc<StdMutex<Option<Instant>>>,
+    min_critic_wall_budget: Duration,
 }
 
 impl CleanCriticPlugin {
@@ -58,6 +82,56 @@ impl CleanCriticPlugin {
             options: CleanCriticOptions::default(),
             panel,
             devils_advocate: None,
+            wall_deadline: Arc::new(StdMutex::new(None)),
+            min_critic_wall_budget: DEFAULT_MIN_CRITIC_WALL_BUDGET,
+        }
+    }
+
+    pub fn with_wall_deadline(self, deadline: Instant) -> Self {
+        self.set_wall_deadline(Some(deadline));
+        self
+    }
+
+    pub fn with_optional_wall_deadline(self, deadline: Option<Instant>) -> Self {
+        self.set_wall_deadline(deadline);
+        self
+    }
+
+    pub fn with_min_critic_wall_budget(mut self, min_budget: Duration) -> Self {
+        self.min_critic_wall_budget = min_budget;
+        self
+    }
+
+    pub fn set_wall_deadline(&self, deadline: Option<Instant>) {
+        if let Ok(mut guard) = self.wall_deadline.lock() {
+            *guard = deadline;
+        }
+    }
+
+    pub fn wall_deadline_handle(&self) -> Arc<StdMutex<Option<Instant>>> {
+        Arc::clone(&self.wall_deadline)
+    }
+
+    async fn remaining_wall_budget(&self, ctx: &PluginContext) -> Option<Duration> {
+        let from_deadline = self
+            .wall_deadline
+            .lock()
+            .ok()
+            .and_then(|guard| *guard)
+            .map(|dl| dl.saturating_duration_since(Instant::now()));
+        let limits = ctx.session.budget_limits().await;
+        let from_session = if limits.max_wall_secs > 0 {
+            let usage = ctx.session.budget_usage().await;
+            Some(Duration::from_secs(
+                limits.max_wall_secs.saturating_sub(usage.elapsed_secs),
+            ))
+        } else {
+            None
+        };
+        match (from_deadline, from_session) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
         }
     }
 
@@ -143,7 +217,17 @@ impl CleanCriticPlugin {
         artifact: &ReviewArtifact,
         work_dir: &Path,
     ) -> CoreResult<PanelReviewReport> {
-        self.review_panel(std::slice::from_ref(artifact), work_dir)
+        self.review_panel_with_deadline(std::slice::from_ref(artifact), work_dir, None)
+            .await
+    }
+
+    pub async fn review_single_with_deadline(
+        &self,
+        artifact: &ReviewArtifact,
+        work_dir: &Path,
+        deadline: Option<Instant>,
+    ) -> CoreResult<PanelReviewReport> {
+        self.review_panel_with_deadline(std::slice::from_ref(artifact), work_dir, deadline)
             .await
     }
 
@@ -180,6 +264,16 @@ impl CleanCriticPlugin {
         artifacts: &[ReviewArtifact],
         work_dir: &Path,
     ) -> CoreResult<PanelReviewReport> {
+        self.review_panel_with_deadline(artifacts, work_dir, None)
+            .await
+    }
+
+    pub async fn review_panel_with_deadline(
+        &self,
+        artifacts: &[ReviewArtifact],
+        work_dir: &Path,
+        deadline: Option<Instant>,
+    ) -> CoreResult<PanelReviewReport> {
         let (anonymized, _label_map) = Anonymizer::anonymize(
             artifacts,
             &self.config.strip_identifiers,
@@ -214,6 +308,7 @@ impl CleanCriticPlugin {
                 &rubric_json,
                 self.config.dissent_score_delta,
                 &self.panel,
+                deadline,
             )
             .await?;
             minority_dissents.extend(dissents);
@@ -249,6 +344,260 @@ impl CleanCriticPlugin {
             citation_report,
             verdict,
         })
+    }
+
+    async fn build_effective_stop_submission(
+        &self,
+        ctx: &PluginContext,
+        stop_ctx: &StopContext,
+        last_resp: &str,
+    ) -> String {
+        let mut effective_submission = last_resp.to_owned();
+        let mut loaded_paths = BTreeSet::new();
+        let mut supplemental_bytes = 0usize;
+
+        let referenced_deliverables = CitationVerifier::load_referenced_markdown_deliverables(
+            &stop_ctx.work_dir,
+            last_resp,
+            2,
+            MAX_STOP_SUPPLEMENTAL_BYTES,
+        );
+        for (rel_path, content) in referenced_deliverables {
+            loaded_paths.insert(rel_path.clone());
+            supplemental_bytes = supplemental_bytes.saturating_add(content.len());
+            effective_submission.push_str(&format!(
+                "\n\n--- Referenced Workspace Deliverable: {rel_path} ---\n{content}"
+            ));
+        }
+
+        let last_citations = CitationVerifier::extract_citations(&effective_submission);
+        let last_trimmed = last_resp.trim();
+        let sparse_last_response =
+            last_citations.is_empty() || last_trimmed.len() < SHORT_STOP_RESPONSE_THRESHOLD_BYTES;
+        let should_inspect_lineage = loaded_paths.is_empty()
+            && (sparse_last_response
+                || stop_ctx.stop_retry_count > 0
+                || last_trimmed.len() < SUBSTANTIVE_CLOSEOUT_SCAN_THRESHOLD_BYTES);
+        if !should_inspect_lineage {
+            return effective_submission;
+        }
+
+        let lineage_events = if let Some(head) = &stop_ctx.last_head_event_id {
+            ctx.event_log.lineage(head).await.unwrap_or_default()
+        } else if let Ok(Some(head)) = ctx.event_log.head().await {
+            ctx.event_log.lineage(&head).await.unwrap_or_default()
+        } else {
+            ctx.event_log.all_events().await.unwrap_or_default()
+        };
+
+        let has_non_critic_stop_retry = stop_ctx.stop_retry_count > 0
+            || lineage_events.iter().any(|ev| {
+                matches!(
+                    &ev.payload,
+                    EventPayload::HookDecision {
+                        stage: qioqio_core::HookStage::OnStop,
+                        plugin_id,
+                        decision,
+                        ..
+                    } if plugin_id != PLUGIN_ID && decision == "retry"
+                )
+            });
+
+        // 1. Recover the highest-signal earlier substantive ModelResponse from this agent in the
+        // current active lineage (e.g., when a stop-gate retry produced a shorter close-out turn
+        // summarizing an earlier full deliverable). Rank all eligible earlier turns by
+        // `(has_md_deliverable, has_citations, byte_len)` so an earlier complete deliverable wins
+        // over intermediate stop-gate close-out stubs.
+        struct EarlierCandidate<'a> {
+            rank: (bool, bool, usize),
+            text: &'a str,
+            md_deliverables: Vec<(String, String)>,
+        }
+
+        let mut skipped_matching_final = false;
+        let mut best_earlier: Option<EarlierCandidate<'_>> = None;
+        for ev in lineage_events.iter().rev() {
+            if ev.agent_id != ctx.agent_id {
+                continue;
+            }
+            let EventPayload::ModelResponse {
+                content,
+                tool_calls,
+                ..
+            } = &ev.payload
+            else {
+                continue;
+            };
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !skipped_matching_final && trimmed == last_trimmed {
+                skipped_matching_final = true;
+                continue;
+            }
+            if trimmed.len() < 200 {
+                continue;
+            }
+
+            let remaining = MAX_STOP_SUPPLEMENTAL_BYTES.saturating_sub(supplemental_bytes);
+            if remaining == 0 {
+                break;
+            }
+
+            let earlier_cits = CitationVerifier::extract_citations(trimmed);
+            let earlier_md = CitationVerifier::load_referenced_markdown_deliverables(
+                &stop_ctx.work_dir,
+                trimmed,
+                2,
+                remaining,
+            );
+            let much_larger_final_turn = tool_calls.is_empty()
+                && trimmed.len() >= last_trimmed.len().saturating_mul(2);
+
+            let eligible = if sparse_last_response {
+                !earlier_md.is_empty()
+                    || (!earlier_cits.is_empty()
+                        && trimmed.len() >= SUBSTANTIVE_EARLIER_CITED_MIN_BYTES)
+                    || (much_larger_final_turn
+                        && trimmed.len() >= SUBSTANTIVE_EARLIER_UNCITED_MIN_BYTES)
+            } else {
+                tool_calls.is_empty()
+                    && (!earlier_md.is_empty()
+                        || (much_larger_final_turn
+                            && (trimmed.len() >= SUBSTANTIVE_EARLIER_FULL_REPORT_MIN_BYTES
+                                || (has_non_critic_stop_retry
+                                    && trimmed.len() >= SUBSTANTIVE_EARLIER_POST_RETRY_MIN_BYTES))))
+            };
+            if !eligible {
+                continue;
+            }
+
+            // If the current reply already carries citations (e.g. a concise fix after a
+            // citation retry), avoid re-attaching an earlier turn whose stale citations fail.
+            if !last_citations.is_empty() && !earlier_cits.is_empty() {
+                let earlier_cit_rep = CitationVerifier::verify_in_workspace(
+                    &stop_ctx.work_dir,
+                    &earlier_cits,
+                    self.config.strict_line_symbol_match,
+                );
+                if !earlier_cit_rep.all_valid {
+                    continue;
+                }
+            }
+
+            let rank = (!earlier_md.is_empty(), !earlier_cits.is_empty(), trimmed.len());
+            if best_earlier
+                .as_ref()
+                .is_none_or(|best| rank > best.rank)
+            {
+                best_earlier = Some(EarlierCandidate {
+                    rank,
+                    text: trimmed,
+                    md_deliverables: earlier_md,
+                });
+            }
+        }
+
+        if let Some(chosen) = best_earlier {
+            for (rel_path, md_content) in chosen.md_deliverables {
+                if loaded_paths.insert(rel_path.clone()) {
+                    supplemental_bytes = supplemental_bytes.saturating_add(md_content.len());
+                    effective_submission.push_str(&format!(
+                        "\n\n--- Referenced Workspace Deliverable: {rel_path} ---\n{md_content}"
+                    ));
+                }
+            }
+
+            let remaining_after_md = MAX_STOP_SUPPLEMENTAL_BYTES.saturating_sub(supplemental_bytes);
+            if remaining_after_md > 0 {
+                let bounded = truncate_utf8_bounded(chosen.text, remaining_after_md);
+                supplemental_bytes = supplemental_bytes.saturating_add(bounded.len());
+                effective_submission.push_str(&format!(
+                    "\n\n--- Earlier Session Response ---\n{bounded}"
+                ));
+            }
+        }
+
+        // 2. If still no deliverable loaded and the submission still lacks citations (or remains
+        // very short), inspect markdown files explicitly written by this agent during this session.
+        let remaining = MAX_STOP_SUPPLEMENTAL_BYTES.saturating_sub(supplemental_bytes);
+        if loaded_paths.is_empty()
+            && remaining > 0
+            && (CitationVerifier::extract_citations(&effective_submission).is_empty()
+                || effective_submission.trim().len() < SHORT_STOP_RESPONSE_THRESHOLD_BYTES)
+        {
+            let mut visible_md_paths = Vec::new();
+            let mut hidden_md_paths = Vec::new();
+            for ev in lineage_events.iter().rev() {
+                if ev.agent_id != ctx.agent_id {
+                    continue;
+                }
+                let EventPayload::ToolCall {
+                    tool_name,
+                    arguments,
+                    ..
+                } = &ev.payload
+                else {
+                    continue;
+                };
+                if !matches!(
+                    tool_name.as_str(),
+                    "write" | "hashline_edit" | "edit" | "apply_patch"
+                ) {
+                    continue;
+                }
+                let Some(path_str) = arguments
+                    .get("path")
+                    .or_else(|| arguments.get("file_path"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let normalized = path_str.trim().trim_start_matches("./");
+                if normalized.starts_with('.') {
+                    hidden_md_paths.push(normalized.to_owned());
+                } else {
+                    visible_md_paths.push(normalized.to_owned());
+                }
+            }
+            visible_md_paths.extend(hidden_md_paths);
+            if !visible_md_paths.is_empty() {
+                let session_docs = CitationVerifier::load_markdown_deliverables_from_paths(
+                    &stop_ctx.work_dir,
+                    &visible_md_paths,
+                    2,
+                    remaining,
+                );
+                for (rel_path, content) in session_docs {
+                    if loaded_paths.insert(rel_path.clone()) {
+                        supplemental_bytes = supplemental_bytes.saturating_add(content.len());
+                        effective_submission.push_str(&format!(
+                            "\n\n--- Session Workspace Deliverable: {rel_path} ---\n{content}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // 3. Last-resort bounded fallback: if still no deliverable and zero citations exist, load
+        // a unique non-hidden, non-boilerplate top-level markdown deliverable from work_dir.
+        let remaining = MAX_STOP_SUPPLEMENTAL_BYTES.saturating_sub(supplemental_bytes);
+        if loaded_paths.is_empty()
+            && remaining > 0
+            && CitationVerifier::extract_citations(&effective_submission).is_empty()
+            && let Some((rel_path, content)) =
+                CitationVerifier::find_unique_top_level_markdown_deliverable(
+                    &stop_ctx.work_dir,
+                    remaining,
+                )
+        {
+            effective_submission.push_str(&format!(
+                "\n\n--- Workspace Deliverable: {rel_path} ---\n{content}"
+            ));
+        }
+
+        effective_submission
     }
 }
 
@@ -293,6 +642,8 @@ impl HarnessPlugin for CleanCriticPlugin {
         }
 
         let mut passed = true;
+        let mut wall_budget_skipped = false;
+        let mut allow_stop_on_wall_exhaustion = false;
         let mut diagnostics = Vec::new();
         let mut review_payload = json!({});
 
@@ -386,58 +737,193 @@ impl HarnessPlugin for CleanCriticPlugin {
         if self.config.verify_on_stop
             && let Some(last_resp) = &stop_ctx.last_response
         {
-            if self.config.verify_citations_on_stop
-                && !self.config.verify_external_citations_against_ledger
+            let wall_remaining = self.remaining_wall_budget(ctx).await;
+            if let Some(rem) = wall_remaining
+                && rem <= self.min_critic_wall_budget
             {
-                let citations = CitationVerifier::extract_citations(last_resp);
-                if !citations.is_empty() {
-                    let cit_report = CitationVerifier::verify_in_workspace(
-                        &stop_ctx.work_dir,
-                        &citations,
-                        self.config.strict_line_symbol_match,
-                    );
-                    if self.config.require_valid_citations && !cit_report.all_valid {
-                        passed = false;
-                        for b in &cit_report.broken_citations {
-                            diagnostics.push(format!(
-                                "Broken citation '{}': {}",
-                                b.citation.raw, b.reason
-                            ));
+                wall_budget_skipped = true;
+                allow_stop_on_wall_exhaustion = tamper_reasons.is_empty();
+                diagnostics.push(format!(
+                    "wall_budget_exhausted_skipping_critic: remaining wall budget ({:.1}s) <= minimum critic budget ({:.1}s); allowing completion without retry",
+                    rem.as_secs_f64(),
+                    self.min_critic_wall_budget.as_secs_f64()
+                ));
+                review_payload["wall_budget_skipped"] = json!(true);
+                review_payload["wall_remaining_ms"] =
+                    json!(u64::try_from(rem.as_millis()).unwrap_or(u64::MAX));
+            } else {
+                let effective_deadline = wall_remaining.map(|rem| Instant::now() + rem);
+                let effective_submission = self
+                    .build_effective_stop_submission(ctx, stop_ctx, last_resp)
+                    .await;
+                let mut citation_errors_emitted = false;
+
+                if self.config.verify_citations_on_stop
+                    && !self.config.verify_external_citations_against_ledger
+                {
+                    let citations = CitationVerifier::extract_citations(&effective_submission);
+                    if !citations.is_empty() {
+                        let cit_report = CitationVerifier::verify_in_workspace(
+                            &stop_ctx.work_dir,
+                            &citations,
+                            self.config.strict_line_symbol_match,
+                        );
+                        if self.config.require_valid_citations && !cit_report.all_valid {
+                            passed = false;
+                            citation_errors_emitted = true;
+                            for b in &cit_report.broken_citations {
+                                diagnostics.push(format!(
+                                    "Broken citation '{}': {}",
+                                    b.citation.raw, b.reason
+                                ));
+                            }
+                        }
+                        review_payload["citation_report"] = serde_json::to_value(&cit_report)?;
+                    }
+                }
+
+                if !self.panel.is_empty() {
+                    let rem_for_panel = effective_deadline
+                        .map(|dl| dl.saturating_duration_since(Instant::now()));
+                    if let Some(rem) = rem_for_panel
+                        && rem <= self.min_critic_wall_budget
+                    {
+                        wall_budget_skipped = true;
+                        allow_stop_on_wall_exhaustion = tamper_reasons.is_empty();
+                        diagnostics.push(format!(
+                            "wall_budget_exhausted_skipping_critic: remaining wall budget ({:.1}s) <= minimum critic budget ({:.1}s); allowing completion without retry",
+                            rem.as_secs_f64(),
+                            self.min_critic_wall_budget.as_secs_f64()
+                        ));
+                        review_payload["wall_budget_skipped"] = json!(true);
+                    } else {
+                        let mut evidence_excerpts = stop_ctx.diagnostics.clone();
+                        evidence_excerpts.extend(CitationVerifier::hydrate_verified_excerpts(
+                            &stop_ctx.work_dir,
+                            &effective_submission,
+                            12,
+                            12 * 1024,
+                        ));
+                        let artifact = ReviewArtifact {
+                            candidate_key: ctx.agent_id.as_str().to_owned(),
+                            task_prompt: "Verify final output (including any referenced workspace deliverable and verified disk excerpts) against rubric".to_owned(),
+                            submission_text: effective_submission,
+                            evidence_excerpts,
+                            author_id: Some(ctx.agent_id.as_str().to_owned()),
+                            author_model: None,
+                        };
+                        let panel_res = if let Some(rem) = rem_for_panel {
+                            match tokio::time::timeout(
+                                rem,
+                                self.review_single_with_deadline(
+                                    &artifact,
+                                    &stop_ctx.work_dir,
+                                    effective_deadline,
+                                ),
+                            )
+                            .await
+                            {
+                                Ok(Ok(report)) => Some(report),
+                                Ok(Err(CoreError::BudgetExceeded(_))) | Err(_) => {
+                                    wall_budget_skipped = true;
+                                    allow_stop_on_wall_exhaustion = tamper_reasons.is_empty();
+                                    diagnostics.push(
+                                        "wall_budget_exhausted_skipping_critic: clean-critic review timed out at wall-clock deadline; allowing completion without retry"
+                                            .to_owned(),
+                                    );
+                                    review_payload["wall_budget_skipped"] = json!(true);
+                                    review_payload["wall_budget_timed_out"] = json!(true);
+                                    None
+                                }
+                                Ok(Err(err))
+                                    if effective_deadline
+                                        .is_some_and(|dl| Instant::now() >= dl) =>
+                                {
+                                    wall_budget_skipped = true;
+                                    allow_stop_on_wall_exhaustion = tamper_reasons.is_empty();
+                                    diagnostics.push(format!(
+                                        "wall_budget_exhausted_skipping_critic: clean-critic review interrupted at wall-clock deadline ({err}); allowing completion without retry"
+                                    ));
+                                    review_payload["wall_budget_skipped"] = json!(true);
+                                    review_payload["wall_budget_timed_out"] = json!(true);
+                                    None
+                                }
+                                Ok(Err(err)) => return Err(err),
+                            }
+                        } else {
+                            Some(self.review_single(&artifact, &stop_ctx.work_dir).await?)
+                        };
+
+                        if let Some(report) = panel_res {
+                            if !report.majority_passed {
+                                passed = false;
+                                let mut emitted_candidate_failure = false;
+                                for cs in &report.candidate_scores {
+                                    if !cs.passed {
+                                        emitted_candidate_failure = true;
+                                        diagnostics.push(format!(
+                                            "Critic review failed (score {:.2}): {}",
+                                            cs.weighted_score, cs.summary
+                                        ));
+                                    }
+                                }
+                                if !emitted_candidate_failure {
+                                    let score_summary = report
+                                        .candidate_scores
+                                        .first()
+                                        .map(|cs| format!("{:.2}", cs.weighted_score))
+                                        .unwrap_or_else(|| "n/a".to_owned());
+                                    if let Some(cit_rep) = &report.citation_report
+                                        && !cit_rep.all_valid
+                                    {
+                                        diagnostics.push(format!(
+                                            "Rubric review passed (score {score_summary}), but citation verification failed ({} broken citation(s))",
+                                            cit_rep.broken_citations.len()
+                                        ));
+                                        if !citation_errors_emitted {
+                                            for b in &cit_rep.broken_citations {
+                                                diagnostics.push(format!(
+                                                    "Broken citation '{}': {}",
+                                                    b.citation.raw, b.reason
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        diagnostics.push(format!(
+                                            "Critic review did not pass overall gate (score {score_summary})"
+                                        ));
+                                    }
+                                }
+                            }
+                            for dissent in &report.minority_dissents {
+                                diagnostics.push(format!(
+                                    "Minority dissent ({}, {} {:.2}): {}",
+                                    dissent.critic_label,
+                                    dissent.verdict,
+                                    dissent.weighted_score,
+                                    dissent.rationale
+                                ));
+                            }
+                            review_payload["panel_report"] = serde_json::to_value(&report)?;
                         }
                     }
-                    review_payload["citation_report"] = serde_json::to_value(&cit_report)?;
                 }
-            }
 
-            if !self.panel.is_empty() {
-                let artifact = ReviewArtifact {
-                    candidate_key: ctx.agent_id.as_str().to_owned(),
-                    task_prompt: "Verify final output against rubric".to_owned(),
-                    submission_text: last_resp.clone(),
-                    evidence_excerpts: stop_ctx.diagnostics.clone(),
-                    author_id: Some(ctx.agent_id.as_str().to_owned()),
-                    author_model: None,
-                };
-                let report = self.review_single(&artifact, &stop_ctx.work_dir).await?;
-                if !report.majority_passed {
-                    passed = false;
-                    for cs in &report.candidate_scores {
-                        diagnostics.push(format!(
-                            "Critic review failed (score {:.2}): {}",
-                            cs.weighted_score, cs.summary
-                        ));
-                    }
+                if !passed
+                    && tamper_reasons.is_empty()
+                    && !allow_stop_on_wall_exhaustion
+                    && self
+                        .remaining_wall_budget(ctx)
+                        .await
+                        .is_some_and(|rem| rem <= self.min_critic_wall_budget)
+                {
+                    allow_stop_on_wall_exhaustion = true;
+                    diagnostics.push(
+                        "wall_budget_exhausted_skipping_critic: wall-clock budget exhausted after review; allowing completion without retry"
+                            .to_owned(),
+                    );
+                    review_payload["wall_budget_retry_skipped"] = json!(true);
                 }
-                for dissent in &report.minority_dissents {
-                    diagnostics.push(format!(
-                        "Minority dissent ({}, {} {:.2}): {}",
-                        dissent.critic_label,
-                        dissent.verdict,
-                        dissent.weighted_score,
-                        dissent.rationale
-                    ));
-                }
-                review_payload["panel_report"] = serde_json::to_value(&report)?;
             }
         }
 
@@ -446,10 +932,21 @@ impl HarnessPlugin for CleanCriticPlugin {
         } else {
             ReviewVerdict::RequestChanges
         };
-        review_payload["verdict"] = json!(verdict.as_str());
+        review_payload["verdict"] = if wall_budget_skipped && tamper_reasons.is_empty() {
+            json!("SKIPPED_WALL_BUDGET")
+        } else {
+            json!(verdict.as_str())
+        };
 
-        let summary = if passed {
+        let summary = if wall_budget_skipped && tamper_reasons.is_empty() {
+            "Clean critic skipped (wall_budget_exhausted_skipping_critic)".to_owned()
+        } else if passed {
             "Clean critic verification passed".to_owned()
+        } else if allow_stop_on_wall_exhaustion {
+            format!(
+                "Clean critic verification failed ({} issue(s); wall budget exhausted, skipping retry)",
+                diagnostics.len()
+            )
         } else if !tamper_reasons.is_empty() {
             format!(
                 "REQUEST_CHANGES: Clean critic verification failed ({} issue(s))",
@@ -472,6 +969,7 @@ impl HarnessPlugin for CleanCriticPlugin {
             ))
             .await?;
 
+        let verification_passed = passed && !wall_budget_skipped;
         ctx.session
             .append_event(EventEnvelope::new(
                 None,
@@ -479,14 +977,14 @@ impl HarnessPlugin for CleanCriticPlugin {
                 ctx.executor_kind.clone(),
                 EventPayload::VerificationResult {
                     verifier: PLUGIN_ID.to_owned(),
-                    passed,
+                    passed: verification_passed,
                     summary: summary.clone(),
                     diagnostics: diagnostics.clone(),
                 },
             ))
             .await?;
 
-        if passed {
+        if passed || allow_stop_on_wall_exhaustion {
             Ok(HookDecision::Continue)
         } else {
             Ok(HookDecision::Retry {

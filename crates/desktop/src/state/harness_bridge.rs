@@ -16,7 +16,8 @@ use qioqio_daemon::{
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    ApprovalTier, TaskSource, ThreadMilestone, ThreadTaskItem, ToolKind, ToolStatus, WorkLogEntry,
+    ApprovalTier, MissionSnapshotSummary, TaskSource, ThreadMilestone, ThreadTaskItem, ToolKind,
+    ToolStatus, WorkLogEntry,
 };
 use crate::state::live_turn::{
     AcpDynamicConfigOption, parse_acp_config_options, parse_plan_update_payload,
@@ -111,6 +112,9 @@ pub enum HarnessUiDelta {
         kept_messages_count: usize,
         active_context_tokens_est: u64,
         is_historical: bool,
+    },
+    MissionSnapshotUpdated {
+        snapshot: MissionSnapshotSummary,
     },
     Disconnected {
         reason: String,
@@ -336,10 +340,70 @@ impl HarnessSessionBridge {
             .map_err(|_| anyhow!("harness bridge channel closed"))
     }
 
+    pub fn send_pause(&self, release_lock: bool) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::Pause { release_lock })
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
+    pub fn send_resume(&self) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::Resume)
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_mission_control(
+        &self,
+        mission_id: impl Into<String>,
+        unit_id: Option<String>,
+        action: impl Into<String>,
+        release_lock: bool,
+        message: Option<String>,
+        additional_tokens: Option<u64>,
+        additional_wall_secs: Option<u64>,
+    ) -> Result<()> {
+        let frame = encode_mission_control_frame(
+            mission_id,
+            unit_id,
+            action,
+            release_lock,
+            message,
+            additional_tokens,
+            additional_wall_secs,
+        );
+        self.cmd_tx
+            .send(frame)
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
     pub fn detach(&self) -> Result<()> {
         self.cmd_tx
             .send(ClientFrame::Detach)
             .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+}
+
+/// Pure encoder constructing a [`ClientFrame::MissionControl`] wire command.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn encode_mission_control_frame(
+    mission_id: impl Into<String>,
+    unit_id: Option<String>,
+    action: impl Into<String>,
+    release_lock: bool,
+    message: Option<String>,
+    additional_tokens: Option<u64>,
+    additional_wall_secs: Option<u64>,
+) -> ClientFrame {
+    ClientFrame::MissionControl {
+        mission_id: mission_id.into(),
+        unit_id,
+        action: action.into(),
+        release_lock,
+        message,
+        additional_tokens,
+        additional_wall_secs,
     }
 }
 
@@ -721,6 +785,11 @@ pub fn translate_server_frame_with_baseline(
                         .unwrap_or_else(|| "Nothing to compact.".to_owned()),
                 }]
             }
+        }
+        ServerFrame::MissionSummarySnapshot(snapshot) => {
+            vec![HarnessUiDelta::MissionSnapshotUpdated {
+                snapshot: snapshot.into(),
+            }]
         }
         ServerFrame::Error { code, message } => vec![HarnessUiDelta::Notice {
             kind: format!("error:{code}"),

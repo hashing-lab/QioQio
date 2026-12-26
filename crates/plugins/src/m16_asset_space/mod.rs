@@ -21,17 +21,21 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use qioqio_assets::{
-    AssetMatrixQuery, AssetScope, AssetSpacePaths, AssetStore, AssetStoreConfig,
-    DEFAULT_MAX_BLOB_BYTES, Sensitivity,
+    AssetKind, AssetMatrixQuery, AssetScope, AssetSpacePaths, AssetStore, AssetStoreConfig,
+    DEFAULT_MAX_BLOB_BYTES, NewAssetInput, Sensitivity, UpdateAssetInput,
 };
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, ChatMessage, CoreResult, Durability, HarnessPlugin,
-    HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionId, Tool,
+    AgentRunOutcome, AgentStartContext, ChatMessage, CoreError, CoreResult, Durability,
+    HarnessPlugin, HookDecision, ModelHookContext, PluginContext, PluginMetadata, SessionId, Tool,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 use crate::m10_safety_guard::{Redactor, canonicalize_with_nonexistent_tail};
-use crate::state_bridge::{DigestAnchorProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor};
+use crate::state_bridge::{
+    AssetSyncProvider, BridgeAssetInput, BridgeAssetSyncReport, DigestAnchorProvider,
+    MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor,
+};
 
 pub const PLUGIN_ID: &str = "m16_asset_space";
 
@@ -481,7 +485,31 @@ impl DigestAnchorProvider for AssetSpacePlugin {
         if !self.config.inject_session_hint || self.config.max_hint_chars == 0 {
             return Ok(None);
         }
-        let ctx_env = self.session_env_for(&ctx.session_id);
+        self.render_session_anchor_inner(ctx, MAX_DIGEST_ANCHOR_CHARS)
+            .await
+    }
+}
+
+impl AssetSpacePlugin {
+    async fn render_session_anchor_inner(
+        &self,
+        ctx: &PluginContext,
+        max_chars: usize,
+    ) -> CoreResult<Option<String>> {
+        if max_chars == 0 {
+            return Ok(None);
+        }
+        let mut ctx_env = self.session_env_for(&ctx.session_id);
+        if !ctx_env.contains_key("QIOQIO_ASSET_SESSION_DIR")
+            && let Some(sdir) = ctx
+                .metadata
+                .get("asset_session_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            ctx_env.insert("QIOQIO_ASSET_SESSION_DIR".to_owned(), sdir.to_owned());
+        }
         let Some(store) = self.open_existing_scope_store(
             AssetScope::Session,
             &ctx_env,
@@ -580,6 +608,291 @@ impl DigestAnchorProvider for AssetSpacePlugin {
             "\nCall `asset_search(mode=\"graph\"|\"matrix\"|\"path\", scope=\"session\")` for full topology.",
         );
         let redacted = self.redactor.redact_str(&out).await;
-        Ok(Some(clip_digest_anchor(&redacted, MAX_DIGEST_ANCHOR_CHARS)))
+        Ok(Some(clip_digest_anchor(&redacted, max_chars)))
+    }
+}
+
+fn map_bridge_asset_kind(raw: &str) -> AssetKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "file" => AssetKind::File,
+        "image" => AssetKind::Image,
+        "document" | "handoff" => AssetKind::Document,
+        "snippet" | "evidence" => AssetKind::Snippet,
+        "note" | "finding" => AssetKind::Note,
+        _ => AssetKind::Entity,
+    }
+}
+
+fn is_bridge_item_secret(item: &BridgeAssetInput) -> bool {
+    item.kind.eq_ignore_ascii_case("secret")
+        || item.scope_dims.iter().any(|d| d.eq_ignore_ascii_case("secret"))
+}
+
+#[async_trait]
+impl AssetSyncProvider for AssetSpacePlugin {
+    async fn pull_startup_context(
+        &self,
+        ctx: &PluginContext,
+        max_items: usize,
+    ) -> CoreResult<Vec<BridgeAssetInput>> {
+        if max_items == 0 {
+            return Ok(Vec::new());
+        }
+        let mut ctx_env = self.session_env_for(&ctx.session_id);
+        if !ctx_env.contains_key("QIOQIO_ASSET_SESSION_DIR")
+            && let Some(sdir) = ctx
+                .metadata
+                .get("asset_session_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            ctx_env.insert("QIOQIO_ASSET_SESSION_DIR".to_owned(), sdir.to_owned());
+        }
+
+        let mut out = Vec::new();
+        for scope in [AssetScope::Session, AssetScope::Project] {
+            if out.len() >= max_items {
+                break;
+            }
+            let Some(store) =
+                self.open_existing_scope_store(scope, &ctx_env, &ctx.workspace_root, &ctx.work_dir)
+            else {
+                continue;
+            };
+            let remaining = max_items.saturating_sub(out.len());
+            let Ok(assets) = store.list(None, None, remaining.max(16)) else {
+                continue;
+            };
+            for asset in assets {
+                if out.len() >= max_items {
+                    break;
+                }
+                if asset.sensitivity == Sensitivity::Secret {
+                    continue;
+                }
+                let title = self.redactor.redact_str(&asset.title).await;
+                let summary = if asset.summary.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.redactor.redact_str(&asset.summary).await)
+                };
+                let location = match asset
+                    .external_path
+                    .as_deref()
+                    .or_else(|| asset.attrs_json.get("location").and_then(Value::as_str))
+                {
+                    Some(loc) if !loc.trim().is_empty() => {
+                        Some(self.redactor.redact_str(loc).await)
+                    }
+                    _ => None,
+                };
+                let vantage = asset
+                    .attrs_json
+                    .get("vantage")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let kind = asset
+                    .attrs_json
+                    .get("bridge_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| asset.kind.as_str())
+                    .to_owned();
+                let scope_dims = asset
+                    .attrs_json
+                    .get("scope_dims")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_else(|| asset.tags.clone());
+                let evidence_event_id = asset
+                    .attrs_json
+                    .get("evidence_event_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let source_unit_id = asset
+                    .attrs_json
+                    .get("source_unit_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                out.push(BridgeAssetInput {
+                    title,
+                    kind,
+                    status: asset.status,
+                    vantage,
+                    scope_dims,
+                    summary,
+                    location,
+                    evidence_event_id,
+                    source_unit_id,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn sync_frontier_assets(
+        &self,
+        ctx: &PluginContext,
+        items: &[BridgeAssetInput],
+    ) -> CoreResult<BridgeAssetSyncReport> {
+        if items.is_empty() {
+            return Ok(BridgeAssetSyncReport::default());
+        }
+        let mut ctx_env = self.session_env_for(&ctx.session_id);
+        if !ctx_env.contains_key("QIOQIO_ASSET_SESSION_DIR")
+            && let Some(sdir) = ctx
+                .metadata
+                .get("asset_session_dir")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            ctx_env.insert("QIOQIO_ASSET_SESSION_DIR".to_owned(), sdir.to_owned());
+        }
+
+        let Some(dir) = resolve_scope_dir(
+            &self.config,
+            AssetScope::Session,
+            &ctx_env,
+            &ctx.workspace_root,
+        ) else {
+            return Ok(BridgeAssetSyncReport {
+                upserted_ids: Vec::new(),
+                skipped: items.len(),
+            });
+        };
+        check_untrusted_containment(
+            self.config.untrusted_repo,
+            &dir,
+            &ctx.workspace_root,
+            &ctx.work_dir,
+        )
+        .map_err(CoreError::SafetyViolation)?;
+
+        let store = open_or_get_cached_store(
+            &self.stores,
+            &dir,
+            AssetScope::Session,
+            &self.store_config(),
+            true,
+        )
+        .map_err(|e| CoreError::plugin(PLUGIN_ID, e))?
+        .ok_or_else(|| CoreError::plugin(PLUGIN_ID, "failed to open session AssetStore"))?;
+
+        let existing = store.list(None, None, 1000).unwrap_or_default();
+        let mut existing_by_key: BTreeMap<(String, String, String), String> = BTreeMap::new();
+        for rec in existing {
+            let v = rec
+                .attrs_json
+                .get("vantage")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let bkind = rec
+                .attrs_json
+                .get("bridge_kind")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| rec.kind.as_str())
+                .trim()
+                .to_ascii_lowercase();
+            existing_by_key.insert((bkind, rec.title.clone(), v), rec.id);
+        }
+
+        let mut report = BridgeAssetSyncReport::default();
+        for item in items {
+            let raw_title = item.title.trim();
+            if raw_title.is_empty() {
+                report.skipped += 1;
+                continue;
+            }
+            let title = self.redactor.redact_str(raw_title).await;
+            let summary = match item.summary.as_deref() {
+                Some(s) if !s.trim().is_empty() => self.redactor.redact_str(s.trim()).await,
+                _ => String::new(),
+            };
+            let location = match item.location.as_deref() {
+                Some(loc) if !loc.trim().is_empty() => {
+                    Some(self.redactor.redact_str(loc.trim()).await)
+                }
+                _ => None,
+            };
+            let vantage = item.vantage.trim().to_ascii_lowercase();
+            let bridge_kind = item.kind.trim().to_ascii_lowercase();
+            let kind = map_bridge_asset_kind(&bridge_kind);
+            let sensitivity = if is_bridge_item_secret(item) {
+                Sensitivity::Secret
+            } else {
+                Sensitivity::Normal
+            };
+            let status = if item.status.trim().is_empty() {
+                "discovered".to_owned()
+            } else {
+                item.status.trim().to_ascii_lowercase()
+            };
+
+            let mut attrs = BTreeMap::new();
+            attrs.insert("vantage".to_owned(), json!(vantage));
+            attrs.insert("bridge_kind".to_owned(), json!(bridge_kind));
+            attrs.insert("scope_dims".to_owned(), json!(item.scope_dims));
+            if let Some(ref loc) = location {
+                attrs.insert("location".to_owned(), json!(loc));
+            }
+            if let Some(ref ev) = item.evidence_event_id {
+                attrs.insert("evidence_event_id".to_owned(), json!(ev));
+            }
+            if let Some(ref su) = item.source_unit_id {
+                attrs.insert("source_unit_id".to_owned(), json!(su));
+            }
+
+            let lookup_key = (bridge_kind.clone(), title.clone(), vantage.clone());
+            if let Some(existing_id) = existing_by_key.get(&lookup_key) {
+                let res = store.update(UpdateAssetInput {
+                    id: existing_id.clone(),
+                    title: Some(title),
+                    summary: Some(summary),
+                    inline_text: None,
+                    mime_type: None,
+                    attrs_json: Some(attrs),
+                    tags: Some(item.scope_dims.clone()),
+                    status: Some(status),
+                    sensitivity: Some(sensitivity),
+                });
+                match res {
+                    Ok(rec) => report.upserted_ids.push(rec.id),
+                    Err(_) => report.skipped += 1,
+                }
+            } else {
+                let mut input = NewAssetInput::inline(kind, title.clone(), summary.clone());
+                input.summary = summary;
+                input.attrs_json = attrs;
+                input.tags = item.scope_dims.clone();
+                input.status = Some(status);
+                input.sensitivity = sensitivity;
+                match store.put(input) {
+                    Ok(rec) => {
+                        existing_by_key.insert(lookup_key, rec.id.clone());
+                        report.upserted_ids.push(rec.id);
+                    }
+                    Err(_) => report.skipped += 1,
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    async fn render_compact_asset_index(
+        &self,
+        ctx: &PluginContext,
+        max_chars: usize,
+    ) -> CoreResult<Option<String>> {
+        self.render_session_anchor_inner(ctx, max_chars).await
     }
 }

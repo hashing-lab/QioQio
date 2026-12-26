@@ -84,6 +84,20 @@ pub trait DaemonSessionBackend: Send + Sync {
     /// Requests cancellation of the currently running turn.
     async fn cancel_current_turn(&self, target_agent: Option<String>) -> DaemonResult<()>;
 
+    /// Pauses the hosted session (`release_lock = false` for hot suspend; `true` for cold suspend).
+    async fn pause(&self, _release_lock: bool) -> DaemonResult<()> {
+        Err(DaemonError::Unsupported(
+            "pause control is not supported by this session backend".to_owned(),
+        ))
+    }
+
+    /// Resumes a paused session.
+    async fn resume(&self) -> DaemonResult<()> {
+        Err(DaemonError::Unsupported(
+            "resume control is not supported by this session backend".to_owned(),
+        ))
+    }
+
     /// Rewinds the session's event head (and optionally workspace) to `target_event_id`.
     async fn rewind(&self, target_event_id: EventId, include_workspace: bool) -> DaemonResult<()>;
 
@@ -151,6 +165,12 @@ pub struct RecordedRewind {
     pub include_workspace: bool,
 }
 
+/// Recorded pause/resume invocation in [`MockSessionBackend`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedPause {
+    pub release_lock: bool,
+}
+
 struct MockState {
     status: SessionStatus,
     pending_hitl: HashMap<String, (PendingHitlItem, oneshot::Sender<HitlResolution>)>,
@@ -158,6 +178,8 @@ struct MockState {
     steers: Vec<RecordedSteer>,
     cancels: Vec<Option<String>>,
     rewinds: Vec<RecordedRewind>,
+    pauses: Vec<RecordedPause>,
+    resumes: usize,
     shutdown_called: bool,
 }
 
@@ -207,6 +229,8 @@ impl MockSessionBackend {
                 steers: Vec::new(),
                 cancels: Vec::new(),
                 rewinds: Vec::new(),
+                pauses: Vec::new(),
+                resumes: 0,
                 shutdown_called: false,
             }),
         });
@@ -327,6 +351,16 @@ impl MockSessionBackend {
         self.state.lock().await.rewinds.clone()
     }
 
+    /// Returns recorded pause commands.
+    pub async fn recorded_pauses(&self) -> Vec<RecordedPause> {
+        self.state.lock().await.pauses.clone()
+    }
+
+    /// Returns count of recorded resume commands.
+    pub async fn recorded_resumes(&self) -> usize {
+        self.state.lock().await.resumes
+    }
+
     /// Returns whether `shutdown()` was invoked on the backend.
     pub async fn was_shutdown_called(&self) -> bool {
         self.state.lock().await.shutdown_called
@@ -403,6 +437,20 @@ impl DaemonSessionBackend for MockSessionBackend {
 
     async fn cancel_current_turn(&self, target_agent: Option<String>) -> DaemonResult<()> {
         self.state.lock().await.cancels.push(target_agent);
+        Ok(())
+    }
+
+    async fn pause(&self, release_lock: bool) -> DaemonResult<()> {
+        let mut guard = self.state.lock().await;
+        guard.pauses.push(RecordedPause { release_lock });
+        guard.status = SessionStatus::Paused;
+        Ok(())
+    }
+
+    async fn resume(&self) -> DaemonResult<()> {
+        let mut guard = self.state.lock().await;
+        guard.resumes = guard.resumes.saturating_add(1);
+        guard.status = SessionStatus::Active;
         Ok(())
     }
 

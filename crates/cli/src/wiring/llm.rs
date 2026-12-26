@@ -255,45 +255,87 @@ fn output_ceiling_with_context(context_window: Option<u64>, persist: bool) -> Ou
 
 pub(crate) type RoleLlmWithGuard = (Arc<dyn LlmProvider>, Option<Arc<PrefixStabilityGuard>>);
 
+pub(super) const DEFAULT_TRANSIENT_MAX_RETRIES: u32 = 5;
+pub(super) const DEFAULT_TRANSIENT_INITIAL_BACKOFF_MS: u64 = 1_500;
+pub(super) const DEFAULT_TRANSIENT_MAX_BACKOFF_MS: u64 = 30_000;
+
+/// Resolves transient HTTP 429 / 5xx / network retry budget and exponential backoff bounds.
+///
+/// Defaults for live providers: up to 5 retries with jittered exponential backoff starting at
+/// 1.5s up to 30s (overridable via `QIOQIO_LLM_429_MAX_RETRIES`, `QIOQIO_LLM_429_BACKOFF_MS`,
+/// and `QIOQIO_LLM_429_MAX_BACKOFF_MS`). Mock / unit-test paths keep short millisecond windows.
+pub(super) fn transient_backoff_policy(
+    is_mock: bool,
+) -> (u32, std::time::Duration, std::time::Duration) {
+    let max_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(DEFAULT_TRANSIENT_MAX_RETRIES);
+    let default_initial_ms = if cfg!(test) || is_mock {
+        10
+    } else {
+        DEFAULT_TRANSIENT_INITIAL_BACKOFF_MS
+    };
+    let default_max_ms = if cfg!(test) || is_mock {
+        1_000
+    } else {
+        DEFAULT_TRANSIENT_MAX_BACKOFF_MS
+    };
+    let initial_ms: u64 = std::env::var("QIOQIO_LLM_429_BACKOFF_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_initial_ms);
+    let max_ms: u64 = std::env::var("QIOQIO_LLM_429_MAX_BACKOFF_MS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(default_max_ms)
+        .max(initial_ms);
+    (
+        max_retries,
+        std::time::Duration::from_millis(initial_ms),
+        std::time::Duration::from_millis(max_ms),
+    )
+}
+
 fn wrap_with_failover(
     profile: &ProfileConfig,
     pool_name: String,
     primary: Arc<dyn LlmProvider>,
     fallbacks: Vec<FailoverTarget>,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    is_mock: bool,
 ) -> Result<RoleLlmWithGuard> {
-    let provider = if fallbacks.is_empty() && rate_limit_tracker.is_none() {
-        primary
-    } else {
-        let targets = std::iter::once(FailoverTarget::new(primary))
-            .chain(fallbacks)
-            .collect();
-        let rl_retries: u32 = std::env::var("QIOQIO_LLM_429_MAX_RETRIES")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(3);
-        let rl_initial_ms: u64 = std::env::var("QIOQIO_LLM_429_BACKOFF_MS")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(if cfg!(test) { 10 } else { 1_500 });
-        let mut pool = FailoverProviderPool::new(
-            pool_name,
-            targets,
-            FailoverConfig {
-                cooldown: std::time::Duration::from_secs(profile.model.failover.cooldown_secs),
-                fail_over_on_all_model_errors: false,
-            },
-        )?
-        .with_rate_limit_backoff(
-            rl_retries,
-            std::time::Duration::from_millis(rl_initial_ms),
-            std::time::Duration::from_secs(if cfg!(test) { 1 } else { 12 }),
-        );
-        if let Some(tracker) = rate_limit_tracker {
-            pool = pool.with_rate_limit_tracker(tracker);
-        }
-        Arc::new(pool)
-    };
+    // Live providers ALWAYS go through `FailoverProviderPool` (even with a single target and no
+    // external tracker) so transient 429 / 502 / 503 / 504 / overloaded errors receive bounded
+    // jittered exponential backoff instead of aborting the session immediately.
+    let provider: Arc<dyn LlmProvider> =
+        if is_mock && fallbacks.is_empty() && rate_limit_tracker.is_none() {
+            primary
+        } else {
+            let single_target = fallbacks.is_empty();
+            let targets = std::iter::once(FailoverTarget::new(primary))
+                .chain(fallbacks)
+                .collect();
+            let (rl_retries, rl_initial, rl_max) = transient_backoff_policy(is_mock);
+            let mut pool = FailoverProviderPool::new(
+                pool_name,
+                targets,
+                FailoverConfig {
+                    cooldown: std::time::Duration::from_secs(profile.model.failover.cooldown_secs),
+                    fail_over_on_all_model_errors: false,
+                },
+            )?
+            .with_rate_limit_backoff(rl_retries, rl_initial, rl_max);
+            if single_target {
+                // Single-provider pools have no backup tier to fail over to; fail open instead
+                // of locking out subsequent turns for `cooldown_secs` with `[transient:cooldown]`.
+                pool = pool.with_fail_open_on_all_cooldown(true);
+            }
+            if let Some(tracker) = rate_limit_tracker {
+                pool = pool.with_rate_limit_tracker(tracker);
+            }
+            Arc::new(pool)
+        };
     // All targets receive the same logical prefix. Keep one baseline so session
     // resets also cover alternate endpoints and whichever target is tried first.
     let guard = Arc::new(PrefixStabilityGuard::new(provider));
@@ -405,6 +447,7 @@ fn build_live_pool(
         primary,
         fallbacks,
         rate_limit_tracker,
+        false,
     )
 }
 
@@ -444,6 +487,7 @@ pub(crate) fn build_llm_for_role_with_guard_and_tracker(
             primary,
             fallbacks,
             rate_limit_tracker,
+            true,
         );
     }
     build_live_llm_provider_with_guard(profile, rate_limit_tracker)
@@ -811,5 +855,105 @@ mod tests {
             bodies[3]["output_config"]["effort"], "low",
             "urgent salvage Minimal effort must bypass min_reasoning_effort floor and emit low"
         );
+    }
+
+    #[tokio::test]
+    async fn single_provider_live_pool_without_fallbacks_or_tracker_retries_http_429_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let mut profile = ProfileConfig::default();
+        profile.model.provider = "anthropic".to_owned();
+        profile.model.fallback_models.clear();
+        let (pool, _) = build_live_pool(
+            &profile,
+            None,
+            false,
+            |name| match name {
+                "ANTHROPIC_API_KEY" => Some("anth-test-key".to_owned()),
+                "ANTHROPIC_BASE_URL" => Some(base_url.clone()),
+                _ => None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        let body_1302 = r#"{"type":"error","error":{"type":"rate_limit_error","code":"1302","message":"[1302][rate limited]"}}"#;
+        let sse_ok = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"custom-m\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"recovered-single-provider\"}}\n\n",
+            "event: content_block_stop\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                ("429 Too Many Requests", "application/json", body_1302),
+                ("429 Too Many Requests", "application/json", body_1302),
+                ("200 OK", "text/event-stream", sse_ok),
+            ];
+            let mut hits = 0usize;
+            for (status, mime, body) in responses {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if length > 0 {
+                    let mut req_bytes = vec![0u8; length];
+                    socket.read_exact(&mut req_bytes).await.unwrap();
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                socket.shutdown().await.unwrap();
+                hits += 1;
+            }
+            hits
+        });
+
+        let mut stream = pool
+            .stream(LlmRequest {
+                model: "custom-m".to_owned(),
+                static_system_prefix: String::new(),
+                messages: vec![ChatMessage::user("ping")],
+                tools: Vec::new(),
+                visible_tool_mask: None,
+                reasoning_effort: None,
+                cache_hint: None,
+                temperature: None,
+                max_tokens: Some(64),
+                timeout_ms: Some(5_000),
+            })
+            .await
+            .expect("single-provider live pool must retry transient HTTP 429 and recover");
+        let mut final_text = String::new();
+        while let Some(chunk) = stream.recv().await {
+            if let LlmStreamChunk::Done(resp) = chunk.unwrap() {
+                final_text = resp.content;
+            }
+        }
+        assert_eq!(final_text, "recovered-single-provider");
+        assert_eq!(server.await.unwrap(), 3);
     }
 }

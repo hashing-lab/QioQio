@@ -1497,3 +1497,167 @@ async fn timed_out_native_subagent_salvages_steps_tokens_and_last_assistant_note
     assert!(outcome.summary.contains("[Salvaged Partial Progress]"));
     assert!(outcome.summary.contains("Fingerprinted FastAPI backend on port 8000."));
 }
+
+#[tokio::test]
+async fn parallel_native_subagent_budget_exceeded_salvages_progress_without_aborting_parent() {
+    use qioqio_core::{RegistryToolRunner, Role, ToolCallSpec, ToolDispatcher};
+    use qioqio_tools::ToolScheduler;
+
+    struct SiblingAndBudgetLlm;
+
+    #[async_trait]
+    impl LlmProvider for SiblingAndBudgetLlm {
+        fn provider_id(&self) -> &str {
+            "sibling-and-budget-llm"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            let prompt_blob = request
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if prompt_blob.contains("HIT_BUDGET_LIMIT") {
+                let assistant_turns = request
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == Role::Assistant)
+                    .count();
+                if assistant_turns == 0 {
+                    // Turn 1: emit partial findings + a tool call so step 2 runs next.
+                    return Ok(LlmResponse {
+                        model: request.model,
+                        content: "Partial handoff: verified src/Vault.sol:1 guard check.".to_owned(),
+                        reasoning_content: None,
+                        tool_calls: vec![ToolCallSpec {
+                            call_id: ToolCallId::from_string("c-read-1"),
+                            name: "read".to_owned(),
+                            arguments: json!({ "path": "src/Vault.sol" }),
+                            opaque_state: None,
+                        }],
+                        usage: TokenUsage {
+                            input_tokens: 15,
+                            output_tokens: 10,
+                            ..TokenUsage::default()
+                        },
+                        finish_reason: FinishReason::ToolCalls,
+                        opaque_state: None,
+                    });
+                }
+                // Turn 2: simulate child m10_safety_guard raising CoreError::BudgetExceeded!
+                return Err(qioqio_core::CoreError::BudgetExceeded(
+                    "steps 2 >= limit 2".to_owned(),
+                ));
+            }
+            Ok(LlmResponse {
+                model: request.model,
+                content: "Worker-1 completed full analysis of src/Vault.sol:1.".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage {
+                    input_tokens: 12,
+                    output_tokens: 8,
+                    ..TokenUsage::default()
+                },
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/Vault.sol"), "contract Vault {}\n").unwrap();
+
+    let mut child_reg = ToolRegistry::new();
+    register_atomic_tools(&mut child_reg).unwrap();
+    let child_reg_arc = Arc::new(StdRwLock::new(child_reg));
+    let parent_session = make_parent_session();
+
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig {
+            subagent_to_leader_messaging: false,
+            leader_to_subagent_steering: false,
+            ..MultiAgentOrchestratorConfig::default()
+        },
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default()
+            .with_expose_spawn_subagent_tool(true)
+            .with_native_runtime(NativeSubagentRuntime::new(
+                Arc::new(SiblingAndBudgetLlm),
+                Arc::clone(&child_reg_arc),
+            ))
+            .with_parent_session(Arc::clone(&parent_session)),
+    );
+
+    let mut parent_reg = ToolRegistry::new();
+    parent_reg
+        .register_builtin(Arc::new(SpawnSubagentTool::new(plugin.subagent_delegate())))
+        .unwrap();
+    let runner = RegistryToolRunner(&parent_reg);
+    let scheduler = ToolScheduler::new();
+    let tctx = make_tool_ctx(dir.path());
+
+    let batch = vec![
+        ToolCallSpec {
+            call_id: ToolCallId::from_string("w1"),
+            name: "spawn_subagent".to_owned(),
+            arguments: json!({
+                "task": "Analyze Vault.sol cleanly",
+                "executor": "native",
+                "strategy": "static_search"
+            }),
+            opaque_state: None,
+        },
+        ToolCallSpec {
+            call_id: ToolCallId::from_string("w2"),
+            name: "spawn_subagent".to_owned(),
+            arguments: json!({
+                "task": "HIT_BUDGET_LIMIT deep scan",
+                "executor": "native",
+                "strategy": "static_search",
+                "max_steps": 2
+            }),
+            opaque_state: None,
+        },
+    ];
+
+    let results = scheduler
+        .dispatch_batch(batch, &tctx, &runner)
+        .await
+        .expect("child BudgetExceeded must not abort parallel parent batch");
+    assert_eq!(results.len(), 2);
+
+    let out1: SubagentOutcome = serde_json::from_str(&results[0].output.content).unwrap();
+    assert!(!out1.aborted);
+    assert!(
+        out1.summary.contains("Worker-1 completed full analysis"),
+        "sibling worker-1 result must remain intact: {}",
+        out1.summary
+    );
+
+    let out2: SubagentOutcome = serde_json::from_str(&results[1].output.content).unwrap();
+    assert!(out2.aborted);
+    assert!(
+        out2.summary
+            .contains("Subagent stopped on budget limit (steps 2 >= limit 2)."),
+        "worker-2 summary must explain budget limit: {}",
+        out2.summary
+    );
+    assert!(
+        out2.summary.contains("[Salvaged Partial Progress]")
+            && out2.summary.contains("Partial handoff: verified src/Vault.sol:1"),
+        "worker-2 summary must include salvaged partial handoff: {}",
+        out2.summary
+    );
+    assert_eq!(out2.used_steps, 1);
+    assert!(
+        out2.file_line_refs.iter().any(|r| r.contains("src/Vault.sol:1")),
+        "salvaged citations should be extracted: {:?}",
+        out2.file_line_refs
+    );
+}

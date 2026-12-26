@@ -382,7 +382,9 @@ pub fn is_transient_error(err: &CoreError) -> bool {
                 || lower.contains("502")
                 || lower.contains("503")
                 || lower.contains("504")
+                || lower.contains("529")
                 || lower.contains("500")
+                || lower.contains("overloaded")
                 || lower.contains("connection")
                 || lower.contains("temporarily unavailable")
         }
@@ -510,6 +512,7 @@ struct RateLimitAimdState {
     last_recovery_at: Option<Instant>,
     clean_successes_since_change: u32,
     throttle_steps: u32,
+    next_retry_slot: Option<Instant>,
 }
 
 /// Thread-safe 429 / rate-limit telemetry shared between [`FailoverProviderPool`]
@@ -559,6 +562,7 @@ impl RateLimitTracker {
         if let Ok(mut state) = self.aimd.lock() {
             state.clean_successes_since_change =
                 state.clean_successes_since_change.saturating_add(1);
+            state.next_retry_slot = None;
         }
     }
 
@@ -566,6 +570,65 @@ impl RateLimitTracker {
     /// the cumulative `total_429` counter.
     pub fn reset(&self) {
         self.consecutive_429.store(0, Ordering::SeqCst);
+        if let Ok(mut state) = self.aimd.lock() {
+            state.next_retry_slot = None;
+        }
+    }
+
+    fn stagger_step(base: Duration) -> Duration {
+        if base.is_zero() {
+            return Duration::ZERO;
+        }
+        let quarter_ms = u64::try_from(base.as_millis() / 4).unwrap_or(750);
+        Duration::from_millis(quarter_ms.clamp(1, 750))
+    }
+
+    /// Computes a staggered backoff delay coordinated across all concurrent callers sharing
+    /// this tracker so simultaneous 429s spread out instead of stampeding the upstream.
+    pub fn reserve_backoff_delay(&self, min_delay: Duration, max_delay: Duration) -> Duration {
+        let max_delay = max_delay.max(min_delay);
+        if max_delay.is_zero() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let min_target = now + min_delay;
+        let max_target = now + max_delay;
+        let stagger = Self::stagger_step(min_delay);
+
+        let Ok(mut state) = self.aimd.lock() else {
+            return min_delay.min(max_delay);
+        };
+        let slot = match state.next_retry_slot {
+            Some(prev) if prev > now => min_target.max(prev + stagger).min(max_target),
+            _ => min_target,
+        };
+        state.next_retry_slot = Some(slot);
+        slot.saturating_duration_since(now)
+    }
+
+    /// Returns a bounded stagger delay for a newly arriving call while sibling callers on
+    /// this tracker are actively backing off from consecutive 429s. Returns `Duration::ZERO`
+    /// whenever the tracker is healthy or the backoff window has elapsed.
+    pub fn active_pacing_delay(&self, stagger_base: Duration, max_delay: Duration) -> Duration {
+        if self.consecutive_429() == 0 || max_delay.is_zero() {
+            return Duration::ZERO;
+        }
+        let now = Instant::now();
+        let max_target = now + max_delay;
+        let stagger = Self::stagger_step(stagger_base);
+        let Ok(mut state) = self.aimd.lock() else {
+            return Duration::ZERO;
+        };
+        let Some(prev) = state.next_retry_slot else {
+            return Duration::ZERO;
+        };
+        if prev <= now {
+            state.next_retry_slot = None;
+            return Duration::ZERO;
+        }
+        let slot = (prev + stagger).min(max_target);
+        state.next_retry_slot = Some(slot);
+        slot.saturating_duration_since(now)
     }
 
     pub fn consecutive_429(&self) -> u32 {
@@ -655,6 +718,7 @@ pub struct FailoverProviderPool {
     rate_limit_max_retries: u32,
     rate_limit_initial_backoff: Duration,
     rate_limit_max_backoff: Duration,
+    backoff_jitter_seq: AtomicU64,
     tier_states: Mutex<Vec<TierHealthState>>,
     rate_limit_tracker: Arc<RateLimitTracker>,
     cooldown_store: Option<Arc<KeyCooldownStore>>,
@@ -681,7 +745,8 @@ impl FailoverProviderPool {
             fail_open_on_all_cooldown: false,
             rate_limit_max_retries: 0,
             rate_limit_initial_backoff: Duration::from_millis(1_500),
-            rate_limit_max_backoff: Duration::from_secs(12),
+            rate_limit_max_backoff: Duration::from_secs(30),
+            backoff_jitter_seq: AtomicU64::new(0),
             tier_states: Mutex::new(vec![TierHealthState::default(); len]),
             rate_limit_tracker: Arc::new(RateLimitTracker::new()),
             cooldown_store: None,
@@ -746,8 +811,13 @@ impl FailoverProviderPool {
         self
     }
 
-    fn rate_limit_backoff_for(&self, retry_attempt: u32) -> Duration {
-        if self.rate_limit_initial_backoff.is_zero() {
+    fn rate_limit_backoff_for(
+        &self,
+        retry_attempt: u32,
+        retry_after: Option<Duration>,
+        any_rate_limited: bool,
+    ) -> Duration {
+        if self.rate_limit_initial_backoff.is_zero() && retry_after.is_none() {
             return Duration::ZERO;
         }
         let mult = 1u32.checked_shl(retry_attempt.min(6)).unwrap_or(64);
@@ -755,12 +825,24 @@ impl FailoverProviderPool {
             .rate_limit_initial_backoff
             .saturating_mul(mult)
             .min(self.rate_limit_max_backoff);
-        // Deterministic low-overhead jitter (0..=25%) to de-synchronize concurrent callers.
-        let jitter_pct = ((self.rate_limit_tracker.total_429() + u64::from(retry_attempt)) % 5) * 5;
+        // Low-overhead jitter (0..=25%) to de-synchronize concurrent callers.
+        let seq = self.backoff_jitter_seq.fetch_add(1, Ordering::Relaxed);
+        let jitter_pct =
+            ((seq.wrapping_add(self.rate_limit_tracker.total_429()).wrapping_add(u64::from(retry_attempt))) % 6)
+                * 5;
         let base_ms = u64::try_from(base.as_millis()).unwrap_or(u64::MAX);
         let jitter_ms = base_ms.saturating_mul(jitter_pct) / 100;
-        Duration::from_millis(base_ms.saturating_add(jitter_ms))
-            .min(self.rate_limit_max_backoff)
+        let jittered = Duration::from_millis(base_ms.saturating_add(jitter_ms))
+            .min(self.rate_limit_max_backoff);
+        let desired = retry_after
+            .map_or(jittered, |ra| jittered.max(ra))
+            .min(self.rate_limit_max_backoff);
+        if any_rate_limited {
+            self.rate_limit_tracker
+                .reserve_backoff_delay(desired, self.rate_limit_max_backoff)
+        } else {
+            desired
+        }
     }
 
     /// Returns a handle to the [`RateLimitTracker`] updated by this pool.
@@ -989,6 +1071,24 @@ impl LlmProvider for FailoverProviderPool {
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
         let mut last_failures = Vec::new();
         for retry_attempt in 0..=self.rate_limit_max_retries {
+            if retry_attempt == 0
+                && self.targets.len() == 1
+                && self.rate_limit_max_retries > 0
+                && self.rate_limit_tracker.consecutive_429() > 0
+            {
+                let pace = self.rate_limit_tracker.active_pacing_delay(
+                    self.rate_limit_initial_backoff,
+                    self.rate_limit_max_backoff,
+                );
+                if !pace.is_zero() {
+                    tracing::debug!(
+                        pool = %self.pool_id,
+                        pace_ms = pace.as_millis() as u64,
+                        "rate_limit_pacing: staggering complete() behind active 429 backoff window"
+                    );
+                    tokio::time::sleep(pace).await;
+                }
+            }
             let candidates = self.candidate_indices()?;
             if candidates.is_empty() {
                 return Err(CoreError::Model(format!(
@@ -1002,6 +1102,7 @@ impl LlmProvider for FailoverProviderPool {
             let mut failed_indices: Vec<(usize, bool)> = Vec::new();
             let mut all_transient_retryable = true;
             let mut any_rate_limited = false;
+            let mut max_retry_after: Option<Duration> = None;
             for idx in candidates {
                 let target = &self.targets[idx];
                 let req = Self::prepare_request(&request, target);
@@ -1023,6 +1124,10 @@ impl LlmProvider for FailoverProviderPool {
                         if !is_transient_error(&err) {
                             all_transient_retryable = false;
                         }
+                        if let Some(ra) = crate::error::parse_retry_after_hint(&err) {
+                            max_retry_after =
+                                Some(max_retry_after.map_or(ra, |prev| prev.max(ra)));
+                        }
                         if !self.should_failover(&err) {
                             return Err(err);
                         }
@@ -1036,12 +1141,14 @@ impl LlmProvider for FailoverProviderPool {
                 && !failed_indices.is_empty()
                 && retry_attempt < self.rate_limit_max_retries
             {
-                let delay = self.rate_limit_backoff_for(retry_attempt);
+                let delay =
+                    self.rate_limit_backoff_for(retry_attempt, max_retry_after, any_rate_limited);
                 tracing::warn!(
                     pool = %self.pool_id,
                     retry = retry_attempt + 1,
                     max_retries = self.rate_limit_max_retries,
                     delay_ms = delay.as_millis() as u64,
+                    retry_after_ms = max_retry_after.map(|d| d.as_millis() as u64),
                     reason = if any_rate_limited {
                         "429"
                     } else {
@@ -1073,6 +1180,24 @@ impl LlmProvider for FailoverProviderPool {
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
         let mut last_failures = Vec::new();
         for retry_attempt in 0..=self.rate_limit_max_retries {
+            if retry_attempt == 0
+                && self.targets.len() == 1
+                && self.rate_limit_max_retries > 0
+                && self.rate_limit_tracker.consecutive_429() > 0
+            {
+                let pace = self.rate_limit_tracker.active_pacing_delay(
+                    self.rate_limit_initial_backoff,
+                    self.rate_limit_max_backoff,
+                );
+                if !pace.is_zero() {
+                    tracing::debug!(
+                        pool = %self.pool_id,
+                        pace_ms = pace.as_millis() as u64,
+                        "rate_limit_pacing: staggering stream() behind active 429 backoff window"
+                    );
+                    tokio::time::sleep(pace).await;
+                }
+            }
             let candidates = self.candidate_indices()?;
             if candidates.is_empty() {
                 return Err(CoreError::Model(format!(
@@ -1086,7 +1211,11 @@ impl LlmProvider for FailoverProviderPool {
             let mut failed_indices: Vec<(usize, bool)> = Vec::new();
             let mut all_transient_retryable = true;
             let mut any_rate_limited = false;
-            for idx in candidates {
+            let mut max_retry_after: Option<Duration> = None;
+            let candidate_count = candidates.len();
+            let has_transient_retry = retry_attempt < self.rate_limit_max_retries;
+            for (pos, idx) in candidates.into_iter().enumerate() {
+                let has_backup_candidate = pos + 1 < candidate_count;
                 let target = &self.targets[idx];
                 let req = Self::prepare_request(&request, target);
                 match target.provider.stream(req).await {
@@ -1135,6 +1264,10 @@ impl LlmProvider for FailoverProviderPool {
                             if !is_transient_error(&err) {
                                 all_transient_retryable = false;
                             }
+                            if let Some(ra) = crate::error::parse_retry_after_hint(&err) {
+                                max_retry_after =
+                                    Some(max_retry_after.map_or(ra, |prev| prev.max(ra)));
+                            }
                             if !self.should_failover(&err) {
                                 return Err(err);
                             }
@@ -1142,6 +1275,15 @@ impl LlmProvider for FailoverProviderPool {
                             failures.push(format!("{}: {err}", target.provider.provider_id()));
                         }
                         None => {
+                            if !has_backup_candidate
+                                && !has_transient_retry
+                                && failed_indices.is_empty()
+                            {
+                                self.record_success(idx);
+                                self.rate_limit_tracker.observe_success();
+                                let (_tx, empty_rx) = tokio::sync::mpsc::channel(1);
+                                return Ok(empty_rx);
+                            }
                             let err = qioqio_core::CoreError::Model(format!(
                                 "[transient:network] {}: stream closed immediately before emitting any chunk",
                                 target.provider.provider_id()
@@ -1159,6 +1301,10 @@ impl LlmProvider for FailoverProviderPool {
                         if !is_transient_error(&err) {
                             all_transient_retryable = false;
                         }
+                        if let Some(ra) = crate::error::parse_retry_after_hint(&err) {
+                            max_retry_after =
+                                Some(max_retry_after.map_or(ra, |prev| prev.max(ra)));
+                        }
                         if !self.should_failover(&err) {
                             return Err(err);
                         }
@@ -1172,12 +1318,14 @@ impl LlmProvider for FailoverProviderPool {
                 && !failed_indices.is_empty()
                 && retry_attempt < self.rate_limit_max_retries
             {
-                let delay = self.rate_limit_backoff_for(retry_attempt);
+                let delay =
+                    self.rate_limit_backoff_for(retry_attempt, max_retry_after, any_rate_limited);
                 tracing::warn!(
                     pool = %self.pool_id,
                     retry = retry_attempt + 1,
                     max_retries = self.rate_limit_max_retries,
                     delay_ms = delay.as_millis() as u64,
+                    retry_after_ms = max_retry_after.map(|d| d.as_millis() as u64),
                     reason = if any_rate_limited {
                         "429"
                     } else {

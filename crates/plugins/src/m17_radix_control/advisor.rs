@@ -125,7 +125,7 @@ pub fn maybe_spawn_advisor(
     let shared_cloned = Arc::clone(shared);
     let llm_cloned = Arc::clone(llm);
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _guard = AdvisorInFlightGuard {
             shared: Arc::clone(&shared_cloned),
         };
@@ -186,6 +186,7 @@ pub fn maybe_spawn_advisor(
             }
         }
     });
+    shared.track_bg_task(handle);
 }
 
 fn mark_advisor_terminal_unavailable(shared: &RadixSharedState, now_ms: u64) {

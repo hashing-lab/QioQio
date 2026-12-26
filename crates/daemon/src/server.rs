@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,9 +11,10 @@ use qioqio_core::{EventEnvelope, SessionId, SessionStatus};
 use crate::backend::{BackendNotification, DaemonSessionBackend, PendingHitlItem};
 use crate::cold_replay::count_events_jsonl_sync;
 pub use crate::framing::{FrameReader, FrameWriter, NdjsonFrameReader, NdjsonFrameWriter};
+use crate::mission::{MissionControlHandler, MissionControlRequest};
 use crate::protocol::{
-    ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, OutboundRedactor, ServerFrame,
-    SessionStatusSnapshot, constant_time_eq,
+    ClientFrame, DefaultSecretRedactor, MAX_FRAME_BYTES, MissionSummarySnapshot,
+    OutboundRedactor, ServerFrame, SessionStatusSnapshot, constant_time_eq,
 };
 pub use crate::server_loop::{serve_connection, serve_frame_session};
 use crate::webhook::{WebhookConfig, WebhookDispatcher, WebhookPayload};
@@ -26,6 +28,9 @@ pub struct DaemonHostConfig {
     pub broadcast_capacity: usize,
     pub max_frame_bytes: usize,
     pub max_memory_events: usize,
+    pub mission_control: Option<Arc<dyn MissionControlHandler>>,
+    pub workdir: Option<PathBuf>,
+    pub profile_name: Option<String>,
 }
 
 impl Default for DaemonHostConfig {
@@ -37,6 +42,9 @@ impl Default for DaemonHostConfig {
             broadcast_capacity: 1024,
             max_frame_bytes: MAX_FRAME_BYTES,
             max_memory_events: 4096,
+            mission_control: None,
+            workdir: None,
+            profile_name: None,
         }
     }
 }
@@ -55,6 +63,7 @@ pub enum LivePush {
         options: Vec<String>,
     },
     StatusUpdate(SessionStatusSnapshot),
+    MissionSummarySnapshot(MissionSummarySnapshot),
 }
 
 struct EventHistory {
@@ -401,6 +410,38 @@ impl DaemonSessionHost {
         (welcome, catchup, pending, live_rx)
     }
 
+    /// Broadcasts an authoritative [`MissionSummarySnapshot`] to all attached clients.
+    pub fn publish_mission_summary(&self, snapshot: MissionSummarySnapshot) {
+        let _ = self.live_tx.send(LivePush::MissionSummarySnapshot(snapshot));
+    }
+
+    /// Broadcasts an [`ActionableAlert`] to all attached clients.
+    pub fn publish_actionable_alert(&self, kind: String, message: String, options: Vec<String>) {
+        let _ = self.live_tx.send(LivePush::ActionableAlert {
+            kind,
+            message,
+            options,
+        });
+    }
+
+    /// Pauses this hosted session directly via its backend.
+    pub async fn pause(&self, release_lock: bool) -> crate::error::DaemonResult<()> {
+        let _guard = self.write_lock.lock().await;
+        self.backend.pause(release_lock).await?;
+        let snapshot = self.status_snapshot().await;
+        let _ = self.live_tx.send(LivePush::StatusUpdate(snapshot));
+        Ok(())
+    }
+
+    /// Resumes this hosted session directly via its backend.
+    pub async fn resume(&self) -> crate::error::DaemonResult<()> {
+        let _guard = self.write_lock.lock().await;
+        self.backend.resume().await?;
+        let snapshot = self.status_snapshot().await;
+        let _ = self.live_tx.send(LivePush::StatusUpdate(snapshot));
+        Ok(())
+    }
+
     pub(crate) async fn handle_client_command(&self, frame: ClientFrame) -> CommandOutcome {
         match frame {
             ClientFrame::Hello { .. } => CommandOutcome::Reply(Box::new(ServerFrame::Error {
@@ -500,6 +541,70 @@ impl DaemonSessionHost {
                     }
                     Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
                         code: "compact_failed".to_owned(),
+                        message: err.to_string(),
+                    })),
+                }
+            }
+            ClientFrame::Pause { release_lock } => {
+                let _guard = self.write_lock.lock().await;
+                match self.backend.pause(release_lock).await {
+                    Ok(()) => {
+                        let snapshot = self.status_snapshot().await;
+                        CommandOutcome::Reply(Box::new(ServerFrame::StatusUpdate {
+                            status_snapshot: snapshot,
+                        }))
+                    }
+                    Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
+                        code: "pause_failed".to_owned(),
+                        message: err.to_string(),
+                    })),
+                }
+            }
+            ClientFrame::Resume => {
+                let _guard = self.write_lock.lock().await;
+                match self.backend.resume().await {
+                    Ok(()) => {
+                        let snapshot = self.status_snapshot().await;
+                        CommandOutcome::Reply(Box::new(ServerFrame::StatusUpdate {
+                            status_snapshot: snapshot,
+                        }))
+                    }
+                    Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
+                        code: "resume_failed".to_owned(),
+                        message: err.to_string(),
+                    })),
+                }
+            }
+            ClientFrame::MissionControl {
+                mission_id,
+                unit_id,
+                action,
+                release_lock,
+                message,
+                additional_tokens,
+                additional_wall_secs,
+            } => {
+                let Some(handler) = self.config.mission_control.as_ref() else {
+                    return CommandOutcome::Reply(Box::new(ServerFrame::Error {
+                        code: "not_supported".to_owned(),
+                        message: "mission control is not wired for this session host".to_owned(),
+                    }));
+                };
+                let req = MissionControlRequest {
+                    mission_id,
+                    unit_id,
+                    action,
+                    release_lock,
+                    message,
+                    additional_tokens,
+                    additional_wall_secs,
+                };
+                match handler.handle_mission_control(req).await {
+                    Ok(snapshot) => {
+                        CommandOutcome::Reply(Box::new(ServerFrame::MissionSummarySnapshot(snapshot)))
+                    }
+                    Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
+                        code: "mission_control_failed".to_owned(),
                         message: err.to_string(),
                     })),
                 }

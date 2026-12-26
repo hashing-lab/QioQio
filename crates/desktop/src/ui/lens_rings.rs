@@ -166,7 +166,7 @@ impl RingArtwork {
                         if let Some(motion) = weak.upgrade() {
                             motion.pending.set(false);
                             if motion.previous.get().is_some() {
-                                let _ = cx.update(|cx| cx.notify(view));
+                                cx.update(|cx| cx.notify(view));
                             }
                         }
                     })

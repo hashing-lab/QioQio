@@ -1238,6 +1238,33 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     branch_group_id: req.branch_group_id.clone(),
                 })
             }
+            Err(CoreError::BudgetExceeded(reason)) => {
+                if let Some(ref mp) = meta_path {
+                    update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "aborted");
+                }
+                let salvaged = salvage_subagent_log(&log).await;
+                let summary = format_salvaged_summary(
+                    format!("Subagent stopped on budget limit ({reason})."),
+                    &salvaged,
+                );
+                let file_line_refs = CitationVerifier::extract_citations(&summary)
+                    .into_iter()
+                    .map(|c| c.raw)
+                    .collect();
+                Ok(SubagentOutcome {
+                    summary: attach_manifest(summary),
+                    evidence_event_ids: salvaged.evidence_event_ids,
+                    file_line_refs,
+                    used_steps: salvaged.used_steps,
+                    used_tokens: salvaged.used_tokens,
+                    serialized_due_to_429: false,
+                    aborted: true,
+                    subagent_id: Some(subagent_id.to_owned()),
+                    effective_model_tier: Some(effective_tier),
+                    frontier_slot_busy,
+                    branch_group_id: req.branch_group_id.clone(),
+                })
+            }
             Err(CoreError::Cancelled) => {
                 if let Some(ref mp) = meta_path {
                     update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "aborted");
@@ -1602,10 +1629,10 @@ pub(super) async fn collect_evidence_ids(log: &Arc<dyn EventLog>) -> Vec<String>
     }
 }
 
-struct SalvagedLogProgress {
+pub(super) struct SalvagedLogProgress {
     evidence_event_ids: Vec<String>,
-    used_steps: u32,
-    used_tokens: u64,
+    pub(super) used_steps: u32,
+    pub(super) used_tokens: u64,
     last_assistant_text: Option<String>,
     recent_tools: Vec<String>,
 }
@@ -1620,7 +1647,7 @@ fn truncate_chars_compact(raw: &str, max_chars: usize) -> String {
     out
 }
 
-async fn salvage_subagent_log(log: &Arc<dyn EventLog>) -> SalvagedLogProgress {
+pub(super) async fn salvage_subagent_log(log: &Arc<dyn EventLog>) -> SalvagedLogProgress {
     const MAX_RECENT_TOOLS: usize = 4;
     const MAX_ASSISTANT_CHARS: usize = 1200;
     const MAX_TOOL_PREVIEW_CHARS: usize = 90;
@@ -1690,7 +1717,7 @@ async fn salvage_subagent_log(log: &Arc<dyn EventLog>) -> SalvagedLogProgress {
     }
 }
 
-fn format_salvaged_summary(headline: String, salvaged: &SalvagedLogProgress) -> String {
+pub(super) fn format_salvaged_summary(headline: String, salvaged: &SalvagedLogProgress) -> String {
     if salvaged.used_steps == 0
         && salvaged.last_assistant_text.is_none()
         && salvaged.recent_tools.is_empty()

@@ -17,8 +17,11 @@ use serde_json::{Map, Value};
 
 use super::cyber_extractor;
 use super::state::{
-    IdentityScope, OutcomeClass, RadixSharedState, ScopedObservation, is_ephemeral_identity,
+    FrontierStatus, IdentityScope, OutcomeClass, RadixSharedState, ReopenTrigger,
+    ScopedObservation, is_code_surface_ref, is_ephemeral_identity, normalize_vantage,
+    validate_code_surface_in_workdir,
 };
+use super::trace::trace_event_from_state;
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -38,6 +41,15 @@ pub fn canonicalize_surface(raw: &str) -> String {
     }
     if let Some((scheme, rest)) = trimmed.split_once("://") {
         let scheme_l = scheme.to_ascii_lowercase();
+        if scheme_l == "code" {
+            let clean = rest.trim_start_matches("./");
+            let norm = if clean.len() > 1 {
+                clean.trim_end_matches('/')
+            } else {
+                clean
+            };
+            return format!("code://{norm}");
+        }
         let rest_clean = if scheme_l == "http" || scheme_l == "https" {
             rest.split(['?', '#']).next().unwrap_or(rest)
         } else {
@@ -137,7 +149,9 @@ pub enum ExtractorMode {
 pub struct NewSurfaceSignal {
     pub surface: String,
     pub condition: String,
+    pub vantage: String,
     pub priority: u8,
+    pub status: FrontierStatus,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -152,8 +166,15 @@ pub struct ObservedOutcome {
     pub surface: String,
     pub identity: String,
     pub condition: String,
+    pub vantage: String,
     pub outcome_code: Option<u16>,
     pub outcome_class: OutcomeClass,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReopenSignal {
+    pub trigger: ReopenTrigger,
+    pub target_surface: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -161,6 +182,7 @@ pub struct ExtractedSignals {
     pub surfaces: Vec<NewSurfaceSignal>,
     pub identities: Vec<NewIdentitySignal>,
     pub observations: Vec<ObservedOutcome>,
+    pub reopens: Vec<ReopenSignal>,
     pub verified_assets: Vec<String>,
     pub recall_cues: Vec<String>,
     pub reported_verified_goals: Option<usize>,
@@ -217,6 +239,7 @@ pub fn observe_tool_call(
 
     let mut signals = ExtractedSignals::default();
     extract_generic_tool_signals(call, output, &mut signals);
+    extract_passive_code_coverage_signals(shared, tool_ctx, call, output, &mut signals);
 
     let is_research_tool = call.name.starts_with("fact_")
         || matches!(call.name.as_str(), "web_search" | "web_fetch");
@@ -249,11 +272,12 @@ pub fn observe_tool_call(
         .iter()
         .any(|o| o.outcome_class == OutcomeClass::TransientError);
 
-    let step_num = shared.write_state(|state| {
+    let (step_num, trace_events) = shared.write_state(|state| {
         state.telemetry.total_steps = state.telemetry.total_steps.saturating_add(1);
         let current_step = state.telemetry.total_steps;
         let prev_epoch = state.telemetry.progress_epoch;
         let evidence_ref = format!("step:{current_step}:{}", call.call_id);
+        let mut traces = Vec::new();
 
         for ident in &signals.identities {
             let ephemeral = is_ephemeral_identity(&ident.id, &ident.kind);
@@ -268,18 +292,64 @@ pub fn observe_tool_call(
             );
         }
         for surf in &signals.surfaces {
-            state.upsert_frontier(&surf.surface, &surf.condition, surf.priority, now_ms);
+            if surf.status == FrontierStatus::Unexplored
+                && !surf.surface.trim().ends_with('*')
+                && is_code_surface_ref(&surf.surface)
+                && tool_ctx.work_dir.is_dir()
+                && !validate_code_surface_in_workdir(&surf.surface, &tool_ctx.work_dir)
+            {
+                continue;
+            }
+            let (created, updated) = state.upsert_frontier_entry_status(
+                &surf.surface,
+                &surf.condition,
+                &surf.vantage,
+                surf.priority,
+                surf.status,
+                now_ms,
+            );
+            if created || updated {
+                traces.push(trace_event_from_state(
+                    "frontier_upsert",
+                    state,
+                    surf.vantage.clone(),
+                    serde_json::json!({
+                        "surface": surf.surface,
+                        "condition": surf.condition,
+                        "priority": surf.priority,
+                        "created": created,
+                    }),
+                ));
+            }
         }
         for obs in &signals.observations {
-            state.record_observation(
+            state.record_observation_with_vantage(
                 ScopedObservation {
                     surface: obs.surface.clone(), identity: obs.identity.clone(),
                     condition: obs.condition.clone(), outcome_code: obs.outcome_code,
                     outcome_class: obs.outcome_class, raw_evidence_ref: evidence_ref.clone(),
                     observed_at_step: current_step, timestamp_ms: now_ms,
                 },
+                &obs.vantage,
                 now_ms,
             );
+        }
+        for reopen in &signals.reopens {
+            let count = state.apply_reopen_trigger(
+                reopen.trigger.clone(),
+                reopen.target_surface.as_deref(),
+                now_ms,
+            );
+            traces.push(trace_event_from_state(
+                "reopen",
+                state,
+                "",
+                serde_json::json!({
+                    "trigger": reopen.trigger,
+                    "target_surface": reopen.target_surface,
+                    "reopened_count": count,
+                }),
+            ));
         }
         for asset in &signals.verified_assets {
             state.record_verified_asset(asset, now_ms);
@@ -314,8 +384,12 @@ pub fn observe_tool_call(
             shared.last_nudged_stagnation_step.store(0, std::sync::atomic::Ordering::Release);
         }
         state.telemetry.stagnation_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
-        current_step
+        (current_step, traces)
     });
+
+    for ev in &trace_events {
+        shared.emit_trace(ev);
+    }
 
     shared.unmapped_steps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let args_preview = clip_chars(&canonical_json_string(&call.arguments), 240);
@@ -346,10 +420,191 @@ fn extract_generic_tool_signals(call: &ToolCallSpec, output: &ToolOutput, signal
     }
 }
 
+/// Parses structural `<rel_path>::<symbol>` or `code://<rel_path>#<symbol>` surface keys
+/// into `(normalized_rel_path, identifier_token)` without any domain-specific hardcoding.
+fn split_code_surface_key(surface: &str) -> Option<(String, String)> {
+    let (raw_path, raw_sym) = if let Some(rest) = surface.strip_prefix("code://") {
+        rest.split_once('#')?
+    } else {
+        surface.split_once("::")?
+    };
+    let clean_path = raw_path
+        .trim()
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_owned();
+    if clean_path.is_empty() || clean_path.contains("://") {
+        return None;
+    }
+    let sym_tail = raw_sym
+        .trim()
+        .rsplit_once(':')
+        .map_or(raw_sym.trim(), |(_, tail)| tail);
+    let sym = sym_tail
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .to_owned();
+    if sym.len() < 2 {
+        return None;
+    }
+    Some((clean_path, sym))
+}
+
+pub(crate) fn contains_ident_token(haystack: &str, token: &str) -> bool {
+    if token.is_empty() || haystack.len() < token.len() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let end = idx + token.len();
+        let left_ok = idx == 0
+            || !matches!(bytes[idx - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+        let right_ok = end == bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn normalize_tool_rel_path(raw: &str, work_dir: &Path) -> String {
+    let trimmed = raw.trim();
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        if let Ok(stripped) = p.strip_prefix(work_dir) {
+            return stripped.to_string_lossy().replace('\\', "/");
+        }
+        if let Ok(canon_wd) = std::fs::canonicalize(work_dir)
+            && let Ok(canon_p) = std::fs::canonicalize(p)
+            && let Ok(stripped) = canon_p.strip_prefix(&canon_wd)
+        {
+            return stripped.to_string_lossy().replace('\\', "/");
+        }
+    }
+    trimmed
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_end_matches('/')
+        .to_owned()
+}
+
+fn file_matches_inspected(entry_file: &str, inspected_rel: &str) -> bool {
+    if inspected_rel.is_empty() || inspected_rel == "." {
+        return true;
+    }
+    if entry_file == inspected_rel {
+        return true;
+    }
+    if entry_file.starts_with(inspected_rel)
+        && entry_file.as_bytes().get(inspected_rel.len()) == Some(&b'/')
+    {
+        return true;
+    }
+    // Backwards compatibility when a legacy surface recorded only the file basename.
+    !entry_file.contains('/')
+        && inspected_rel
+            .rsplit('/')
+            .next()
+            .is_some_and(|base| base == entry_file)
+}
+
+/// Passively marks seeded code surfaces (`<file>::<sym>` / `code://<file>#<sym>`) as observed
+/// when an inspection tool (`read`, `audited_rg`, `ast_grep_wrapper`, or non-empty `bash_pty`
+/// inspection) actually returns the file's content containing the seeded symbol identifier.
+fn extract_passive_code_coverage_signals(
+    shared: &Arc<RadixSharedState>,
+    tool_ctx: &ToolContext,
+    call: &ToolCallSpec,
+    output: &ToolOutput,
+    signals: &mut ExtractedSignals,
+) {
+    if output.is_error {
+        return;
+    }
+    let tool = call.name.as_str();
+    let is_read = tool == "read";
+    let is_search = matches!(tool, "audited_rg" | "ast_grep_wrapper");
+    let is_shell = matches!(tool, "bash_pty" | "bash" | "shell");
+    if !is_read && !is_search && !is_shell {
+        return;
+    }
+    // Cap scanned text at 256 KiB for deterministic sub-millisecond observation.
+    let hay = bounded_utf8_prefix(&output.content, 256 * 1024);
+    if is_shell && hay.trim().len() < 40 {
+        return;
+    }
+
+    let candidates: Vec<(String, String, String, String, String)> = shared.read_state(|state| {
+        state
+            .frontier
+            .iter()
+            .filter(|e| matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened))
+            .filter_map(|e| {
+                let (file, sym) = split_code_surface_key(&e.surface)?;
+                Some((
+                    e.surface.clone(),
+                    e.condition.clone(),
+                    e.vantage.clone(),
+                    file,
+                    sym,
+                ))
+            })
+            .collect()
+    });
+    if candidates.is_empty() {
+        return;
+    }
+
+    let arg_path = str_field(&call.arguments, &["path", "file_path", "dir"])
+        .map(|p| normalize_tool_rel_path(p, &tool_ctx.work_dir));
+    let shell_cmd = if is_shell {
+        str_field(&call.arguments, &["command", "cmd"]).unwrap_or("")
+    } else {
+        ""
+    };
+
+    for (surface, condition, vantage, entry_file, sym) in candidates {
+        let path_matched = if is_read {
+            arg_path
+                .as_deref()
+                .is_some_and(|p| file_matches_inspected(&entry_file, p))
+        } else if is_search {
+            let under_scope = arg_path
+                .as_deref()
+                .is_none_or(|p| file_matches_inspected(&entry_file, p));
+            let base = entry_file.rsplit('/').next().unwrap_or(&entry_file);
+            under_scope
+                && (arg_path.as_deref() == Some(entry_file.as_str())
+                    || hay.contains(&entry_file)
+                    || hay.contains(base))
+        } else {
+            let base = entry_file.rsplit('/').next().unwrap_or(&entry_file);
+            shell_cmd.contains(&entry_file)
+                || (!entry_file.contains('/') && shell_cmd.contains(base))
+                || (shell_cmd.contains(base) && hay.contains(&sym))
+        };
+
+        if path_matched && contains_ident_token(hay, &sym) {
+            signals.observations.push(ObservedOutcome {
+                surface,
+                identity: "anonymous".to_owned(),
+                condition,
+                vantage,
+                outcome_code: None,
+                outcome_class: OutcomeClass::Success,
+            });
+        }
+    }
+}
+
 fn merge_signals(dst: &mut ExtractedSignals, src: ExtractedSignals) {
     dst.surfaces.extend(src.surfaces);
     dst.identities.extend(src.identities);
     dst.observations.extend(src.observations);
+    dst.reopens.extend(src.reopens);
     dst.verified_assets.extend(src.verified_assets);
     dst.recall_cues.extend(src.recall_cues);
     if let Some(g) = src.reported_verified_goals {
@@ -420,22 +675,104 @@ fn map_str<'a>(obj: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
         .filter(|s| !s.is_empty())
 }
 
+pub fn parse_frontier_status(raw: Option<&str>) -> FrontierStatus {
+    match raw
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("reopened" | "reopen") => FrontierStatus::Reopened,
+        Some("explored" | "closed" | "close" | "done" | "verified") => FrontierStatus::Explored,
+        Some("blocked" | "block") => FrontierStatus::Blocked,
+        Some("deferred" | "defer") => FrontierStatus::Deferred,
+        _ => FrontierStatus::Unexplored,
+    }
+}
+
+pub fn parse_reopen_trigger_value(val: &Value) -> Option<ReopenTrigger> {
+    if let Ok(t) = serde_json::from_value::<ReopenTrigger>(val.clone()) {
+        return Some(t);
+    }
+    let obj = val.as_object()?;
+    let kind = obj
+        .get("kind")
+        .or_else(|| obj.get("trigger"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "new_identity" => {
+            let identity_id = map_str(obj, &["identity_id", "identity", "id"])?.to_owned();
+            Some(ReopenTrigger::NewIdentity { identity_id })
+        }
+        "new_vantage" => {
+            let vantage = map_str(obj, &["vantage"])?.to_owned();
+            Some(ReopenTrigger::NewVantage { vantage })
+        }
+        "new_secret_or_key" => {
+            let key_id = map_str(obj, &["key_id", "key", "id"])?.to_owned();
+            Some(ReopenTrigger::NewSecretOrKey { key_id })
+        }
+        "new_artifact" => {
+            let artifact_ref = map_str(obj, &["artifact_ref", "artifact", "path"])?.to_owned();
+            Some(ReopenTrigger::NewArtifact { artifact_ref })
+        }
+        "env_epoch_bump" => {
+            let epoch_tag = map_str(obj, &["epoch_tag", "epoch", "tag"])?.to_owned();
+            Some(ReopenTrigger::EnvEpochBump { epoch_tag })
+        }
+        _ => None,
+    }
+}
+
 fn push_surface_or_obs(obj: &Map<String, Value>, surface: &str, cond: String, prio: u8, signals: &mut ExtractedSignals) {
+    let vantage = obj
+        .get("vantage")
+        .and_then(Value::as_str)
+        .map(normalize_vantage)
+        .unwrap_or_default();
+    let status = parse_frontier_status(obj.get("status").and_then(Value::as_str));
     if let Some(code) = obj.get("outcome_code").and_then(Value::as_u64).and_then(|c| u16::try_from(c).ok()) {
         let identity = obj.get("identity").and_then(Value::as_str).unwrap_or("anonymous").to_owned();
         signals.observations.push(ObservedOutcome {
-            surface: surface.to_owned(), identity, condition: cond,
+            surface: surface.to_owned(), identity, condition: cond, vantage,
             outcome_code: Some(code), outcome_class: OutcomeClass::from_status_code(code),
         });
     } else {
-        signals.surfaces.push(NewSurfaceSignal { surface: surface.to_owned(), condition: cond, priority: prio });
+        signals.surfaces.push(NewSurfaceSignal {
+            surface: surface.to_owned(),
+            condition: cond,
+            vantage,
+            priority: prio,
+            status,
+        });
     }
 }
 
 fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut ExtractedSignals) {
     let Some(obj) = val.as_object() else { return };
+    if let Some(rt) = obj.get("reopen_trigger").and_then(parse_reopen_trigger_value) {
+        let target_surface = map_str(obj, &["uri", "surface", "surface_key", "target"]).map(str::to_owned);
+        signals.reopens.push(ReopenSignal {
+            trigger: rt,
+            target_surface,
+        });
+    }
     let kind = obj.get("record_kind").and_then(Value::as_str).unwrap_or("surface").trim().to_ascii_lowercase();
     match kind.as_str() {
+        "reopen" => {
+            let trigger = obj
+                .get("reopen_trigger")
+                .and_then(parse_reopen_trigger_value)
+                .or_else(|| parse_reopen_trigger_value(val));
+            if let Some(rt) = trigger {
+                let target_surface = map_str(obj, &["uri", "surface", "surface_key", "target"]).map(str::to_owned);
+                signals.reopens.push(ReopenSignal {
+                    trigger: rt,
+                    target_surface,
+                });
+            }
+        }
         "goal" => {
             let goal_count = obj
                 .get("verified_goals")
@@ -474,14 +811,22 @@ fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut Ex
             }
             if let Some(addr) = map_str(obj, &["local_listen_addr", "target"]) {
                 signals.surfaces.push(NewSurfaceSignal {
-                    surface: addr.to_owned(), condition: "transport:lease".to_owned(), priority: 85,
+                    surface: addr.to_owned(),
+                    condition: "transport:lease".to_owned(),
+                    vantage: String::new(),
+                    priority: 85,
+                    status: FrontierStatus::Unexplored,
                 });
             }
         }
         "service_identity" | "observed_endpoint" => {
             if let Some(ep) = map_str(obj, &["endpoint", "host", "addr"]) {
                 signals.surfaces.push(NewSurfaceSignal {
-                    surface: ep.to_owned(), condition: "service:endpoint".to_owned(), priority: 80,
+                    surface: ep.to_owned(),
+                    condition: "service:endpoint".to_owned(),
+                    vantage: String::new(),
+                    priority: 80,
+                    status: FrontierStatus::Unexplored,
                 });
             }
             if let Some(cue) = map_str(obj, &["cue", "component", "product"]) {
@@ -491,6 +836,60 @@ fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut Ex
         "cue" | "component" => {
             if let Some(cue) = map_str(obj, &["cue", "component", "product", "name"]) {
                 signals.recall_cues.push(cue.to_owned());
+            }
+        }
+        "defer" | "deferred" | "block" | "blocked" | "close" | "closed" | "explored" => {
+            let default_status = match kind.as_str() {
+                "defer" | "deferred" => FrontierStatus::Deferred,
+                "block" | "blocked" => FrontierStatus::Blocked,
+                _ => FrontierStatus::Explored,
+            };
+            let status = obj
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| parse_frontier_status(Some(s)))
+                .unwrap_or(default_status);
+            let uri_opt = map_str(obj, &["uri", "surface", "surface_key", "target"])
+                .map(str::to_owned)
+                .or_else(|| {
+                    map_str(obj, &["surface_prefix", "prefix"]).map(|p| {
+                        if p.ends_with('*') {
+                            p.to_owned()
+                        } else {
+                            format!("{p}*")
+                        }
+                    })
+                });
+            if let Some(uri) = uri_opt {
+                let vantage = obj
+                    .get("vantage")
+                    .and_then(Value::as_str)
+                    .map(normalize_vantage)
+                    .unwrap_or_default();
+                let cond = obj
+                    .get("condition")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        obj.get("dims")
+                            .and_then(Value::as_array)
+                            .and_then(|a| a.first())
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "default".to_owned());
+                let prio = obj
+                    .get("priority")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or(0);
+                signals.surfaces.push(NewSurfaceSignal {
+                    surface: uri,
+                    condition: cond,
+                    vantage,
+                    priority: prio,
+                    status,
+                });
             }
         }
         "evidence" => {
@@ -503,12 +902,29 @@ fn parse_sink_value(val: &Value, extractor_mode: ExtractorMode, signals: &mut Ex
             }
         }
         _ => {
-            if let Some(uri) = map_str(obj, &["uri", "surface", "surface_key", "target"]) {
-                let prio = if obj.get("trust").and_then(Value::as_str) == Some("confirmed") { 85 } else { 75 };
+            if let Some(uri) = map_str(obj, &["uri", "surface", "surface_key", "target"])
+                .map(str::to_owned)
+                .or_else(|| {
+                    map_str(obj, &["surface_prefix", "prefix"]).map(|p| {
+                        if p.ends_with('*') {
+                            p.to_owned()
+                        } else {
+                            format!("{p}*")
+                        }
+                    })
+                })
+            {
+                let prio = obj
+                    .get("priority")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .unwrap_or_else(|| {
+                        if obj.get("trust").and_then(Value::as_str) == Some("confirmed") { 85 } else { 75 }
+                    });
                 let cond = obj.get("condition").and_then(Value::as_str).map(str::to_owned)
                     .or_else(|| obj.get("dims").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_str).map(str::to_owned))
                     .unwrap_or_else(|| "default".to_owned());
-                push_surface_or_obs(obj, uri, cond, prio, signals);
+                push_surface_or_obs(obj, &uri, cond, prio, signals);
             }
         }
     }

@@ -27,7 +27,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::m13_output_compressor::{DEFAULT_MAX_LINE_BYTES, contains_binary_garbage};
-use crate::state_bridge::{DigestAnchorProvider, SpillRecord, SpillRegistry};
+use crate::state_bridge::{
+    CompactionFatigueCounter, DigestAnchorProvider, SpillRecord, SpillRegistry,
+};
 use crate::storage_quota::{
     DEFAULT_SESSION_SPILLS_QUOTA_BYTES, StorageQuotaConfig, enforce_local_storage_quota,
     enforce_spills_dir_quota,
@@ -86,6 +88,7 @@ pub struct ContextHygienePlugin {
     spill_seq: AtomicU64,
     digest_anchor_providers: Vec<Arc<dyn DigestAnchorProvider>>,
     spill_registry: Option<Arc<SpillRegistry>>,
+    compaction_counter: Option<CompactionFatigueCounter>,
 }
 
 impl ContextHygienePlugin {
@@ -114,6 +117,7 @@ impl ContextHygienePlugin {
             spill_seq: AtomicU64::new(0),
             digest_anchor_providers: Vec::new(),
             spill_registry: None,
+            compaction_counter: None,
         }
     }
 
@@ -124,6 +128,11 @@ impl ContextHygienePlugin {
 
     pub fn with_spill_registry(mut self, registry: Arc<SpillRegistry>) -> Self {
         self.spill_registry = Some(registry);
+        self
+    }
+
+    pub fn with_compaction_counter(mut self, counter: CompactionFatigueCounter) -> Self {
+        self.compaction_counter = Some(counter);
         self
     }
 
@@ -453,6 +462,9 @@ impl HarnessPlugin for ContextHygienePlugin {
             .max(128);
         let bounded = head_chars_safe(&raw_summary, body_budget);
         compact_ctx.compacted_summary = Some(format!("{pinned_prefix}\n{bounded}"));
+        if let Some(counter) = &self.compaction_counter {
+            counter.record_compaction();
+        }
 
         Ok(HookDecision::Continue)
     }

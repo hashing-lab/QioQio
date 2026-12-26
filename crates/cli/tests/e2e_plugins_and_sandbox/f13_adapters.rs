@@ -369,3 +369,86 @@ adapter_name = "mock-acp"
         "expected auth/ACP diagnostic on auth_required failure, got: {combined}"
     );
 }
+
+#[test]
+fn t2_f13_acp_empty_output_after_permission_deny_fails_closed() {
+    let dir = TestDir::new("f13_acp_empty_deny");
+    let sess_dir = dir.mkdir("session");
+    let mock_acp = mock_acp_agent_path();
+    let overlay = write_overlay_toml(
+        &dir,
+        "acp_empty_deny.toml",
+        &format!(
+            r#"
+[acp_templates.mock_rev_perm]
+adapter_name = "mock-acp-reviewer"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+acp_permission_policy = "approve_safe_only"
+supports_mcp_injection = true
+
+[plugins.config.m07_deterministic_verifier]
+stop_verify_commands = []
+"#,
+            mock_acp.display()
+        ),
+    );
+    // Simulates an ACP agent attempting an unsandboxed shell command denied by ApproveSafeOnly
+    // and then aborting the turn with empty stdout (`is_final=true`, `stopReason=end_turn`).
+    let prompt = r#"[perm_id:shell-1] [perm_title:run shell command] [perm_name:bash] [perm_kind:execute] [perm_input_json:{"command":"find . | sort && diff a b"}] [perm_abort_empty:1]"#;
+    let out = HarnessCmd::new(&dir)
+        .args(["run", "--profile", "zero-day-audit", "--profile-overlay"])
+        .arg(&overlay)
+        .args([
+            "--set",
+            "roles.reviewer.executor=acp:mock_rev_perm",
+            "--untrusted-repo",
+            "--prompt",
+            prompt,
+            "--workdir",
+        ])
+        .arg(dir.path())
+        .args(["--session-dir"])
+        .arg(&sess_dir)
+        .arg("--json")
+        .run();
+
+    assert_failure_diagnostic(
+        &out,
+        "ACP empty output after ApproveSafeOnly permission denial MUST fail closed with non-zero exit",
+    );
+    let parsed: Value = serde_json::from_str(out.stdout.trim()).expect("valid JSON outcome on stdout");
+    assert_eq!(parsed.get("verified").and_then(Value::as_bool), Some(false));
+    assert_eq!(
+        parsed.pointer("/termination/kind").and_then(Value::as_str),
+        Some("blocked")
+    );
+    let reason = parsed
+        .pointer("/termination/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    assert!(
+        reason.contains("empty final output") && reason.contains("permission denial"),
+        "termination reason must truthfully report empty output after permission denial, got: {reason:?}"
+    );
+
+    let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
+    assert!(
+        events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                && e.pointer("/payload/plugin_id").and_then(Value::as_str) == Some("acp_permission")
+                && e.pointer("/payload/decision").and_then(Value::as_str) == Some("deny")
+        }),
+        "events.jsonl must preserve the acp_permission deny decision: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("verification_result")
+                && e.pointer("/payload/passed") == Some(&Value::Bool(false))
+                && e.pointer("/payload/summary")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.contains("empty final output"))
+        }),
+        "events.jsonl must record a failing VerificationResult for empty ACP output: {events:?}"
+    );
+}

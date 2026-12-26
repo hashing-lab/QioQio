@@ -25,7 +25,10 @@ pub use failover::{
     is_content_policy_error, is_hard_auth_or_quota_tier_error, is_output_ceiling_error,
     is_rate_limit_error, is_tier_rejection_error, is_transient_error, key_cooldown_fingerprint,
 };
-pub use error::{POLICY_ERROR_TAG, TIER_REJECTION_TAG_PREFIX, classify_http_error};
+pub use error::{
+    POLICY_ERROR_TAG, RETRY_AFTER_MS_TAG_PREFIX, TIER_REJECTION_TAG_PREFIX, classify_http_error,
+    parse_retry_after_hint,
+};
 pub use genai_adapter::{
     AnthropicEffortRelayMode, EffectiveWireSettings, EndpointOverride, GenaiLlmProvider,
     GenaiProviderConfig, MinEffortFloorScope, ModelWireOverride, RoleBudgetTokens,

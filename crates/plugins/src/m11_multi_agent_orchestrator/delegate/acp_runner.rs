@@ -17,8 +17,8 @@ use crate::m08_clean_critic::CitationVerifier;
 
 use super::super::comm::{AcpSubagentSessionBridge, LiveSubagentTransport};
 use super::runner::{
-    OrchestratorSubagentDelegate, collect_evidence_ids, resolve_subagent_work_dir,
-    spawn_cancel_bridge,
+    OrchestratorSubagentDelegate, collect_evidence_ids, format_salvaged_summary,
+    resolve_subagent_work_dir, salvage_subagent_log, spawn_cancel_bridge,
 };
 
 const ACP_HARD_STEER_CANCEL_GRACE: Duration = Duration::from_secs(5);
@@ -280,6 +280,18 @@ impl OrchestratorSubagentDelegate {
                             is_steering_turn = true;
                             continue;
                         }
+                        break;
+                    }
+                    Err(CoreError::BudgetExceeded(reason)) => {
+                        aborted = true;
+                        let salvaged = salvage_subagent_log(&log).await;
+                        total_steps = total_steps
+                            .max(usize::try_from(salvaged.used_steps).unwrap_or(usize::MAX));
+                        total_tokens = total_tokens.max(salvaged.used_tokens);
+                        final_output = format_salvaged_summary(
+                            format!("Subagent stopped on budget limit ({reason})."),
+                            &salvaged,
+                        );
                         break;
                     }
                     Err(CoreError::Cancelled) => {

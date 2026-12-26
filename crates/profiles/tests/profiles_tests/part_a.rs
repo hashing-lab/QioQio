@@ -615,8 +615,8 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     assert_eq!(models.len(), 3, "expected 3 model TOMLs, got {models:?}");
     assert_eq!(
         scenarios.len(),
-        14,
-        "expected 14 scenario TOMLs, got {scenarios:?}"
+        15,
+        "expected 15 scenario TOMLs, got {scenarios:?}"
     );
     assert_eq!(
         all_discovered.len(),
@@ -640,7 +640,34 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
         assert!(!cfg.scenario.id.is_empty());
     }
 
-    // 3. Validate all 3 x 4 = 12 Model x Scenario combinations + CLI overrides.
+    // Validate zero-day-audit.toml specifics explicitly.
+    let zda_path = profiles_dir.join("scenarios/zero-day-audit.toml");
+    let zda_src = ProfileSource::file(&zda_path);
+    let zda_cfg = ProfileLoader::load(None, Some(&zda_src), None, None)
+        .expect("zero-day-audit.toml must load and validate");
+    assert_eq!(zda_cfg.scenario.id, "zero-day-audit");
+    assert!(!zda_cfg.sandbox.read_only_rootfs);
+    assert!(zda_cfg.sandbox.network_allowed);
+    assert_eq!(zda_cfg.sandbox.mode, "guard");
+    assert_eq!(
+        zda_cfg.plugins.config.m15_fact_cloud.curator_mode,
+        qioqio_profiles::schema::plugins::FactCuratorMode::OnStopAsync
+    );
+    assert!(!zda_cfg.plugins.config.m15_fact_cloud.allow_agent_writes);
+    let zda_m17 = zda_cfg
+        .plugins
+        .config
+        .m17_radix_control
+        .as_ref()
+        .expect("m17_radix_control config must be present in zero-day-audit.toml");
+    assert_eq!(
+        zda_m17.objective_mode,
+        qioqio_profiles::schema::plugins::RadixObjectiveMode::Coverage
+    );
+    assert_eq!(zda_m17.target_goals, 0);
+    assert_eq!(zda_m17.max_compactions_before_yield, 4);
+
+    // 3. Validate all Model x Scenario combinations + CLI overrides.
     let cli = CliOverrides {
         disable_scaffolds: Some(true),
         max_steps: Some(50),

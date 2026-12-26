@@ -1,5 +1,6 @@
-# Automatic HTTPS / WSS reverse proxy for QioQio Zero-Knowledge E2EE Relay.
-# Replace `relay.example.com` with your own domain pointing to this server.
+# Automatic HTTPS / WSS reverse proxy for QioQio Zero-Knowledge E2EE Relay
+# and Cloud Web Worker Broker (`qioqio-cloud-worker`).
+# Replace `relay.example.com` / `worker.example.com` with your own domains.
 
 relay.example.com {
     encode zstd gzip
@@ -7,5 +8,25 @@ relay.example.com {
     reverse_proxy 127.0.0.1:9443 {
         # Keep long-lived WebSocket tunnels responsive across NAT / mobile networks.
         flush_interval -1
+    }
+}
+
+# Public HTTPS ingress for Cloud Web Worker Broker (127.0.0.1:18086).
+# SECURITY: NEVER proxy to local Gateway Control API (127.0.0.1:18082).
+# Keep `/admin/v1/*` unreachable from public internet unless explicitly tunnelled via SSH/Tailscale.
+worker.example.com {
+    @worker_public {
+        path /health /mcp /sse /messages /w/* /artifacts/*
+    }
+
+    handle @worker_public {
+        reverse_proxy 127.0.0.1:18086 {
+            # Required for Legacy SSE (/sse) and Streamable HTTP SSE streams.
+            flush_interval -1
+        }
+    }
+
+    handle {
+        respond 404
     }
 }

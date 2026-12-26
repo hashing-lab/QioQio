@@ -1,20 +1,22 @@
 //! `M17` (`m17_radix_control`): Cybernetic Radix Control + Active SLAM plugin.
 //!
 //! - Zero manual frontier tools (`tools() -> vec![]`); Layer-1 `0ms` passive extraction in
-//!   `wrap_tool_call` + incremental `$QIOQIO_FRONTIER_SINK` JSONL ingestion.
+//!   `wrap_tool_call` + incremental `$QIOQIO_FRONTIER_SINK` JSONL ingestion + `RadixFrontierSinkHandle`.
 //! - Layer-2 async non-blocking short-window non-reasoning semantic mapper.
-//! - Anti-distortion conditional observations `(surface, identity, condition) -> outcome` with
-//!   automatic reopening of prior `AccessDenied` (`401/403`) surfaces upon new identity discovery.
-//! - Strict KV-cache preservation: `before_model` is 100% silent during normal progress;
-//!   append-only compact tail nudges (`<= 1,500` chars) only on stagnation, Stage 2, or
-//!   arrival of async `glm-5.3` strategic advisor hypotheses.
+//! - 4-D `(surface, vantage)` anti-distortion conditional observations with 5 typed
+//!   `ReopenTrigger` transitions (`NewIdentity`, `NewVantage`, `NewSecretOrKey`, `NewArtifact`, `EnvEpochBump`).
+//! - `ObjectiveMode::{Reachability, Coverage}`, compaction-fatigue `YieldSuggested`,
+//!   `.qioqio/radix_trace.jsonl` telemetry, and hot/cold `PauseGate` + `compensate_paused_duration`.
 
 pub mod advisor;
 pub mod controller;
 pub mod cyber_extractor;
 pub mod observer;
 pub mod semantic_mapper;
+pub mod shared;
+pub mod sink;
 pub mod state;
+pub mod trace;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -28,27 +30,43 @@ use qioqio_core::{
     ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::sync::watch;
 
+use crate::m10_safety_guard::Redactor;
 use crate::state_bridge::{
-    DigestAnchorProvider, FactRecallProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor,
+    AssetSyncProvider, CompactionFatigueCounter, DigestAnchorProvider, FactRecallProvider,
+    FrontierSinkHandle, MAX_DIGEST_ANCHOR_CHARS, PauseState, clip_digest_anchor,
 };
 
 pub use observer::{ExtractorMode, now_epoch_ms};
+pub use sink::RadixFrontierSinkHandle;
 pub use state::{
-    AdvisorHypothesis, ConditionDim, FrontierEntry, FrontierStatus, IdentityScope, OutcomeClass,
-    ProgressTelemetry, RADIX_STATE_SCHEMA_VERSION, RadixHudSnapshot, RadixSharedState, RadixStage,
-    RadixState, ScopedObservation, SurfaceKey,
+    AdvisorHypothesis, ConditionDim, FrontierEntry, FrontierStatus, IdentityScope, ObjectiveMode,
+    OutcomeClass, ProgressTelemetry, RADIX_STATE_SCHEMA_VERSION, RadixHudSnapshot,
+    RadixSharedState, RadixStage, RadixState, ReopenTrigger, ScopedObservation, SurfaceKey,
+    YieldReason, compensate_paused_duration, normalize_vantage,
 };
+pub use trace::{RADIX_TRACE_FILENAME, RadixTraceEvent, RadixTraceSink};
 
 pub const PLUGIN_ID: &str = "m17_radix_control";
+
+fn default_max_compactions_before_yield() -> usize {
+    4
+}
+
+fn default_true() -> bool {
+    true
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RadixControlConfig {
     pub extractor_mode: ExtractorMode,
+    pub objective_mode: ObjectiveMode,
     pub state_path: Option<PathBuf>,
     pub sink_path: Option<PathBuf>,
+    pub session_dir: Option<PathBuf>,
     pub target_goals: usize,
     pub initial_verified_goals: usize,
     pub mapper_enabled: bool,
@@ -65,6 +83,12 @@ pub struct RadixControlConfig {
     pub max_advisor_calls_per_stage: u32,
     pub max_stop_retries: usize,
     pub max_nudge_chars: usize,
+    #[serde(default = "default_max_compactions_before_yield")]
+    pub max_compactions_before_yield: usize,
+    #[serde(default = "default_true")]
+    pub trace_enabled: bool,
+    #[serde(default)]
+    pub untrusted_repo: bool,
     pub is_subagent: bool,
 }
 
@@ -72,8 +96,10 @@ impl Default for RadixControlConfig {
     fn default() -> Self {
         Self {
             extractor_mode: ExtractorMode::Generic,
+            objective_mode: ObjectiveMode::Reachability,
             state_path: None,
             sink_path: None,
+            session_dir: None,
             target_goals: 1,
             initial_verified_goals: 0,
             mapper_enabled: true,
@@ -90,6 +116,9 @@ impl Default for RadixControlConfig {
             max_advisor_calls_per_stage: 2,
             max_stop_retries: 3,
             max_nudge_chars: 1_500,
+            max_compactions_before_yield: default_max_compactions_before_yield(),
+            trace_enabled: true,
+            untrusted_repo: false,
             is_subagent: false,
         }
     }
@@ -104,6 +133,10 @@ pub struct RadixControlPlugin {
     advisor_llm: Option<Arc<dyn LlmProvider>>,
     advisor_model: Option<String>,
     fact_recall: Option<Arc<dyn FactRecallProvider>>,
+    pause_rx: Option<watch::Receiver<PauseState>>,
+    compaction_counter: Option<CompactionFatigueCounter>,
+    asset_sync: Option<Arc<dyn AssetSyncProvider>>,
+    redactor: Option<Arc<Redactor>>,
     sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>>,
 }
 
@@ -121,7 +154,7 @@ impl RadixControlPlugin {
                 name: "Radix Control & Active SLAM".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 durability: Durability::Capability,
-                description: "Zero-ceremony passive observation, conditional identity reopening, KV-cache-preserving tail nudging, async strategic advisor, and Active SLAM stop gate.".to_owned(),
+                description: "Zero-ceremony passive observation, conditional identity/vantage reopening, KV-cache-preserving tail nudging, async strategic advisor, PauseGate, and Active SLAM stop gate.".to_owned(),
             },
             config,
             shared: Arc::new(RadixSharedState::new(initial_state, state_path)),
@@ -130,6 +163,10 @@ impl RadixControlPlugin {
             advisor_llm: None,
             advisor_model: None,
             fact_recall: None,
+            pause_rx: None,
+            compaction_counter: None,
+            asset_sync: None,
+            redactor: None,
             sink_cursors: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -141,6 +178,26 @@ impl RadixControlPlugin {
 
     pub fn has_fact_recall(&self) -> bool {
         self.fact_recall.is_some()
+    }
+
+    pub fn with_pause_receiver(mut self, rx: watch::Receiver<PauseState>) -> Self {
+        self.pause_rx = Some(rx);
+        self
+    }
+
+    pub fn with_compaction_counter(mut self, counter: CompactionFatigueCounter) -> Self {
+        self.compaction_counter = Some(counter);
+        self
+    }
+
+    pub fn with_asset_sync(mut self, provider: Arc<dyn AssetSyncProvider>) -> Self {
+        self.asset_sync = Some(provider);
+        self
+    }
+
+    pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
+        self.redactor = Some(redactor);
+        self
     }
 
     pub fn with_mapper_llm(
@@ -163,6 +220,15 @@ impl RadixControlPlugin {
         self
     }
 
+    /// Returns a [`FrontierSinkHandle`] wired directly to this plugin's shared state, trace sink,
+    /// and optional `M16` [`AssetSyncProvider`].
+    pub fn frontier_sink_handle(&self) -> Arc<dyn FrontierSinkHandle> {
+        Arc::new(RadixFrontierSinkHandle::new(
+            Arc::clone(&self.shared),
+            self.asset_sync.clone(),
+        ))
+    }
+
     /// Creates a subagent handle sharing the parent's live `Arc<RadixSharedState>` and
     /// `$QIOQIO_FRONTIER_SINK` cursor, while disabling leaf advisor spawning and stop gating.
     pub fn clone_for_subagent(&self) -> Self {
@@ -177,6 +243,10 @@ impl RadixControlPlugin {
             advisor_llm: None,
             advisor_model: None,
             fact_recall: None,
+            pause_rx: self.pause_rx.clone(),
+            compaction_counter: None,
+            asset_sync: None,
+            redactor: self.redactor.clone(),
             sink_cursors: Arc::clone(&self.sink_cursors),
         }
     }
@@ -191,6 +261,10 @@ impl RadixControlPlugin {
 
     pub fn hud_snapshot(&self) -> RadixHudSnapshot {
         self.shared.hud_snapshot()
+    }
+
+    pub fn abort_background_tasks(&self) {
+        self.shared.set_cancelled(true);
     }
 
     fn resolve_state_path(&self, ctx: &PluginContext, start_env: &BTreeMap<String, String>) -> PathBuf {
@@ -213,7 +287,26 @@ impl RadixControlPlugin {
         if let Some(val) = std::env::var_os("QIOQIO_RADIX_STATE_PATH").filter(|v| !v.is_empty()) {
             return PathBuf::from(val);
         }
+        if let Some(sdir) = self.resolve_session_dir(start_env) {
+            return sdir.join("radix_state.json");
+        }
         ctx.workspace_root.join(".qioqio").join("radix_state.json")
+    }
+
+    fn resolve_session_dir(&self, start_env: &BTreeMap<String, String>) -> Option<PathBuf> {
+        if let Some(val) = start_env
+            .get("QIOQIO_SESSION_DIR")
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(PathBuf::from(val));
+        }
+        self.config
+            .session_dir
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .cloned()
     }
 }
 
@@ -290,6 +383,19 @@ impl HarnessPlugin for RadixControlPlugin {
 
         let state_path = self.resolve_state_path(ctx, &start.env);
         self.shared.set_state_path(state_path.clone());
+        self.shared.set_plugin_context(Some(ctx.clone()));
+
+        let session_dir = self.resolve_session_dir(&start.env);
+        let trace_sink = trace::resolve_trace_path(
+            self.config.trace_enabled,
+            self.config.untrusted_repo,
+            session_dir.as_deref(),
+            Some(&state_path),
+            &ctx.workspace_root,
+            &ctx.work_dir,
+        )
+        .map(|p| RadixTraceSink::new(p, self.redactor.clone()));
+        self.shared.set_trace_sink(trace_sink);
 
         let target_goals = parse_env_usize(&start.env, "QIOQIO_RADIX_TARGET_GOALS")
             .or_else(|| parse_metadata_usize(&start.metadata, "target_flags"))
@@ -315,34 +421,69 @@ impl HarnessPlugin for RadixControlPlugin {
             if let Some(prev) = loaded {
                 let restarted_prior = prev.telemetry.total_steps > 0;
                 let prev_env_epoch = prev.telemetry.last_env_epoch.clone();
+                let was_suspended = prev.telemetry.suspend_requested;
+                let has_restored_progress =
+                    !prev.observations.is_empty() || !prev.frontier.is_empty();
+                let preserve_active_stage = matches!(
+                    prev.telemetry.stage,
+                    RadixStage::Stage1Fast | RadixStage::Stage2AdvisorActive
+                ) && (was_suspended
+                    || (env_requeue.is_none() && has_restored_progress));
+
                 *state = prev;
+                state.telemetry.suspend_requested = false;
+
                 if let Some(rq) = env_requeue {
                     state.telemetry.requeue_count = state.telemetry.requeue_count.max(rq);
-                } else if restarted_prior {
+                } else if !was_suspended && restarted_prior {
                     state.telemetry.requeue_count = state.telemetry.requeue_count.saturating_add(1);
                 }
+
                 let same_env_epoch = env_epoch.is_some() && prev_env_epoch == env_epoch;
                 let env_epoch_changed =
                     env_epoch.is_some() && prev_env_epoch.is_some() && prev_env_epoch != env_epoch;
-                if env_epoch_changed || (restarted_prior && !same_env_epoch) {
+                if env_epoch_changed || (!was_suspended && restarted_prior && !same_env_epoch) {
                     state.mark_ephemeral_identities_stale();
                 }
-                // Always reset per-container session clock & stage when resuming from disk
-                // (even when `requeue_count == 0`, e.g. container_dead / llm_outage / timeout).
-                state.telemetry.stage = RadixStage::Stage1Fast;
-                state.telemetry.stage2_entered_ms = None;
-                state.telemetry.advisor_absorbed_ms = None;
-                state.telemetry.advisor_invocations = 0;
-                state.telemetry.last_advisor_call_ms = None;
-                state.telemetry.stagnation_steps = 0;
-                state.telemetry.stagnation_secs = 0;
-                state.telemetry.consecutive_goal_rejections = 0;
-                state.telemetry.consecutive_transient_errors = 0;
-                state.telemetry.last_progress_ms = now_ms;
-                state.telemetry.started_at_ms = now_ms;
-                state.telemetry.yield_requested = false;
-            } else if let Some(rq) = env_requeue {
-                state.telemetry.requeue_count = state.telemetry.requeue_count.max(rq);
+
+                if preserve_active_stage {
+                    // Exact-lineage resume: preserve Stage1Fast | Stage2AdvisorActive and compensate
+                    // any elapsed cold-suspend duration so stagnation/advisor clocks stay accurate.
+                    if let Some(paused_at) = state.telemetry.paused_at_ms.take() {
+                        let delta_ms = now_ms.saturating_sub(paused_at);
+                        compensate_paused_duration(state, delta_ms);
+                    }
+                    state.telemetry.stagnation_steps = 0;
+                    state.telemetry.stagnation_secs =
+                        now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
+                    state.telemetry.consecutive_goal_rejections = 0;
+                    state.telemetry.consecutive_transient_errors = 0;
+                    state.telemetry.yield_requested = false;
+                    state.telemetry.yield_reason = None;
+                } else {
+                    state.telemetry.stage = RadixStage::Stage1Fast;
+                    state.telemetry.stage2_entered_ms = None;
+                    state.telemetry.advisor_absorbed_ms = None;
+                    state.telemetry.advisor_invocations = 0;
+                    state.telemetry.last_advisor_call_ms = None;
+                    state.telemetry.stagnation_steps = 0;
+                    state.telemetry.stagnation_secs = 0;
+                    state.telemetry.consecutive_goal_rejections = 0;
+                    state.telemetry.consecutive_transient_errors = 0;
+                    state.telemetry.last_progress_ms = now_ms;
+                    state.telemetry.started_at_ms = now_ms;
+                    state.telemetry.paused_at_ms = None;
+                    state.telemetry.yield_requested = false;
+                    state.telemetry.yield_reason = None;
+                }
+            } else {
+                if state.telemetry.total_steps == 0 {
+                    state.telemetry.last_progress_ms = now_ms;
+                    state.telemetry.started_at_ms = now_ms;
+                }
+                if let Some(rq) = env_requeue {
+                    state.telemetry.requeue_count = state.telemetry.requeue_count.max(rq);
+                }
             }
 
             state.set_primary_hosts(primary_hosts);
@@ -350,7 +491,9 @@ impl HarnessPlugin for RadixControlPlugin {
                 state.telemetry.last_env_epoch = env_epoch;
             }
 
-            if target_goals > 0 {
+            if self.config.objective_mode == ObjectiveMode::Coverage && target_goals == 0 {
+                state.telemetry.target_goals = 0;
+            } else if target_goals > 0 {
                 state.telemetry.target_goals = target_goals;
             }
             state.telemetry.verified_goals =
@@ -359,9 +502,7 @@ impl HarnessPlugin for RadixControlPlugin {
             state.telemetry.requeue_count >= 1
         });
 
-        self.shared
-            .cancelled
-            .store(false, std::sync::atomic::Ordering::Release);
+        self.shared.set_cancelled(false);
         self.shared.clear_platform_hint_state();
         self.shared.reset_alert_streaks();
         self.shared.reset_recall_state();
@@ -372,8 +513,56 @@ impl HarnessPlugin for RadixControlPlugin {
             .stage2_notice_pending
             .store(false, std::sync::atomic::Ordering::Release);
         self.shared
+            .fatigue_directive_emitted
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.shared
             .last_nudged_stagnation_step
             .store(0, std::sync::atomic::Ordering::Release);
+
+        if let Some(provider) = &self.asset_sync {
+            match provider.pull_startup_context(ctx, 32).await {
+                Ok(items) if !items.is_empty() => {
+                    let count = items.len();
+                    self.shared.write_state(|state| {
+                        for item in items {
+                            let status = match item.status.trim().to_ascii_lowercase().as_str() {
+                                "verified" => FrontierStatus::Explored,
+                                "deferred" => FrontierStatus::Deferred,
+                                "failed" => FrontierStatus::Blocked,
+                                _ => FrontierStatus::Unexplored,
+                            };
+                            let cond = item
+                                .scope_dims
+                                .first()
+                                .map(String::as_str)
+                                .unwrap_or("asset_sync");
+                            if item.kind.eq_ignore_ascii_case("surface") {
+                                state.upsert_frontier_entry_status(
+                                    &item.title,
+                                    cond,
+                                    &item.vantage,
+                                    80,
+                                    status,
+                                    now_ms,
+                                );
+                            } else if status == FrontierStatus::Explored {
+                                state.record_verified_asset(&item.title, now_ms);
+                            }
+                        }
+                        state.recompute_frontier_counts();
+                    });
+                    self.shared.emit_state_trace(
+                        "asset_sync",
+                        "",
+                        json!({ "phase": "startup", "pulled": count }),
+                    );
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "M16 pull_startup_context failed");
+                }
+            }
+        }
 
         self.shared.persist();
 
@@ -401,9 +590,13 @@ impl HarnessPlugin for RadixControlPlugin {
             self.advisor_llm.as_ref(),
             self.advisor_model.as_deref(),
             self.fact_recall.as_ref(),
+            self.pause_rx.as_ref(),
+            self.compaction_counter.as_ref(),
+            self.asset_sync.as_ref(),
             ctx,
             model_ctx,
         )
+        .await
     }
 
     async fn wrap_tool_call<'a>(
@@ -443,13 +636,32 @@ impl HarnessPlugin for RadixControlPlugin {
 
     async fn after_agent(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         _outcome: &mut AgentRunOutcome,
     ) -> CoreResult<()> {
         if !self.config.is_subagent {
-            self.shared
-                .cancelled
-                .store(true, std::sync::atomic::Ordering::Release);
+            self.shared.set_cancelled(true);
+            if let Some(provider) = &self.asset_sync {
+                let items = controller::collect_sync_assets(&self.shared);
+                if !items.is_empty() {
+                    match provider.sync_frontier_assets(ctx, &items).await {
+                        Ok(rep) => {
+                            self.shared.emit_state_trace(
+                                "asset_sync",
+                                "",
+                                json!({
+                                    "phase": "after_agent",
+                                    "upserted": rep.upserted_ids.len(),
+                                    "skipped": rep.skipped,
+                                }),
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "M16 sync_frontier_assets in after_agent failed");
+                        }
+                    }
+                }
+            }
             self.shared.persist();
         }
         Ok(())
@@ -494,7 +706,11 @@ impl DigestAnchorProvider for RadixControlPlugin {
                     } else {
                         "open"
                     };
-                    let _ = write!(out, "\n- [{tag} p={}] {} [{}]", entry.priority, entry.surface, entry.condition);
+                    if entry.vantage.is_empty() {
+                        let _ = write!(out, "\n- [{tag} p={}] {} [{}]", entry.priority, entry.surface, entry.condition);
+                    } else {
+                        let _ = write!(out, "\n- [{tag} p={}] {} [{} @ {}]", entry.priority, entry.surface, entry.condition, entry.vantage);
+                    }
                 }
             }
             if !s.verified_assets.is_empty() {

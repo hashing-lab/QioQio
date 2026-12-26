@@ -698,7 +698,46 @@ impl Tool for SpawnSubagentTool {
         }
 
         let requested_tier = req.model_tier.unwrap_or_default();
-        let outcome = self.delegate.spawn(ctx, req).await?;
+        let outcome = match self.delegate.spawn(ctx, req).await {
+            Ok(outcome) => outcome,
+            Err(qioqio_core::CoreError::BudgetExceeded(reason)) => {
+                // Child budget exhaustion MUST NOT propagate as a fatal parent `BudgetExceeded`
+                // through `ToolScheduler`; return a structured tool error so sibling subagent
+                // results and the parent orchestrator session remain intact.
+                let payload = json!({
+                    "status": "budget_exceeded",
+                    "aborted": true,
+                    "error": reason,
+                    "executor": executor,
+                    "strategy": effective_strategy,
+                    "max_steps": max_steps,
+                    "token_budget_pct": token_budget_pct,
+                    "note": "Subagent exceeded its own execution budget; parent session and sibling subagent results remain intact."
+                });
+                return Ok(ToolOutput::err(serde_json::to_string_pretty(&payload)?)
+                    .with_metadata("status", json!("budget_exceeded"))
+                    .with_metadata("aborted", json!(true))
+                    .with_metadata("executor", json!(executor))
+                    .with_metadata("strategy", json!(effective_strategy))
+                    .with_metadata("max_steps", json!(max_steps))
+                    .with_metadata("token_budget_pct", json!(token_budget_pct)));
+            }
+            Err(qioqio_core::CoreError::Cancelled) if !ctx.is_cancelled() => {
+                let payload = json!({
+                    "status": "cancelled",
+                    "aborted": true,
+                    "error": "subagent cancelled",
+                    "executor": executor,
+                    "strategy": effective_strategy,
+                });
+                return Ok(ToolOutput::err(serde_json::to_string_pretty(&payload)?)
+                    .with_metadata("status", json!("cancelled"))
+                    .with_metadata("aborted", json!(true))
+                    .with_metadata("executor", json!(executor))
+                    .with_metadata("strategy", json!(effective_strategy)));
+            }
+            Err(err) => return Err(err),
+        };
         let rendered = serde_json::to_string_pretty(&outcome)?;
         let effective_tier = outcome.effective_model_tier.unwrap_or(requested_tier);
 
@@ -803,5 +842,104 @@ mod tests {
         ] {
             assert!(tool.execute(bad.clone(), &ctx).await.is_err(), "expected {bad} to fail");
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_subagent_budget_exceeded_preserves_sibling_results() {
+        use crate::ToolScheduler;
+        use qioqio_core::{
+            CoreError, RegistryToolRunner, ToolCallId, ToolCallSpec, ToolDispatcher, ToolRegistry,
+        };
+
+        struct MixedOutcomeDelegate;
+
+        #[async_trait]
+        impl SubagentDelegate for MixedOutcomeDelegate {
+            async fn spawn(
+                &self,
+                _ctx: &ToolContext,
+                req: SubagentRequest,
+            ) -> CoreResult<SubagentOutcome> {
+                if req.task.contains("exhaust-budget") {
+                    return Err(CoreError::BudgetExceeded(
+                        "steps 40 >= limit 40".to_owned(),
+                    ));
+                }
+                Ok(SubagentOutcome {
+                    summary: "sibling-1 completed handoff report".to_owned(),
+                    evidence_event_ids: vec!["ev-1".to_owned()],
+                    file_line_refs: vec!["src/lib.rs:1".to_owned()],
+                    used_steps: 3,
+                    used_tokens: 120,
+                    serialized_due_to_429: false,
+                    aborted: false,
+                    subagent_id: Some("sub-worker-1".to_owned()),
+                    effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+                    frontier_slot_busy: false,
+                    branch_group_id: req.branch_group_id,
+                })
+            }
+
+            async fn spawn_background(
+                &self,
+                _ctx: &ToolContext,
+                _req: SubagentRequest,
+            ) -> CoreResult<String> {
+                Ok("sub-bg-1".to_owned())
+            }
+        }
+
+        let mut reg = ToolRegistry::new();
+        reg.register_builtin(Arc::new(SpawnSubagentTool::new(Arc::new(
+            MixedOutcomeDelegate,
+        ))))
+        .unwrap();
+        let runner = RegistryToolRunner(&reg);
+        let scheduler = ToolScheduler::new();
+        let ctx = ToolContext::new(SessionId::new(), AgentId::new(), std::env::temp_dir());
+
+        let batch = vec![
+            ToolCallSpec {
+                call_id: ToolCallId::from_string("call-ok"),
+                name: "spawn_subagent".to_owned(),
+                arguments: json!({ "task": "audit module A" }),
+                opaque_state: None,
+            },
+            ToolCallSpec {
+                call_id: ToolCallId::from_string("call-budget"),
+                name: "spawn_subagent".to_owned(),
+                arguments: json!({ "task": "exhaust-budget module B" }),
+                opaque_state: None,
+            },
+        ];
+
+        // Parallel wave MUST NOT abort with Err(CoreError::BudgetExceeded); sibling result stays intact.
+        let results = scheduler
+            .dispatch_batch(batch, &ctx, &runner)
+            .await
+            .expect("child BudgetExceeded must not fatally abort parent ToolScheduler batch");
+        assert_eq!(results.len(), 2);
+
+        assert!(!results[0].output.is_error);
+        assert!(
+            results[0]
+                .output
+                .content
+                .contains("sibling-1 completed handoff report"),
+            "sibling output must be preserved: {}",
+            results[0].output.content
+        );
+
+        assert!(results[1].output.is_error);
+        let parsed: Value = serde_json::from_str(&results[1].output.content).unwrap();
+        assert_eq!(parsed["status"], json!("budget_exceeded"));
+        assert_eq!(parsed["aborted"], json!(true));
+        assert!(
+            parsed["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("steps 40 >= limit 40"),
+            "structured error must preserve budget reason: {parsed}"
+        );
     }
 }

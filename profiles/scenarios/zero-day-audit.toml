@@ -1,0 +1,197 @@
+schema_version = 1
+profile_name = "zero-day-audit"
+description = "Autonomous zero-day & smart-contract audit scenario: writable guarded workspace with outbound research/RPC access, Coverage-mode M17 Radix Control, 4-D vantage frontier, multi-language & diff surface seeding, 50% M05 compaction with fatigue yield, M16 Asset Space sync, and M15 async fact curation"
+
+[scenario]
+id = "zero-day-audit"
+topology = "blackboard_swarm"
+default_role = "reviewer"
+verification_required = true
+driver = "session"
+
+[sandbox]
+kind = "local"
+mode = "guard"
+network_allowed = true
+forbid_docker_sock = true
+read_only_rootfs = false
+writable_paths = [".", "/tmp"]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/etc/shadow", "/var/run/docker.sock"]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR", "QIOQIO_SESSION_DIR"]
+bash_sync_detach_ms = 25000
+max_background_jobs = 4
+background_job_max_wall_secs = 600
+
+[safety]
+fail_closed = false
+network_mode = "unrestricted"
+allowed_cidrs = []
+allowed_domains = []
+allowed_paths = [".", "/tmp"]
+denied_paths = [".env", ".env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "~/.ssh/**", "/etc/shadow", "/var/run/docker.sock"]
+denied_commands = ["rm -rf /", "mkfs", "dd if="]
+env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "QIOQIO_FRONTIER_SINK", "QIOQIO_ARTIFACTS_DIR", "QIOQIO_SESSION_DIR"]
+hitl_required_actions = ["destructive_write"]
+pinned_constraints = [
+  "AUDIT WORKSPACE DISCIPLINE: You may fetch verified public sources, write local PoCs, Foundry/unit tests, fuzz harnesses, and audit artifacts inside the workspace or /tmp, but NEVER broadcast unauthorized transactions to live mainnets or attack out-of-scope production systems.",
+  "Every reported vulnerability must cite exact file paths, line numbers, observed symbols, and concrete reproduction or dataflow evidence.",
+  "NEVER dismiss a surface permanently from a single privilege vantage or partial check; mark Deferred with untested scope instead of false disproof.",
+  "NEVER read .env, private keys, or host runner credentials.",
+]
+
+[safety.budget]
+max_steps = 160
+max_tokens = 2000000
+max_wall_secs = 1800
+
+[plugins]
+max_stop_retries = 6
+disabled_tools = ["browser_research"]
+enabled = [
+  "m01_exact_search",
+  "m02_progressive_skills",
+  "m05_context_hygiene",
+  "m06_sandbox_isolation",
+  "m07_deterministic_verifier",
+  "m08_clean_critic",
+  "m09_model_router",
+  "m10_safety_guard",
+  "m11_multi_agent_orchestrator",
+  "m13_output_compressor",
+  "m15_fact_cloud",
+  "m16_asset_space",
+  "m17_radix_control",
+]
+
+[plugins.config.m01_exact_search]
+rg_binary = "rg"
+default_mode = "files_with_matches"
+max_results = 300
+ast_grep_binary = "sg"
+enable_ast_grep = true
+enable_diff_seed = true
+
+[plugins.config.m02_progressive_skills]
+skills_dirs = ["skills"]
+agents_md_paths = []
+max_inline_skill_bytes = 16384
+force_enable = ["zero-day-audit"]
+quarantine_workspace_skills = true
+imprint_mode = "full"
+inject_forced_skill_body = true
+max_active_imprints_per_turn = 3
+
+[plugins.config.m05_context_hygiene]
+spill_threshold_bytes = 16384
+spill_dir = ".qioqio/spills"
+compaction_message_threshold = 1000
+compaction_keep_recent = 16
+compaction_target_tokens = 8000
+compaction_trigger_pct = 50
+compaction_max_tokens = 80000
+compaction_safety_reserve_tokens = 8192
+pin_safety_rules = true
+
+[plugins.config.m06_sandbox_isolation]
+auto_provision = true
+serial_merge_queue = false
+detect_write_conflicts = false
+
+[plugins.config.m07_deterministic_verifier]
+post_tool_commands = []
+stop_verify_commands = []
+max_stop_retries = 6
+fail_on_missing_verifier = false
+enforce_frontier_completeness = true
+target_flags = 0
+
+[plugins.config.m08_clean_critic]
+anonymize_author = true
+preserve_minority_dissent = true
+verify_citations = true
+min_pass_score = 0.75
+
+[plugins.config.m08_clean_critic.rubric_weights]
+evidence_citation = 0.4
+severity_accuracy = 0.35
+remediation_clarity = 0.25
+
+[plugins.config.m10_safety_guard]
+fail_closed = false
+require_hitl_for_high_risk = true
+enable_ask_user = true
+redact_secrets_in_output = true
+use_default_sensitive_globs = true
+
+[plugins.config.m11_multi_agent_orchestrator]
+default_topology = "blackboard_swarm"
+adaptive_escalation = true
+max_debate_rounds = 2
+max_concurrent_workers = 4
+allow_mixed_acp_native = true
+isolate_worker_cwd = false
+subagent_to_leader_messaging = true
+leader_to_subagent_steering = true
+subagent_max_steps = 40
+subagent_timeout_secs = 300
+subagent_max_token_budget_pct = 50
+subagent_default_strategy = "compile_exec"
+subagent_force_skills = ["zero-day-audit"]
+sticky_resume_enabled = true
+
+[plugins.config.m13_output_compressor]
+enable_dehydrator = false
+enable_rtk_bridge = false
+enable_fingerprint_dedup = false
+lossless_valve_mode = true
+min_compress_bytes = 128
+min_spill_bytes = 24576
+max_line_bytes = 4000
+valve_head_lines = 80
+valve_tail_lines = 40
+spill_dir = ".qioqio/spills"
+
+[plugins.config.m15_fact_cloud]
+read_vaults = ["global", "domain/code-audit", "domain/zero-day-audit", "engagement/zero-day-audit"]
+write_vault = "engagement/zero-day-audit"
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = false
+auto_harvest_m14_on_stop = false
+curator_mode = "on_stop_async"
+curator_timeout_ms = 15000
+
+[plugins.config.m16_asset_space]
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+
+[plugins.config.m17_radix_control]
+extractor_mode = "generic"
+objective_mode = "coverage"
+target_goals = 0
+max_compactions_before_yield = 4
+trace_enabled = true
+mapper_enabled = true
+mapper_min_elapsed_secs = 60
+mapper_min_steps = 10
+mapper_interval_steps = 6
+mapper_max_input_chars = 12000
+stagnation_steps_nudge = 5
+stage2_trigger_secs_single = 240
+stage2_trigger_secs_multi = 360
+yield_stagnation_secs_single = 660
+yield_stagnation_secs_multi = 1140
+advisor_cooldown_secs = 240
+max_advisor_calls_per_stage = 2
+max_stop_retries = 3
+max_nudge_chars = 1500
+
+[plugins.config.web_research]
+enabled = true
+primary_provider = "auto"
+enable_browser_extension = false
+enable_web_ai_assist = false
+max_fetch_bytes = 5242880
+fetch_timeout_secs = 20
+max_redirects = 5

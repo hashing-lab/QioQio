@@ -30,6 +30,8 @@ use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_
 use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
 use crate::ui::motion::{self, SessionDotKind};
 
+mod mission_queue;
+mod mission_queue_rows;
 mod overview;
 mod scenario_row;
 mod sections;
@@ -155,6 +157,7 @@ pub fn build_summary_context_menu(
     let st_hide = app_state.clone();
     let st_diff = app_state.clone();
     let st_task = app_state.clone();
+    let st_mission = app_state.clone();
     let st_sched = app_state.clone();
     let st_next = app_state.clone();
     let st_ms = app_state.clone();
@@ -282,6 +285,22 @@ pub fn build_summary_context_menu(
                 st_task.update(cx, |s, cx| {
                     s.store
                         .toggle_summary_section(SummarySectionKind::CurrentTask);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-mission-queue",
+            tr(locale, "Mission Queue", "任务队列"),
+            Some(LucideIcon::Workflow),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.mission_queue,
+            move |_, cx| {
+                st_mission.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::MissionQueue);
                     cx.notify();
                 });
             },
@@ -750,6 +769,8 @@ fn render_summary_card(
     let show_diff = sections.diff && overview::has_review(snap);
     let overview = overview::SummaryOverview::collect(store);
     let show_task = sections.current_task && snap.current_task.is_some() && action.is_none();
+    let show_mission_queue = sections.mission_queue
+        && (store.active_mission_snapshot.is_some() || !store.cloud_worker_tasks.is_empty());
     let mut schedule_snapshot = None;
     let background = if sections.schedule && !snap.schedules.is_empty() {
         let copy = schedule_snapshot.insert(snap.clone());
@@ -771,7 +792,8 @@ fn render_summary_card(
             || adding_task);
     let show_milestones = sections.milestones && (!snap.milestones.is_empty() || adding_ms);
 
-    let active_list_sections = usize::from(show_schedule)
+    let active_list_sections = usize::from(show_mission_queue)
+        + usize::from(show_schedule)
         + usize::from(show_next)
         + usize::from(show_milestones)
         + usize::from(!overview.subagents.is_empty())
@@ -1042,6 +1064,18 @@ fn render_summary_card(
         body = body.child(render_current_task_section(
             app_state, snap, locale, palette,
         ));
+    }
+
+    if let Some(mission_el) = mission_queue::render_mission_queue_section(
+        app_state,
+        quick_add_input,
+        budget,
+        locale,
+        palette,
+        cx,
+    ) {
+        body = body.child(bubble_divider(palette));
+        body = body.child(mission_el);
     }
 
     if !overview.subagents.is_empty() {

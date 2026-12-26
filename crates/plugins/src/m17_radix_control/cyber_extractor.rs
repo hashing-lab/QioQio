@@ -14,7 +14,7 @@ use super::observer::{
     ExtractedSignals, NewIdentitySignal, NewSurfaceSignal, ObservedOutcome, canonicalize_surface,
     clip_chars,
 };
-use super::state::{IdentityScope, OutcomeClass};
+use super::state::{FrontierStatus, IdentityScope, OutcomeClass};
 
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -206,7 +206,9 @@ pub fn extract_cyber_signals(
         signals.surfaces.push(NewSurfaceSignal {
             surface: url.clone(),
             condition: method_cond.clone(),
+            vantage: String::new(),
             priority: prio,
+            status: FrontierStatus::Unexplored,
         });
     }
 
@@ -235,7 +237,9 @@ pub fn extract_cyber_signals(
                 signals.surfaces.push(NewSurfaceSignal {
                     surface: full,
                     condition: cond,
+                    vantage: String::new(),
                     priority: 78,
+                    status: FrontierStatus::Unexplored,
                 });
             }
         }
@@ -256,7 +260,9 @@ pub fn extract_cyber_signals(
             signals.surfaces.push(NewSurfaceSignal {
                 surface: format!("tcp://{hp}"),
                 condition: "transport:tcp".to_owned(),
+                vantage: String::new(),
                 priority: 65,
+                status: FrontierStatus::Unexplored,
             });
         }
     }
@@ -273,6 +279,7 @@ pub fn extract_cyber_signals(
             surface: target_url,
             identity: active_identity,
             condition: method_cond,
+            vantage: String::new(),
             outcome_code: Some(code),
             outcome_class: OutcomeClass::from_status_code(code),
         });

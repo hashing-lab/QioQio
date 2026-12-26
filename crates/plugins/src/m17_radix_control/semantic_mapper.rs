@@ -5,6 +5,7 @@
 //! typed `RadixState` structures, and silently degrades on error/timeout.
 
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -14,7 +15,10 @@ use serde::Deserialize;
 
 use super::RadixControlConfig;
 use super::observer::clip_chars;
-use super::state::{IdentityScope, RadixSharedState, is_ephemeral_identity};
+use super::state::{
+    IdentityScope, ObjectiveMode, RadixSharedState, is_code_surface_ref, is_ephemeral_identity,
+    validate_code_surface_in_workdir,
+};
 
 struct InFlightResetGuard {
     flag: Arc<RadixSharedState>,
@@ -122,10 +126,12 @@ pub fn maybe_spawn_mapper(
     shared.unmapped_steps.store(0, Ordering::Release);
 
     let prompt = build_mapper_prompt(shared, config.mapper_max_input_chars);
+    let objective_mode = config.objective_mode;
+    let work_dir = shared.plugin_context().map(|c| c.work_dir);
     let shared_cloned = Arc::clone(shared);
     let llm_cloned = Arc::clone(llm);
 
-    tokio::spawn(async move {
+    let handle = tokio::spawn(async move {
         let _guard = InFlightResetGuard {
             flag: Arc::clone(&shared_cloned),
         };
@@ -153,8 +159,9 @@ pub fn maybe_spawn_mapper(
         let Some(delta) = parse_mapper_delta(&resp.content) else {
             return;
         };
-        apply_mapper_delta(&shared_cloned, delta);
+        apply_mapper_delta(&shared_cloned, objective_mode, work_dir.as_deref(), delta);
     });
+    shared.track_bg_task(handle);
 }
 
 const MAPPER_SYSTEM_PROMPT: &str = "\
@@ -206,7 +213,23 @@ fn parse_mapper_delta(raw: &str) -> Option<MapperDelta> {
     serde_json::from_str::<MapperDelta>(cleaned).ok()
 }
 
-fn apply_mapper_delta(shared: &RadixSharedState, delta: MapperDelta) {
+fn should_validate_mapper_code_surface(surface: &str, objective_mode: ObjectiveMode) -> bool {
+    let trimmed = surface.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if is_code_surface_ref(trimmed) {
+        return true;
+    }
+    objective_mode == ObjectiveMode::Coverage && !trimmed.contains("://")
+}
+
+fn apply_mapper_delta(
+    shared: &RadixSharedState,
+    objective_mode: ObjectiveMode,
+    work_dir: Option<&Path>,
+    delta: MapperDelta,
+) {
     let now_ms = shared.now_ms();
     let changed = shared.write_state(|state| {
         let step = state.telemetry.total_steps;
@@ -236,18 +259,26 @@ fn apply_mapper_delta(shared: &RadixSharedState, delta: MapperDelta) {
         }
 
         for surf in delta.surfaces {
-            match surf {
-                SurfaceDeltaItem::Plain(s) => {
-                    any |= state.upsert_frontier(&s, "semantic", 80, now_ms);
-                }
+            let (surface, condition, priority) = match surf {
+                SurfaceDeltaItem::Plain(s) => (s, "semantic".to_owned(), 80),
                 SurfaceDeltaItem::Structured {
                     surface,
                     condition,
                     priority,
-                } => {
-                    any |= state.upsert_frontier(&surface, &condition, priority, now_ms);
+                } => (surface, condition, priority),
+            };
+            if should_validate_mapper_code_surface(&surface, objective_mode) {
+                if let Some(wd) = work_dir
+                    && wd.is_dir()
+                    && !validate_code_surface_in_workdir(&surface, wd)
+                {
+                    continue;
+                }
+                if state.has_closed_equivalent_code_surface(&surface) {
+                    continue;
                 }
             }
+            any |= state.upsert_frontier(&surface, &condition, priority, now_ms);
         }
 
         for host in delta.pivot_hosts {
@@ -255,6 +286,13 @@ fn apply_mapper_delta(shared: &RadixSharedState, delta: MapperDelta) {
         }
 
         for reopen in delta.reopen_surfaces {
+            if should_validate_mapper_code_surface(&reopen, objective_mode)
+                && let Some(wd) = work_dir
+                && wd.is_dir()
+                && !validate_code_surface_in_workdir(&reopen, wd)
+            {
+                continue;
+            }
             any |= state.reopen_surface(&reopen, 92, now_ms);
         }
 

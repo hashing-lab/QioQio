@@ -971,6 +971,8 @@ class MockAcpAgent:
             self.emit_message(session_id, "permission cancelled by client")
             return {"stopReason": "cancelled"}
         option_id = outcome.get("optionId") if isinstance(outcome, dict) else None
+        if directives.get("perm_abort_empty") == "1" and option_id == "reject-once":
+            return {"stopReason": "end_turn"}
         self.emit_message(
             session_id,
             json.dumps({"mode": "permission", "outcome": outcome, "optionId": option_id}),

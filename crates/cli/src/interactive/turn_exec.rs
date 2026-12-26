@@ -28,7 +28,8 @@ use crate::progress::ProgressReporter;
 use crate::wiring::llm::RoleLlmWithGuard;
 use crate::wiring::{
     build_acp_executor, build_generic_cli_executor, build_llm_for_role,
-    build_llm_for_role_with_guard, execute_external_with_guards, is_external_executor,
+    build_llm_for_role_with_guard_and_tracker, execute_external_with_guards,
+    is_external_executor,
     make_agent_task, run_coordinated_group_debate, run_hybrid_orchestration,
 };
 
@@ -201,6 +202,7 @@ pub(crate) fn build_role_executors_with_guards(
     mock_script: Option<&Arc<ScriptedMockLlm>>,
     role_llms: &mut BTreeMap<String, RoleLlmWithGuard>,
     llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    rate_limit_tracker: Option<&Arc<qioqio_llm::RateLimitTracker>>,
 ) -> Result<BTreeMap<String, Arc<dyn AgentExecutor>>> {
     let effective_cfg =
         crate::policy::telemetry::effective_engine_config_for_profile(profile, None);
@@ -225,9 +227,12 @@ pub(crate) fn build_role_executors_with_guards(
                 let llm = if let Some((cached, _)) = role_llms.get(&role_name) {
                     Arc::clone(cached)
                 } else {
-                    let Ok((built, guard)) =
-                        build_llm_for_role_with_guard(profile, &role_name, mock_script)
-                    else {
+                    let Ok((built, guard)) = build_llm_for_role_with_guard_and_tracker(
+                        profile,
+                        &role_name,
+                        mock_script,
+                        rate_limit_tracker.cloned(),
+                    ) else {
                         continue;
                     };
                     let traced = crate::policy::TracingLlmProvider::wrap_optional(
@@ -558,7 +563,7 @@ pub(crate) async fn execute_turn_once(
         }
     }
 
-    match rt.profile.scenario.topology {
+    let mut outcome = match rt.profile.scenario.topology {
         TopologyKind::Single => {
             run_single_role_turn(
                 rt,
@@ -567,10 +572,16 @@ pub(crate) async fn execute_turn_once(
                 is_followup,
                 history_snapshot,
             )
-            .await
+            .await?
         }
         TopologyKind::OrchestratorWorker | TopologyKind::BlackboardSwarm => {
-            if has_external_role {
+            if has_external_role
+                && !crate::wiring::driver_session::should_run_external_default_role_directly(
+                    &rt.profile,
+                    &rt.effective_default_role,
+                    rt.mock_script.as_ref(),
+                )
+            {
                 run_hybrid_orchestration(
                     &rt.profile,
                     &prompt,
@@ -583,7 +594,7 @@ pub(crate) async fn execute_turn_once(
                     rt.mock_script.as_ref(),
                     Some(&rt.llm_trace),
                 )
-                .await
+                .await?
             } else if has_pw_mock {
                 let mut total_usage = TokenUsage::default();
                 let planner = ensure_role_executor("planner")?;
@@ -632,7 +643,7 @@ pub(crate) async fn execute_turn_once(
                 total_usage.accumulate(&w_out.usage);
                 w_out.steps = p_out.steps.saturating_add(w_out.steps);
                 w_out.usage = total_usage;
-                Ok(w_out)
+                w_out
             } else {
                 run_single_role_turn(
                     rt,
@@ -641,7 +652,7 @@ pub(crate) async fn execute_turn_once(
                     is_followup,
                     history_snapshot,
                 )
-                .await
+                .await?
             }
         }
         TopologyKind::GroupDebate => {
@@ -658,7 +669,7 @@ pub(crate) async fn execute_turn_once(
                     rt.mock_script.as_ref(),
                     Some(&rt.llm_trace),
                 )
-                .await
+                .await?
             } else if has_pw_mock
                 || (rt.mock_script.is_none()
                     && (rt.role_executors.len() >= 2
@@ -676,7 +687,7 @@ pub(crate) async fn execute_turn_once(
                     rt.mock_script.as_ref(),
                     Some(&rt.llm_trace),
                 )
-                .await
+                .await?
             } else {
                 run_single_role_turn(
                     rt,
@@ -685,8 +696,15 @@ pub(crate) async fn execute_turn_once(
                     is_followup,
                     history_snapshot,
                 )
-                .await
+                .await?
             }
         }
-    }
+    };
+    crate::wiring::exec_run::reconcile_final_stop_verification(
+        rt.base_ctx.event_log.as_ref(),
+        rt.base_ctx.session.as_ref(),
+        &mut outcome,
+    )
+    .await;
+    Ok(outcome)
 }

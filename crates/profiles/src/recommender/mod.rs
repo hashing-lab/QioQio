@@ -21,6 +21,7 @@ pub const CANONICAL_SCENARIOS: &[&str] = &[
     "minimal",
     "software-dev",
     "code-audit",
+    "zero-day-audit",
     "cyber",
     "general-collab-proposal",
     "infinity",
@@ -29,12 +30,14 @@ pub const CANONICAL_SCENARIOS: &[&str] = &[
 ];
 
 /// Resolves legacy or shorthand scenario aliases (`"pentest-ctf"`, `"ctf"`, `"pentest"`,
-/// `"fast-research"`, `"research"`) onto their canonical scenario identifiers.
+/// `"fast-research"`, `"research"`, `"zero-day"`, `"0day"`, `"0day-audit"`) onto their
+/// canonical scenario identifiers.
 pub fn canonical_scenario_alias(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "minimal" => Some("minimal"),
         "software-dev" | "dev" => Some("software-dev"),
         "code-audit" | "audit" => Some("code-audit"),
+        "zero-day-audit" | "zero-day" | "0day" | "0day-audit" => Some("zero-day-audit"),
         "cyber" | "pentest-ctf" | "ctf" | "pentest" => Some("cyber"),
         "general-collab-proposal" | "collab" => Some("general-collab-proposal"),
         "infinity" => Some("infinity"),
@@ -45,11 +48,12 @@ pub fn canonical_scenario_alias(raw: &str) -> Option<&'static str> {
 }
 
 /// Normalizes a scenario name, mapping backward-compatible aliases (`pentest-ctf`, `ctf`,
-/// `pentest`, `fast-research`, `research`) onto their canonical identifiers while preserving
-/// unknown custom names trimmed.
+/// `pentest`, `fast-research`, `research`, `zero-day`, `0day`, `0day-audit`) onto their
+/// canonical identifiers while preserving unknown custom names trimmed.
 pub fn normalize_scenario_name(raw: &str) -> String {
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
+        "zero-day-audit" | "zero-day" | "0day" | "0day-audit" => "zero-day-audit".to_owned(),
         "cyber" | "pentest-ctf" | "ctf" | "pentest" => "cyber".to_owned(),
         "research-fast" | "fast-research" | "research" => "research-fast".to_owned(),
         "deep-research" => "deep-research".to_owned(),
@@ -625,6 +629,20 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m11_multi_agent_orchestrator",
             "m13_output_compressor",
             "m14_frontier_ledger",
+        ],
+        "zero-day-audit" => &[
+            "m01_exact_search",
+            "m02_progressive_skills",
+            "m05_context_hygiene",
+            "m07_deterministic_verifier",
+            "m08_clean_critic",
+            "m09_model_router",
+            "m10_safety_guard",
+            "m11_multi_agent_orchestrator",
+            "m13_output_compressor",
+            "m15_fact_cloud",
+            "m16_asset_space",
+            "m17_radix_control",
         ],
         _ => &[
             "m01_exact_search",

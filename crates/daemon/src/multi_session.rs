@@ -13,6 +13,7 @@ use tokio::sync::{RwLock, mpsc};
 
 use crate::backend::{BackendNotification, DaemonSessionBackend};
 use crate::error::{DaemonError, DaemonResult};
+use crate::protocol::MissionSummarySnapshot;
 use crate::server::{DaemonHostConfig, DaemonSessionHost};
 
 /// Schema version for [`HostedSessionsSnapshot`].
@@ -207,6 +208,48 @@ impl MultiSessionManager {
         };
         for host in drained {
             host.trigger_shutdown();
+        }
+    }
+
+    /// Pauses a hosted session by [`SessionId`].
+    pub async fn pause_session(
+        &self,
+        session_id: &SessionId,
+        release_lock: bool,
+    ) -> DaemonResult<()> {
+        let host = self.get(session_id).await.ok_or_else(|| {
+            DaemonError::InvalidTarget(format!("session '{}' is not hosted", session_id))
+        })?;
+        host.pause(release_lock).await
+    }
+
+    /// Resumes a paused hosted session by [`SessionId`].
+    pub async fn resume_session(&self, session_id: &SessionId) -> DaemonResult<()> {
+        let host = self.get(session_id).await.ok_or_else(|| {
+            DaemonError::InvalidTarget(format!("session '{}' is not hosted", session_id))
+        })?;
+        host.resume().await
+    }
+
+    /// Broadcasts an authoritative [`MissionSummarySnapshot`] to all currently hosted sessions.
+    pub async fn publish_mission_summary_all(&self, snapshot: &MissionSummarySnapshot) {
+        let hosts: Vec<Arc<DaemonSessionHost>> = {
+            let guard = self.sessions.read().await;
+            guard.values().cloned().collect()
+        };
+        for host in hosts {
+            host.publish_mission_summary(snapshot.clone());
+        }
+    }
+
+    /// Broadcasts an actionable alert to all currently hosted sessions.
+    pub async fn broadcast_alert_all(&self, kind: &str, message: String, options: Vec<String>) {
+        let hosts: Vec<Arc<DaemonSessionHost>> = {
+            let guard = self.sessions.read().await;
+            guard.values().cloned().collect()
+        };
+        for host in hosts {
+            host.publish_actionable_alert(kind.to_owned(), message.clone(), options.clone());
         }
     }
 }

@@ -485,6 +485,9 @@ pub enum TextKey {
     UiConfirmRejected,
     UiConfirmUnknownId,
     UiPasteLabelAmbiguousFmt,
+
+    // Scenarios
+    ScenarioZeroDayAudit,
 }
 
 /// Resolves a `TextKey` for `locale`, falling back to `en_us` if missing.

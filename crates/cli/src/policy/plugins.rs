@@ -1,5 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -8,6 +10,7 @@ use qioqio_core::{
     StopContext, Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput, WorktreeMergeQueue,
 };
 use qioqio_plugins::m08_clean_critic::{CitationVerifier, CleanCriticPlugin};
+use qioqio_plugins::m17_radix_control::RadixSharedState;
 use serde_json::Value;
 
 use crate::mock_script::ScriptedMockLlm;
@@ -15,12 +18,14 @@ use crate::mock_script::ScriptedMockLlm;
 /// Wraps `CleanCriticPlugin` so `on_stop` only triggers an LLM critic review when either live LLM
 /// mode is active OR an unconsumed `"reviewer"` turn exists in `ScriptedMockLlm` (preventing
 /// double-consumption when `critic_review` tool was already called), while still enforcing
-/// citation verification when citations exist.
+/// citation verification when citations exist. Also skips the expensive LLM critic panel when
+/// `m17_radix_control` already rejected the current `on_stop` pass on deterministic frontier checks.
 pub struct ConditionalCleanCriticPlugin {
     inner: CleanCriticPlugin,
     mock_script: Option<Arc<ScriptedMockLlm>>,
     verify_citations: bool,
     strict_citations: bool,
+    radix_state: Option<Arc<RadixSharedState>>,
 }
 
 impl ConditionalCleanCriticPlugin {
@@ -35,7 +40,13 @@ impl ConditionalCleanCriticPlugin {
             mock_script,
             verify_citations,
             strict_citations,
+            radix_state: None,
         }
+    }
+
+    pub fn with_radix_state(mut self, radix_state: Arc<RadixSharedState>) -> Self {
+        self.radix_state = Some(radix_state);
+        self
     }
 }
 
@@ -58,6 +69,13 @@ impl HarnessPlugin for ConditionalCleanCriticPlugin {
         {
             return Ok(HookDecision::Continue);
         }
+        if self
+            .radix_state
+            .as_ref()
+            .is_some_and(|rs| rs.stop_gate_rejected_last.swap(false, Ordering::AcqRel))
+        {
+            return Ok(HookDecision::Continue);
+        }
         let should_run_full = match &self.mock_script {
             Some(script) => script.has_unconsumed_role("reviewer"),
             None => true,
@@ -69,6 +87,29 @@ impl HarnessPlugin for ConditionalCleanCriticPlugin {
         if self.verify_citations
             && let Some(last_resp) = &stop_ctx.last_response
         {
+            let wall_exhausted = {
+                let from_deadline = self
+                    .inner
+                    .wall_deadline_handle()
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|dl| dl.saturating_duration_since(Instant::now()) <= Duration::from_secs(2));
+                if from_deadline {
+                    true
+                } else {
+                    let limits = ctx.session.budget_limits().await;
+                    if limits.max_wall_secs > 0 {
+                        let usage = ctx.session.budget_usage().await;
+                        limits.max_wall_secs.saturating_sub(usage.elapsed_secs) <= 2
+                    } else {
+                        false
+                    }
+                }
+            };
+            if wall_exhausted {
+                return Ok(HookDecision::Continue);
+            }
             let citations = CitationVerifier::extract_citations(last_resp);
             if !citations.is_empty() {
                 let report = CitationVerifier::verify_in_workspace(

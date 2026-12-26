@@ -114,6 +114,7 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
     "qioqio-desktop-ui",
     "response-header-injection",
     "smart-contract-audit",
+    "zero-day-audit",
 ];
 
 // Golden baseline updated for cyber operational upgrades:
@@ -179,6 +180,9 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   `max_results` from 10 to 20 (with full untruncated synthesis output); updates `tool_specs_sha256`
 //   for `cyber-commander` and `cyber-session` only (all prefixes, profiles, iron rules, and imprints
 //   remain 100% byte-identical).
+// - Added canonical `"zero-day-audit"` scenario + `skills/zero-day-audit/SKILL.md`: updates
+//   `EXPECTED_CYBER_CATALOG_SKILLS` and `cyber-container` `tool_specs_sha256` (`switch_scenario`
+//   enumerates `CANONICAL_SCENARIOS`; `cyber-{commander,session,tsecbench}` remain 100% unchanged).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
@@ -327,7 +331,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "9438d4cb4da64c8b83602050d84477d6d52378fe3e9bea27239f9f0176707ed5",
+        tool_specs_sha256: "6fcc1cbc59fe15e256cd21d8dc0c3b3bd3d5b36c87ad89b9f6a80a236961e91b",
         static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
         worker_prefix_sha256: Some(
             "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",

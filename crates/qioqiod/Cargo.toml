@@ -17,15 +17,18 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { workspace = true }
+qioqio-cloud-worker = { workspace = true }
 qioqio-core = { workspace = true }
 qioqio-daemon = { workspace = true }
 qioqio-gateway = { workspace = true }
 qioqio-gateway-core = { workspace = true }
 qioqio-gateway-daemon = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

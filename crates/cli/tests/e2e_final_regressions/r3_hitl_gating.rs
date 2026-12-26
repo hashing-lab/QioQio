@@ -215,6 +215,11 @@ allowed_cidrs = ["10.10.0.0/16"]
                             json!({"path": "target.txt", "edits": [{"old_text": "v1", "new_text": "v2"}]}),
                         ),
                         tool_call("b1", "bash_pty", json!({"command": "echo ok"})),
+                        tool_call(
+                            "b2",
+                            "bash_pty",
+                            json!({"command": "echo '=====RM _updateParams====='"}),
+                        ),
                     ],
                 )
                 .push_text("worker", "done")
@@ -586,3 +591,75 @@ role_prompt = "STRICT_ACP_ROLE_DIRECTIVE"
             );
         }
     }
+
+#[test]
+fn final_reg_r3_headless_json_hitl_never_deadlocks_on_open_stdin_pipe() {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let dir = TestDir::new("r3_hitl_open_stdin");
+    let ws = dir.mkdir("ws");
+    dir.mkdir("ws/scratch_keep");
+    let sess = dir.mkdir("sess");
+    let overlay = write_local_dev_overlay(&dir, "local.toml");
+    let script_rm = MockScriptBuilder::new()
+        .push_tool_calls(
+            "worker",
+            "attempt destructive rm",
+            vec![tool_call(
+                "rm1",
+                "bash_pty",
+                json!({"command": "rm -rf scratch_keep"}),
+            )],
+        )
+        .push_text("worker", "done")
+        .write_to(&dir, "rm_open_stdin.json");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    crate::common::sanitize_cmd_env(&mut cmd, &dir);
+    let mut child = cmd
+        .args(["run", "--profile", "software-dev", "--profile-overlay"])
+        .arg(&overlay)
+        .args(["--prompt", "rm open stdin", "--workdir"])
+        .arg(&ws)
+        .args(["--session-dir"])
+        .arg(&sess)
+        .args(["--mock-script"])
+        .arg(&script_rm)
+        .args(["--max-wall-secs", "30", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn qioqio-harness");
+
+    // Deliberately keep stdin open and unwritten (no EOF, no "y\n") to reproduce a non-closing
+    // parent stdin handle in headless `--json` runs.
+    let _held_stdin = child.stdin.take().expect("piped stdin");
+    let start = Instant::now();
+    let deadline = Duration::from_secs(12);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("poll child") {
+            break st;
+        }
+        if start.elapsed() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "headless `run --json` deadlocked >{:?} waiting on open stdin for HITL approval",
+                deadline
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    assert!(
+        !status.success(),
+        "HITL-gated `rm -rf` with no scripted approval must fail closed"
+    );
+    assert!(
+        ws.join("scratch_keep").exists(),
+        "fail-closed HITL denial must leave scratch_keep untouched"
+    );
+    drop(_held_stdin);
+}

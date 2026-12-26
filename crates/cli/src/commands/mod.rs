@@ -1,9 +1,13 @@
 mod asset;
 mod extra;
 mod fact;
+mod mission;
+mod worker;
 pub use asset::*;
 pub use extra::*;
 pub use fact::*;
+pub use mission::*;
+pub use worker::*;
 
 use std::path::PathBuf;
 
@@ -18,6 +22,10 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,
+
+    /// Resume `--resume <events.jsonl>` lineage directly without injecting an extra UserInput event
+    #[arg(long = "resume-continue", global = true)]
+    pub resume_continue: bool,
 
     #[command(flatten)]
     pub chat: ChatArgs,
@@ -82,6 +90,10 @@ pub enum Commands {
     Completion(CompletionArgs),
     /// Manage persistent scheduled/recurring prompts (list, add, update, pause, resume, delete, run, history)
     Schedule(Box<ScheduleArgs>),
+    /// Manage the durable SQLite WAL Mission Queue (status, add, pause, resume, steer)
+    Mission(Box<MissionArgs>),
+    /// Manage pull-based Cloud Web Workers, async tasks, artifacts, sync, and standalone broker
+    Worker(Box<WorkerArgs>),
     /// Print deterministic build identity (source fingerprint, profile, binary hash) for version-consistency checks
     #[command(name = "build-info")]
     BuildInfo(BuildInfoArgs),
@@ -766,6 +778,18 @@ pub struct DaemonArgs {
     #[arg(long)]
     pub profiles_dir: Option<PathBuf>,
 
+    /// Override default model ID
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Override default model provider
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Override max steps budget
+    #[arg(long = "max-steps")]
+    pub max_steps: Option<usize>,
+
     /// Override model context window size in tokens (e.g. 512000)
     #[arg(long = "context-window")]
     pub context_window: Option<u64>,
@@ -782,6 +806,10 @@ pub struct DaemonArgs {
     #[arg(long)]
     pub session_dir: Option<PathBuf>,
 
+    /// Resume conversation lineage from an existing `events.jsonl` log (or session directory)
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+
     /// Optional offline MockLlmProvider script JSON path
     #[arg(long)]
     pub mock_script: Option<PathBuf>,
@@ -793,6 +821,22 @@ pub struct DaemonArgs {
     /// Isolate untrusted repository files
     #[arg(long = "untrusted-repo")]
     pub untrusted_repo: bool,
+
+    /// Override max tokens budget
+    #[arg(long = "max-tokens")]
+    pub max_tokens: Option<u64>,
+
+    /// Override max wall clock seconds budget
+    #[arg(long = "max-wall-secs")]
+    pub max_wall_secs: Option<u64>,
+
+    /// Continue resumed lineage without injecting a UserInput event on initial FollowUp
+    #[arg(long = "resume-continue")]
+    pub resume_continue: bool,
+
+    /// Exit automatically once the initial turn finishes (for MissionUnitExecutor `--stdio` children)
+    #[arg(long = "exit-on-turn-end")]
+    pub exit_on_turn_end: bool,
 
     /// Serve NDJSON-RPC framing over stdin/stdout (for `ssh://` stdio tunnels)
     #[arg(long)]

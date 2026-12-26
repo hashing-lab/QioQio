@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use anyhow::{Result, anyhow, bail};
 use qioqio_core::{
     AgentId, DefaultSessionState, EventLog, ExecutionContext, ExecutorRegistry,
-    HarnessPlugin, JsonlTreeEventLog, LlmProvider, SessionId, SessionState, ToolDispatcher,
+    HarnessPlugin, JsonlTreeEventLog, LlmProvider, SessionState, ToolDispatcher,
 };
 use qioqio_llm::PrefixStabilityGuard;
 use qioqio_profiles::{QioqioHome, UserAuxConfig};
@@ -50,8 +50,8 @@ use crate::wiring::llm::RoleLlmWithGuard;
 use crate::wiring::assembly::HostedAssembly;
 use crate::wiring::{
     assemble_plugins_and_tools_with_handles, build_llm_for_role_with_guard,
-    build_m06_sandbox_config, build_sandbox_provider_with_proxy, effective_model_for_role,
-    is_offline_env, open_blackboard_store,
+    build_m06_sandbox_config_with_session, build_sandbox_provider_with_proxy,
+    effective_model_for_role, is_offline_env, open_blackboard_store,
 };
 use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_tools::ToolScheduler;
@@ -129,7 +129,7 @@ async fn spawn_controller_with_role_llms(
     if hosted_options.is_some() && bb_backend == qioqio_profiles::BlackboardBackend::InMemory {
         bb_backend = qioqio_profiles::BlackboardBackend::JsonlGit;
     }
-    let session_id = SessionId::new();
+    let session_id = options.session_id.clone().unwrap_or_default();
     let (session_dir, log_path, mut bb_path, is_resumed) = resolve_session_paths(
         &workspace_root,
         &session_id,
@@ -279,10 +279,17 @@ async fn spawn_controller_with_role_llms(
     );
     enriching_session.register_explicit_secrets(explicit_cred_secrets.clone());
     let session_redactor = enriching_session.redactor().clone();
-    let session: Arc<dyn SessionState> = Arc::new(ObservedSession::new(
+    let observed_session: Arc<dyn SessionState> = Arc::new(ObservedSession::new(
         enriching_session.clone(),
         obs_tx.clone(),
     ));
+    let session: Arc<dyn SessionState> = if options.resume_continue && is_resumed {
+        Arc::new(crate::wiring::exec_run::SuppressInitialUserInputSession::new(
+            observed_session,
+        ))
+    } else {
+        observed_session
+    };
     let blackboard = match shared_blackboard {
         Some((_, _, store)) => store,
         None => open_blackboard_store(bb_backend, &bb_path)?,
@@ -298,7 +305,12 @@ async fn spawn_controller_with_role_llms(
     let hitl: Arc<dyn HitlApprover> = Arc::new(ChannelHitlApprover::new(internal_hitl_tx));
     let persistent_sandbox = Arc::new(
         PersistentSandboxPlugin::new(
-            build_m06_sandbox_config(&profile, &workspace_root, false),
+            build_m06_sandbox_config_with_session(
+                &profile,
+                &workspace_root,
+                Some(&session_dir),
+                false,
+            ),
             sandbox_provider.clone(),
             merge_queue.clone(),
         )
@@ -306,6 +318,7 @@ async fn spawn_controller_with_role_llms(
         // Interactive chat: denylist hits escalate to the user (guard tier).
         .with_hitl(Arc::clone(&hitl)),
     );
+    crate::wiring::grant_session_dir_path_scopes(&session_id, &profile, Some(&session_dir));
     for extra in &options.add_dirs {
         let _ = crate::interactive::add_dir::grant_extra_dir(
             &session_id,
@@ -405,6 +418,7 @@ async fn spawn_controller_with_role_llms(
     let blackboard_plugin = assembled.blackboard_plugin;
     let telemetry = assembled.telemetry;
     let scenario_switch = assembled.scenario_switch;
+    let rate_limit_tracker = assembled.rate_limit_tracker;
     telemetry.set_plan_mode(plan_plugin.is_active());
     telemetry.set_work_mode(interaction_mode.to_work_mode().as_str());
     telemetry.set_sandbox_mode(match persistent_sandbox.sandbox_status().mode {
@@ -440,6 +454,13 @@ async fn spawn_controller_with_role_llms(
             Arc::clone(&lease_manager) as Arc<dyn HarnessPlugin>,
             &mut reg_guard,
         )?;
+        if options.resume_continue && is_resumed {
+            plugins.mount(
+                Arc::new(crate::wiring::exec_run::ResumeContinuePlugin::new())
+                    as Arc<dyn HarnessPlugin>,
+                &mut reg_guard,
+            )?;
+        }
     }
 
     let engine_config =
@@ -466,6 +487,7 @@ async fn spawn_controller_with_role_llms(
         mock_script.as_ref(),
         &mut role_llms,
         Some(&llm_trace),
+        Some(&rate_limit_tracker),
     )?;
     shared_compaction_supported.store(
         role_executors
@@ -508,7 +530,7 @@ async fn spawn_controller_with_role_llms(
         .plugins
         .effective_enabled()
         .iter()
-        .any(|id| id == "m14_frontier_ledger")
+        .any(|id| id == "m14_frontier_ledger" || id == "m17_radix_control")
     {
         let raw_sink = session_dir.join("frontier_sink.jsonl");
         let sink_path = if raw_sink.is_relative() {
@@ -659,6 +681,7 @@ async fn spawn_controller_with_role_llms(
         has_real_snapshot_provider,
         turn_snapshots,
         pending_bang_outputs: Vec::new(),
+        allow_resume_continue: options.resume_continue && is_resumed,
         turn_started_at: None,
         hud,
         active_team_roles: Vec::new(),
@@ -672,6 +695,7 @@ async fn spawn_controller_with_role_llms(
         shared_compaction_supported: Arc::clone(&shared_compaction_supported),
         shared_context_window: Arc::clone(&shared_context_window),
         shared_write_lock: Arc::clone(&shared_write_lock),
+        rate_limit_tracker,
     };
     actor_state
         .backend_hook

@@ -759,6 +759,14 @@ pub struct DesktopStore {
 
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
+    pub active_mission_snapshot: Option<MissionSnapshotSummary>,
+    pub cloud_worker_tasks: Vec<CloudWorkerTaskUiRow>,
+    pub(crate) mission_alert_keys: std::collections::HashSet<String>,
+    pub last_mission_control_frame: Option<qioqio_daemon::ClientFrame>,
+    pub(crate) mission_steer_input: Option<(
+        gpui_kit::Entity<gpui_kit::component::input::InputState>,
+        gpui_kit::Subscription,
+    )>,
     pub(crate) children: child_threads::ChildThreads,
     pub(crate) local_sessions: HashMap<ThreadId, LiveTurnHandle>,
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
@@ -910,6 +918,7 @@ mod fact_cloud;
 mod feedback;
 mod gateway_control;
 mod git_and_files;
+mod mission_queue;
 mod modules;
 pub(crate) mod child_threads;
 pub(crate) mod right_tabs;

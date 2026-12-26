@@ -24,7 +24,12 @@ pub mod storage_quota;
 pub use qioqio_core::{Durability, HarnessPlugin, PluginMetadata};
 
 pub use error::{PluginError, PluginResult};
-pub use m01_exact_search::{AstGrepTool, AuditedRgTool, ExactSearchConfig, ExactSearchPlugin};
+pub use m01_exact_search::{
+    AstGrepTool, AuditedRgTool, CodeLanguage, CodeSurfaceCandidate, DIFF_HUNK_PRIORITY,
+    DiffSeedReport, ExactSearchConfig, ExactSearchPlugin, SeedCodeSurfacesReport,
+    SeedCodeSurfacesTool, SeedDiffSurfacesTool, scan_code_surfaces, seed_code_surfaces,
+    seed_code_surfaces_via_sink, seed_diff_surfaces,
+};
 pub use m02_progressive_skills::{
     DEFAULT_ECOSYSTEM_RULES_BUDGET_BYTES, ECOSYSTEM_RULE_PRIORITY, M02PolicyOptions,
     ProgressiveSkillsConfig, ProgressiveSkillsPlugin, SkillCatalog, SkillEntry, SkillFrontmatter,
@@ -105,18 +110,24 @@ pub use m14_frontier_ledger::{
     SinkIngestContext, SinkRecordKind, SinkServiceIdentityLine, SupersedeEvidenceSpec,
     TriedScopeRecord, UpdateArtifactStatusSpec, VolatileFenceReport, WaitCondition,
 };
-pub use m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig, PLUGIN_ID as M15_PLUGIN_ID};
+pub use m15_fact_cloud::{
+    FactCloudPlugin, FactCloudPluginConfig, FactCurationReport, FactCuratorMode,
+    PLUGIN_ID as M15_PLUGIN_ID, curate_facts_dir, curate_session_facts,
+};
 pub use m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin, PLUGIN_ID as M16_PLUGIN_ID};
 pub use m17_radix_control::{
     AdvisorHypothesis, ConditionDim, ExtractorMode, FrontierEntry, FrontierStatus, IdentityScope,
-    OutcomeClass, PLUGIN_ID as M17_PLUGIN_ID, ProgressTelemetry, RADIX_STATE_SCHEMA_VERSION,
-    RadixControlConfig, RadixControlPlugin, RadixHudSnapshot, RadixSharedState, RadixStage,
-    RadixState, ScopedObservation, SurfaceKey,
+    ObjectiveMode, OutcomeClass, PLUGIN_ID as M17_PLUGIN_ID, ProgressTelemetry,
+    RADIX_STATE_SCHEMA_VERSION, RADIX_TRACE_FILENAME, RadixControlConfig, RadixControlPlugin,
+    RadixFrontierSinkHandle, RadixHudSnapshot, RadixSharedState, RadixStage, RadixState,
+    RadixTraceEvent, RadixTraceSink, ReopenTrigger, ScopedObservation, SurfaceKey, YieldReason,
+    compensate_paused_duration, normalize_vantage,
 };
 pub use state_bridge::{
-    BridgeSinkRecord, BridgeSinkReport, DigestAnchorProvider, FactRecallProvider,
-    FrontierSinkHandle, InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession,
-    LivenessSnapshot, LivenessTracker, MAX_DIGEST_ANCHOR_CHARS, MAX_FACT_RECALL_CHARS, SpillRecord,
+    AssetSyncProvider, BridgeAssetInput, BridgeAssetSyncReport, BridgeSinkRecord, BridgeSinkReport,
+    CompactionFatigueCounter, DigestAnchorProvider, FactRecallProvider, FrontierSinkHandle,
+    InFlightLlmGuard, InFlightToolGuard, LivenessObservingSession, LivenessSnapshot,
+    LivenessTracker, MAX_DIGEST_ANCHOR_CHARS, MAX_FACT_RECALL_CHARS, PauseState, SpillRecord,
     SpillRegistry, StopDecision, StopGateProvider,
 };
 pub use storage_quota::{

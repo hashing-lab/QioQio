@@ -156,7 +156,7 @@ pub trait FactRecallProvider: Send + Sync {
     ) -> Option<String>;
 }
 
-/// Domain-agnostic surface candidate passed from `M01` static indexers into `M14` via
+/// Domain-agnostic surface candidate passed from `M01` static indexers into `M14` / `M17` via
 /// [`FrontierSinkHandle`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BridgeSinkRecord {
@@ -174,6 +174,81 @@ fn default_bridge_trust() -> String {
     "inferred".to_owned()
 }
 
+impl Default for BridgeSinkRecord {
+    fn default() -> Self {
+        Self {
+            uri: String::new(),
+            dims: Vec::new(),
+            trust: default_bridge_trust(),
+            meta: None,
+        }
+    }
+}
+
+impl BridgeSinkRecord {
+    fn set_meta_field(mut self, key: &str, value: Value) -> Self {
+        let mut obj = match self.meta.take() {
+            Some(Value::Object(map)) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert(key.to_owned(), value);
+        self.meta = Some(Value::Object(obj));
+        self
+    }
+
+    pub fn with_vantage(self, vantage: impl Into<String>) -> Self {
+        self.set_meta_field("vantage", Value::String(vantage.into()))
+    }
+
+    pub fn vantage(&self) -> Option<&str> {
+        self.meta
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("vantage"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn with_priority(self, priority: u8) -> Self {
+        self.set_meta_field("priority", Value::from(priority))
+    }
+
+    pub fn priority(&self) -> Option<u8> {
+        self.meta
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("priority"))
+            .and_then(Value::as_u64)
+            .and_then(|v| u8::try_from(v).ok())
+    }
+
+    pub fn with_source(self, source: impl Into<String>) -> Self {
+        self.set_meta_field("source", Value::String(source.into()))
+    }
+
+    pub fn source(&self) -> Option<&str> {
+        self.meta
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("source"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn with_reopen_trigger(self, trigger: Value) -> Self {
+        self.set_meta_field("reopen_trigger", trigger)
+    }
+
+    pub fn reopen_trigger(&self) -> Option<&Value> {
+        self.meta
+            .as_ref()
+            .and_then(Value::as_object)
+            .and_then(|m| m.get("reopen_trigger"))
+    }
+}
+
 /// Batch ingestion summary returned by [`FrontierSinkHandle::ingest_records`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeSinkReport {
@@ -182,8 +257,8 @@ pub struct BridgeSinkReport {
     pub cells_updated: usize,
 }
 
-/// Standardized batch surface ingestion handle exposed by `M14` and injected into `M01`
-/// strictly when `M14` is mounted on the active session.
+/// Standardized batch surface ingestion handle exposed by `M14` and `M17`, injected into `M01`
+/// strictly when `M14` or `M17` is mounted on the active session.
 #[async_trait]
 pub trait FrontierSinkHandle: Send + Sync {
     async fn ingest_records(
@@ -194,6 +269,98 @@ pub trait FrontierSinkHandle: Send + Sync {
         evidence_event_id: Option<&str>,
         author: &AgentId,
     ) -> CoreResult<BridgeSinkReport>;
+}
+
+/// Pause signal broadcast to long-running `M17` / subagent controllers.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseState {
+    pub paused: bool,
+    /// When `true`, caller requested releasing `SessionWriteLock` for cold suspend/resume.
+    pub release_lock: bool,
+    /// When `true`, unblocks a hot-paused unit immediately for cancellation or shutdown.
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
+}
+
+/// Shared compaction fatigue counter updated by `M05` (`pre_compact`) and observed by `M17`.
+#[derive(Clone, Debug, Default)]
+pub struct CompactionFatigueCounter {
+    count: Arc<AtomicUsize>,
+}
+
+impl CompactionFatigueCounter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record_compaction(&self) -> usize {
+        self.count.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn count(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    pub fn reset(&self) {
+        self.count.store(0, Ordering::Release);
+    }
+}
+
+/// Domain-agnostic asset synchronization payload exchanged between `M17` and `M16`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeAssetInput {
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    pub vantage: String,
+    pub scope_dims: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_event_id: Option<String>,
+    #[serde(default)]
+    pub source_unit_id: Option<String>,
+}
+
+/// Summary returned by [`AssetSyncProvider::sync_frontier_assets`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeAssetSyncReport {
+    pub upserted_ids: Vec<String>,
+    pub skipped: usize,
+}
+
+/// Plugin-layer bridge for bidirectional asset synchronization between `M16` and `M17`.
+#[async_trait]
+pub trait AssetSyncProvider: Send + Sync {
+    /// Pulls project/session open frontier & verified asset anchors at `M17::before_agent` startup
+    /// (excluding `Sensitivity::Secret` payloads and respecting `untrusted_repo`).
+    async fn pull_startup_context(
+        &self,
+        ctx: &PluginContext,
+        max_items: usize,
+    ) -> CoreResult<Vec<BridgeAssetInput>>;
+
+    /// Syncs frontier/finding assets into the session Asset Space (`M16`) with automatic M10 redaction
+    /// and strict non-promotion of `Sensitivity::Secret` entries (`before_agent`/sink & `after_agent`).
+    async fn sync_frontier_assets(
+        &self,
+        ctx: &PluginContext,
+        items: &[BridgeAssetInput],
+    ) -> CoreResult<BridgeAssetSyncReport>;
+
+    /// Returns a compact, redacted JSON/Markdown digest of `M16` session assets suitable for
+    /// Clean-Epoch Continuity prompts (`<= max_chars`).
+    async fn render_compact_asset_index(
+        &self,
+        ctx: &PluginContext,
+        max_chars: usize,
+    ) -> CoreResult<Option<String>>;
 }
 
 /// Safely clips a digest anchor to `max_chars` without splitting UTF-8 code points.

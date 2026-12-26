@@ -2,11 +2,13 @@
 
 pub mod approved_write_scope;
 pub mod bash_pty;
+pub mod cloud_worker;
 pub mod codemode;
 pub mod deferred;
 pub mod error;
 pub mod explicit_read_grants;
 pub mod fs_tools;
+pub mod mission;
 pub mod mux_session;
 pub mod rule_globs;
 pub mod scheduler;
@@ -19,12 +21,21 @@ pub mod web;
 use std::sync::{Arc, RwLock};
 
 pub use bash_pty::BashPtyTool;
+pub use cloud_worker::{
+    CloudWorkerCancelTool, CloudWorkerCollectTool, CloudWorkerEnqueueTool, CloudWorkerStatusTool,
+    CloudWorkerToolsConfig, register_cloud_worker_tools,
+};
 pub use codemode::{CodeModeConfig, CodeModeTool};
 pub use deferred::{DeferredToolMask, ToolSearchTool};
 pub use error::{ToolError, ToolsResult};
 pub use fs_tools::{
     EditTool, GlobTool, LINE_HASH_LEN, LsTool, ReadTool, WriteTool, compute_line_hash,
     preview_edit_text, resolve_workspace_path,
+};
+pub use mission::{
+    MissionControlClient, MissionControlParams, MissionControlTool, MissionEnqueueParams,
+    MissionEnqueueTool, MissionStatusParams, MissionStatusTool, VALID_MISSION_CONTROL_ACTIONS,
+    register_mission_tools,
 };
 pub use mux_session::{
     AutoDetachConfig, BashRunOrDetach, INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig,

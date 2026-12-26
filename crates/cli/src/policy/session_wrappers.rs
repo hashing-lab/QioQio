@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -70,6 +70,210 @@ impl HitlApprover for StdinHitlApprover {
         })
         .await
         .map_err(|e| CoreError::InvalidState(format!("stdin ask_user task failed: {e}")))?;
+
+        match line_opt {
+            Some(ans) if !ans.trim().is_empty() => Ok(AskUserResponse {
+                answered: true,
+                answer: ans,
+            }),
+            _ => {
+                if let Some(default_opt) = req.default_option {
+                    Ok(AskUserResponse {
+                        answered: true,
+                        answer: default_opt,
+                    })
+                } else {
+                    Ok(AskUserResponse {
+                        answered: false,
+                        answer: "fail-closed: no user response provided on stdin".to_owned(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Non-interactive fail-closed HITL approver for headless `--json` / `--stream-json` runs
+/// when stdin is an interactive TTY (never blocks waiting for human input on `/dev/tty` or `/dev/pts/*`).
+pub struct NonInteractiveDenyHitlApprover;
+
+#[async_trait]
+impl HitlApprover for NonInteractiveDenyHitlApprover {
+    async fn request_approval(&self, req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+        Ok(ApprovalResponse {
+            approved: false,
+            note: Some(format!(
+                "non-interactive --json mode cannot prompt for HITL approval of '{}'",
+                req.tool_name
+            )),
+        })
+    }
+
+    async fn ask_user(&self, req: AskUserRequest) -> CoreResult<AskUserResponse> {
+        if let Some(default_opt) = req.default_option {
+            Ok(AskUserResponse {
+                answered: true,
+                answer: default_opt,
+            })
+        } else {
+            Ok(AskUserResponse {
+                answered: false,
+                answer: "non-interactive --json mode cannot prompt for user input".to_owned(),
+            })
+        }
+    }
+}
+
+/// Stdin HITL approver with bounded wait (`read_timeout` and/or `wall_deadline`) so scripted
+/// piped approvals (`y\n`) and immediate EOF work as expected while an open idle stdin pipe or
+/// expired `--max-wall-secs` budget fails closed promptly instead of deadlocking forever.
+pub struct BoundedStdinHitlApprover {
+    read_timeout: Option<Duration>,
+    wall_deadline: Option<Instant>,
+    headless_mode: bool,
+}
+
+impl BoundedStdinHitlApprover {
+    pub fn headless(read_timeout: Duration, wall_deadline: Option<Instant>) -> Self {
+        Self {
+            read_timeout: Some(read_timeout),
+            wall_deadline,
+            headless_mode: true,
+        }
+    }
+
+    pub fn with_deadline(wall_deadline: Option<Instant>) -> Self {
+        Self {
+            read_timeout: None,
+            wall_deadline,
+            headless_mode: false,
+        }
+    }
+
+    fn effective_timeout(&self) -> Option<Duration> {
+        let wall_rem = self
+            .wall_deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        match (self.read_timeout, wall_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    fn timeout_note(&self, tool_name: &str) -> String {
+        if self.headless_mode {
+            format!(
+                "non-interactive --json mode cannot prompt for HITL approval of '{tool_name}' (no scripted approval arrived on stdin)"
+            )
+        } else {
+            format!(
+                "fail-closed: wall-clock deadline expired waiting for HITL approval of '{tool_name}'"
+            )
+        }
+    }
+}
+
+#[async_trait]
+impl HitlApprover for BoundedStdinHitlApprover {
+    async fn request_approval(&self, req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+        let timeout = self.effective_timeout();
+        if timeout == Some(Duration::ZERO) {
+            return Ok(ApprovalResponse {
+                approved: false,
+                note: Some(self.timeout_note(&req.tool_name)),
+            });
+        }
+
+        let read_fut = tokio::task::spawn_blocking(move || {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            let mut locked = stdin.lock();
+            match locked.read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line.trim().to_owned()),
+            }
+        });
+
+        let prompt_line = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, read_fut).await {
+                Ok(joined) => joined.map_err(|e| {
+                    CoreError::InvalidState(format!("stdin approval task failed: {e}"))
+                })?,
+                Err(_) => {
+                    return Ok(ApprovalResponse {
+                        approved: false,
+                        note: Some(self.timeout_note(&req.tool_name)),
+                    });
+                }
+            },
+            None => read_fut
+                .await
+                .map_err(|e| CoreError::InvalidState(format!("stdin approval task failed: {e}")))?,
+        };
+
+        match prompt_line {
+            Some(ans) if matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes" | "approve") => {
+                Ok(ApprovalResponse {
+                    approved: true,
+                    note: Some(ans),
+                })
+            }
+            Some(ans) => Ok(ApprovalResponse {
+                approved: false,
+                note: Some(format!(
+                    "denied by operator response '{ans}' for '{}'",
+                    req.tool_name
+                )),
+            }),
+            None => Ok(ApprovalResponse {
+                approved: false,
+                note: Some(format!(
+                    "fail-closed: EOF waiting for approval of '{}'",
+                    req.tool_name
+                )),
+            }),
+        }
+    }
+
+    async fn ask_user(&self, req: AskUserRequest) -> CoreResult<AskUserResponse> {
+        let timeout = self.effective_timeout();
+        if timeout == Some(Duration::ZERO) {
+            return if let Some(default_opt) = req.default_option {
+                Ok(AskUserResponse {
+                    answered: true,
+                    answer: default_opt,
+                })
+            } else {
+                Ok(AskUserResponse {
+                    answered: false,
+                    answer: self.timeout_note("ask_user"),
+                })
+            };
+        }
+
+        let read_fut = tokio::task::spawn_blocking(move || {
+            let stdin = std::io::stdin();
+            let mut line = String::new();
+            let mut locked = stdin.lock();
+            match locked.read_line(&mut line) {
+                Ok(0) | Err(_) => None,
+                Ok(_) => Some(line.trim_end_matches(['\r', '\n']).to_owned()),
+            }
+        });
+
+        let line_opt = match timeout {
+            Some(dur) => match tokio::time::timeout(dur, read_fut).await {
+                Ok(joined) => joined.map_err(|e| {
+                    CoreError::InvalidState(format!("stdin ask_user task failed: {e}"))
+                })?,
+                Err(_) => None,
+            },
+            None => read_fut
+                .await
+                .map_err(|e| CoreError::InvalidState(format!("stdin ask_user task failed: {e}")))?,
+        };
 
         match line_opt {
             Some(ans) if !ans.trim().is_empty() => Ok(AskUserResponse {

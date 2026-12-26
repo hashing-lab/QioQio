@@ -319,6 +319,10 @@ impl DesktopStore {
         self.timeline_scrolled_up = false;
         self.nav_history.clear();
         self.nav_index = 0;
+        self.active_mission_snapshot = None;
+        self.cloud_worker_tasks.clear();
+        self.mission_alert_keys.clear();
+        self.last_mission_control_frame = None;
         self.clear_asset_showcase_overrides();
         self.refresh_db_stats();
         self.push_toast(

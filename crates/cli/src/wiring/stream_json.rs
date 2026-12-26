@@ -42,8 +42,14 @@ async fn exec_run_stream_json_inner(
     let (started_tx, started_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
     let run = async {
-        let outcome =
-            exec_run_inner(args, resume_log, Some(started_tx), run_stop_without_writes).await;
+        let outcome = exec_run_inner(
+            args,
+            resume_log,
+            Some(started_tx),
+            run_stop_without_writes,
+            false,
+        )
+        .await;
         let _ = finished_tx.send(());
         outcome
     };

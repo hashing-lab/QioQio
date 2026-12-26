@@ -1,4 +1,4 @@
-# QioQio Zero-Knowledge E2EE Relay (`qioqio-relay`) 自部署指南
+# QioQio Zero-Knowledge E2EE Relay & Cloud Web Worker Broker 自部署指南
 
 `qioqio-relay` 是无状态、零知识的公网中继服务，单端口同时提供：
 - 静态 Mobile / Web Companion PWA 壳（`GET /`、`/app.js`、`/e2ee.js`、`/sw.js`、`/manifest.webmanifest`），不含任何用户数据或密钥；
@@ -51,3 +51,28 @@ qioqio-harness remote relay \
   --max-clients-per-room 16
 # 如静态前端改由外部 CDN 托管，可追加 --no-pwa
 ```
+
+---
+
+## Cloud Web Worker Broker 公网暴露（`127.0.0.1:18086`）
+
+`qioqio-cloud-worker` 监听独立的隔离端口 `127.0.0.1:18086`，供外部云端 AI 个人助理通过 MCP（Streamable HTTP `/mcp` 与 Legacy SSE `/sse` + `/messages`）以及短期票据通道（`/artifacts/download/*`、`/artifacts/upload/*`）反向领单与回传产物。
+
+### 安全边界（必读）
+- **严禁暴露本机 Control API `:18082`**：Caddy 仅允许 `/health`、`/mcp`、`/sse`、`/messages`、`/w/*`、`/artifacts/*` 转发到 `127.0.0.1:18086`，其余路径（包括 `/admin/v1/*` 与 `/api/*`）在公网反代层直接返回 `404`。
+- 管理端操作（`qioqio-harness worker ...` / `worker sync`）应仅通过本机回环或 SSH / Tailscale 内网访问 `/admin/v1/*`，并配合独立的 `admin_token`（与云端 `worker_token` 严格分域）。
+- 若某个第三方云端助理不支持自定义 HTTP Header，可仅对该 Worker 显式启用 `allow_path_token`（使用 `/w/<worker_token>/{mcp,sse,messages}`），反代与日志层必须脱敏路径令牌。
+
+### 独立 VPS 部署步骤
+1. 安装 `infra/relay/qioqio-worker-broker.service` 并修改 `--public-base-url` 为你的域名（如 `https://worker.example.com`）：
+   ```bash
+   sudo cp infra/relay/qioqio-worker-broker.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now qioqio-worker-broker.service
+   ```
+2. 使用 `infra/relay/Caddyfile` 中的 `worker.example.com` 块终结 HTTPS（已配置 `flush_interval -1` 以支持 SSE 长连接）：
+   ```bash
+   curl https://worker.example.com/health
+   # {"ok":true}
+   ```
+3. 本地接入 `qioqiod`（模式 A）时，同样可直接通过 Cloudflare Tunnel / Tailscale Funnel / frp 将 `https://worker.example.com` 指向 `127.0.0.1:18086`，切勿指向 `127.0.0.1:18082`。

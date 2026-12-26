@@ -10,6 +10,7 @@ pub mod framing;
 pub mod ipc;
 pub mod llm_tunnel;
 pub mod local_session;
+pub mod mission;
 pub mod multi_session;
 pub mod mux;
 pub mod protocol;
@@ -33,9 +34,11 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 pub use async_trait::async_trait;
+pub use serde;
+pub use serde_json;
 pub use backend::{
     BackendNotification, DaemonSessionBackend, HitlResolution, MockSessionBackend, PendingHitlItem,
-    RecordedFollowUp, RecordedRewind, RecordedSteer,
+    RecordedFollowUp, RecordedPause, RecordedRewind, RecordedSteer,
 };
 pub use client::{AttachedSession, DaemonClient, DetachReceipt, WelcomeInfo};
 pub use cold_replay::{count_events_jsonl, count_events_jsonl_sync, read_events_jsonl_range};
@@ -56,12 +59,23 @@ pub use mux::{
     MUX_SENTINEL_PREFIX, MuxConnection, MuxIncoming, MuxRole, MuxStream, read_mux_preamble,
     write_mux_preamble,
 };
+pub use mission::{
+    BudgetDebitOutcome, CleanEpochArtifacts, CloudTasksProvider, EnqueueMissionRequest,
+    EnqueueUnitRequest, MissionAdvisorHook, MissionControlAction, MissionControlHandler,
+    MissionControlIpcServer, MissionControlRequest, MissionEventRecord, MissionNotification,
+    MissionQueueConfig,
+    MissionQueueStore, MissionRecord, MissionScheduler, MissionSchedulerConfig,
+    MissionUnitExecutor, MissionUnitRecord, PauseStateSignal, SchedulerControlAdapter,
+    UnitLaunchContext, UnitLaunchMode, UnitRunOutcome, UnitTerminationReason,
+    default_mission_control_ipc_endpoint, default_missions_db_path, prepare_clean_epoch_handoff,
+};
 pub use protocol::{
-    AttachmentRef, ClientFrame, DaemonCompactOutcome, DefaultSecretRedactor, MAX_FRAME_BYTES,
-    OutboundRedactor, PROTOCOL_VERSION, ServerFrame, SessionCapability, SessionContextSnapshot,
-    SessionStatusSnapshot, constant_time_eq, decode_client_frame, decode_server_frame,
-    encode_client_frame, encode_server_frame, encode_server_frame_inline, is_valid_explicit_secret,
-    read_ndjson_line,
+    AttachmentRef, ClientFrame, CloudWorkerTaskSummary, DaemonCompactOutcome,
+    DefaultSecretRedactor, MAX_FRAME_BYTES, MissionStatus, MissionSummarySnapshot,
+    MissionUnitSummary, OutboundRedactor, PROTOCOL_VERSION, ServerFrame, SessionCapability,
+    SessionContextSnapshot, SessionStatusSnapshot, UnitStatus, constant_time_eq,
+    decode_client_frame, decode_server_frame, encode_client_frame, encode_server_frame,
+    encode_server_frame_inline, is_valid_explicit_secret, read_ndjson_line,
 };
 pub use relay::{E2eeRelayPeer, RelayServer, RelayServerConfig, RelayV2Wire};
 pub use turn_creds::{

@@ -107,6 +107,7 @@ pub fn scenario_display_label(id: &str, locale: Locale) -> String {
         "minimal" => tr(locale, "Minimal", "精简").to_owned(),
         "software-dev" => tr(locale, "Software Dev", "研发").to_owned(),
         "code-audit" => tr(locale, "Code Audit", "代码审计").to_owned(),
+        "zero-day-audit" => tr(locale, "Zero-Day Audit", "零日审计").to_owned(),
         "cyber" => tr(locale, "Cyber", "安全研究").to_owned(),
         "general-collab-proposal" => tr(locale, "Collab", "协同设计").to_owned(),
         "infinity" => tr(locale, "Infinity", "全量").to_owned(),
@@ -124,6 +125,7 @@ pub fn scenario_short_badge(id: &str, locale: Locale) -> String {
         "minimal" => tr(locale, "minimal", "精简").to_owned(),
         "software-dev" => tr(locale, "dev", "研发").to_owned(),
         "code-audit" => tr(locale, "audit", "审计").to_owned(),
+        "zero-day-audit" => tr(locale, "0day", "零日").to_owned(),
         "cyber" => tr(locale, "cyber", "安全").to_owned(),
         "general-collab-proposal" => tr(locale, "collab", "协作").to_owned(),
         "infinity" => "∞".to_owned(),
@@ -151,6 +153,11 @@ pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
             locale,
             "Code security audit · deep static inspection & findings review",
             "代码审计场景 · 深度静态分析与漏洞排查",
+        ),
+        "zero-day-audit" => tr(
+            locale,
+            "Zero-Day Audit · autonomous surface coverage, 4-D vantage & clean-epoch continuity",
+            "零日审计 · 自主攻击面覆盖遍历、四维视角与 Clean-Epoch 接力",
         ),
         "cyber" => tr(
             locale,
@@ -319,6 +326,8 @@ mod tests {
         assert_eq!(normalize_desktop_scenario_id("pentest-ctf"), "cyber");
         assert_eq!(normalize_desktop_scenario_id("CTF"), "cyber");
         assert_eq!(normalize_desktop_scenario_id(" Software-Dev "), "software-dev");
+        assert_eq!(normalize_desktop_scenario_id("zero-day"), "zero-day-audit");
+        assert_eq!(normalize_desktop_scenario_id("0day-audit"), "zero-day-audit");
         assert_eq!(normalize_desktop_scenario_id("my-custom-flow"), "my-custom-flow");
     }
 
@@ -356,6 +365,13 @@ mod tests {
         assert_eq!(scenario_display_label("minimal", Locale::ZhCn), "精简");
         assert_eq!(scenario_display_label("software-dev", Locale::ZhCn), "研发");
         assert_eq!(scenario_display_label("code-audit", Locale::EnUs), "Code Audit");
+        assert_eq!(scenario_display_label("zero-day-audit", Locale::EnUs), "Zero-Day Audit");
+        assert_eq!(scenario_display_label("zero-day-audit", Locale::ZhCn), "零日审计");
+        assert_eq!(scenario_short_badge("zero-day-audit", Locale::EnUs), "0day");
+        assert_eq!(scenario_short_badge("zero-day-audit", Locale::ZhCn), "零日");
+        assert!(CANONICAL_DESKTOP_SCENARIOS.contains(&"zero-day-audit"));
+        assert!(!scenario_description("zero-day-audit", Locale::EnUs).contains("Custom Harness"));
+        assert!(!scenario_description("zero-day-audit", Locale::ZhCn).contains("自定义"));
         assert_eq!(scenario_short_badge("cyber", Locale::EnUs), "cyber");
         assert_eq!(scenario_short_badge("general-collab-proposal", Locale::ZhCn), "协作");
         assert_eq!(scenario_display_label("research-fast", Locale::ZhCn), "快速研究");

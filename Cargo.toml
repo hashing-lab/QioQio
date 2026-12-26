@@ -41,6 +41,7 @@ qioqio-plugins = { path = "crates/plugins" }
 qioqio-daemon = { path = "crates/daemon" }
 qioqio-profiles = { path = "crates/profiles" }
 qioqio-evals = { path = "crates/evals" }
+qioqio-cloud-worker = { path = "crates/cloud-worker" }
 
 # Internal workspace crates (Gateway / Policy / Capture / Platform)
 qioqio-contract = { path = "gateway/crates/qioqio-contract" }
