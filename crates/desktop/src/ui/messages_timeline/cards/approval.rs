@@ -224,6 +224,8 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
     preview: &str,
     reason: &str,
     resolution: Option<ApprovalDecision>,
+    allow_session: bool,
+    allow_session_all: bool,
     docked: bool,
     expanded: bool,
     palette: &DesktopPalette,
@@ -238,6 +240,7 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
     }
 
     let is_high = tier == ApprovalTier::HighRisk;
+    let is_external_read = reason.starts_with("Read access outside workspace:");
     let accent = if is_high { palette.danger } else { palette.warning };
     let soft = if is_high {
         palette.danger_soft
@@ -247,9 +250,11 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
 
     let id_once = id.to_string();
     let id_sess = id.to_string();
+    let id_sess_all = id.to_string();
     let id_deny = id.to_string();
     let st_once = app_state.clone();
     let st_sess = app_state.clone();
+    let st_sess_all = app_state.clone();
     let st_deny = app_state.clone();
 
     let surface = if docked {
@@ -283,6 +288,12 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                                         locale,
                                         "High-Risk Action Approval Required",
                                         "高风险操作需要人工审批",
+                                    )
+                                } else if is_external_read {
+                                    tr(
+                                        locale,
+                                        "External Read Access Approval",
+                                        "允许读取工作区外文件",
                                     )
                                 } else {
                                     tr(locale, "Approval Required", "需要审批")
@@ -428,11 +439,15 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                             });
                         })
                     })
-                    .when(!is_high && !id.starts_with("local-hitl-"), |row| {
+                    .when(!is_high && allow_session, |row| {
                         row.child(
                             action_button(
                                 ElementId::Name(format!("appr-sess-{id}").into()),
-                                tr(locale, "Allow for Session", "本会话均允许"),
+                                if allow_session_all {
+                                    tr(locale, "Allow Dir (Session)", "本会话允许此目录")
+                                } else {
+                                    tr(locale, "Allow for Session", "本会话均允许")
+                                },
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
@@ -442,6 +457,25 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                                 st_sess.update(cx, |s, cx| {
                                     s.store
                                         .resolve_approval(&cid, ApprovalDecision::AllowSession);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                    })
+                    .when(!is_high && allow_session_all, |row| {
+                        row.child(
+                            action_button(
+                                ElementId::Name(format!("appr-sess-all-{id}").into()),
+                                tr(locale, "Always Allow Reads (Session)", "当前会话永远允许读取"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                let cid = id_sess_all.clone();
+                                st_sess_all.update(cx, |s, cx| {
+                                    s.store
+                                        .resolve_approval(&cid, ApprovalDecision::AllowSessionAll);
                                     cx.notify();
                                 });
                             }),

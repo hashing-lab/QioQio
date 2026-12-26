@@ -5,7 +5,9 @@ use qioqio_core::{SandboxKind, SessionId, ToolContext};
 use serde_json::Value;
 
 use crate::error::{ToolError, ToolsResult};
-use crate::explicit_read_grants::{expand_tilde_path, is_session_read_granted};
+use crate::explicit_read_grants::{
+    expand_tilde_path, is_external_read_scope_allowed, is_session_read_granted,
+};
 
 fn canonicalize_nearest_existing(path: &Path) -> std::io::Result<PathBuf> {
     if path.exists() {
@@ -214,7 +216,9 @@ impl SandboxPathChecker {
             {
                 continue;
             }
-            if !canon.starts_with(&self.effective_root) {
+            let external_read_allowed = is_external_read_scope_allowed(&self.session_id, &canon)
+                || is_external_read_scope_allowed(&self.session_id, &lex);
+            if !external_read_allowed && !canon.starts_with(&self.effective_root) {
                 return false;
             }
             if self.path_matches_denied(&canon) || self.path_matches_denied(&lex) {
@@ -301,6 +305,9 @@ pub fn resolve_workspace_path(
         crate::approved_write_scope::is_session_writable_root_granted(&ctx.session_id, &resolved);
     let explicit_read_exempt =
         !is_write && (is_session_read_granted(&ctx.session_id, &resolved) || session_writable);
+    let is_read_only_tool = !is_write && !matches!(tool, "bash_pty" | "mux_session");
+    let external_read_allowed =
+        is_read_only_tool && is_external_read_scope_allowed(&ctx.session_id, &resolved);
     let approved_write = is_write
         && (crate::approved_write_scope::is_write_approved(&ctx.session_id, &resolved)
             || session_writable);
@@ -314,7 +321,11 @@ pub fn resolve_workspace_path(
     } else {
         &effective_root
     };
-    if !explicit_read_exempt && !approved_write && !resolved.starts_with(write_boundary) {
+    if !explicit_read_exempt
+        && !external_read_allowed
+        && !approved_write
+        && !resolved.starts_with(write_boundary)
+    {
         return Err(ToolError::PathTraversal {
             tool: tool.to_owned(),
             path: PathBuf::from(raw_path),

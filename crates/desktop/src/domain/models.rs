@@ -951,6 +951,7 @@ pub enum ApprovalTier {
 pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
+    AllowSessionAll,
     Deny,
 }
 
@@ -963,6 +964,11 @@ impl ApprovalDecision {
         match self {
             Self::AllowOnce => tr(locale, "Allowed Once", "已允许本次"),
             Self::AllowSession => tr(locale, "Allowed for Session", "本会话已允许"),
+            Self::AllowSessionAll => tr(
+                locale,
+                "Always Allowed Reads (Session)",
+                "当前会话已永远允许读取",
+            ),
             Self::Deny => tr(locale, "Denied", "已拒绝"),
         }
     }

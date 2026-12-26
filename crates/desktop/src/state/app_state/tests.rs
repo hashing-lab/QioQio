@@ -2277,3 +2277,53 @@ fn effective_turn_model_id_preserves_persisted_acp_model_before_probe() {
         "Native default model must never leak onto unprobed ACP turns"
     );
 }
+
+#[test]
+fn external_read_local_approval_exposes_dir_and_always_read_session_options() {
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionOutput};
+
+    let mut store = test_store();
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let card_id = "local-hitl-ext-read-1".to_owned();
+    let approval = LocalApproval {
+        id: card_id.clone(),
+        high_risk: false,
+        tool: Some("read".to_owned()),
+        question: "Read access outside workspace: 'read' requests read-only access to /data/evm-bridge-audit/reports/kinto.md. Allow?".to_owned(),
+        target: Some("/data/evm-bridge-audit/reports/kinto.md".to_owned()),
+        options: vec![
+            "1) Allow once".to_owned(),
+            "2) Allow reading /data/evm-bridge-audit/reports for this session".to_owned(),
+            "3) Allow all external reads for this session".to_owned(),
+            "4) Deny".to_owned(),
+        ],
+        default_choice: Some(0),
+        allow_once_choice: Some(0),
+        member_id: None,
+        member_handle: None,
+    };
+    assert_eq!(approval.allow_session_choice(), Some(1));
+    assert_eq!(approval.allow_session_all_choice(), Some(2));
+
+    store.apply_local_session_output(&tid, LocalSessionOutput::LocalApproval { approval });
+
+    assert!(store.supports_session_approval(&card_id));
+    assert!(store.supports_session_all_approval(&card_id));
+    assert!(store.approvals_drawer_open);
+    let found = store.active_timeline().iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::ApprovalCard {
+                id,
+                tier: ApprovalTier::Standard,
+                tool_name,
+                target,
+                resolution: None,
+                ..
+            } if id == &card_id
+                && tool_name == "read"
+                && target == "/data/evm-bridge-audit/reports/kinto.md"
+        )
+    });
+    assert!(found, "expected ApprovalCard for external read");
+}

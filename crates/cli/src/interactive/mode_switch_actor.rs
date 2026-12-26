@@ -32,6 +32,15 @@ impl ActorState {
                 &self.interaction_mode,
                 &self.pre_plan_mode,
             )?;
+            let paths =
+                qioqio_tools::explicit_read_grants::list_session_external_read_paths(&self.session_id);
+            let allow_all =
+                qioqio_tools::explicit_read_grants::is_session_external_reads_all_granted(
+                    &self.session_id,
+                );
+            if !paths.is_empty() || allow_all {
+                settings.save_external_read_grants(paths, allow_all)?;
+            }
         }
         Ok(())
     }

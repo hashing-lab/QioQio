@@ -1603,21 +1603,26 @@ fn render_timeline_item(
             reason,
             resolution,
             participant,
-        } => render_approval_card_item(
-            app_state,
-            &id,
-            tier,
-            &tool_name,
-            &target,
-            &preview,
-            &reason,
-            resolution,
-            participant.as_ref(),
-            expanded_resolved_approvals.contains(&id),
-            palette,
-            locale,
-        )
-        .into_any_element(),
+        } => {
+            let store = &app_state.read(cx).store;
+            render_approval_card_item(
+                app_state,
+                &id,
+                tier,
+                &tool_name,
+                &target,
+                &preview,
+                &reason,
+                resolution,
+                participant.as_ref(),
+                store.supports_session_approval(&id),
+                store.supports_session_all_approval(&id),
+                expanded_resolved_approvals.contains(&id),
+                palette,
+                locale,
+            )
+            .into_any_element()
+        }
         TimelineItem::AskUserCard {
             id,
             question,

@@ -54,6 +54,10 @@ pub(crate) struct SessionSettings {
     pub locked: bool,
     #[serde(default)]
     pub read_grants: BTreeSet<PathBuf>,
+    #[serde(default)]
+    pub external_read_grants: BTreeSet<PathBuf>,
+    #[serde(default)]
+    pub allow_all_external_reads: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +92,8 @@ impl HostedSessionState {
                 scenario: fallback_scenario.to_owned(),
                 locked,
                 read_grants: BTreeSet::new(),
+                external_read_grants: BTreeSet::new(),
+                allow_all_external_reads: false,
                 mode: None,
                 pre_plan_mode: None,
             },
@@ -193,6 +199,17 @@ impl HostedSessionState {
 
     pub fn save_read_grants(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<()> {
         self.update(|settings| settings.read_grants.extend(paths))
+    }
+
+    pub fn save_external_read_grants(
+        &self,
+        paths: impl IntoIterator<Item = PathBuf>,
+        allow_all: bool,
+    ) -> Result<()> {
+        self.update(|settings| {
+            settings.external_read_grants.extend(paths);
+            settings.allow_all_external_reads |= allow_all;
+        })
     }
 
     pub fn save_runtime(

@@ -1397,3 +1397,215 @@ async fn desktop_native_respects_explicit_effort_over_core_default_medium() {
         "explicit --effort high must override default worker medium effort in Native mode: {events_raw}"
     );
 }
+
+#[tokio::test]
+async fn desktop_out_of_workspace_read_prompts_and_persists_session_grant_across_turns() {
+    let ws = Workspace::new();
+    let ext_dir_1 = ws.0.join("external_reports");
+    let ext_dir_2 = ws.0.join("external_other");
+    std::fs::create_dir_all(&ext_dir_1).unwrap();
+    std::fs::create_dir_all(&ext_dir_2).unwrap();
+    let kinto = ext_dir_1.join("kinto.md");
+    let wave4a = ext_dir_1.join("wave4a_verification.md");
+    let other = ext_dir_2.join("notes.md");
+    std::fs::write(&kinto, "KINTO-H01 root cause payload\n").unwrap();
+    std::fs::write(&wave4a, "WAVE4A verified poc steps\n").unwrap();
+    std::fs::write(&other, "OTHER external reference\n").unwrap();
+
+    // Turn 1 (Act mode): model reads two sibling files outside workspace in parallel.
+    // Operator approves "3) Allow all external reads for this session" on the single prompt.
+    let script1 = ws.script(vec![
+        response(
+            "",
+            vec![
+                tool("c1", "read", json!({ "path": kinto.display().to_string() })),
+                tool("c2", "read", json!({ "path": wave4a.display().to_string() })),
+            ],
+        ),
+        response("Read both reports.", vec![]),
+    ]);
+    let mut seen_approvals = Vec::new();
+    let frames1 = host(
+        &ws,
+        turn("Read external reports"),
+        LocalWorkMode::Act,
+        Some(&script1),
+        |approval| {
+            seen_approvals.push(approval.clone());
+            approval.allow_session_all_choice()
+        },
+    )
+    .await;
+    assert_eq!(
+        seen_approvals.len(),
+        1,
+        "parallel sibling reads must serialize and prompt once when session grant is chosen: {seen_approvals:?}"
+    );
+    let appr = &seen_approvals[0];
+    assert_eq!(appr.tool.as_deref(), Some("read"));
+    assert_eq!(appr.allow_once_choice, Some(0));
+    assert_eq!(appr.allow_session_choice(), Some(1));
+    assert_eq!(appr.allow_session_all_choice(), Some(2));
+    assert!(
+        appr.target
+            .as_deref()
+            .is_some_and(|t| t.ends_with("kinto.md") || t.ends_with("wave4a_verification.md")),
+        "approval target should expose external file path: {appr:?}"
+    );
+    let results1: Vec<String> = frames1
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results1.iter().any(|r| r.contains("KINTO-H01 root cause payload"))
+            && results1.iter().any(|r| r.contains("WAVE4A verified poc steps")),
+        "both external reads must succeed after approval: {results1:?}"
+    );
+
+    // Turn 2 (fresh subprocess reusing session_dir in Act mode): reading another external dir
+    // must succeed with ZERO prompts because session-wide read grant persisted in desktop-session.json.
+    let script2 = ws.script(vec![
+        response(
+            "",
+            vec![tool("c3", "read", json!({ "path": other.display().to_string() }))],
+        ),
+        response("Read other external file.", vec![]),
+    ]);
+    let mut turn2_approvals = 0usize;
+    let frames2 = host(
+        &ws,
+        turn("Read another external note"),
+        LocalWorkMode::Act,
+        Some(&script2),
+        |_| {
+            turn2_approvals += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        turn2_approvals, 0,
+        "session-wide external read grant must persist across Desktop turns without re-prompting"
+    );
+    let results2: Vec<String> = frames2
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results2.iter().any(|r| r.contains("OTHER external reference")),
+        "turn 2 external read must succeed: {results2:?}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_full_access_auto_allows_out_of_workspace_read_while_blocking_sensitive() {
+    let ws = Workspace::new();
+    let ext_dir = ws.0.join("external_full_access");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    let report = ext_dir.join("kinto.md");
+    let secret_env = ext_dir.join(".env");
+    std::fs::write(&report, "FULL_ACCESS_KINTO_REPORT\n").unwrap();
+    std::fs::write(&secret_env, "API_SECRET=do_not_expose_12345\n").unwrap();
+
+    // 1. Ordinary external read & ls succeed directly in Full Access (Auto) with zero prompts.
+    let script = ws.script(vec![
+        response(
+            "",
+            vec![
+                tool("c1", "read", json!({ "path": report.display().to_string() })),
+                tool("c2", "ls", json!({ "path": ext_dir.display().to_string() })),
+            ],
+        ),
+        response("Finished.", vec![]),
+    ]);
+    let mut prompts = 0usize;
+    let frames = host(
+        &ws,
+        turn("Audit external report"),
+        LocalWorkMode::Auto,
+        Some(&script),
+        |_| {
+            prompts += 1;
+            None
+        },
+    )
+    .await;
+    assert_eq!(
+        prompts, 0,
+        "Full Access (Auto) mode must allow non-sensitive out-of-workspace reads without prompting"
+    );
+    let results: Vec<String> = frames
+        .iter()
+        .filter(|f| f["type"] == "tool_result")
+        .map(ToString::to_string)
+        .collect();
+    assert!(
+        results.iter().any(|r| r.contains("FULL_ACCESS_KINTO_REPORT")),
+        "ordinary external read must succeed directly in Full Access mode: {results:?}"
+    );
+
+    // 2. Sensitive `.env` outside workspace MUST STILL fail closed even in Full Access mode.
+    let env_script = ws.script(vec![
+        response(
+            "",
+            vec![tool("c3", "read", json!({ "path": secret_env.display().to_string() }))],
+        ),
+        response("Done.", vec![]),
+    ]);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+    command
+        .args(["chat", "--ui", "desktop-stdio", "--workdir"])
+        .arg(ws.work())
+        .arg("--session-dir")
+        .arg(ws.session())
+        .arg("--mock-script")
+        .arg(&env_script)
+        .env("QIOQIO_HOME", ws.0.join("home"))
+        .env("QIOQIO_NO_CONFIG", "1")
+        .env("QIOQIO_OFFLINE", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    stdin
+        .write_all(
+            format!(
+                "{}\n",
+                serde_json::to_string(&LocalSessionStart {
+                    action: turn("Read secret env"),
+                    work_mode: LocalWorkMode::Auto,
+                    previous_scenario: None,
+                })
+                .unwrap()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut stdout_lines = Vec::new();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while let Some(line) = lines.next_line().await.unwrap() {
+            stdout_lines.push(line);
+        }
+    })
+    .await
+    .expect("sensitive read finished");
+    drop(stdin);
+    let output = child.wait_with_output().await.unwrap();
+    let stdout = stdout_lines.join("\n");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.contains("do_not_expose_12345") && !stderr.contains("do_not_expose_12345"),
+        "sensitive .env contents must never leak in Full Access mode"
+    );
+    assert!(
+        (!output.status.success() && stderr.contains("sensitive file"))
+            || stdout.contains("sensitive file"),
+        "sensitive .env must be blocked in Full Access mode: stdout={stdout} stderr={stderr}"
+    );
+}

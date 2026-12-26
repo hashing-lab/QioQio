@@ -485,6 +485,36 @@ impl BridgeState {
                 self.emit(UiEvent::ApprovalRequested(prompt));
             }
             HitlUiRequest::AskUser { request, reply } => {
+                let sandbox = request.question.starts_with("Sandbox ")
+                    && request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "1) Allow once");
+                let read_scope = qioqio_plugins::m10_safety_guard::parse_read_scope_approval_question(
+                    &request.question,
+                )
+                .filter(|_| {
+                    request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "1) Allow once")
+                });
+                if self.snapshot.work_mode == WorkMode::Auto
+                    && !request.high_risk
+                    && (sandbox || read_scope.is_some())
+                {
+                    let _ = reply.send(AskUserResponse {
+                        answered: true,
+                        answer: request.options[0].clone(),
+                    });
+                    if let Some((tool, target)) = read_scope {
+                        self.emit_notice(
+                            NoticeLevel::Info,
+                            format!("Auto-approved read ({tool}): {target}"),
+                        );
+                    }
+                    return;
+                }
                 let id = self.next_hitl_id;
                 self.next_hitl_id += 1;
                 let prompt = AskUserPrompt {

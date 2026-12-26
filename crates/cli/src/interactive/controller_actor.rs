@@ -459,6 +459,7 @@ pub(super) async fn run_actor(
     }
 
     state.drain_observed(&mut obs_rx).await;
+    let _ = state.persist_cli_runtime();
     qioqio_tools::explicit_read_grants::clear_session_read_grants(&state.session_id);
     if let Err(err) = state.persistent_sandbox.teardown_session(true).await {
         state.emit(ControllerEvent::ErrorNotice(format!(

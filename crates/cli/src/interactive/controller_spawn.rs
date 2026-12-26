@@ -177,6 +177,13 @@ async fn spawn_controller_with_role_llms(
             constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode, explicit_untrusted);
         }
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, saved.read_grants);
+        qioqio_tools::explicit_read_grants::grant_session_external_read_paths(
+            &session_id,
+            saved.external_read_grants,
+        );
+        if saved.allow_all_external_reads {
+            qioqio_tools::explicit_read_grants::grant_session_external_reads_all(&session_id);
+        }
         qioqio_tools::explicit_read_grants::grant_session_read_paths(&session_id, [session_dir.join(".spills")]);
         hosted.save_scenario(&profile.scenario.id, saved.locked)?;
         Some(hosted)
@@ -195,6 +202,13 @@ async fn spawn_controller_with_role_llms(
             &session_id,
             saved.read_grants.iter().cloned(),
         );
+        qioqio_tools::explicit_read_grants::grant_session_external_read_paths(
+            &session_id,
+            saved.external_read_grants.iter().cloned(),
+        );
+        if saved.allow_all_external_reads {
+            qioqio_tools::explicit_read_grants::grant_session_external_reads_all(&session_id);
+        }
     }
     crate::wiring::assembly::grant_profile_path_scopes(&session_id, &profile);
     let shared_blackboard = hosted_options

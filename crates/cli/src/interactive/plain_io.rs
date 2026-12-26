@@ -373,6 +373,31 @@ pub(crate) async fn handle_plain_hitl(
             }
         }
         HitlUiRequest::AskUser { request, reply } => {
+            let auto = matches!(
+                controller.interaction_mode(),
+                crate::interactive::mode_switch::InteractionMode::Auto
+            );
+            let sandbox = request.question.starts_with("Sandbox ")
+                && request
+                    .options
+                    .first()
+                    .is_some_and(|option| option == "1) Allow once");
+            let read_scope = qioqio_plugins::m10_safety_guard::parse_read_scope_approval_question(
+                &request.question,
+            )
+            .filter(|_| {
+                request
+                    .options
+                    .first()
+                    .is_some_and(|option| option == "1) Allow once")
+            });
+            if auto && !request.high_risk && (sandbox || read_scope.is_some()) {
+                let _ = reply.send(AskUserResponse {
+                    answered: true,
+                    answer: request.options[0].clone(),
+                });
+                return;
+            }
             print!("{}", format_ask_user_prompt(&request));
             let _ = io::stdout().flush();
             let rx = driver.request_line("Answer: ");

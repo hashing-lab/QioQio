@@ -14,7 +14,9 @@ use qioqio_daemon::local_session::{
     LocalSessionOutput, LocalSessionStart, LocalSessionStatus, LocalWorkMode,
 };
 use qioqio_plugins::m14_frontier_ledger::is_entry_stale;
-use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
+use qioqio_plugins::m10_safety_guard::{
+    ApprovalResponse, AskUserResponse, parse_read_scope_approval_question,
+};
 use qioqio_profiles::AcpPermissionPolicyConfig;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
@@ -91,6 +93,7 @@ pub(super) async fn serve(
     // Closing approval replies before shutdown also releases callers suspended in M06.
     host.hitl.close();
     while host.hitl.try_recv().is_ok() {}
+    let _ = host.persist_external_read_grants();
     host.controller.shutdown().await?;
     qioqio_tools::explicit_read_grants::clear_session_read_grants(host.controller.session_id());
     result?;
@@ -242,6 +245,7 @@ impl LocalHost {
                     }
                     ControllerEvent::ScenarioSwitched { .. } => self.write_status().await?,
                     ControllerEvent::HostedTurnFinished(result) => {
+                        let _ = self.persist_external_read_grants();
                         self.write_background_jobs_if_changed(&mut last_bg_jobs).await?;
                         self.write_blackboard().await?;
                         self.write_status().await?;
@@ -550,12 +554,20 @@ impl LocalHost {
                         .options
                         .first()
                         .is_some_and(|option| option == "1) Allow once");
+                let read_scope = parse_read_scope_approval_question(&request.question).filter(
+                    |_| {
+                        request
+                            .options
+                            .first()
+                            .is_some_and(|option| option == "1) Allow once")
+                    },
+                );
                 let high_risk_confirmation = request.high_risk
                     && request
                         .options
                         .first()
                         .is_some_and(|option| option == "y) Confirm Allow");
-                if auto && sandbox && !request.high_risk {
+                if auto && !request.high_risk && (sandbox || read_scope.is_some()) {
                     let _ = reply.send(AskUserResponse {
                         answered: true,
                         answer: request.options[0].clone(),
@@ -565,20 +577,26 @@ impl LocalHost {
                 let default_choice = request.default_option.as_ref().and_then(|default| {
                     request.options.iter().position(|option| option == default)
                 });
+                let is_approval = sandbox || read_scope.is_some() || high_risk_confirmation;
+                let (tool, target) = if let Some((read_tool, read_target)) = read_scope {
+                    (Some(read_tool), Some(self.redactor.redact_str(&read_target)))
+                } else {
+                    ((sandbox || high_risk_confirmation).then(|| "sandbox".to_owned()), None)
+                };
                 (
                     LocalApproval {
                         id,
                         high_risk: request.high_risk,
-                        tool: (sandbox || high_risk_confirmation).then(|| "sandbox".to_owned()),
+                        tool,
                         question: self.redactor.redact_str(&request.question),
-                        target: None,
+                        target,
                         options: request
                             .options
                             .iter()
                             .map(|s| self.redactor.redact_str(s))
                             .collect(),
                         default_choice,
-                        allow_once_choice: (sandbox || high_risk_confirmation).then_some(0),
+                        allow_once_choice: is_approval.then_some(0),
                         member_id: None,
                         member_handle: None,
                     },
@@ -591,6 +609,20 @@ impl LocalHost {
         };
         pending.insert(approval.id.clone(), reply);
         write_line(&LocalSessionOutput::LocalApproval { approval })
+    }
+
+    fn persist_external_read_grants(&self) -> Result<()> {
+        let Some(hosted) = self.switch.hosted_state() else {
+            return Ok(());
+        };
+        let sid = self.controller.session_id();
+        let paths = qioqio_tools::explicit_read_grants::list_session_external_read_paths(sid);
+        let allow_all =
+            qioqio_tools::explicit_read_grants::is_session_external_reads_all_granted(sid);
+        if !paths.is_empty() || allow_all {
+            hosted.save_external_read_grants(paths, allow_all)?;
+        }
+        Ok(())
     }
 }
 

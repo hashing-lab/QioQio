@@ -209,6 +209,8 @@ pub(crate) fn render_pending_dock(
                                     reason,
                                     *resolution,
                                     participant.as_ref(),
+                                    store.supports_session_approval(id),
+                                    store.supports_session_all_approval(id),
                                     true,
                                     true,
                                     palette,

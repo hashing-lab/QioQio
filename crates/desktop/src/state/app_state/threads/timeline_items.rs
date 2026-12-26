@@ -277,7 +277,10 @@ impl DesktopStore {
     }
 
     pub fn resolve_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
-        if card_id.starts_with("local-hitl-") {
+        if self.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
             self.resolve_local_approval(card_id, decision);
             return;
         }
@@ -294,9 +297,9 @@ impl DesktopStore {
         }
         let next_status = match decision {
             ApprovalDecision::Deny => SessionStatus::Idle,
-            ApprovalDecision::AllowOnce | ApprovalDecision::AllowSession => {
-                SessionStatus::Completed
-            }
+            ApprovalDecision::AllowOnce
+            | ApprovalDecision::AllowSession
+            | ApprovalDecision::AllowSessionAll => SessionStatus::Completed,
         };
         if let Some(bridge) = &self.active_harness_bridge {
             let approved = !matches!(decision, ApprovalDecision::Deny);
@@ -371,7 +374,10 @@ impl DesktopStore {
     }
 
     pub fn submit_ask_user(&mut self, card_id: &str) {
-        if card_id.starts_with("local-hitl-") {
+        if self.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
             self.submit_local_answer(card_id);
             return;
         }

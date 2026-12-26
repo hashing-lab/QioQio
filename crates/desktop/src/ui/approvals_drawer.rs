@@ -31,6 +31,9 @@ pub fn render_approvals_drawer(
     let session_approvals: std::collections::HashSet<_> = harness_items.iter()
         .filter(|(_, id, ..)| store.supports_session_approval(id))
         .map(|(_, id, ..)| id.clone()).collect();
+    let session_all_approvals: std::collections::HashSet<_> = harness_items.iter()
+        .filter(|(_, id, ..)| store.supports_session_all_approval(id))
+        .map(|(_, id, ..)| id.clone()).collect();
     let gateway_items = store.live_gateway_approvals.clone();
     let confirm_id = store.high_risk_confirm_id.clone();
     let total = harness_items.len() + gateway_items.len();
@@ -132,13 +135,16 @@ pub fn render_approvals_drawer(
                     |(tid, cid, tier, tool_name, target, cmd, reason)| {
                         let is_high = tier == ApprovalTier::HighRisk;
                         let allow_session = session_approvals.contains(&cid);
+                        let allow_session_all = session_all_approvals.contains(&cid);
                         let confirming = confirm_id.as_deref() == Some(cid.as_str());
                         let cid_allow = cid.clone();
                         let cid_sess = cid.clone();
+                        let cid_sess_all = cid.clone();
                         let cid_deny = cid.clone();
                         let cid_arm = cid.clone();
                         let st_allow = app_state.clone();
                         let st_sess = app_state.clone();
+                        let st_sess_all = app_state.clone();
                         let st_deny = app_state.clone();
                         let st_arm = app_state.clone();
                         let st_cancel = app_state.clone();
@@ -415,6 +421,7 @@ pub fn render_approvals_drawer(
                                     .into_any_element()
                             } else {
                                 h_flex()
+                                    .flex_wrap()
                                     .gap_2()
                                     .items_center()
                                     .child(
@@ -443,7 +450,11 @@ pub fn render_approvals_drawer(
                                             ElementId::Name(
                                                 format!("drw-h-sess-{cid}").into(),
                                             ),
-                                            tr(locale, "Session", "本会话允许"),
+                                            if allow_session_all {
+                                                tr(locale, "Allow Dir", "允许此目录")
+                                            } else {
+                                                tr(locale, "Session", "本会话允许")
+                                            },
                                             ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,
@@ -454,6 +465,27 @@ pub fn render_approvals_drawer(
                                                 s.store.resolve_approval(
                                                     &id,
                                                     ApprovalDecision::AllowSession,
+                                                );
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ))
+                                    .when(allow_session_all, |row| row.child(
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("drw-h-sess-all-{cid}").into(),
+                                            ),
+                                            tr(locale, "Always Read", "本会话永远允许读取"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let id = cid_sess_all.clone();
+                                            st_sess_all.update(cx, |s, cx| {
+                                                s.store.resolve_approval(
+                                                    &id,
+                                                    ApprovalDecision::AllowSessionAll,
                                                 );
                                                 cx.notify();
                                             });

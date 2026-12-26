@@ -194,6 +194,12 @@ impl LocalApproval {
     pub fn allow_session_choice(&self) -> Option<usize> {
         self.options.iter().position(|option| option.starts_with("2) Allow "))
     }
+
+    pub fn allow_session_all_choice(&self) -> Option<usize> {
+        self.options
+            .iter()
+            .position(|option| option.starts_with("3) Allow all "))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
