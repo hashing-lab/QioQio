@@ -2373,3 +2373,87 @@ fn desktop_config_scenario_capabilities_defaults_overrides_and_reset() {
     cfg.reset_scenario_capabilities("general-collab-proposal");
     assert!(!cfg.effective_scenario_capabilities("general-collab-proposal").allow_shell);
 }
+
+#[test]
+fn mid_turn_approval_anchors_chronologically_and_orphaned_card_resolves_cleanly() {
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionOutput};
+
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Chronological Approval".into()));
+    let turn_id = "turn-mid-appr-1".to_owned();
+    store.timelines.entry(tid.clone()).or_default().push(
+        TimelineItem::AssistantTurn {
+            id: turn_id.clone(),
+            model_id: "glm-5.4".to_owned(),
+            agent_backend: None,
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: "Step 1 before approval.".to_owned(),
+            segments: vec![TurnSegment::Markdown {
+                id: "md-1".to_owned(),
+                text: "Step 1 before approval.".to_owned(),
+            }],
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        },
+    );
+
+    let card_id = "local-hitl-mid-1".to_owned();
+    store.apply_local_session_output(
+        &tid,
+        LocalSessionOutput::LocalApproval {
+            approval: LocalApproval {
+                id: card_id.clone(),
+                high_risk: false,
+                tool: Some("read".to_owned()),
+                question: "Read access outside workspace: 'read' requests read-only access to /data/report.md. Allow?".to_owned(),
+                target: Some("/data/report.md".to_owned()),
+                options: vec!["1) Allow once".to_owned(), "2) Deny".to_owned()],
+                default_choice: Some(0),
+                allow_once_choice: Some(0),
+                member_id: None,
+                member_handle: None,
+            },
+        },
+    );
+
+    // Resolving even when no live subprocess is registered must NOT leave the card stuck pending.
+    store.resolve_approval(&card_id, ApprovalDecision::AllowOnce);
+
+    // Subsequent streamed text appends AFTER the interaction anchor.
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "Step 2 after approval.".to_owned(),
+    });
+
+    let items = store.timelines.get(&tid).expect("timeline");
+    let segs = items
+        .iter()
+        .find_map(|i| match i {
+            TimelineItem::AssistantTurn { id, segments, .. } if id == &turn_id => Some(segments),
+            _ => None,
+        })
+        .expect("assistant turn");
+    assert_eq!(segs.len(), 3, "expected [md-1, Interaction, md-2], got {segs:?}");
+    assert!(matches!(&segs[0], TurnSegment::Markdown { text, .. } if text.contains("Step 1")));
+    assert!(matches!(&segs[1], TurnSegment::Interaction { item_id } if item_id == &card_id));
+    assert!(matches!(&segs[2], TurnSegment::Markdown { text, .. } if text.contains("Step 2")));
+
+    let card_resolution = items.iter().find_map(|i| match i {
+        TimelineItem::ApprovalCard { id, resolution, .. } if id == &card_id => *resolution,
+        _ => None,
+    });
+    assert_eq!(
+        card_resolution,
+        Some(ApprovalDecision::AllowOnce),
+        "orphaned or live local approval must settle cleanly upon user decision"
+    );
+}

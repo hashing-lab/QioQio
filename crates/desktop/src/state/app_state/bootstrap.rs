@@ -178,6 +178,22 @@ impl DesktopStore {
                                         .is_some_and(|tb| !tb.text.trim().is_empty());
                                 return has_visible;
                             }
+                            if let TimelineItem::ApprovalCard { id, resolution, .. } = item
+                                && resolution.is_none()
+                                && (id.starts_with("local-hitl-") || id.starts_with("room-hitl-"))
+                            {
+                                *resolution = Some(ApprovalDecision::Deny);
+                                changed = true;
+                                return true;
+                            }
+                            if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                                && !*submitted
+                                && (id.starts_with("local-hitl-") || id.starts_with("room-hitl-"))
+                            {
+                                *submitted = true;
+                                changed = true;
+                                return true;
+                            }
                             true
                         });
                         if changed {

@@ -81,23 +81,59 @@ pub(crate) struct ChatColumnGutters {
     pub summary_layout: SummaryLayoutDecision,
 }
 
-/// Returns `true` when `item` renders as a visible child inside `timeline-scroll`
+/// Collects `ApprovalCard` / `AskUserCard` item IDs anchored chronologically inside any
+/// `AssistantTurn`'s `segments` via `TurnSegment::Interaction`.
+pub(crate) fn collect_anchored_interaction_ids(
+    timeline: &[TimelineItem],
+) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    for item in timeline {
+        if let TimelineItem::AssistantTurn { segments, .. } = item {
+            for seg in segments {
+                if let TurnSegment::Interaction { item_id } = seg {
+                    ids.insert(item_id.clone());
+                }
+            }
+        }
+    }
+    ids
+}
+
+/// Returns `true` when `item` renders as a visible top-level child inside `timeline-scroll`
 /// (excluding pending composer-docked approval/plan cards and zero-change checkpoints).
 pub(crate) fn is_timeline_visible_item(item: &TimelineItem) -> bool {
     !cards::is_pending_dock_item(item) && !item.is_empty_checkpoint()
 }
 
 /// Maps a raw `active_timeline` index to its visible child index inside `timeline-scroll`.
+/// Anchored resolved interactions map to the visible index of their owning `AssistantTurn`.
 /// Returns `None` when the item is hidden or docked above the composer.
 pub(crate) fn visible_timeline_index(timeline: &[TimelineItem], raw_index: usize) -> Option<usize> {
     let item = timeline.get(raw_index)?;
     if !is_timeline_visible_item(item) {
         return None;
     }
+    let anchored = collect_anchored_interaction_ids(timeline);
+    let is_top_visible = |it: &TimelineItem| {
+        is_timeline_visible_item(it)
+            && !(matches!(
+                it,
+                TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+            ) && anchored.contains(it.id()))
+    };
+    let target_index = if !is_top_visible(item) {
+        timeline.iter().position(|it| {
+            matches!(it, TimelineItem::AssistantTurn { segments, .. } if segments.iter().any(|s| {
+                matches!(s, TurnSegment::Interaction { item_id } if item_id == item.id())
+            }))
+        })?
+    } else {
+        raw_index
+    };
     Some(
-        timeline[..raw_index]
+        timeline[..target_index]
             .iter()
-            .filter(|it| is_timeline_visible_item(it))
+            .filter(|it| is_top_visible(it))
             .count(),
     )
 }
@@ -462,6 +498,7 @@ pub fn render_messages_timeline(
         active_thread_id,
         expanded_resolved_approvals,
         expanded_submitted_ask_users,
+        anchored_interactions,
         session_changes_collapsed,
         active_diffs,
         workspace_files,
@@ -502,9 +539,28 @@ pub fn render_messages_timeline(
             .or_else(|| store.active_project().map(|p| p.root_path.clone()));
         let all_items = store.active_timeline();
         let awaiting_action = timeline_has_turn_action(all_items);
+        let anchored_ids = collect_anchored_interaction_ids(all_items);
+        let anchored_interactions: std::collections::HashMap<String, TimelineItem> = all_items
+            .iter()
+            .filter(|item| {
+                !cards::is_pending_dock_item(item)
+                    && matches!(
+                        item,
+                        TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+                    )
+                    && anchored_ids.contains(item.id())
+            })
+            .map(|item| (item.id().to_owned(), item.clone()))
+            .collect();
         let items: Vec<TimelineItem> = all_items
             .iter()
-            .filter(|item| is_timeline_visible_item(item))
+            .filter(|item| {
+                is_timeline_visible_item(item)
+                    && !(matches!(
+                        item,
+                        TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+                    ) && anchored_ids.contains(item.id()))
+            })
             .cloned()
             .collect();
         let highlighter = store.highlighter.clone();
@@ -532,6 +588,7 @@ pub fn render_messages_timeline(
             active_thread_id,
             expanded_resolved_approvals,
             expanded_submitted_ask_users,
+            anchored_interactions,
             session_changes_collapsed,
             active_diffs,
             workspace_files,
@@ -946,6 +1003,7 @@ pub fn render_messages_timeline(
                             final_completed_assistant_id.as_deref(),
                             &expanded_resolved_approvals,
                             &expanded_submitted_ask_users,
+                            &anchored_interactions,
                             Some(&search_ctx),
                             &highlighter,
                             palette,
@@ -1432,6 +1490,7 @@ fn render_timeline_item(
     session_changes_turn_id: Option<&str>,
     expanded_resolved_approvals: &std::collections::HashSet<String>,
     expanded_submitted_ask_users: &std::collections::HashSet<String>,
+    anchored_interactions: &std::collections::HashMap<String, TimelineItem>,
     search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
@@ -1543,6 +1602,11 @@ fn render_timeline_item(
             } else {
                 None
             };
+            let anchored_view = turns::AnchoredInteractionsView {
+                items: anchored_interactions,
+                expanded_resolved_approvals,
+                expanded_submitted_ask_users,
+            };
             render_assistant_turn(
                 app_state,
                 &id,
@@ -1560,6 +1624,7 @@ fn render_timeline_item(
                 project_root,
                 workspace_files,
                 session_changes_card,
+                &anchored_view,
                 is_streaming,
                 awaiting_action,
                 duration_ms,

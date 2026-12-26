@@ -578,6 +578,77 @@ fn qa_timeline_askuser_options_and_submit(cx: &mut gpui_kit::TestAppContext) {
         f32::from(b_sub.bottom()),
         f32::from(b_dock.bottom()),
     );
+
+    // Submit the long AskUserCard so pending-dock clears, then verify chronological in-place
+    // anchoring: a mid-turn ApprovalCard renders between Step 1 and Step 2 once decided, NEVER
+    // remaining docked above the composer or trailing after Step 2.
+    ui.click(cx, eid(format!("ask-submit-{long_id}")));
+    ui.render(cx);
+    ui.assert_absent(cx, "pending-dock");
+
+    let mid_turn_id = "turn-anchor-geom".to_owned();
+    let mid_appr_id = "local-hitl-anchor-geom".to_owned();
+    ui.store_update(cx, |s| {
+        if let Some(tid) = s.active_thread_id.clone() {
+            let tl = s.timelines.entry(tid).or_default();
+            tl.push(TimelineItem::AssistantTurn {
+                id: mid_turn_id.clone(),
+                model_id: "glm-5.4".to_owned(),
+                agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
+                thinking: None,
+                work_log: Vec::new(),
+                work_log_collapsed: false,
+                markdown: "Before approval paragraph.\n\nAfter approval continuation paragraph.".to_owned(),
+                segments: vec![
+                    qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-before".to_owned(),
+                        text: "Before approval paragraph.".to_owned(),
+                    },
+                    qioqio_desktop::domain::TurnSegment::Interaction {
+                        item_id: mid_appr_id.clone(),
+                    },
+                    qioqio_desktop::domain::TurnSegment::Markdown {
+                        id: "seg-after".to_owned(),
+                        text: "After approval continuation paragraph.".to_owned(),
+                    },
+                ],
+                is_streaming: false,
+                duration_ms: 420,
+                tokens_in: 100,
+                tokens_out: 40,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            });
+            tl.push(TimelineItem::ApprovalCard {
+                id: mid_appr_id.clone(),
+                tier: qioqio_desktop::domain::ApprovalTier::Standard,
+                tool_name: "read".to_owned(),
+                target: "/data/evm-bridge-audit/reports/kinto.md".to_owned(),
+                preview: String::new(),
+                reason: "Read access outside workspace: 'read' requests read-only access to /data/evm-bridge-audit/reports/kinto.md. Allow?".to_owned(),
+                resolution: None,
+                participant: None,
+            });
+        }
+    });
+    ui.render(cx);
+    assert!(ui.exists(cx, "pending-dock"), "unresolved approval should dock while pending");
+    ui.click(cx, eid(format!("appr-once-{mid_appr_id}")));
+    ui.render(cx);
+    ui.assert_absent(cx, "pending-dock");
+    let b_resolved_mid = ui.bounds(cx, eid(format!("appr-resolved-{mid_appr_id}")));
+    let b_turn_mid = ui.bounds(cx, eid(format!("asst-{mid_turn_id}")));
+    assert!(
+        f32::from(b_resolved_mid.top()) >= f32::from(b_turn_mid.top())
+            && f32::from(b_resolved_mid.bottom()) < f32::from(b_turn_mid.bottom()) - 12.0,
+        "resolved mid-turn approval must sit inside the AssistantTurn above trailing continuation text: appr=({:.1}..{:.1}) turn=({:.1}..{:.1})",
+        f32::from(b_resolved_mid.top()),
+        f32::from(b_resolved_mid.bottom()),
+        f32::from(b_turn_mid.top()),
+        f32::from(b_turn_mid.bottom()),
+    );
     qa.pass();
 }
 

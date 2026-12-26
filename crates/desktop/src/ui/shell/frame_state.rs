@@ -78,6 +78,9 @@ fn active_timeline_scroll_sig(
                         TurnSegment::Markdown { text, .. } => {
                             tail_md = tail_md.saturating_add(text.len());
                         }
+                        TurnSegment::Interaction { item_id } => {
+                            tail_work = tail_work.saturating_add(item_id.len());
+                        }
                     }
                 }
                 any_streaming |= *is_streaming;

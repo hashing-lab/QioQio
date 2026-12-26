@@ -202,6 +202,73 @@ pub(crate) fn collapse_finished_tool_groups(
     }
 }
 
+pub(crate) fn append_interaction_segment(segments: &mut Vec<TurnSegment>, item_id: String) {
+    if segments.iter().any(
+        |seg| matches!(seg, TurnSegment::Interaction { item_id: existing } if existing == &item_id),
+    ) {
+        return;
+    }
+    segments.push(TurnSegment::Interaction { item_id });
+}
+
+/// Anchors an interaction card (`ApprovalCard` / `AskUserCard`) at the current chronological
+/// point inside the active streaming `AssistantTurn` (matching `member_id` for Room threads).
+pub(crate) fn anchor_interaction_in_active_turn(
+    items: &mut [TimelineItem],
+    member_id: Option<&str>,
+    item_id: &str,
+) {
+    let target = items.iter_mut().rev().find(|item| {
+        if let TimelineItem::AssistantTurn {
+            is_streaming: true,
+            participant,
+            ..
+        } = item
+        {
+            match member_id {
+                Some(mid) => participant
+                    .as_ref()
+                    .is_some_and(|tag| tag.member_id == mid),
+                None => true,
+            }
+        } else {
+            false
+        }
+    });
+    if let Some(TimelineItem::AssistantTurn {
+        thinking,
+        work_log,
+        work_log_collapsed,
+        markdown,
+        segments,
+        ..
+    }) = target
+    {
+        if segments.is_empty() {
+            if let Some(tb) = thinking.clone()
+                && !sanitize_thinking_text(&tb.text).is_empty()
+            {
+                segments.push(TurnSegment::Thinking(tb));
+            }
+            if !work_log.is_empty() {
+                segments.push(TurnSegment::ToolGroup {
+                    id: "tg-pre-interaction".to_owned(),
+                    entry_ids: work_log.iter().map(|e| e.id.clone()).collect(),
+                    collapsed: *work_log_collapsed,
+                });
+            }
+            if !markdown.trim().is_empty() {
+                segments.push(TurnSegment::Markdown {
+                    id: "md-pre-interaction".to_owned(),
+                    text: markdown.clone(),
+                });
+            }
+        }
+        collapse_active_thinking(thinking, segments, None);
+        append_interaction_segment(segments, item_id.to_owned());
+    }
+}
+
 pub(crate) fn finalize_turn_segments(
     thinking: &mut Option<ThinkingBlock>,
     work_log: &mut [WorkLogEntry],
@@ -248,6 +315,7 @@ pub(crate) fn finalize_turn_segments(
             true
         }
         TurnSegment::Markdown { text, .. } => !text.is_empty(),
+        TurnSegment::Interaction { item_id } => !item_id.is_empty(),
     });
 }
 

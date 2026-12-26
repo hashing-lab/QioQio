@@ -364,6 +364,11 @@ impl DesktopStore {
                     t.status = SessionStatus::PendingApproval;
                 }
                 let items = self.timelines.entry(thread_id).or_default();
+                super::super::turn_projection::anchor_interaction_in_active_turn(
+                    items,
+                    None,
+                    &request_id,
+                );
                 items.push(TimelineItem::ApprovalCard {
                     id: request_id,
                     tier,

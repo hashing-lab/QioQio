@@ -422,6 +422,7 @@ pub fn compute_thread_search_results(
                                     );
                                 }
                             }
+                            TurnSegment::Interaction { .. } => {}
                         }
                     }
                 } else {

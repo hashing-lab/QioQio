@@ -937,6 +937,12 @@ pub enum TurnSegment {
         id: String,
         text: String,
     },
+    /// Chronological anchor pointing to a mid-turn `TimelineItem::ApprovalCard` or
+    /// `TimelineItem::AskUserCard` so that once decided, the compact resolved card renders
+    /// right where the interaction occurred instead of trailing at the bottom above the composer.
+    Interaction {
+        item_id: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

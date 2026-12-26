@@ -1309,6 +1309,12 @@ impl Default for AssistantTurnRenderOptions<'static> {
     }
 }
 
+pub(super) struct AnchoredInteractionsView<'a> {
+    pub items: &'a std::collections::HashMap<String, TimelineItem>,
+    pub expanded_resolved_approvals: &'a std::collections::HashSet<String>,
+    pub expanded_submitted_ask_users: &'a std::collections::HashSet<String>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_assistant_turn(
     app_state: &Entity<AppState>,
@@ -1327,6 +1333,7 @@ pub(super) fn render_assistant_turn(
     project_root: Option<&str>,
     workspace_files: &[String],
     session_changes_card: Option<AnyElement>,
+    anchored_interactions: &AnchoredInteractionsView<'_>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -1360,6 +1367,7 @@ pub(super) fn render_assistant_turn(
         project_root,
         workspace_files,
         session_changes_card,
+        Some(anchored_interactions),
         is_streaming,
         awaiting_action,
         duration_ms,
@@ -1424,6 +1432,7 @@ pub(crate) fn render_assistant_turn_with_options(
         project_root,
         &[],
         None,
+        None,
         is_streaming,
         awaiting_action,
         duration_ms,
@@ -1459,6 +1468,7 @@ fn render_assistant_turn_inner(
     project_root: Option<&str>,
     workspace_files: &[String],
     session_changes_card: Option<AnyElement>,
+    anchored_interactions: Option<&AnchoredInteractionsView<'_>>,
     is_streaming: bool,
     awaiting_action: bool,
     duration_ms: u64,
@@ -1523,6 +1533,8 @@ fn render_assistant_turn_inner(
                 .iter()
                 .any(|eid| work_log.iter().any(|e| e.id == *eid)),
             TurnSegment::Markdown { text, .. } => !text.trim().is_empty(),
+            TurnSegment::Interaction { item_id } => anchored_interactions
+                .is_some_and(|view| view.items.contains_key(item_id)),
         })
     } else {
         has_markdown || has_work_log || cleaned_thinking.is_some()
@@ -1795,6 +1807,84 @@ fn render_assistant_turn_inner(
                                 .into_any_element(),
                         );
                     }
+                    TurnSegment::Interaction { item_id } => {
+                        if let Some(view) = anchored_interactions
+                            && let Some(item) = view.items.get(&item_id)
+                        {
+                            match item {
+                                TimelineItem::ApprovalCard {
+                                    id: card_id,
+                                    tier,
+                                    tool_name,
+                                    target,
+                                    preview,
+                                    reason,
+                                    resolution: Some(dec),
+                                    participant,
+                                } => {
+                                    prev_was_process = true;
+                                    seg_els.push(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .py_0p5()
+                                            .child(render_approval_card_item(
+                                                app_state,
+                                                card_id,
+                                                *tier,
+                                                tool_name,
+                                                target,
+                                                preview,
+                                                reason,
+                                                Some(*dec),
+                                                participant.as_ref(),
+                                                false,
+                                                false,
+                                                view.expanded_resolved_approvals
+                                                    .contains(card_id),
+                                                palette,
+                                                locale,
+                                            ))
+                                            .into_any_element(),
+                                    );
+                                }
+                                TimelineItem::AskUserCard {
+                                    id: card_id,
+                                    question,
+                                    options,
+                                    selected_ids,
+                                    multi_select,
+                                    submitted: true,
+                                    participant,
+                                    ..
+                                } => {
+                                    prev_was_process = true;
+                                    seg_els.push(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .py_0p5()
+                                            .child(render_ask_user_card(
+                                                app_state,
+                                                card_id,
+                                                question,
+                                                options,
+                                                selected_ids,
+                                                *multi_select,
+                                                true,
+                                                participant.as_ref(),
+                                                view.expanded_submitted_ask_users
+                                                    .contains(card_id),
+                                                palette,
+                                                locale,
+                                            ))
+                                            .into_any_element(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
             }
             this.children(seg_els)
@@ -2037,6 +2127,7 @@ fn render_assistant_turn_inner(
                     ),
             )
         })
+        .test_support()
 }
 
 fn format_compact_tokens(total: u64) -> String {
