@@ -2,7 +2,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { SchedulesView, type SchedulesViewProps } from "../components/schedules/SchedulesView";
 
-vi.mock("../hooks/useThemeAndLocale", () => ({ useUiPrefs: () => ({ t: (en: string) => en }) }));
+vi.mock("../hooks/useThemeAndLocale", () => ({ useUiPrefs: () => ({ locale: "zh-CN", t: (en: string) => en }) }));
 function setup(role: SchedulesViewProps["role"], schedules: unknown[] = [], recentRuns: unknown[] = []) {
   const upsertSchedule = vi.fn();
   const state = { recentRuns, schedules, refreshSchedules: vi.fn(), upsertSchedule } as unknown as SchedulesViewProps["state"];
@@ -62,4 +62,13 @@ it("does not advertise a cached next time for a paused plan", () => {
   expect(screen.getByText("Next: Paused")).toBeTruthy();
   expect(screen.getByText("Next: No upcoming run")).toBeTruthy();
   expect(save).not.toHaveBeenCalled();
+});
+
+it("formats the next run timestamp in the selected UI locale", () => {
+  const at = 123456789;
+  setup("viewer", [{ id: "p", title: "Example", prompt: "Review", trigger_kind: "interval",
+    trigger_expr: "30m", work_mode: "plan", enabled: true, next_run_at_ms: at }], [{run_id:"r",schedule_id:"p",status:"succeeded",started_at_ms:222222222}]);
+  const local = new Date(at).toLocaleString("zh-CN", {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"});
+  expect(screen.getByText("Next: " + local)).toBeTruthy();
+  expect(screen.getByText(new Date(222222222).toLocaleString("zh-CN", {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit"}))).toBeTruthy();
 });

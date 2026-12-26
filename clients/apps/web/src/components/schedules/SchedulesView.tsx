@@ -37,10 +37,10 @@ function runStatusLabel(status: string, t: (en: string, zh: string) => string): 
   }
 }
 
-function fmtTs(ms: number | null | undefined): string {
+function fmtTs(ms: number | null | undefined, locale: string): string {
   if (!ms) return "—";
   try {
-    return new Date(ms).toLocaleString(undefined, {
+    return new Date(ms).toLocaleString(locale, {
       month: "2-digit",
       day: "2-digit",
       hour: "2-digit",
@@ -58,7 +58,7 @@ export function SchedulesView({
   activeThreadId,
   onBack,
 }: SchedulesViewProps) {
-  const { t } = useUiPrefs();
+  const { t, locale } = useUiPrefs();
   const isAdmin = role === "admin";
 
   const [editing, setEditing] = useState(false);
@@ -384,7 +384,7 @@ export function SchedulesView({
 
                   <div className="flex items-center gap-3 flex-wrap font-mono text-[11px] text-[var(--qio-muted)]">
                     <span>
-                      {t("Next", "下次")}: {!sc.enabled ? t("Paused", "已暂停") : sc.next_run_at_ms == null ? t("No upcoming run", "没有下一次运行") : fmtTs(sc.next_run_at_ms)}
+                      {t("Next", "下次")}: {!sc.enabled ? t("Paused", "已暂停") : sc.next_run_at_ms == null ? t("No upcoming run", "没有下一次运行") : fmtTs(sc.next_run_at_ms, locale)}
                     </span>
                     <span>
                       {t("Runs", "已执行")}: {sc.run_count ?? 0}
@@ -432,7 +432,7 @@ export function SchedulesView({
                       <span data-run-status={run.status} className="px-1.5 py-0.5 rounded bg-[var(--qio-sunken)] text-[var(--qio-secondary)]">
                         {runStatusLabel(run.status, t)}
                       </span>
-                      <span className="text-[var(--qio-muted)]">{fmtTs(run.started_at_ms)}</span>
+                      <span className="text-[var(--qio-muted)]">{fmtTs(run.started_at_ms, locale)}</span>
                     </div>
                   </div>
                 ))}
