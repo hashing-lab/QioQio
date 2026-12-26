@@ -14,7 +14,7 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
 
   return (
     <div className="mb-2 rounded-[12px] border border-[var(--qio-line)] bg-[var(--qio-raised)] px-3 py-2 space-y-1.5">
-      <div className="flex items-center justify-between gap-2 text-[var(--qio-font-micro)]">
+      <div className="flex items-center justify-between gap-2 text-[length:var(--qio-font-micro)]">
         <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--qio-secondary)]">
           <Clock className="w-3.5 h-3.5 text-[var(--qio-accent)]" />
           <span>{t(`Queued (${messages.length})`, `排队中 (${messages.length})`)}</span>
