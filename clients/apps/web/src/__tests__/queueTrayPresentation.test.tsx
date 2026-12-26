@@ -23,3 +23,20 @@ it("preserves queue text scale, action targets and read-only presentation", () =
   expect(screen.queryAllByRole("button")).toHaveLength(0);
   expect(screen.getByRole("region").children).toHaveLength(2);
 });
+
+it("returns keyboard focus only after the removed row disappears", async () => {
+  const messages = ["one", "two", "three"].map(id => ({ id, text: id }));
+  const onAction = vi.fn();
+  const view = render(<QueueTray messages={messages} canInteract onAction={onAction} />);
+  const region = screen.getByRole("region");
+  const focusedWindow = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+  const remove = within(region.children[1] as HTMLElement).getAllByRole("button")[1];
+  remove.focus();
+  fireEvent.click(remove, { detail: 0 });
+  expect(document.activeElement).toBe(remove);
+  view.rerender(<QueueTray messages={[messages[0], messages[2]]} canInteract onAction={onAction} />);
+  await Promise.resolve();
+  expect(document.activeElement).toBe(region);
+  focusedWindow.mockRestore();
+  expect(onAction.mock.calls).toEqual([["remove", "two"]]);
+});

@@ -1,3 +1,4 @@
+import { useRef } from "react";
 import type { RemoteQueueAction, RemoteQueuedMessage } from "@qioqio/protocol";
 import { Clock, Play, Trash2, X } from "lucide-react";
 import { useUiPrefs } from "../../hooks/useThemeAndLocale";
@@ -10,6 +11,7 @@ export interface QueueTrayProps {
 
 export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
   const { t } = useUiPrefs();
+  const keyboardRemoval = useRef<HTMLButtonElement | null>(null);
   if (messages.length === 0) return null;
 
   return (
@@ -35,6 +37,20 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
         {messages.map((qm) => (
           <div
             key={qm.id}
+            ref={row => {
+              if (!row) return;
+              return () => {
+                const button = keyboardRemoval.current;
+                if (!button || !row.contains(button) || document.activeElement !== button) return;
+                const sibling = row.nextElementSibling ?? row.previousElementSibling;
+                const region = row.parentElement;
+                queueMicrotask(() => {
+                  if (row.isConnected || !sibling?.isConnected || sibling.parentElement !== region) return;
+                  if (!sibling.querySelector("button")) return;
+                  if (document.activeElement === document.body && document.hasFocus()) region?.focus({ preventScroll: true });
+                });
+              };
+            }}
             className="rounded-[var(--qio-radius-md)] border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[length:var(--qio-font-xs)]"
           >
             <div className="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 text-[var(--qio-text)]">
@@ -58,7 +74,11 @@ export function QueueTray({ messages, canInteract, onAction }: QueueTrayProps) {
                 </button>
                 <button
                   type="button"
-                  onClick={() => onAction("remove", qm.id)}
+                  onBlur={() => { keyboardRemoval.current = null; }}
+                  onClick={event => {
+                    keyboardRemoval.current = event.detail === 0 ? event.currentTarget : null;
+                    onAction("remove", qm.id);
+                  }}
                   aria-label={t("Remove queued message", "移除排队消息")}
                   className="w-6 h-6 rounded-[var(--qio-radius-sm)] inline-flex items-center justify-center text-[var(--qio-muted)] hover:text-[var(--qio-danger)] hover:bg-[var(--qio-action-hover)] cursor-pointer"
                 >
