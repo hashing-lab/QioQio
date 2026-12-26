@@ -65,7 +65,7 @@ export function MobileComposerDock({
   };
 
   const chipClass =
-    "shrink-0 min-h-[34px] px-2.5 rounded-full border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] text-[var(--qio-font-xs)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer transition-colors";
+    "shrink-0 min-h-[34px] px-2.5 rounded-full border border-[var(--qio-line-subtle)] bg-[var(--qio-surface)] text-[length:var(--qio-font-xs)] text-[var(--qio-secondary)] hover:text-[var(--qio-text)] inline-flex items-center gap-1.5 disabled:opacity-45 cursor-pointer transition-colors";
 
   return (
     <div className="shrink-0 bg-[var(--qio-canvas)] px-3 pt-1.5 pb-[calc(10px+env(safe-area-inset-bottom))] space-y-2">

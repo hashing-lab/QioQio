@@ -182,3 +182,19 @@ it("bounds the paste preview without splitting an emoji", () => {
     unmount();
   }
 });
+
+it("uses the compact font token for mobile shortcuts without changing their actions", () => {
+  const open = vi.fn(), compactThread = vi.fn();
+  render(<MobileComposerDock role="operator"
+    activeThread={{ snapshot: null, compactThread } as unknown as ReturnType<typeof useActiveThread>}
+    composer={{ text: "", chips: [], pills: [] } as unknown as ReturnType<typeof useComposer>}
+    onOpenQuickDrawer={open} />);
+  const actions = screen.getByRole("button", { name: /File \/ Skill|文件 \/ 技能/ }).parentElement!.querySelectorAll("button");
+  expect(actions).toHaveLength(8);
+  for (const button of actions) {
+    expect(button.className).toContain("text-[length:var(--qio-font-xs)]");
+    fireEvent.click(button);
+  }
+  expect(open.mock.calls.map(([action]) => action)).toEqual(["mention", "slash", "scenario", "mode", "model", "effort", "rewind"]);
+  expect(compactThread).toHaveBeenCalledTimes(1);
+});
