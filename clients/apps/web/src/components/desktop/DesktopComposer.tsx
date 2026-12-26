@@ -340,7 +340,10 @@ export function DesktopComposer({
                     if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
                   }}
                 />
-                <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+                <PastePillsRow pills={composer.pills} onRemovePill={(id, restoreFocus) => {
+                composer.removePill(id);
+                if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
+              }} />
               </div>
             )}
             <textarea

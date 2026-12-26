@@ -163,7 +163,10 @@ export function MobileComposerDock({
 
       {(composer.pills.length > 0 || composer.chips.length > 0) && (
         <div data-composer-references className="flex max-h-[min(8rem,28dvh)] min-w-0 flex-col gap-1.5 overflow-y-auto overscroll-y-contain qio-scrollbar [&>*]:shrink-0">
-          <PastePillsRow pills={composer.pills} onRemovePill={composer.removePill} />
+          <PastePillsRow pills={composer.pills} onRemovePill={(id, restoreFocus) => {
+                composer.removePill(id);
+                if (restoreFocus) textareaRef.current?.focus({ preventScroll: true });
+              }} />
           <ContextChipsRow
             chips={composer.chips}
             insideScrollRegion

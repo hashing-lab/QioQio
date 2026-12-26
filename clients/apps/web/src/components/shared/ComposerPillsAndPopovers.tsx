@@ -48,7 +48,7 @@ export function ContextChipsRow({ chips, insideScrollRegion, onRemoveChip }: Con
 
 export interface PastePillsRowProps {
   pills: PastePill[];
-  onRemovePill: (pillId: string) => void;
+  onRemovePill: (pillId: string, restoreFocus: boolean) => void;
 }
 
 export function PastePillsRow({ pills, onRemovePill }: PastePillsRowProps) {
@@ -65,7 +65,7 @@ export function PastePillsRow({ pills, onRemovePill }: PastePillsRowProps) {
           <span>{pill.label}</span>
           <button
             type="button"
-            onClick={() => onRemovePill(pill.id)}
+            onClick={(event) => onRemovePill(pill.id, event.detail === 0 && document.activeElement === event.currentTarget)}
             className="inline-flex size-5 shrink-0 items-center justify-center rounded-[var(--qio-radius-sm)] text-[var(--qio-secondary)] hover:bg-[var(--qio-action-hover)] hover:text-[var(--qio-text)] focus-visible:outline-2 focus-visible:outline-[var(--qio-focus)] cursor-pointer"
             aria-label={`Remove ${pill.label}`}
           >

@@ -153,3 +153,21 @@ it.each(["desktop", "mobile"] as const)("preserves native paste into an existing
   expect(handlePaste).toHaveBeenCalledTimes(1);
   expect(submit).not.toHaveBeenCalled();
 });
+
+
+it.each(["desktop", "mobile"] as const)("restores the %s text field after keyboard paste pill removal", (mode) => {
+  const removePill = vi.fn();
+  const props = {
+    role: "operator" as const,
+    activeThread: { snapshot: null } as ReturnType<typeof useActiveThread>,
+    composer: { text: "草稿", chips: [], pills: [{ id: "p", label: "paste", content: "example" }], removePill } as unknown as ReturnType<typeof useComposer>,
+  };
+  render(mode === "desktop"
+    ? <DesktopComposer {...props} threadId="t-1" workspace={{ catalog: null, searchEntries: [] } as unknown as ReturnType<typeof useWorkspace>} />
+    : <MobileComposerDock {...props} onOpenQuickDrawer={() => {}} />);
+  const button = screen.getByRole("button", { name: "Remove paste" });
+  button.focus();
+  fireEvent.click(button, { detail: 0 });
+  expect(removePill).toHaveBeenCalledWith("p");
+  expect(document.activeElement).toBe(screen.getByRole("textbox"));
+});
