@@ -7,6 +7,7 @@ use super::*;
 pub(crate) enum DockItem {
     Tool(RightDockTab),
     File(String),
+    Web(crate::domain::WebTabId),
     Child(ChildKey),
 }
 
@@ -14,6 +15,7 @@ impl DockItem {
     pub(crate) fn id(&self) -> String {
         match self {
             Self::File(path) => format!("file-{path}"),
+            Self::Web(tab_id) => format!("web-{tab_id}"),
             Self::Child(key) => format!("child-{}-{}", key.turn, key.call),
             Self::Tool(tab) => match tab {
                 RightDockTab::Files => "files",
@@ -21,6 +23,7 @@ impl DockItem {
                 RightDockTab::Blackboard => "blackboard",
                 RightDockTab::Research => "research",
                 RightDockTab::SessionTree => "tree",
+                RightDockTab::Web => "web",
                 RightDockTab::DevPanel => "dev",
                 _ => "picker",
             }
@@ -218,6 +221,10 @@ impl DesktopStore {
                     .clone()
                     .map_or(DockItem::Tool(RightDockTab::Files), DockItem::File),
             ),
+            RightDockTab::Web => Some(
+                self.active_web_tab_id_for_active_thread()
+                    .map_or(DockItem::Tool(RightDockTab::Web), DockItem::Web),
+            ),
             tab => Some(DockItem::Tool(tab)),
         }
     }
@@ -259,6 +266,13 @@ impl DesktopStore {
                 self.load_file_tree_preview(&path);
                 self.right_dock_tab = RightDockTab::Files;
             }
+            DockItem::Web(ref tab_id) => {
+                self.activate_web_tab_in_store(tab_id);
+                self.right_dock_tab = RightDockTab::Web;
+                self.file_tree_preview_path = None;
+                self.file_tree_preview_content = None;
+                self.right_tabs.1 = None;
+            }
             DockItem::Tool(tab) => {
                 self.right_dock_tab = tab;
                 self.file_tree_preview_path = None;
@@ -278,6 +292,7 @@ impl DesktopStore {
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         self.research_expanded = false;
+        self.web_expanded = false;
     }
 
     /// Purge developer-only tabs from each thread when the last developer gate is disabled.
@@ -297,6 +312,9 @@ impl DesktopStore {
     }
 
     pub(crate) fn close_dock_item(&mut self, item: &DockItem) {
+        if let DockItem::Web(tab_id) = item {
+            self.cleanup_closed_web_tab(tab_id);
+        }
         let Some(deck) = self.right_tabs.0.get_mut(&self.active_thread_id) else {
             return;
         };
@@ -309,8 +327,27 @@ impl DesktopStore {
         }
     }
 
+    pub(super) fn seed_lazy_web_dock_item(&mut self, thread_id: &str, tab_id: &str) {
+        let deck = self.right_tabs.0.entry(Some(thread_id.to_owned())).or_default();
+        let item = DockItem::Web(tab_id.to_owned());
+        if !deck.items.contains(&item) {
+            deck.items.push(item.clone());
+        }
+        if deck.active.is_none() {
+            deck.active = Some(item);
+        }
+    }
+
+    pub(super) fn remove_dock_item_without_restoring(&mut self, thread_id: &str, item: &DockItem) -> bool {
+        let Some(deck) = self.right_tabs.0.get_mut(&Some(thread_id.to_owned())) else {
+            return false;
+        };
+        deck.close(item)
+    }
+
     fn restore_dock_item(&mut self) {
         self.child_review_expanded = false;
+        self.web_expanded = false;
         if let Some(item) = self.selected_dock_item().cloned() {
             self.activate_dock_item(item);
         } else {
@@ -321,14 +358,25 @@ impl DesktopStore {
             self.diff_review_expanded = false;
             self.blackboard_expanded = false;
             self.research_expanded = false;
+            self.web_expanded = false;
         }
     }
 
     pub(super) fn restore_thread_dock(&mut self) {
         self.child_review_expanded = false;
+        self.web_expanded = false;
         let visible = self.right_dock_open;
         if self.right_tabs.0.contains_key(&self.active_thread_id) {
-            self.restore_dock_item();
+            if !visible
+                && matches!(self.selected_dock_item(), Some(DockItem::Web(_)))
+            {
+                self.right_dock_tab = RightDockTab::Web;
+                self.file_tree_preview_path = None;
+                self.file_tree_preview_content = None;
+                self.right_tabs.1 = None;
+            } else {
+                self.restore_dock_item();
+            }
         } else {
             self.right_dock_tab = RightDockTab::Files;
             self.file_tree_preview_path = None;

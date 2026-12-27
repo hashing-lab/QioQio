@@ -9,15 +9,17 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
+use crate::domain::{OpenWebTabMode, ToastLevel};
 use crate::i18n::{Locale, tr};
 use crate::state::{
     AppState, CitationVerificationStatus, ResearchPanelSnapshot, ResearchSourceCard,
 };
 use crate::theme::DesktopPalette;
+use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
 
 pub(super) fn render_sources_tab(
@@ -307,6 +309,9 @@ fn render_source_card(
                 )
                 .when(can_open_url, |row| {
                     let open_href = url.clone();
+                    let st_open = app_state.clone();
+                    let st_ctx = app_state.clone();
+                    let ctx_href = url.clone();
                     row.child(
                         action_button(
                             ElementId::Name(format!("research-source-open-{idx}").into()),
@@ -316,8 +321,69 @@ fn render_source_card(
                             palette,
                         )
                         .icon(Icon::new(LucideIcon::Globe))
-                        .on_click(move |_, _, cx| {
-                            cx.open_url(&open_href);
+                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                            cx.stop_propagation();
+                            let st_web = st_ctx.clone();
+                            let href_web = ctx_href.clone();
+                            let href_sys = ctx_href.clone();
+                            let st_copy = st_ctx.clone();
+                            let href_copy = ctx_href.clone();
+                            let menu = ContextMenuBuilder::new("research-source-menu")
+                                .item(
+                                    "src-open-web",
+                                    tr(locale, "Open in Web Tab", "在内置网页标签中打开"),
+                                    Some(LucideIcon::Globe),
+                                    move |_, cx| {
+                                        st_web.update(cx, |s, cx| {
+                                            let _ = s.store.open_web_url(
+                                                &href_web,
+                                                OpenWebTabMode::ReuseMatchingUrl,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                                .item(
+                                    "src-open-system",
+                                    tr(locale, "Open in System Browser", "在系统浏览器中打开"),
+                                    Some(LucideIcon::ExternalLink),
+                                    move |_, cx| {
+                                        cx.open_url(&href_sys);
+                                    },
+                                )
+                                .separator()
+                                .item(
+                                    "src-copy-url",
+                                    tr(locale, "Copy URL", "复制链接"),
+                                    Some(LucideIcon::Copy),
+                                    move |_, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            href_copy.clone(),
+                                        ));
+                                        st_copy.update(cx, |s, cx| {
+                                            s.store.push_toast(
+                                                ToastLevel::Info,
+                                                tr(locale, "Copied URL", "已复制链接"),
+                                                None,
+                                            );
+                                            cx.notify();
+                                        });
+                                    },
+                                );
+                            open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                        })
+                        .on_click(move |ev, _, cx| {
+                            if ev.modifiers().platform || ev.modifiers().control {
+                                cx.open_url(&open_href);
+                            } else {
+                                st_open.update(cx, |s, cx| {
+                                    let _ = s.store.open_web_url(
+                                        &open_href,
+                                        OpenWebTabMode::ReuseMatchingUrl,
+                                    );
+                                    cx.notify();
+                                });
+                            }
                         }),
                     )
                 }),

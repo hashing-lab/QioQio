@@ -39,6 +39,7 @@ mod popup_fuzzy;
 pub(crate) mod popup_items;
 mod popups;
 mod queue_tray;
+mod speech_controls;
 mod workspace_shelf;
 
 pub(crate) use paste::expanded_paste_text;
@@ -54,6 +55,7 @@ use model_picker::*;
 use pickers::*;
 use popups::*;
 use queue_tray::render_queue_tray;
+use speech_controls::render_composer_speech_button;
 use workspace_shelf::render_workspace_top_shelf;
 
 pub const FAVORITES_PROVIDER_KEY: &str = "__favorites__";
@@ -70,6 +72,7 @@ pub const FAVORITES_PROVIDER_KEY: &str = "__favorites__";
 pub fn render_composer(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
+    speech_state: &Entity<gpui_kit::component::speech::SpeechState>,
     model_search_input: &Entity<InputState>,
     project_search_input: &Entity<InputState>,
     branch_search_input: &Entity<InputState>,
@@ -846,8 +849,9 @@ pub fn render_composer(
                                     )
                                 }),
                         )
-                        // Internal footer: Left = `+` attach + Codex-style Permission Switcher + History,
-                        // Right = unified `[Brand] Model · Effort` picker + Ctx Ring + Send/Stop
+                        // Internal footer: Left = `+` attach + runtime + permission mode,
+                        // Right = Model · Effort + Ctx Ring + Mic (expands in-place into compact
+                        // blue waveform pill while recording) + Send/Stop
                         .child(
                             h_flex()
                                 .flex_wrap()
@@ -881,6 +885,16 @@ pub fn render_composer(
                                                 .when_some(effort_popover, gpui_kit::ParentElement::child)
                                         })
                                         .child(ctx_ring_popover)
+                                        .child(render_composer_speech_button(
+                                            app_state,
+                                            composer_input,
+                                            speech_state,
+                                            storage_blocked,
+                                            timeline_scroll_y,
+                                            palette,
+                                            window,
+                                            cx,
+                                        ))
                                         .when(is_working, |row| {
                                             row.child(
                                                 icon_button(

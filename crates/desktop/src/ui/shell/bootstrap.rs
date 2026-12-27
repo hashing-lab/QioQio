@@ -50,6 +50,13 @@ impl DesktopShell {
             }
             input
         });
+        let speech_recognizer = app_state.read(cx).store.speech_recognizer.clone();
+        let speech_state = cx.new(|cx| {
+            gpui_kit::component::speech::SpeechState::new(cx)
+                .recognizer(speech_recognizer)
+                .system_fallback(false)
+                .stop_timeout(std::time::Duration::from_secs(12))
+        });
         let palette_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -186,6 +193,44 @@ impl DesktopShell {
             }
             input
         });
+        let initial_web_url = app_state
+            .read(cx)
+            .store
+            .active_web_tab()
+            .map(|t| (t.id.clone(), t.url.clone()));
+        let web_address_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder("https://...");
+            if let Some((_, ref url)) = initial_web_url
+                && !url.is_empty()
+            {
+                input.set_value(url.clone(), window, cx);
+            }
+            input
+        });
+        let initial_browser_path = app_state
+            .read(cx)
+            .store
+            .config
+            .web_viewer
+            .custom_browser_path
+            .clone();
+        let web_custom_browser_path_input = cx.new(|cx| {
+            let mut input = InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "/usr/bin/google-chrome-stable",
+                "/usr/bin/google-chrome-stable",
+            ));
+            if let Some(path) = initial_browser_path {
+                input.set_value(path, window, cx);
+            }
+            input
+        });
+        let web_profile_dir = app_state.read(cx).store.web_profile_dir();
+        let wk_webview_host =
+            crate::infra::web_viewer_macos::WkWebViewHost::new(web_profile_dir);
+        let web_viewport_focus = cx.focus_handle();
+        let web_viewport_bounds = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let web_clear_flag = std::rc::Rc::new(std::cell::Cell::new(false));
         let model_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -615,6 +660,46 @@ impl DesktopShell {
             },
         ));
 
+        subs.push(cx.subscribe_in(
+            &web_address_input,
+            window,
+            move |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    let val = input.read(cx).value().to_string();
+                    this.app_state.update(cx, |s, _| {
+                        if let Some(id) = s.store.active_web_tab_id_for_active_thread()
+                            && let Some(tab) = s.store.web_tabs.get_mut(&id)
+                        {
+                            tab.address_bar_draft = val;
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    let raw = input.read(cx).value().to_string();
+                    let active_id = this
+                        .app_state
+                        .read(cx)
+                        .store
+                        .active_web_tab_id_for_active_thread();
+                    if let Some(tab_id) = active_id {
+                        this.web_navigate_active(&tab_id, &raw, window, cx);
+                    } else if !raw.trim().is_empty() {
+                        let res = this.app_state.update(cx, |s, cx| {
+                            let res = s
+                                .store
+                                .open_web_url(&raw, crate::domain::OpenWebTabMode::AlwaysNew);
+                            cx.notify();
+                            res
+                        });
+                        if let Ok(tab_id) = res {
+                            this.web_navigate_active(&tab_id, &raw, window, cx);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        ));
+
         let st_sched_nl = app_state.clone();
         subs.push(cx.subscribe_in(
             &schedule_nl_input,
@@ -698,6 +783,147 @@ impl DesktopShell {
             }
         });
 
+        let st_speech = app_state.clone();
+        let inp_speech = composer_input.clone();
+        subs.push(cx.subscribe_in(
+            &speech_state,
+            window,
+            move |_this, _speech, event: &gpui_kit::component::speech::SpeechEvent, window, cx| {
+                use gpui_kit::base::input::{InputContent, Position};
+                use gpui_kit::component::speech::SpeechEvent;
+
+                fn append_preserving_tokens(base: &InputContent, suffix: &str) -> InputContent {
+                    if suffix.is_empty() {
+                        return base.clone();
+                    }
+                    let combined = format!("{}{suffix}", base.text());
+                    let mut out = InputContent::new(combined);
+                    for span in base.tokens() {
+                        if let Ok(updated) =
+                            out.clone().with_token(span.range(), span.token().clone())
+                        {
+                            out = updated;
+                        }
+                    }
+                    out
+                }
+
+                fn set_content_at_end(
+                    inp: &mut TextareaState,
+                    content: InputContent,
+                    window: &mut Window,
+                    cx: &mut gpui_kit::Context<TextareaState>,
+                ) {
+                    let text = content.text();
+                    let last_line = text.bytes().filter(|&b| b == b'\n').count() as u32;
+                    let last_col = text
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or("")
+                        .encode_utf16()
+                        .count() as u32;
+                    inp.set_value(content, window, cx);
+                    inp.set_cursor_position(Position::new(last_line, last_col), window, cx);
+                }
+
+                match event {
+                    SpeechEvent::Started => {
+                        let pre_draft = inp_speech.read(cx).content();
+                        st_speech.update(cx, |s, cx| {
+                            s.store.speech_recording_started_at = Some(std::time::Instant::now());
+                            s.store.speech_partial_preview.clear();
+                            s.store.speech_pre_record_draft = Some(pre_draft);
+                            s.store.speech_popover_open = false;
+                            s.store.context_popover_open = false;
+                            s.store.dismiss_composer_popup();
+                            cx.notify();
+                        });
+                    }
+                    SpeechEvent::Partial(text) => {
+                        let cleaned = crate::infra::speech::clean_transcript_text(text.as_ref());
+                        let base = st_speech
+                            .read(cx)
+                            .store
+                            .speech_pre_record_draft
+                            .clone()
+                            .unwrap_or_else(|| inp_speech.read(cx).content());
+                        let piece =
+                            crate::infra::speech::join_composer_transcript(base.text(), &cleaned);
+                        let live_content = append_preserving_tokens(&base, &piece);
+                        inp_speech.update(cx, |inp, cx| {
+                            set_content_at_end(inp, live_content, window, cx);
+                        });
+                        st_speech.update(cx, |s, cx| {
+                            s.store.speech_partial_preview = cleaned;
+                            cx.notify();
+                        });
+                    }
+                    SpeechEvent::Final(text) => {
+                        let base = st_speech.update(cx, |s, cx| {
+                            s.store.speech_recording_started_at = None;
+                            s.store.speech_partial_preview.clear();
+                            let prev = s.store.speech_pre_record_draft.take();
+                            cx.notify();
+                            prev
+                        });
+                        let base = base.unwrap_or_else(|| inp_speech.read(cx).content());
+                        let piece = crate::infra::speech::join_composer_transcript(
+                            base.text(),
+                            text.as_ref(),
+                        );
+                        let final_content = append_preserving_tokens(&base, &piece);
+                        inp_speech.update(cx, |inp, cx| {
+                            set_content_at_end(inp, final_content.clone(), window, cx);
+                            inp.focus(window, cx);
+                        });
+                        st_speech.update(cx, |s, cx| {
+                            let tid = s.store.active_thread_id.clone();
+                            s.store.set_composer_draft_content(tid, final_content);
+                            cx.notify();
+                        });
+                    }
+                    SpeechEvent::Cancelled => {
+                        let restored = st_speech.update(cx, |s, cx| {
+                            s.store.speech_recording_started_at = None;
+                            s.store.speech_partial_preview.clear();
+                            let prev = s.store.speech_pre_record_draft.take();
+                            cx.notify();
+                            prev
+                        });
+                        if let Some(prev) = restored {
+                            inp_speech.update(cx, |inp, cx| {
+                                set_content_at_end(inp, prev.clone(), window, cx);
+                                inp.focus(window, cx);
+                            });
+                            st_speech.update(cx, |s, cx| {
+                                let tid = s.store.active_thread_id.clone();
+                                s.store.set_composer_draft_content(tid, prev);
+                                cx.notify();
+                            });
+                        }
+                    }
+                    SpeechEvent::Error(err) => {
+                        let restored = st_speech.update(cx, |s, cx| {
+                            s.store.speech_recording_started_at = None;
+                            s.store.speech_partial_preview.clear();
+                            let prev = s.store.speech_pre_record_draft.take();
+                            let locale = s.store.active_locale();
+                            let (title, detail) =
+                                crate::infra::speech::describe_speech_error(err, locale);
+                            s.store.push_toast(crate::domain::ToastLevel::Error, title, detail);
+                            cx.notify();
+                            prev
+                        });
+                        if let Some(prev) = restored {
+                            inp_speech.update(cx, |inp, cx| {
+                                set_content_at_end(inp, prev, window, cx);
+                            });
+                        }
+                    }
+                }
+            },
+        ));
+
         focus_handle.focus(window, cx);
 
         Self {
@@ -720,6 +946,7 @@ impl DesktopShell {
             sidebar_search_input,
             settings_search_input,
             composer_input,
+            speech_state,
             child_page: None,
             composer_thread_id,
             session_rings: Default::default(),
@@ -750,6 +977,16 @@ impl DesktopShell {
             research_searxng_url_input,
             research_custom_url_input,
             research_blocked_domains_input,
+            web_address_input,
+            web_custom_browser_path_input,
+            web_viewport_focus,
+            web_viewport_bounds,
+            wk_webview_host,
+            web_snapshot_cache: std::collections::HashMap::new(),
+            web_last_synced_url: initial_web_url,
+            web_wk_navigated_urls: std::collections::HashMap::new(),
+            web_pump_active: false,
+            web_clear_flag,
             model_search_input,
             project_search_input,
             branch_search_input,

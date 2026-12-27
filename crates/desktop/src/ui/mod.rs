@@ -40,6 +40,7 @@ pub mod surface_picker;
 mod panel_tabs;
 pub mod terminal_drawer;
 pub mod toast;
+pub mod web_panel;
 pub mod welcome_view;
 pub mod window_drag;
 pub mod workspace_views;

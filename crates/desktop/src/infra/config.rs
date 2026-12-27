@@ -32,7 +32,7 @@ pub const CODE_FONT_SIZE_PRESETS: &[(&str, f32)] = &[
     ("15", 15.0),
     ("16", 16.0),
 ];
-pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 8;
+pub const CURRENT_DESKTOP_CONFIG_VERSION: u32 = 9;
 
 /// Controls what happens when the user closes the main Desktop window.
 /// Closing the UI window NEVER terminates `qioqiod`.
@@ -368,9 +368,103 @@ pub struct DesktopConfig {
     /// Web search API and browser-extension research assist settings.
     #[serde(default)]
     pub web_research: WebResearchDesktopSettings,
+    /// Embedded right-dock Web Viewer settings (backend preference, custom browser, incognito, LRU cap).
+    #[serde(default)]
+    pub web_viewer: WebViewerDesktopSettings,
+    /// Local / system speech-to-text voice input settings.
+    #[serde(default)]
+    pub speech: SpeechDesktopSettings,
     /// Opt-in Mobile/Browser Companion Hub & E2EE Relay settings (secrets live in `0600` files, never TOML).
     #[serde(default)]
     pub remote_hub: RemoteHubDesktopSettings,
+}
+
+fn default_web_viewer_max_live_pages() -> usize {
+    crate::domain::DEFAULT_MAX_LIVE_WEB_PAGES
+}
+
+/// Persistent configuration for the embedded right-dock Web Viewer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebViewerDesktopSettings {
+    pub backend: crate::domain::WebBackendKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_browser_path: Option<String>,
+    pub default_incognito: bool,
+    #[serde(default = "default_web_viewer_max_live_pages")]
+    pub max_live_pages: usize,
+}
+
+impl Default for WebViewerDesktopSettings {
+    fn default() -> Self {
+        Self {
+            backend: crate::domain::WebBackendKind::Auto,
+            custom_browser_path: None,
+            default_incognito: false,
+            max_live_pages: default_web_viewer_max_live_pages(),
+        }
+    }
+}
+
+impl WebViewerDesktopSettings {
+    pub fn sanitize(&mut self) {
+        self.custom_browser_path = self
+            .custom_browser_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.max_live_pages = self.max_live_pages.clamp(
+            crate::domain::MIN_MAX_LIVE_WEB_PAGES,
+            crate::domain::MAX_MAX_LIVE_WEB_PAGES,
+        );
+    }
+}
+
+/// Persistent configuration for composer voice-to-text input.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SpeechDesktopSettings {
+    pub backend: crate::domain::SpeechBackendKind,
+    pub model: crate::domain::LocalSttModelId,
+    pub language: crate::domain::SpeechLanguage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_model_dir: Option<String>,
+}
+
+impl Default for SpeechDesktopSettings {
+    fn default() -> Self {
+        Self {
+            backend: crate::domain::SpeechBackendKind::Auto,
+            model: crate::domain::LocalSttModelId::SenseVoiceSmall,
+            language: crate::domain::SpeechLanguage::Auto,
+            custom_model_dir: None,
+        }
+    }
+}
+
+impl SpeechDesktopSettings {
+    pub fn sanitize(&mut self) {
+        self.custom_model_dir = self
+            .custom_model_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    #[must_use]
+    pub fn models_root_dir(&self) -> PathBuf {
+        if let Some(custom) = self
+            .custom_model_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return expand_tilde_path(custom);
+        }
+        DesktopConfig::qioqio_home_dir().join("models").join("stt")
+    }
 }
 
 /// Default hosted public remote service URL used when no custom server is configured.
@@ -470,6 +564,8 @@ impl Default for DesktopConfig {
             summary_panel_mode: SummaryPanelMode::Expanded,
             summary_sections: SummarySectionVisibility::default(),
             web_research: WebResearchDesktopSettings::default(),
+            web_viewer: WebViewerDesktopSettings::default(),
+            speech: SpeechDesktopSettings::default(),
             remote_hub: RemoteHubDesktopSettings::default(),
         }
     }
@@ -696,6 +792,29 @@ impl DesktopConfig {
         Self::desktop_home_dir().join("desktop.db")
     }
 
+    /// Application-scoped persistent browser profile directory for the embedded Web Viewer
+    /// (`$QIOQIO_HOME/desktop/web-profile`), isolated from system Chrome.
+    #[must_use]
+    pub fn web_profile_dir() -> PathBuf {
+        Self::desktop_home_dir().join("web-profile")
+    }
+
+    #[must_use]
+    pub fn web_profile_config(&self, incognito: bool) -> crate::domain::WebProfileConfig {
+        crate::domain::WebProfileConfig {
+            profile_dir: Self::web_profile_dir(),
+            incognito,
+            custom_browser_path: self
+                .web_viewer
+                .custom_browser_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(expand_tilde_path),
+            preferred_backend: self.web_viewer.backend,
+        }
+    }
+
     /// Returns the configured UI font size clamped to the safe range (`12.0..=20.0`).
     #[must_use]
     pub fn clamped_ui_font_size(&self) -> f32 {
@@ -833,6 +952,8 @@ impl DesktopConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self> {
         let mut cfg: Self = toml::from_str(raw).context("failed parsing DesktopConfig TOML")?;
         cfg.web_research.sanitize();
+        cfg.web_viewer.sanitize();
+        cfg.speech.sanitize();
         Ok(cfg)
     }
 }
@@ -1144,6 +1265,40 @@ blocked_domains = ["internal.corp", "  mail.example.com "]
         assert_eq!(
             loaded.remote_hub.allowed_browse_roots,
             vec!["/tmp/work".to_owned(), "/tmp/repos".to_owned()]
+        );
+    }
+
+    #[test]
+    fn web_viewer_settings_default_clamp_and_roundtrip() {
+        let legacy = DesktopConfig::from_toml_str("theme_mode = \"light\"\n").expect("legacy");
+        assert_eq!(legacy.web_viewer.backend, crate::domain::WebBackendKind::Auto);
+        assert_eq!(legacy.web_viewer.custom_browser_path, None);
+        assert!(!legacy.web_viewer.default_incognito);
+        assert_eq!(
+            legacy.web_viewer.max_live_pages,
+            crate::domain::DEFAULT_MAX_LIVE_WEB_PAGES
+        );
+
+        let clamped = DesktopConfig::from_toml_str(
+            "[web_viewer]\nbackend = \"cdp\"\ncustom_browser_path = \"  /opt/chrome  \"\ndefault_incognito = true\nmax_live_pages = 99\n",
+        )
+        .expect("parse web_viewer");
+        assert_eq!(clamped.web_viewer.backend, crate::domain::WebBackendKind::Cdp);
+        assert_eq!(
+            clamped.web_viewer.custom_browser_path.as_deref(),
+            Some("/opt/chrome")
+        );
+        assert!(clamped.web_viewer.default_incognito);
+        assert_eq!(
+            clamped.web_viewer.max_live_pages,
+            crate::domain::MAX_MAX_LIVE_WEB_PAGES
+        );
+
+        let zero_clamped = DesktopConfig::from_toml_str("[web_viewer]\nmax_live_pages = 0\n")
+            .expect("zero clamped");
+        assert_eq!(
+            zero_clamped.web_viewer.max_live_pages,
+            crate::domain::MIN_MAX_LIVE_WEB_PAGES
         );
     }
 }

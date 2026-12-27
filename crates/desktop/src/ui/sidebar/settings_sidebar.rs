@@ -31,7 +31,7 @@ struct SettingsNavGroup {
 const PREF_ITEMS: &[SettingsNavEntry] = &[SettingsNavEntry {
     tab: SettingsTab::General,
     icon: LucideIcon::SlidersHorizontal,
-    keywords: "general appearance theme font language typography 通用 外观 主题 字体 语言",
+    keywords: "general appearance theme font language typography web viewer browser cdp wkwebview incognito cache 通用 外观 主题 字体 语言 网页 浏览器 无痕 缓存",
 }];
 
 const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[

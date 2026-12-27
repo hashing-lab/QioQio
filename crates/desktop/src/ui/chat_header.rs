@@ -972,6 +972,7 @@ pub fn render_chat_header(
                                             s.store.blackboard_expanded = false;
                                             s.store.child_review_expanded = false;
                                             s.store.research_expanded = false;
+                                            s.store.web_expanded = false;
                                             if s.store.right_dock_open {
                                                 if s.store.right_dock_tab == RightDockTab::DevPanel
                                                     && !s.store.is_dev_mode()

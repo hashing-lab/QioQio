@@ -311,6 +311,21 @@ impl DesktopStore {
             .and_then(|tid| initial_thread_backends.get(tid).copied())
             .unwrap_or_default();
 
+        let web_profile = {
+            let mut profile = config.web_profile_config(config.web_viewer.default_incognito);
+            profile.profile_dir = config_path
+                .parent()
+                .map(|p| p.join("web-profile"))
+                .unwrap_or_else(DesktopConfig::web_profile_dir);
+            profile
+        };
+        let web_runtime =
+            crate::infra::web_viewer::WebViewerRuntime::new(runtime.handle().clone(), web_profile);
+
+        let speech_settings_handle =
+            Arc::new(std::sync::RwLock::new(config.speech.clone()));
+        let speech_recognizer =
+            crate::infra::speech::DispatchSpeechRecognizer::new(speech_settings_handle.clone());
         let mut store = Self {
             runtime,
             diff_view_mode: config.diff_view_mode,
@@ -394,6 +409,12 @@ impl DesktopStore {
             blackboard_ui: BlackboardUiState::default(),
             research_expanded: false,
             research_ui: ResearchUiState::default(),
+            web_expanded: false,
+            web_tabs: HashMap::new(),
+            web_lru_live_order: Vec::new(),
+            web_live_frames: HashMap::new(),
+            web_viewport_bounds: None,
+            web_runtime,
             draft_research_tier: ResearchTier::Off,
             focused_event_id: None,
             dev_panel_tab: DevPanelTab::Presets,
@@ -437,6 +458,15 @@ impl DesktopStore {
             onboarding_import_projects: true,
             model_picker_open: false,
             context_popover_open: false,
+            speech_popover_open: false,
+            speech_settings_handle,
+            speech_recognizer,
+            speech_download: None,
+            speech_download_cancel: None,
+            speech_recording_started_at: None,
+            speech_partial_preview: String::new(),
+            speech_pre_record_draft: None,
+            speech_model_revision: 0,
             model_picker_query: String::new(),
             model_picker_provider: None,
             ui_font_picker_target: None,
@@ -610,6 +640,7 @@ impl DesktopStore {
             store.refresh_persisted_thread_context_limits();
             store.reconcile_all_persisted_threads_from_runtime();
         }
+        store.restore_lazy_web_tabs_from_db();
         if let Ok(raw_proj) = std::env::var("QIOQIO_DESKTOP_OPEN_PROJECT")
             && let Some(dir) = resolve_existing_dir(&raw_proj)
         {

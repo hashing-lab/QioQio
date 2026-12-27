@@ -7,6 +7,8 @@ pub(super) fn render_settings_appearance_tab(
     code_font_stepper_focus: Option<&FocusHandle>,
     ui_font_search: Option<&Entity<InputState>>,
     resolved_ui: Option<&ResolvedUiTypography>,
+    web_custom_browser_path: Option<&Entity<InputState>>,
+    web_clear_flag: Option<&std::rc::Rc<std::cell::Cell<bool>>>,
     palette: &DesktopPalette,
     system_is_dark: bool,
     cx: &App,
@@ -288,6 +290,18 @@ pub(super) fn render_settings_appearance_tab(
                             .test_support()
                     }),
             )
+            .child(super::web_viewer::render_web_viewer_settings_section(
+                app_state,
+                web_custom_browser_path,
+                web_clear_flag,
+                palette,
+                cx,
+            ))
+            .child(super::speech::render_speech_settings_section(
+                app_state,
+                palette,
+                cx,
+            ))
             .child(super::render_ui_typography_section(
                 app_state,
                 font_stepper_focus,

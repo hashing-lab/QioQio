@@ -6,6 +6,7 @@ use gpui_kit::component::scroll::ScrollableMask;
 use crate::ui::panel_tabs::{close_button, panel_tab, tab_edge_fades};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
     ScrollHandle, StatefulInteractiveElement as _, Styled as _, div, px,
@@ -81,8 +82,20 @@ pub(super) fn render_tab_strip(
             let toggle_focus = toggle_focus.clone();
             let full_title = match item {
                 DockItem::File(path) => path.clone(),
+                DockItem::Web(tab_id) => store
+                    .web_tabs
+                    .get(tab_id)
+                    .map(|t| {
+                        if t.url.trim().is_empty() {
+                            t.display_title().to_owned()
+                        } else {
+                            format!("{} — {}", t.display_title(), t.url)
+                        }
+                    })
+                    .unwrap_or_else(|| label.clone()),
                 _ => label.clone(),
             };
+            let web_has_unread_errors = matches!(item, DockItem::Web(tab_id) if store.web_tabs.get(tab_id).is_some_and(|t| t.unread_error_count > 0));
             let close_label = match locale {
                 Locale::ZhCn => format!("关闭「{full_title}」"),
                 Locale::EnUs => format!("Close {full_title}"),
@@ -128,8 +141,11 @@ pub(super) fn render_tab_strip(
                         .into_any_element(),
                 })
                 .child(div().min_w_0().truncate().child(label))
+                .when(web_has_unread_errors, |row| {
+                    row.child(div().size(px(6.0)).flex_shrink_0().rounded_full().bg(palette.danger))
+                })
                 .child(close);
-            if matches!(item, DockItem::File(_) | DockItem::Child(_)) {
+            if matches!(item, DockItem::File(_) | DockItem::Child(_) | DockItem::Web(_)) {
                 tab.tooltip(move |window, cx| Tooltip::new(full_title.clone()).build(window, cx))
             } else {
                 tab
@@ -258,6 +274,19 @@ fn build_menu(app: &Entity<AppState>, scroll: &ScrollHandle, show_dev: bool, cx:
             },
         );
     }
+    let st_new_web = app.clone();
+    menu = menu.item(
+        "dock-add-new-web-tab",
+        tr(locale, "New Web Tab", "新建网页标签"),
+        Some(IconName::Globe),
+        move |_, cx| {
+            st_new_web.update(cx, |s, cx| {
+                s.store.selected_room_inspector = None;
+                s.store.create_blank_web_tab();
+                cx.notify();
+            });
+        },
+    );
     let preview_tabs = store
         .dock_items()
         .iter()
@@ -360,6 +389,19 @@ fn item_label(
 ) -> (String, IconName) {
     match item {
         DockItem::File(path) => (file_preview_label(path, store.dock_items()), IconName::FileText),
+        DockItem::Web(tab_id) => {
+            let tab = store.web_tabs.get(tab_id);
+            let title = tab.map_or_else(
+                || tr(locale, "Web", "网页").to_owned(),
+                |t| t.display_title().to_owned(),
+            );
+            let icon = if tab.is_some_and(|t| t.incognito) {
+                IconName::EyeOff
+            } else {
+                IconName::Globe
+            };
+            (title, icon)
+        }
         DockItem::Child(key) => (
             key.entry(store)
                 .map(|entry| entry.target.trim())

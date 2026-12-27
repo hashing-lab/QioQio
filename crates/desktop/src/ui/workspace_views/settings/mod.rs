@@ -14,7 +14,9 @@ mod remote_hub_panel;
 pub use remote_hub_panel::render_remote_access_modal;
 mod remote_hub_sections;
 mod scenario_capabilities;
+mod speech;
 mod typography_panel;
+mod web_viewer;
 mod workspace_and_storage;
 
 use about::render_settings_about_tab;
@@ -88,6 +90,8 @@ pub fn render_settings_view(
                             inputs.code_font_stepper_focus,
                             inputs.ui_font_search,
                             inputs.resolved_ui_typography,
+                            inputs.web_custom_browser_path,
+                            inputs.web_clear_flag,
                             palette,
                             system_is_dark,
                             cx,

@@ -10,6 +10,7 @@ impl DesktopStore {
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         self.research_expanded = false;
+        self.web_expanded = false;
         self.blackboard_ui.reset_thread_transient();
         self.research_ui.reset_thread_transient();
         self.focused_event_id = None;
@@ -102,6 +103,7 @@ impl DesktopStore {
         }
         self.model_picker_open = false;
         self.context_popover_open = false;
+        self.speech_popover_open = false;
         self.branch_switcher_open = false;
         self.branch_create_mode = false;
         self.project_switcher_open = false;
@@ -141,6 +143,7 @@ impl DesktopStore {
         }
         self.model_picker_open = false;
         self.context_popover_open = false;
+        self.speech_popover_open = false;
         self.branch_switcher_open = false;
         self.branch_create_mode = false;
         self.project_switcher_open = false;
@@ -750,6 +753,7 @@ impl DesktopStore {
     pub fn delete_thread(&mut self, thread_id: &str) {
         self.children.forget(thread_id);
         self.forget_thread_dock(thread_id);
+        self.close_web_tabs_for_thread(thread_id);
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);

@@ -4,6 +4,7 @@
 //! now live in `crate::ui::code_view` and are re-exported from `messages_timeline::mod`.
 
 use gpui_kit::base::text::TextViewStyle as BaseTextViewStyle;
+use gpui_kit::{ClickEvent, MouseButton};
 
 use super::*;
 
@@ -232,45 +233,16 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
             };
             Tooltip::new(label).build(window, cx)
         })
-        .on_link_click(move |url, _, _, cx| {
-            if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
-                st_link.update(cx, |s, cx| {
-                    s.store.open_research_source(source_idx);
-                    cx.notify();
-                });
-                return;
-            }
-            let workspace_files_snap = st_link.read(cx).store.workspace_files.clone();
-            let active_root = st_link
-                .read(cx)
-                .store
-                .active_workdir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| click_root.clone());
-            if let Some(target) = path_links::parse_workspace_link_url(
+        .on_link_click(move |url, ev, window, cx| {
+            handle_markdown_link_click(
                 url.as_ref(),
-                active_root.as_deref(),
-                &workspace_files_snap,
-            ) {
-                st_link.update(cx, |s, cx| {
-                    match target {
-                        path_links::WorkspacePathTarget::File {
-                            rel_path,
-                            line_ranges,
-                            ..
-                        } => {
-                            s.store
-                                .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
-                        }
-                        path_links::WorkspacePathTarget::Directory { rel_dir } => {
-                            s.store.open_directory_in_file_tree(&rel_dir);
-                        }
-                    }
-                    cx.notify();
-                });
-            } else {
-                cx.open_url(url.as_ref());
-            }
+                ev,
+                &st_link,
+                click_root.as_deref(),
+                locale,
+                window,
+                cx,
+            );
         })
         .table_actions(move |table: &TableData, _, _| {
             let md = table.markdown.clone();
@@ -406,45 +378,16 @@ pub(crate) fn render_searchable_markdown_chunk(
             };
             Tooltip::new(label).build(window, cx)
         })
-        .on_link_click(move |url, _, _, cx| {
-            if let Some(source_idx) = crate::state::parse_citation_href(url.as_ref()) {
-                st_link.update(cx, |s, cx| {
-                    s.store.open_research_source(source_idx);
-                    cx.notify();
-                });
-                return;
-            }
-            let workspace_files_snap = st_link.read(cx).store.workspace_files.clone();
-            let active_root = st_link
-                .read(cx)
-                .store
-                .active_workdir()
-                .map(|p| p.to_string_lossy().into_owned())
-                .or_else(|| click_root.clone());
-            if let Some(target) = path_links::parse_workspace_link_url(
+        .on_link_click(move |url, ev, window, cx| {
+            handle_markdown_link_click(
                 url.as_ref(),
-                active_root.as_deref(),
-                &workspace_files_snap,
-            ) {
-                st_link.update(cx, |s, cx| {
-                    match target {
-                        path_links::WorkspacePathTarget::File {
-                            rel_path,
-                            line_ranges,
-                            ..
-                        } => {
-                            s.store
-                                .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
-                        }
-                        path_links::WorkspacePathTarget::Directory { rel_dir } => {
-                            s.store.open_directory_in_file_tree(&rel_dir);
-                        }
-                    }
-                    cx.notify();
-                });
-            } else {
-                cx.open_url(url.as_ref());
-            }
+                ev,
+                &st_link,
+                click_root.as_deref(),
+                locale,
+                window,
+                cx,
+            );
         })
         .table_actions(move |table: &TableData, _, _| {
             let md = table.markdown.clone();
@@ -532,4 +475,124 @@ pub(crate) fn render_searchable_plain_markdown(
             }
         })
         .on_reveal(reveal_handler)
+}
+
+fn handle_markdown_link_click(
+    url: &str,
+    ev: &ClickEvent,
+    app_state: &Entity<AppState>,
+    click_root: Option<&str>,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if let Some(source_idx) = crate::state::parse_citation_href(url) {
+        app_state.update(cx, |s, cx| {
+            s.store.open_research_source(source_idx);
+            cx.notify();
+        });
+        return;
+    }
+    let workspace_files_snap = app_state.read(cx).store.workspace_files.clone();
+    let active_root = app_state
+        .read(cx)
+        .store
+        .active_workdir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| click_root.map(str::to_owned));
+    if let Some(target) =
+        path_links::parse_workspace_link_url(url, active_root.as_deref(), &workspace_files_snap)
+    {
+        app_state.update(cx, |s, cx| {
+            match target {
+                path_links::WorkspacePathTarget::File {
+                    rel_path,
+                    line_ranges,
+                    ..
+                } => {
+                    s.store
+                        .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
+                }
+                path_links::WorkspacePathTarget::Directory { rel_dir } => {
+                    s.store.open_directory_in_file_tree(&rel_dir);
+                }
+            }
+            cx.notify();
+        });
+        return;
+    }
+
+    if crate::domain::validate_web_url(url).is_ok() {
+        if let ClickEvent::Mouse(mouse) = ev {
+            if mouse.up.button == MouseButton::Right {
+                let st_web = app_state.clone();
+                let url_web = url.to_owned();
+                let url_sys = url.to_owned();
+                let st_copy = app_state.clone();
+                let url_copy = url.to_owned();
+                let menu = ContextMenuBuilder::new("markdown-link-menu")
+                    .item(
+                        "md-link-open-web",
+                        tr(locale, "Open in Web Tab", "在内置网页标签中打开"),
+                        Some(LucideIcon::Globe),
+                        move |_, cx| {
+                            st_web.update(cx, |s, cx| {
+                                let _ = s
+                                    .store
+                                    .open_web_url(&url_web, OpenWebTabMode::ReuseMatchingUrl);
+                                cx.notify();
+                            });
+                        },
+                    )
+                    .item(
+                        "md-link-open-system",
+                        tr(locale, "Open in System Browser", "在系统浏览器中打开"),
+                        Some(LucideIcon::ExternalLink),
+                        move |_, cx| {
+                            cx.open_url(&url_sys);
+                        },
+                    )
+                    .separator()
+                    .item(
+                        "md-link-copy",
+                        tr(locale, "Copy URL", "复制链接"),
+                        Some(LucideIcon::Copy),
+                        move |_, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
+                            st_copy.update(cx, |s, cx| {
+                                s.store.push_toast(
+                                    ToastLevel::Info,
+                                    tr(locale, "Copied URL", "已复制链接"),
+                                    None,
+                                );
+                                cx.notify();
+                            });
+                        },
+                    );
+                open_context_menu(app_state, ev.position(), menu, window, cx);
+                return;
+            }
+            if mouse.up.button == MouseButton::Middle
+                || (mouse.up.button == MouseButton::Left
+                    && (ev.modifiers().platform || ev.modifiers().control))
+            {
+                cx.open_url(url);
+                return;
+            }
+        }
+        app_state.update(cx, |s, cx| {
+            let _ = s
+                .store
+                .open_web_url(url, OpenWebTabMode::ReuseMatchingUrl);
+            cx.notify();
+        });
+        return;
+    }
+
+    if !url.trim_start().to_ascii_lowercase().starts_with("javascript:")
+        && !url.trim_start().to_ascii_lowercase().starts_with("data:")
+        && !url.trim_start().to_ascii_lowercase().starts_with("vbscript:")
+    {
+        cx.open_url(url);
+    }
 }

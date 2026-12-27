@@ -86,6 +86,8 @@ pub struct WorkspaceViewInputs<'a> {
     pub research_searxng_url: Option<&'a Entity<InputState>>,
     pub research_custom_url: Option<&'a Entity<InputState>>,
     pub research_blocked_domains: Option<&'a Entity<InputState>>,
+    pub web_custom_browser_path: Option<&'a Entity<InputState>>,
+    pub web_clear_flag: Option<&'a std::rc::Rc<std::cell::Cell<bool>>>,
     pub resolved_ui_typography: Option<&'a ResolvedUiTypography>,
 }
 

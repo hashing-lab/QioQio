@@ -32,6 +32,16 @@ pub(super) fn format_context_chip_header(chips: &[ContextChip]) -> String {
                     format!("@asset:{clean} ({})", c.detail)
                 }
             }
+            ContextChipKind::WebPage => {
+                let clean = c.label.trim();
+                if c.detail.is_empty() || c.detail == clean {
+                    format!("[Web: {clean}]")
+                } else if clean.is_empty() {
+                    format!("@web ({})", c.detail)
+                } else {
+                    format!("[Web: {clean} ({})]", c.detail)
+                }
+            }
             _ => {
                 let clean = c.label.trim_start_matches('@');
                 if c.detail.is_empty() || c.detail == clean || c.detail == "Workspace file" {

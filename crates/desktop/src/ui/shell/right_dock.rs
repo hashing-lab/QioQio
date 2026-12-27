@@ -5,7 +5,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
+    Context, ElementId, InteractiveElement as _, IntoElement, ParentElement as _,
     Styled as _, Window, px,
 };
 
@@ -19,6 +19,7 @@ use crate::ui::diff_panel::render_diff_panel;
 use crate::ui::file_tree_panel::render_file_tree_panel;
 use crate::ui::motion;
 use crate::ui::research_panel::render_research_panel;
+use crate::ui::web_panel::{WebPanelInputs, render_web_panel};
 
 use super::DesktopShell;
 use super::session_tree::render_session_tree_panel;
@@ -31,16 +32,18 @@ pub(super) struct RightDockFrame {
     pub(super) blackboard_expanded: bool,
     pub(super) child_review_expanded: bool,
     pub(super) research_expanded: bool,
+    pub(super) web_expanded: bool,
+    pub(super) occluded: bool,
     pub(super) locale: Locale,
 }
 
 impl DesktopShell {
     pub(super) fn render_right_dock(
-        &self,
+        &mut self,
         frame: RightDockFrame,
         palette: &DesktopPalette,
         window: &mut Window,
-        cx: &mut App,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let RightDockFrame {
             right_dock_tab,
@@ -50,6 +53,8 @@ impl DesktopShell {
             blackboard_expanded,
             child_review_expanded,
             research_expanded,
+            web_expanded,
+            occluded,
             locale,
         } = frame;
         let expansion = match right_dock_tab {
@@ -83,6 +88,11 @@ impl DesktopShell {
                 "dock-research-expand-toggle",
                 research_expanded,
                 tr(locale, "Expand Research reader", "全宽阅读研究面板"),
+            )),
+            RightDockTab::Web => Some((
+                "dock-web-expand-toggle",
+                web_expanded,
+                tr(locale, "Expand Web viewer", "全宽浏览网页"),
             )),
             _ => None,
         };
@@ -168,6 +178,9 @@ impl DesktopShell {
                                                 }
                                                 RightDockTab::Research => {
                                                     s.store.research_expanded = !expanded
+                                                }
+                                                RightDockTab::Web => {
+                                                    s.store.web_expanded = !expanded
                                                 }
                                                 _ => return,
                                             }
@@ -263,6 +276,41 @@ impl DesktopShell {
                             RightDockTab::SessionTree => {
                                 render_session_tree_panel(&self.app_state, palette, cx)
                                     .into_any_element()
+                            }
+                            RightDockTab::Web => {
+                                let (active_id, live_frame, png_bytes, effective_backend) = {
+                                    let store = &self.app_state.read(cx).store;
+                                    let tab = store.active_web_tab();
+                                    (
+                                        tab.map(|t| t.id.clone()),
+                                        tab.and_then(|t| store.web_live_frame(&t.id).cloned()),
+                                        tab.and_then(|t| t.last_snapshot_png.clone()),
+                                        store.web_runtime.effective_backend_kind(),
+                                    )
+                                };
+                                let cached_snapshot_image = active_id.as_deref().and_then(|id| {
+                                    self.cached_web_snapshot_image(id, png_bytes.as_deref())
+                                });
+                                let shell_entity = cx.entity();
+                                render_web_panel(
+                                    WebPanelInputs {
+                                        shell: &shell_entity,
+                                        app_state: &self.app_state,
+                                        address_input: &self.web_address_input,
+                                        viewport_focus: &self.web_viewport_focus,
+                                        viewport_bounds: &self.web_viewport_bounds,
+                                        live_frame,
+                                        cached_snapshot_image,
+                                        effective_backend,
+                                        occluded,
+                                        web_expanded,
+                                    },
+                                    palette,
+                                    locale,
+                                    window,
+                                    cx,
+                                )
+                                .into_any_element()
                             }
                             RightDockTab::DevPanel => {
                                 render_dev_panel(&self.app_state, palette, window, cx)

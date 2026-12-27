@@ -1,0 +1,455 @@
+//! Local & system speech-to-text settings section mounted inside `Settings -> General`.
+
+use super::super::*;
+use crate::domain::{
+    LocalSttModelId, SpeechBackendKind, SpeechDownloadPhase, SpeechLanguage,
+};
+use crate::infra::speech::{installed_model_bytes, is_model_installed, silero_vad_path};
+
+pub(super) fn render_speech_settings_section(
+    app_state: &Entity<AppState>,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> AnyElement {
+    let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let cfg = store.config.speech.clone();
+    let models_root = cfg.models_root_dir();
+    let has_vad = silero_vad_path(&models_root).is_some();
+    let download = store.speech_download.clone();
+    let is_downloading = store.is_speech_download_active();
+
+    let backend_idx = match cfg.backend {
+        SpeechBackendKind::Auto => 0,
+        SpeechBackendKind::LocalSherpa => 1,
+        SpeechBackendKind::System => 2,
+    };
+    let lang_idx = match cfg.language {
+        SpeechLanguage::Auto => 0,
+        SpeechLanguage::Zh => 1,
+        SpeechLanguage::En => 2,
+    };
+
+    let st_backend = app_state.clone();
+    let st_lang = app_state.clone();
+
+    let dir_hint = format!(
+        "{} · {}",
+        models_root.display(),
+        if has_vad {
+            tr(locale, "Silero VAD ready", "Silero VAD 已就绪")
+        } else {
+            tr(
+                locale,
+                "Auto-downloads Silero VAD with offline models",
+                "下载离线模型时自动配置 Silero VAD",
+            )
+        }
+    );
+
+    let mut card = settings_group_card(palette)
+        // Row 1: Engine selector
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .py_2p5()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Voice Input (STT)", "语音输入（STT）")),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(if SpeechBackendKind::supports_system_on_this_platform() {
+                                    tr(
+                                        locale,
+                                        "Auto prefers installed local sherpa-onnx models, else falls back to OS dictation.",
+                                        "自动模式优先使用已下载的本地 sherpa-onnx 模型，未下载时回退系统听写。",
+                                    )
+                                } else {
+                                    tr(
+                                        locale,
+                                        "Linux uses local offline sherpa-onnx models directly in-process.",
+                                        "Linux 下直接使用内置 sherpa-onnx 本地离线模型进行识别。",
+                                    )
+                                }),
+                        ),
+                )
+                .child(segmented_control(
+                    "speech-settings-backend-seg",
+                    vec![
+                        SegmentedOption {
+                            id: ElementId::Name("speech-settings-backend-auto".into()),
+                            label: SpeechBackendKind::Auto.label(locale).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: ElementId::Name("speech-settings-backend-local".into()),
+                            label: SpeechBackendKind::LocalSherpa.label(locale).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: ElementId::Name("speech-settings-backend-system".into()),
+                            label: SpeechBackendKind::System.label(locale).into(),
+                            icon: None,
+                        },
+                    ],
+                    backend_idx,
+                    ControlSize::Compact,
+                    palette,
+                    move |idx, _, cx| {
+                        let next = match idx {
+                            1 => SpeechBackendKind::LocalSherpa,
+                            2 => SpeechBackendKind::System,
+                            _ => SpeechBackendKind::Auto,
+                        };
+                        st_backend.update(cx, |s, cx| {
+                            s.store.set_speech_backend(next);
+                            cx.notify();
+                        });
+                    },
+                )),
+        )
+        // Row 2: Recognition language
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .py_2p5()
+                .gap_3()
+                .justify_between()
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Recognition language", "识别语言")),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(tr(
+                                    locale,
+                                    "Auto handles Chinese-English code-switching seamlessly.",
+                                    "「自动」适合中英文混说与技术术语听写。",
+                                )),
+                        ),
+                )
+                .child(segmented_control(
+                    "speech-settings-lang-seg",
+                    vec![
+                        SegmentedOption {
+                            id: ElementId::Name("speech-settings-lang-auto".into()),
+                            label: SpeechLanguage::Auto.label(locale).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: ElementId::Name("speech-settings-lang-zh".into()),
+                            label: SpeechLanguage::Zh.label(locale).into(),
+                            icon: None,
+                        },
+                        SegmentedOption {
+                            id: ElementId::Name("speech-settings-lang-en".into()),
+                            label: SpeechLanguage::En.label(locale).into(),
+                            icon: None,
+                        },
+                    ],
+                    lang_idx,
+                    ControlSize::Compact,
+                    palette,
+                    move |idx, _, cx| {
+                        let next = match idx {
+                            1 => SpeechLanguage::Zh,
+                            2 => SpeechLanguage::En,
+                            _ => SpeechLanguage::Auto,
+                        };
+                        st_lang.update(cx, |s, cx| {
+                            s.store.set_speech_language(next);
+                            cx.notify();
+                        });
+                    },
+                )),
+        )
+        // Row 3: Local models header
+        .child(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .pt_2p5()
+                .pb_1p5()
+                .gap_0p5()
+                .child(
+                    div()
+                        .text_size(palette.fs(13.5))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(tr(locale, "Local offline models", "本地离线模型")),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fonts.micro)
+                        .text_color(palette.text_muted)
+                        .truncate()
+                        .child(dir_hint),
+                ),
+        );
+
+    if let Some(ref dl) = download
+        && is_downloading
+    {
+        let frac = dl.fraction().unwrap_or(0.0);
+        let pct = (frac * 100.0).round() as u32;
+        let st_cancel = app_state.clone();
+        card = card.child(
+            v_flex()
+                .id("speech-settings-dl-banner")
+                .w_full()
+                .mb_2()
+                .p_2p5()
+                .gap_1p5()
+                .rounded(palette.controls.radius_md)
+                .bg(palette.bg_sidebar)
+                .border_1()
+                .border_color(palette.border_subtle)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_primary)
+                                .child(match dl.phase {
+                                    SpeechDownloadPhase::Extracting => format!(
+                                        "{} · {}",
+                                        dl.model.short_badge(),
+                                        tr(locale, "Extracting archive…", "正在解压模型包…")
+                                    ),
+                                    _ => format!(
+                                        "{} · {}% ({})",
+                                        dl.model.short_badge(),
+                                        pct,
+                                        dl.formatted_size()
+                                    ),
+                                }),
+                        )
+                        .child(
+                            action_button(
+                                "speech-settings-dl-cancel",
+                                tr(locale, "Cancel", "取消"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_cancel.update(cx, |s, cx| {
+                                    s.store.cancel_speech_model_download();
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(palette.border_subtle)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(
+                                    if dl.phase == SpeechDownloadPhase::Extracting {
+                                        1.0
+                                    } else {
+                                        frac.max(0.03)
+                                    },
+                                ))
+                                .rounded_full()
+                                .bg(palette.accent),
+                        ),
+                ),
+        );
+    }
+
+    for (idx, model) in LocalSttModelId::ALL.into_iter().enumerate() {
+        let installed = is_model_installed(&models_root, model);
+        let selected = cfg.model == model;
+        let bytes = if installed {
+            installed_model_bytes(&models_root, model)
+        } else {
+            0
+        };
+        let size_badge = if installed && bytes > 0 {
+            format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
+        } else {
+            model.approx_size_label().to_owned()
+        };
+        let is_last = idx + 1 == LocalSttModelId::ALL.len();
+        let st_use = app_state.clone();
+        let st_dl = app_state.clone();
+        let st_del = app_state.clone();
+
+        card = card.child(
+            h_flex()
+                .id(ElementId::Name(
+                    format!("speech-settings-model-{}", model.slug()).into(),
+                ))
+                .test_support()
+                .w_full()
+                .min_w_0()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .when(!is_last, |row| {
+                    row.border_b_1().border_color(palette.border_subtle)
+                })
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.sm)
+                                        .font_weight(if selected {
+                                            gpui_kit::FontWeight::SEMIBOLD
+                                        } else {
+                                            gpui_kit::FontWeight::MEDIUM
+                                        })
+                                        .text_color(if selected {
+                                            palette.accent
+                                        } else {
+                                            palette.text_primary
+                                        })
+                                        .child(model.display_name(locale)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(size_badge),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(model.description(locale)),
+                        ),
+                )
+                .child(if installed {
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            action_button(
+                                ElementId::Name(
+                                    format!("speech-settings-use-{}", model.slug()).into(),
+                                ),
+                                if selected {
+                                    tr(locale, "Active", "当前使用")
+                                } else {
+                                    tr(locale, "Use", "切换使用")
+                                },
+                                if selected {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .disabled(selected)
+                            .on_click(move |_, _, cx| {
+                                st_use.update(cx, |s, cx| {
+                                    s.store.set_speech_model(model);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            icon_button(
+                                ElementId::Name(
+                                    format!("speech-settings-del-{}", model.slug()).into(),
+                                ),
+                                LucideIcon::Trash,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Delete local model", "删除本地模型"))
+                            .accessibility_label(tr(locale, "Delete local model", "删除本地模型"))
+                            .on_click(move |_, _, cx| {
+                                st_del.update(cx, |s, cx| {
+                                    s.store.delete_speech_model(model);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .into_any_element()
+                } else {
+                    action_button(
+                        ElementId::Name(format!("speech-settings-dl-{}", model.slug()).into()),
+                        tr(locale, "Download", "下载"),
+                        if model == LocalSttModelId::SenseVoiceSmall {
+                            ControlTone::Primary
+                        } else {
+                            ControlTone::Secondary
+                        },
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .disabled(is_downloading)
+                    .on_click(move |_, _, cx| {
+                        st_dl.update(cx, |s, cx| {
+                            s.start_speech_model_download(model, cx);
+                        });
+                    })
+                    .into_any_element()
+                }),
+        );
+    }
+
+    div()
+        .id("speech-settings-section")
+        .w_full()
+        .child(card)
+        .test_support()
+        .into_any_element()
+}

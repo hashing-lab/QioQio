@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 20;
+const SCHEMA_VERSION: i32 = 21;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -330,14 +330,30 @@ impl DesktopDb {
                     ON scheduled_tasks(project_id);
                 CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_thread
                     ON scheduled_tasks(thread_id);
+
+                CREATE TABLE IF NOT EXISTS web_tabs (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    incognito INTEGER NOT NULL DEFAULT 0,
+                    zoom_factor REAL NOT NULL DEFAULT 1.0,
+                    last_snapshot_png BLOB,
+                    last_active_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_web_tabs_thread_pos
+                    ON web_tabs(thread_id, position);
                 "#,
             )
-            .context("failed applying v11 summary & schedule tables migration")?;
+            .context("failed applying v11..v21 tables migration")?;
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v20 (synced_event_head_id on threads)",
+                "Migrated schema to v21 (web_tabs persistence)",
             );
         }
         Ok(())

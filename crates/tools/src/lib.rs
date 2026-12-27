@@ -2,6 +2,7 @@
 
 pub mod approved_write_scope;
 pub mod bash_pty;
+pub mod browser_discovery;
 pub mod cloud_worker;
 pub mod codemode;
 pub mod deferred;
@@ -21,6 +22,9 @@ pub mod web;
 use std::sync::{Arc, RwLock};
 
 pub use bash_pty::BashPtyTool;
+pub use browser_discovery::{
+    chromium_install_guidance, find_chromium_binary, is_executable_binary,
+};
 pub use cloud_worker::{
     CloudWorkerCancelTool, CloudWorkerCollectTool, CloudWorkerEnqueueTool, CloudWorkerStatusTool,
     CloudWorkerToolsConfig, register_cloud_worker_tools,

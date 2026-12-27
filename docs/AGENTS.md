@@ -13,7 +13,7 @@ Rust Edition 2024 11-crate workspace (`qioqio-*`, binaries `qioqio-harness` & `q
 - `crates/profiles/` (`qioqio-profiles`): 5-layer TOML loader (`$unset`/`$append`, `$QIOQIO_HOME`, `UserAuxConfig`), 4-D `TaskRecommender`.
 - `crates/evals/` (`qioqio-evals`): Offline ablation & Deletion Test runner (`Pass@1`, `pass^k`, comparison delta).
 - `crates/cli/` (`qioqio-cli` -> `qioqio-harness`): 14 CLI subcommands (incl. headless `compact` & `curate`), `src/{commands/,auth/,i18n/,policy/,wiring/}`, `src/ui_core/` (headless protocol & `ComposerCore`), `src/ui_iocraft/` (`iocraft` + `syntect` inline streaming UI), `src/interactive/` (`InteractiveSessionController`, `LiveEngineBackendHook`, `ChannelHitlApprover`, `rustyline` plain REPL, `SharedLogSink`, `interception`, `distill`), opaque-box `e2e_*` suites (`tests/`).
-- `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` native desktop client (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
+- `crates/desktop/` (`qioqio-desktop` -> `qioqio-desktop`): GPUI + `gpui-kit` native desktop client (`TitleBar`, `Sidebar`, `ChatView`, `MessagesTimeline`, `ChatComposer`, `DiffPanel`, `ThreadTerminalDrawer`, `WebPanel`, `CommandPalette`, `SettingsModal`, `GitModal`) with a 5-tab Developer Panel, 10 mock presets, `rusqlite` WAL persistence, TOML config, `reqwest` mock transport, `tracing` ring logs, `pulldown-cmark`, `tree-sitter`, and `alacritty_terminal`.
 
 ## Profiles, Evals & Fixtures
 - `profiles/models/`: `claude.toml`, `openai-codex.toml`, `deepseek-gemini.toml`.
@@ -68,7 +68,7 @@ python3 -m unittest discover -s tests/fixtures -p 'test_*.py' -v
 - **UI Rule**: The Antigravity reverse-proxy entry may be shown in Desktop UI **strictly in `disabled` state** with hover tooltip `"QioQio 不支持滥用"` and zero enable/bypass controls.
 
 ## Desktop Brand Themes & UI Design Principles (Locked — Pure Rust GPUI)
-- **Native-Only Rule**: `crates/desktop/` MUST use native Rust + GPUI + `gpui-kit = "=0.11.0"`. NEVER embed WebView/HTML/React/Tailwind or replace live business data with mock/demo fixtures.
+- **Native-Only Rule & Web Preview Viewport Exception**: `crates/desktop/` MUST keep 100% of app UI (chrome, toolbars, console drawer, overlays, settings) in native Rust + GPUI + `gpui-kit = "=0.11.0"`. NEVER embed WebView/HTML/React/Tailwind for app UI or replace live business data with mock/demo fixtures. The sole narrow exception is the right-dock external web preview viewport (`DockItem::Web` / `RightDockTab::Web`), which hosts `wry`/`WKWebView` on macOS (hidden behind cached snapshots whenever overlays cover the workspace) or offscreen CDP Chromium `RenderImage` streaming on Linux (`http://`/`https://` allowlist only).
 - **3-Family Theme System (Do NOT Overwrite or Delete QioQio Brand Themes)**:
   - **Light**: `#FFFFFF` canvas, `#F5F5F5` sidebar, `#202124` ink, `#26282C` graphite accent.
   - **Night**: `#08090A` canvas, `#101112` sidebar, `#151617` surface, `#F1F1F1` ink, `#E4E5E8` silver accent.

@@ -32,6 +32,7 @@ impl DesktopDb {
     pub fn seed_snapshot(&self, snapshot: &WorkspaceSnapshot) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
+        let surviving_web_tabs = super::web_tabs::read_all_web_tab_rows(&tx)?;
 
         tx.execute("DELETE FROM diff_files", [])?;
         tx.execute("DELETE FROM timeline_items", [])?;
@@ -143,6 +144,11 @@ impl DesktopDb {
              WHERE NOT EXISTS (SELECT 1 FROM threads WHERE id = child.parent_id)",
             [],
         )?;
+        for row in surviving_web_tabs {
+            if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
+                super::web_tabs::insert_web_tab_row(&tx, &row)?;
+            }
+        }
         tx.commit()?;
         Self::record_audit(
             &conn,

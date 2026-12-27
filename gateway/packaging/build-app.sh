@@ -101,6 +101,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <string>icon.icns</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>QioQio uses the microphone for local voice-to-text input.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>QioQio uses on-device speech recognition to transcribe voice input into the composer.</string>
   <key>CFBundleURLTypes</key>
   <array>
     <dict>

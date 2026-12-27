@@ -1,17 +1,76 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::actions::Confirm;
 use gpui_kit::base::{Align, POPUP_PRIORITY, Placement, PopoverState, Positioner, Selectable};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, ElementId, FocusHandle, Focusable as _,
+    AnyElement, App, Bounds, Context, ElementId, Entity, FocusHandle, Focusable as _, Global,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, RenderOnce,
-    Role, StatefulInteractiveElement as _, Styled as _, Window, canvas, deferred, div, px,
+    Role, StatefulInteractiveElement as _, Styled as _, WeakEntity, Window, canvas, deferred, div,
+    px,
 };
 
 const POPOVER_CONTEXT: &str = "Popover";
 const CONTENT_CONTEXT: &str = "PopoverContent";
 const WINDOW_MARGIN: Pixels = px(8.0);
+
+/// Global registry tracking open [`FloatingPopover`] instances via [`WeakEntity`] handles so
+/// native child views (e.g. macOS `WKWebView`) can detect floating popover occlusion without
+/// ever leaking stale entries when popovers unmount while open (`Esc`, thread switch, etc.).
+#[derive(Default)]
+pub struct FloatingPopoverRegistry {
+    entries: RefCell<HashMap<ElementId, WeakEntity<PopoverState>>>,
+}
+
+impl Global for FloatingPopoverRegistry {}
+
+impl FloatingPopoverRegistry {
+    fn prune_entries(entries: &mut HashMap<ElementId, WeakEntity<PopoverState>>, cx: &App) {
+        entries.retain(|_, weak| weak.upgrade().is_some_and(|entity| entity.read(cx).is_open()));
+    }
+
+    pub fn register(id: ElementId, state: &Entity<PopoverState>, cx: &mut App) -> bool {
+        if cx.try_global::<Self>().is_none() {
+            cx.set_global(Self::default());
+        }
+        let weak = state.downgrade();
+        let Some(registry) = cx.try_global::<Self>() else {
+            return false;
+        };
+        let mut entries = registry.entries.borrow_mut();
+        let had_open = !entries.is_empty();
+        Self::prune_entries(&mut entries, cx);
+        let inserted_new = entries.insert(id, weak).is_none();
+        let has_open = !entries.is_empty();
+        inserted_new || had_open != has_open
+    }
+
+    pub fn unregister(id: &ElementId, cx: &App) -> bool {
+        let Some(registry) = cx.try_global::<Self>() else {
+            return false;
+        };
+        let mut entries = registry.entries.borrow_mut();
+        let had_open = !entries.is_empty();
+        let removed = entries.remove(id).is_some();
+        Self::prune_entries(&mut entries, cx);
+        let has_open = !entries.is_empty();
+        removed || had_open != has_open
+    }
+}
+
+/// Returns `true` if any live [`FloatingPopover`] is currently open, pruning dropped or closed
+/// popover handles before checking.
+#[must_use]
+pub fn has_open_floating_popover(cx: &App) -> bool {
+    let Some(registry) = cx.try_global::<FloatingPopoverRegistry>() else {
+        return false;
+    };
+    let mut entries = registry.entries.borrow_mut();
+    FloatingPopoverRegistry::prune_entries(&mut entries, cx);
+    !entries.is_empty()
+}
 
 #[derive(Default)]
 struct TriggerBoundsState {
@@ -160,8 +219,19 @@ impl RenderOnce for FloatingPopover {
         let open = state.read(cx).is_open();
         let focus_handle = state.read(cx).focus_handle(cx);
         let Some(trigger) = self.trigger else {
+            if FloatingPopoverRegistry::unregister(&self.id, cx) {
+                window.request_animation_frame();
+            }
             return div().id("empty-floating-popover").into_any_element();
         };
+        let registry_changed = if open {
+            FloatingPopoverRegistry::register(self.id.clone(), &state, cx)
+        } else {
+            FloatingPopoverRegistry::unregister(&self.id, cx)
+        };
+        if registry_changed {
+            window.request_animation_frame();
+        }
 
         let bounds_state = window.use_keyed_state((self.id.clone(), "trigger-bounds"), cx, |_, _| {
             TriggerBoundsState::default()
@@ -261,5 +331,33 @@ impl RenderOnce for FloatingPopover {
             .with_priority(POPUP_PRIORITY),
         )
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AppContext as _;
+
+    use super::*;
+
+    #[gpui_kit::test]
+    fn registry_reports_state_transitions_only_when_open_status_changes(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let id = ElementId::Name("test-popover".into());
+        assert!(!cx.read(|cx| FloatingPopoverRegistry::unregister(&id, cx)));
+
+        let win = cx.add_window(|_, _| gpui_kit::Empty);
+        let state = win
+            .update(cx, |_, _, cx| cx.new(|cx| PopoverState::new(true, cx)))
+            .expect("popover state");
+
+        assert!(cx.update(|cx| FloatingPopoverRegistry::register(id.clone(), &state, cx)));
+        assert!(!cx.update(|cx| FloatingPopoverRegistry::register(id.clone(), &state, cx)));
+        assert!(cx.read(has_open_floating_popover));
+
+        assert!(cx.read(|cx| FloatingPopoverRegistry::unregister(&id, cx)));
+        assert!(!cx.read(|cx| FloatingPopoverRegistry::unregister(&id, cx)));
+        assert!(!cx.read(has_open_floating_popover));
     }
 }

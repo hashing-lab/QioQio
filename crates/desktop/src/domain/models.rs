@@ -788,6 +788,7 @@ pub enum ContextChipKind {
     Paste,
     Agent,
     Asset,
+    WebPage,
 }
 
 /// Returns `true` when `path` has an image file extension natively renderable by GPUI `img(...)`.
@@ -1442,6 +1443,7 @@ pub enum RightDockTab {
     Blackboard,
     Research,
     SessionTree,
+    Web,
     DevPanel,
 }
 

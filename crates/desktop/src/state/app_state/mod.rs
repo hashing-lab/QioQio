@@ -652,6 +652,12 @@ pub struct DesktopStore {
     pub blackboard_ui: BlackboardUiState,
     pub research_expanded: bool,
     pub research_ui: ResearchUiState,
+    pub web_expanded: bool,
+    pub web_tabs: HashMap<WebTabId, WebTabState>,
+    pub web_lru_live_order: Vec<WebTabId>,
+    pub(crate) web_live_frames: HashMap<WebTabId, Arc<gpui_kit::RenderImage>>,
+    pub web_viewport_bounds: Option<(u32, u32, f32)>,
+    pub(crate) web_runtime: crate::infra::web_viewer::WebViewerRuntime,
     pub draft_research_tier: ResearchTier,
     pub focused_event_id: Option<String>,
     pub dev_panel_tab: DevPanelTab,
@@ -697,6 +703,15 @@ pub struct DesktopStore {
     pub onboarding_import_projects: bool,
     pub model_picker_open: bool,
     pub context_popover_open: bool,
+    pub speech_popover_open: bool,
+    pub speech_settings_handle: crate::infra::speech::SpeechSettingsHandle,
+    pub speech_recognizer: crate::infra::speech::DispatchSpeechRecognizer,
+    pub speech_download: Option<crate::domain::SpeechDownloadProgress>,
+    pub(crate) speech_download_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub speech_recording_started_at: Option<std::time::Instant>,
+    pub speech_partial_preview: String,
+    pub speech_pre_record_draft: Option<gpui_kit::base::input::InputContent>,
+    pub speech_model_revision: u64,
     pub model_picker_query: String,
     pub model_picker_provider: Option<String>,
     pub ui_font_picker_target: Option<UiFontRole>,
@@ -964,10 +979,12 @@ mod remote_hub_thread_ops;
 mod remote_ssh_and_hub;
 mod research;
 mod room;
+mod speech;
 mod summary_and_schedule;
 mod thread_search;
 mod threads;
 mod turn_projection;
+pub mod web_tabs;
 
 pub(crate) use turn_projection::*;
 pub use turn_projection::sanitize_thinking_text;

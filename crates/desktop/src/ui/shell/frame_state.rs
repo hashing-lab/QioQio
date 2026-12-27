@@ -187,6 +187,7 @@ impl DesktopShell {
                 cx.notify();
             }
         });
+        self.sync_web_viewer_frame(window, cx);
         {
             let store = &self.app_state.read(cx).store;
             let terminal = store.terminal_open.then_some((store.active_terminal_idx, store.terminals.len()));
@@ -1276,5 +1277,347 @@ impl DesktopShell {
         self.schedule_max_runs_input.update(cx, |i, cx| {
             i.set_placeholder(tr(locale, "Unlimited", "不限次数"), window, cx);
         });
+    }
+
+    pub(super) fn drain_web_viewer_events(&mut self, cx: &mut Context<Self>) -> usize {
+        let mut wk_events = self.wk_webview_host.drain_events();
+        let wk_active = crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+            && self
+                .app_state
+                .read(cx)
+                .store
+                .web_runtime
+                .effective_backend_kind()
+                == crate::domain::WebBackendKind::WkWebView;
+
+        let rt_events = self.app_state.update(cx, |s, _| {
+            let mut drained = s.store.web_runtime.drain_events();
+            if wk_active {
+                drained.retain(|ev| {
+                    should_accept_runtime_event_when_wk_active(ev, &s.store.web_tabs)
+                });
+            }
+            drained
+        });
+
+        let total = rt_events.len() + wk_events.len();
+        if total > 0 {
+            self.app_state.update(cx, |s, cx| {
+                for ev in rt_events {
+                    s.store.handle_web_backend_event(ev);
+                }
+                for ev in wk_events.drain(..) {
+                    s.store.handle_web_backend_event(ev);
+                }
+                cx.notify();
+            });
+        }
+        total
+    }
+
+    fn sync_web_viewer_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.web_clear_flag.take() {
+            let _ = self.wk_webview_host.clear_browsing_data();
+            self.web_wk_navigated_urls.clear();
+            self.web_snapshot_cache.clear();
+        }
+
+        let _ = self.drain_web_viewer_events(cx);
+
+        let (
+            active_web,
+            any_web_active,
+            effective_backend,
+            dock_showing_web,
+            active_tab_live_snap,
+            occluded,
+            non_live_ids,
+        ) = {
+            let store = &self.app_state.read(cx).store;
+            let active = store.active_web_tab().cloned();
+            let active_key = active.as_ref().map(|t| (t.id.clone(), t.url.clone()));
+            let any_active = store.web_tabs.values().any(|t| {
+                t.lifecycle == crate::domain::WebLifecycleState::Live || t.is_loading
+            });
+            let effective = store.web_runtime.effective_backend_kind();
+            let dock_showing_web = store.primary_mode == PrimaryMode::Workspace
+                && store.right_dock_open
+                && store.right_dock_tab == crate::domain::RightDockTab::Web;
+            let occluded = super::overlays::OverlayState::capture(store)
+                .is_web_viewport_occluded(store, cx);
+            let non_live: Vec<String> = self
+                .web_wk_navigated_urls
+                .keys()
+                .filter(|id| {
+                    !store
+                        .web_tabs
+                        .get(id.as_str())
+                        .is_some_and(|t| t.lifecycle == crate::domain::WebLifecycleState::Live)
+                })
+                .cloned()
+                .collect();
+            (
+                active_key,
+                any_active,
+                effective,
+                dock_showing_web,
+                active,
+                occluded,
+                non_live,
+            )
+        };
+
+        self.web_snapshot_cache.retain(|id, _| {
+            self.app_state.read(cx).store.web_tabs.contains_key(id)
+        });
+        for id in non_live_ids {
+            self.wk_webview_host.close_tab(&id);
+            self.web_wk_navigated_urls.remove(&id);
+        }
+
+        if active_web != self.web_last_synced_url {
+            let next_val = active_web
+                .as_ref()
+                .map(|(_, url)| url.clone())
+                .unwrap_or_default();
+            self.web_last_synced_url = active_web;
+            if self.web_address_input.read(cx).value().as_ref() != next_val.as_str() {
+                self.web_address_input
+                    .update(cx, |i, cx| i.set_value(next_val, window, cx));
+            }
+        }
+
+        if crate::infra::web_viewer_macos::WkWebViewHost::is_supported() {
+            let show_wk = effective_backend == crate::domain::WebBackendKind::WkWebView
+                && dock_showing_web
+                && !occluded
+                && active_tab_live_snap.as_ref().is_some_and(|tab| {
+                    tab.lifecycle == crate::domain::WebLifecycleState::Live
+                        && !tab.url.trim().is_empty()
+                        && !matches!(
+                            tab.load_status,
+                            crate::domain::WebLoadStatus::BlockedUrl { .. }
+                                | crate::domain::WebLoadStatus::Error { .. }
+                                | crate::domain::WebLoadStatus::MissingBrowser { .. }
+                                | crate::domain::WebLoadStatus::StaticFallback
+                        )
+                });
+            if show_wk && let Some(tab) = active_tab_live_snap {
+                if self.wk_webview_host.ensure_tab_attached(&tab, window).is_ok() {
+                    let prev_url = self
+                        .web_wk_navigated_urls
+                        .get(&tab.id)
+                        .map(String::as_str);
+                    if prev_url != Some(tab.url.as_str()) {
+                        if prev_url.is_some() {
+                            let _ = self.wk_webview_host.navigate(&tab.id, &tab.url);
+                        }
+                        self.web_wk_navigated_urls
+                            .insert(tab.id.clone(), tab.url.clone());
+                    }
+                    let _ = self.wk_webview_host.set_zoom(&tab.id, tab.zoom_factor);
+                    if let Some(bounds) = *self.web_viewport_bounds.borrow() {
+                        self.wk_webview_host.sync_bounds_and_visibility(
+                            &tab.id,
+                            bounds,
+                            true,
+                            window.scale_factor(),
+                        );
+                    }
+                }
+            } else {
+                self.wk_webview_host.hide_all();
+            }
+        }
+
+        if any_web_active && !self.web_pump_active {
+            self.web_pump_active = true;
+            cx.spawn(async move |weak_shell, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(24))
+                        .await;
+                    let keep_running = weak_shell.update(cx, |shell, cx| {
+                        let count = shell.drain_web_viewer_events(cx);
+                        if count > 0 {
+                            cx.notify();
+                        }
+                        let still_active = shell.app_state.read(cx).store.web_tabs.values().any(
+                            |t| {
+                                t.lifecycle == crate::domain::WebLifecycleState::Live
+                                    || t.is_loading
+                            },
+                        );
+                        if !still_active {
+                            shell.web_pump_active = false;
+                        }
+                        still_active
+                    });
+                    if !matches!(keep_running, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+fn should_accept_runtime_event_when_wk_active(
+    ev: &crate::domain::WebBackendEvent,
+    web_tabs: &std::collections::HashMap<crate::domain::WebTabId, crate::domain::WebTabState>,
+) -> bool {
+    match ev {
+        crate::domain::WebBackendEvent::StaticDocumentReady { .. } => true,
+        crate::domain::WebBackendEvent::LoadFailed { tab_id, .. } => {
+            web_tabs.get(tab_id).is_some_and(|tab| {
+                tab.load_status == crate::domain::WebLoadStatus::StaticFallback
+                    || tab.active_backend == Some(crate::domain::WebBackendKind::StaticReader)
+            })
+        }
+        crate::domain::WebBackendEvent::Navigated { .. }
+        | crate::domain::WebBackendEvent::TitleChanged { .. }
+        | crate::domain::WebBackendEvent::LoadingChanged { .. }
+        | crate::domain::WebBackendEvent::FrameReady { .. }
+        | crate::domain::WebBackendEvent::ConsoleEvent { .. }
+        | crate::domain::WebBackendEvent::OpenNewTab { .. }
+        | crate::domain::WebBackendEvent::MissingBrowser { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_accept_runtime_event_when_wk_active;
+    use crate::domain::{
+        DecodedWebFrame, StaticWebDocument, WebBackendEvent, WebBackendKind, WebConsoleEntry,
+        WebConsoleLevel, WebLifecycleState, WebLoadStatus, WebTabState,
+    };
+    use std::collections::HashMap;
+
+    fn sample_tab(load_status: WebLoadStatus, active_backend: Option<WebBackendKind>) -> WebTabState {
+        WebTabState {
+            id: "tab-1".into(),
+            thread_id: "t-1".into(),
+            position: 0,
+            url: "https://example.com".into(),
+            address_bar_draft: "https://example.com".into(),
+            title: "Example".into(),
+            lifecycle: WebLifecycleState::Live,
+            load_status,
+            incognito: false,
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: false,
+            zoom_factor: 1.0,
+            console_drawer_open: false,
+            console_entries: Vec::new(),
+            unread_error_count: 0,
+            last_snapshot_png: None,
+            last_active_ms: 0,
+            static_document: None,
+            active_backend,
+        }
+    }
+
+    #[test]
+    fn wk_active_filters_background_runtime_events() {
+        let mut tabs = HashMap::new();
+        tabs.insert(
+            "tab-1".into(),
+            sample_tab(WebLoadStatus::Loading, Some(WebBackendKind::WkWebView)),
+        );
+
+        assert!(should_accept_runtime_event_when_wk_active(
+            &WebBackendEvent::StaticDocumentReady {
+                tab_id: "tab-1".into(),
+                doc: StaticWebDocument {
+                    url: "https://example.com".into(),
+                    title: "Example".into(),
+                    content: "hi".into(),
+                    is_html: false,
+                    truncated: false,
+                },
+            },
+            &tabs,
+        ));
+        assert!(!should_accept_runtime_event_when_wk_active(
+            &WebBackendEvent::LoadFailed {
+                tab_id: "tab-1".into(),
+                url: "https://example.com".into(),
+                error: "no chromium".into(),
+            },
+            &tabs,
+        ));
+        for ev in [
+            WebBackendEvent::Navigated {
+                tab_id: "tab-1".into(),
+                url: "https://example.com".into(),
+                title: "Example".into(),
+                can_go_back: false,
+                can_go_forward: false,
+            },
+            WebBackendEvent::TitleChanged {
+                tab_id: "tab-1".into(),
+                title: "Other".into(),
+            },
+            WebBackendEvent::LoadingChanged {
+                tab_id: "tab-1".into(),
+                is_loading: false,
+            },
+            WebBackendEvent::FrameReady {
+                tab_id: "tab-1".into(),
+                frame: DecodedWebFrame::from_rgba(1, 1, vec![0; 4]),
+                png_bytes: None,
+            },
+            WebBackendEvent::ConsoleEvent {
+                tab_id: "tab-1".into(),
+                entry: WebConsoleEntry {
+                    id: "c1".into(),
+                    level: WebConsoleLevel::Log,
+                    message: "hi".into(),
+                    source_url: None,
+                    line: None,
+                    column: None,
+                    stack: None,
+                    timestamp_ms: 0,
+                },
+            },
+            WebBackendEvent::OpenNewTab {
+                opener_tab_id: "tab-1".into(),
+                url: "https://example.com/2".into(),
+            },
+            WebBackendEvent::MissingBrowser {
+                tab_id: "tab-1".into(),
+                guidance: "missing".into(),
+            },
+        ] {
+            assert!(!should_accept_runtime_event_when_wk_active(&ev, &tabs));
+        }
+
+        tabs.insert(
+            "tab-1".into(),
+            sample_tab(WebLoadStatus::StaticFallback, None),
+        );
+        assert!(should_accept_runtime_event_when_wk_active(
+            &WebBackendEvent::LoadFailed {
+                tab_id: "tab-1".into(),
+                url: "https://example.com".into(),
+                error: "fetch failed".into(),
+            },
+            &tabs,
+        ));
+
+        tabs.insert(
+            "tab-1".into(),
+            sample_tab(WebLoadStatus::Loading, Some(WebBackendKind::StaticReader)),
+        );
+        assert!(should_accept_runtime_event_when_wk_active(
+            &WebBackendEvent::LoadFailed {
+                tab_id: "tab-1".into(),
+                url: "https://example.com".into(),
+                error: "reload failed".into(),
+            },
+            &tabs,
+        ));
     }
 }

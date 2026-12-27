@@ -29,6 +29,7 @@ pub(super) fn convert_remote_chips(chips: Vec<RemoteContextChip>) -> Vec<Context
                 "paste" => ContextChipKind::Paste,
                 "agent" => ContextChipKind::Agent,
                 "asset" => ContextChipKind::Asset,
+                "web_page" | "web" => ContextChipKind::WebPage,
                 _ => ContextChipKind::File,
             };
             ContextChip {
@@ -214,6 +215,8 @@ impl AppState {
             self.store.stop_thread_quietly(thread_id);
         }
 
+        self.store.forget_thread_dock(thread_id);
+        self.store.close_web_tabs_for_thread(thread_id);
         self.store.threads.retain(|t| t.id != thread_id);
         self.store.timelines.remove(thread_id);
         self.store.diffs.remove(thread_id);
@@ -234,6 +237,8 @@ impl AppState {
                 .find(|t| !t.archived)
                 .map(|t| t.id.clone());
             self.store.active_thread_id = fallback;
+            self.store.web_expanded = false;
+            self.store.restore_thread_dock();
         }
         self.store.refresh_db_stats();
         cx.notify();

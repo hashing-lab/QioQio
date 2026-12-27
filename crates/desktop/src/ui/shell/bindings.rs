@@ -332,6 +332,10 @@ pub(super) fn with_shell_actions(
             });
         }))
         .on_action(cx.listener(move |this, _: &CloseOverlays, window, cx| {
+            if this.speech_state.read(cx).status().is_active() {
+                this.speech_state.update(cx, gpui_kit::component::speech::SpeechState::cancel);
+                return;
+            }
             if this.app_state.read(cx).store.active_context_menu.is_some() {
                 crate::ui::context_menu::dismiss_context_menu(&this.app_state, window, cx);
                 return;
@@ -393,6 +397,7 @@ pub(super) fn with_shell_actions(
                     || store.env_switcher_open
                     || store.ui_font_picker_target.is_some()
                     || store.context_popover_open
+                    || store.speech_popover_open
                     || store.add_provider_open
                     || store.editing_provider_id.is_some()
                     || store.credential_scan_modal_open
@@ -442,6 +447,7 @@ pub(super) fn with_shell_actions(
                         s.store.diff_review_expanded = false;
                         s.store.blackboard_expanded = false;
                         s.store.research_expanded = false;
+                        s.store.web_expanded = false;
                         cx.notify();
                     });
                     return;
@@ -550,6 +556,7 @@ pub(super) fn with_shell_actions(
                 s.store.ui_font_picker_target = None;
                 s.store.ui_font_picker_focus_index = None;
                 s.store.context_popover_open = false;
+                s.store.speech_popover_open = false;
                 s.store.add_provider_open = false;
                 s.store.editing_provider_id = None;
                 s.store.credential_scan_modal_open = false;

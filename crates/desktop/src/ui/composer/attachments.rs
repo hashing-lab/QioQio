@@ -130,6 +130,7 @@ pub(crate) fn attachment_icon_for_path(path: Option<&Path>, chip: &ContextChip) 
         ContextChipKind::PullRequest => return LucideIcon::GitPullRequest,
         ContextChipKind::Image => return LucideIcon::FileImage,
         ContextChipKind::Asset => return LucideIcon::Layers,
+        ContextChipKind::WebPage => return LucideIcon::Globe,
         _ => {}
     }
     let ext = path
@@ -679,15 +680,25 @@ fn render_composer_meta_pill(
 ) -> impl IntoElement {
     let cid = chip.id.clone();
     let cid_rm = chip.id.clone();
+    let is_web = chip.kind == ContextChipKind::WebPage
+        && crate::domain::validate_web_url(&chip.detail).is_ok();
     let can_preview = resolved_path.is_some();
     let chip_for_preview = chip.clone();
+    let web_url = chip.detail.clone();
+    let tip_web = if is_web {
+        Some(chip.detail.clone())
+    } else {
+        None
+    };
     let st_preview = app_state.clone();
+    let st_web = app_state.clone();
     let st_rm = app_state.clone();
     let icon = attachment_icon_for_path(resolved_path.as_deref(), &chip);
 
     h_flex()
         .id(ElementId::Name(format!("cmp-att-{cid}").into()))
         .items_center()
+        .max_w(px(260.0))
         .gap_1()
         .px_2()
         .py(px(3.0))
@@ -695,7 +706,23 @@ fn render_composer_meta_pill(
         .bg(palette.bg_surface_elevated)
         .border_1()
         .border_color(palette.border)
-        .when(can_preview, |el| {
+        .when_some(tip_web, |el, tip| {
+            el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        })
+        .when(is_web, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.border_color(palette.accent))
+                .on_click(move |_, _, cx| {
+                    st_web.update(cx, |s, cx| {
+                        let _ = s.store.open_web_url(
+                            &web_url,
+                            crate::domain::OpenWebTabMode::ReuseMatchingUrl,
+                        );
+                        cx.notify();
+                    });
+                })
+        })
+        .when(!is_web && can_preview, |el| {
             el.cursor_pointer()
                 .hover(|s| s.border_color(palette.accent))
                 .on_click(move |_, _, cx| {
@@ -710,6 +737,8 @@ fn render_composer_meta_pill(
         .child(Icon::new(icon).size(palette.icon(11.5)).text_color(palette.accent))
         .child(
             crate::ui::controls::inline_label(chip.label, palette.fs(11.0), palette)
+                .min_w_0()
+                .truncate()
                 .text_color(palette.accent),
         )
         .child(

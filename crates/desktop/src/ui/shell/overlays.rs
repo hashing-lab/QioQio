@@ -28,7 +28,7 @@ use super::DesktopShell;
 use super::consistency_banner::render_runtime_consistency_modal;
 use super::modals::{render_agent_switch_modal, render_undo_confirm_modal};
 
-pub(super) struct OverlayState {
+pub struct OverlayState {
     command_palette_open: bool,
     settings_open: bool,
     git_modal_open: bool,
@@ -46,14 +46,15 @@ pub(super) struct OverlayState {
     room_member_modal: Option<RoomMemberModalState>,
     pending_agent_switch: Option<PendingAgentSwitch>,
     pending_undo_confirm: Option<PendingUndoConfirm>,
+    runtime_consistency_modal_open: bool,
 }
 
 impl OverlayState {
-    pub(super) fn welcome_open(&self) -> bool {
+    pub fn welcome_open(&self) -> bool {
         self.onboarding_open
     }
 
-    pub(super) fn covers_workspace(&self) -> bool {
+    pub fn covers_workspace(&self) -> bool {
         self.command_palette_open
             || self.settings_open
             || self.git_modal_open
@@ -67,12 +68,24 @@ impl OverlayState {
             || self.delete_confirm_modal.is_some()
             || self.pending_large_asset_import.is_some()
             || self.attachment_preview.is_some()
+            || self.modules_popup_target.is_some()
             || self.room_member_modal.is_some()
             || self.pending_agent_switch.is_some()
             || self.pending_undo_confirm.is_some()
+            || self.runtime_consistency_modal_open
     }
 
-    pub(super) fn capture(store: &DesktopStore) -> Self {
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn is_web_viewport_occluded(&self, store: &DesktopStore, cx: &gpui_kit::App) -> bool {
+        crate::infra::web_viewer_macos::is_web_viewport_occluded(
+            self.covers_workspace(),
+            store,
+            cx,
+        )
+    }
+
+    pub fn capture(store: &DesktopStore) -> Self {
         Self {
             command_palette_open: store.command_palette_open,
             settings_open: store.settings_open,
@@ -91,6 +104,8 @@ impl OverlayState {
             room_member_modal: store.room_member_modal.clone(),
             pending_agent_switch: store.pending_agent_switch.clone(),
             pending_undo_confirm: store.pending_undo_confirm.clone(),
+            runtime_consistency_modal_open:
+                super::consistency_banner::is_runtime_consistency_modal_open(store),
         }
     }
 }
@@ -125,6 +140,7 @@ impl DesktopShell {
             room_member_modal,
             pending_agent_switch,
             pending_undo_confirm,
+            runtime_consistency_modal_open: _,
         } = overlays;
         root
             // Floating Modal Overlays
@@ -295,5 +311,75 @@ impl DesktopShell {
                 ),
                 gpui_kit::ParentElement::child,
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OverlayState;
+    use crate::infra::logging::TracingRingBuffer;
+    use crate::infra::version_consistency::{
+        ComponentConsistencyStatus, ComponentIdentityCheck, RuntimeComponent,
+        RuntimeConsistencyReport,
+    };
+    use crate::state::{DesktopStore, ModulesPopupTarget};
+    use std::sync::Arc;
+
+    fn make_test_store() -> (tempfile::TempDir, DesktopStore) {
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime"),
+        );
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let store = DesktopStore::bootstrap(
+            rt,
+            tmp.path().join("desktop.toml"),
+            tmp.path().join("desktop.db"),
+            true,
+            TracingRingBuffer::new(),
+        );
+        (tmp, store)
+    }
+
+    fn consistent_check(component: RuntimeComponent) -> ComponentIdentityCheck {
+        ComponentIdentityCheck {
+            component,
+            status: ComponentConsistencyStatus::Consistent,
+            expected_fp: "aaa".into(),
+            actual_fp: Some("aaa".into()),
+            expected_profile: "debug".into(),
+            actual_profile: Some("debug".into()),
+            running_pid: None,
+            binary_path: None,
+            suggested_binary_path: None,
+            detail: "ok".into(),
+        }
+    }
+
+    #[test]
+    fn covers_workspace_includes_modules_popup_and_runtime_consistency_modal() {
+        let (_tmp, mut store) = make_test_store();
+        assert!(!OverlayState::capture(&store).covers_workspace());
+
+        store.modules_popup_target = Some(ModulesPopupTarget::Session("t1".into()));
+        assert!(OverlayState::capture(&store).covers_workspace());
+        store.modules_popup_target = None;
+        assert!(!OverlayState::capture(&store).covers_workspace());
+
+        let mut daemon = consistent_check(RuntimeComponent::Daemon);
+        daemon.status = ComponentConsistencyStatus::StaleBinary;
+        daemon.actual_fp = Some("bbb".into());
+        let report = RuntimeConsistencyReport {
+            checked_at: "now".into(),
+            workspace_root: None,
+            desktop: consistent_check(RuntimeComponent::Desktop),
+            cli: consistent_check(RuntimeComponent::Cli),
+            daemon,
+        };
+        store.runtime_consistency_auto_attempted_sig = Some(report.mismatch_signature());
+        store.runtime_consistency = Some(report);
+        assert!(OverlayState::capture(&store).covers_workspace());
     }
 }

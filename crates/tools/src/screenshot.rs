@@ -371,54 +371,12 @@ async fn run_capture_cmd(
 }
 
 fn binary_exists(name: &str) -> bool {
-    let p = Path::new(name);
-    if p.components().count() > 1 {
-        return p.is_file();
-    }
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+    crate::browser_discovery::is_executable_binary(name)
 }
 
 fn find_browser_binary() -> Option<String> {
-    if let Ok(explicit) = std::env::var("QIOQIO_SCREENSHOT_BROWSER") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() && binary_exists(trimmed) {
-            return Some(trimmed.to_owned());
-        }
-    }
-    #[cfg(target_os = "macos")]
-    let candidates: &[&str] = &[
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "google-chrome",
-        "chromium",
-    ];
-    #[cfg(target_os = "windows")]
-    let candidates: &[&str] = &[
-        "chrome.exe",
-        "msedge.exe",
-        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-    ];
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let candidates: &[&str] = &[
-        "google-chrome-stable",
-        "google-chrome",
-        "chromium",
-        "chromium-browser",
-        "microsoft-edge-stable",
-        "microsoft-edge",
-        "brave-browser",
-    ];
-
-    candidates
-        .iter()
-        .find(|cand| binary_exists(cand))
-        .map(|s| (*s).to_owned())
+    crate::browser_discovery::find_chromium_binary(None)
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 async fn capture_web(

@@ -204,11 +204,15 @@ pub(super) fn render_user_message(
                                 resolved.as_deref(),
                                 chip,
                             );
+                            let is_web = chip.kind == ContextChipKind::WebPage
+                                && validate_web_url(&chip.detail).is_ok();
                             let can_preview = match chip.kind {
                                 ContextChipKind::File => true,
                                 ContextChipKind::Asset if resolved.is_some() => true,
                                 _ => resolved.is_some(),
                             };
+                            let web_url = chip.detail.clone();
+                            let st_web = app_state.clone();
                             h_flex()
                                 .id(ElementId::Name(format!("usr-att-{id}-{}", chip.id).into()))
                                 .items_center()
@@ -219,7 +223,24 @@ pub(super) fn render_user_message(
                                 .bg(palette.bg_surface)
                                 .border_1()
                                 .border_color(palette.border)
-                                .when(can_preview, |el| {
+                                .when(is_web, |el| {
+                                    let tip = web_url.clone();
+                                    el.cursor_pointer()
+                                        .hover(|s| s.border_color(palette.accent))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_web.update(cx, |s, cx| {
+                                                let _ = s.store.open_web_url(
+                                                    &web_url,
+                                                    OpenWebTabMode::ReuseMatchingUrl,
+                                                );
+                                                cx.notify();
+                                            });
+                                        })
+                                })
+                                .when(!is_web && can_preview, |el| {
                                     el.cursor_pointer()
                                         .hover(|s| s.border_color(palette.accent))
                                         .on_click(move |_, _, cx| {

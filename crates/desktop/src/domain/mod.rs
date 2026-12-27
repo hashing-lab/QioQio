@@ -7,7 +7,9 @@ pub mod modules_catalog;
 pub mod presets;
 pub mod room;
 pub mod scenario;
+pub mod speech;
 pub mod summary;
+pub mod web_viewer;
 
 pub use call_trace::*;
 pub use call_trace_json_dialogue::*;
@@ -21,4 +23,6 @@ pub use presets::{
 };
 pub use room::*;
 pub use scenario::*;
+pub use speech::*;
 pub use summary::*;
+pub use web_viewer::*;

@@ -108,6 +108,7 @@ pub struct DesktopShell {
     sidebar_search_input: Entity<InputState>,
     settings_search_input: Entity<InputState>,
     composer_input: Entity<TextareaState>,
+    speech_state: Entity<gpui_kit::component::speech::SpeechState>,
     composer_thread_id: Option<String>,
     session_rings: SessionRings,
     welcome_rings: Option<RingArtwork>,
@@ -137,6 +138,16 @@ pub struct DesktopShell {
     research_searxng_url_input: Entity<InputState>,
     research_custom_url_input: Entity<InputState>,
     research_blocked_domains_input: Entity<InputState>,
+    web_address_input: Entity<InputState>,
+    web_custom_browser_path_input: Entity<InputState>,
+    web_viewport_focus: FocusHandle,
+    web_viewport_bounds: std::rc::Rc<std::cell::RefCell<Option<gpui_kit::Bounds<gpui_kit::Pixels>>>>,
+    wk_webview_host: crate::infra::web_viewer_macos::WkWebViewHost,
+    web_snapshot_cache: std::collections::HashMap<String, (usize, u64, std::sync::Arc<gpui_kit::RenderImage>)>,
+    web_last_synced_url: Option<(String, String)>,
+    web_wk_navigated_urls: std::collections::HashMap<String, String>,
+    web_pump_active: bool,
+    web_clear_flag: std::rc::Rc<std::cell::Cell<bool>>,
     model_search_input: Entity<InputState>,
     project_search_input: Entity<InputState>,
     branch_search_input: Entity<InputState>,
@@ -233,6 +244,13 @@ impl DesktopShell {
         self.ui_font_search_input.clone()
     }
 
+    /// Returns the composer speech entity for headless UI automation tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn speech_state(&self) -> Entity<gpui_kit::component::speech::SpeechState> {
+        self.speech_state.clone()
+    }
+
     /// Returns the current text inside the workspace composer input (useful for UI automation tests).
     #[must_use]
     pub fn composer_value(&self, cx: &App) -> String {
@@ -304,6 +322,220 @@ impl DesktopShell {
     pub fn assets_search_input(&self) -> Entity<InputState> {
         self.assets_search_input.clone()
     }
+
+    #[must_use]
+    pub fn web_address_input(&self) -> Entity<InputState> {
+        self.web_address_input.clone()
+    }
+
+    #[must_use]
+    pub fn web_custom_browser_path_input(&self) -> Entity<InputState> {
+        self.web_custom_browser_path_input.clone()
+    }
+
+    pub(crate) fn web_navigate_active(
+        &mut self,
+        tab_id: &str,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nav_res = self.app_state.update(cx, |s, cx| {
+            let res = s.store.navigate_web_tab(tab_id, raw_url);
+            let tab_snap = s.store.web_tabs.get(tab_id).cloned();
+            let effective = s.store.web_runtime.effective_backend_kind();
+            cx.notify();
+            (res, tab_snap, effective)
+        });
+        match nav_res {
+            (Ok(()), Some(tab), effective) => {
+                self.web_last_synced_url = Some((tab.id.clone(), tab.url.clone()));
+                if crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+                    && effective == crate::domain::WebBackendKind::WkWebView
+                    && self.wk_webview_host.ensure_tab_attached(&tab, window).is_ok()
+                {
+                    let _ = self.wk_webview_host.navigate(&tab.id, &tab.url);
+                    self.web_wk_navigated_urls
+                        .insert(tab.id.clone(), tab.url.clone());
+                }
+            }
+            (Err(_), _, _) => {
+                self.web_last_synced_url = None;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn web_go_back(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let effective = self.app_state.read(cx).store.web_runtime.effective_backend_kind();
+        if crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+            && effective == crate::domain::WebBackendKind::WkWebView
+        {
+            let _ = self.wk_webview_host.go_back(tab_id);
+        } else {
+            self.app_state.update(cx, |s, cx| {
+                s.store.web_go_back(tab_id);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn web_go_forward(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let effective = self.app_state.read(cx).store.web_runtime.effective_backend_kind();
+        if crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+            && effective == crate::domain::WebBackendKind::WkWebView
+        {
+            let _ = self.wk_webview_host.go_forward(tab_id);
+        } else {
+            self.app_state.update(cx, |s, cx| {
+                s.store.web_go_forward(tab_id);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn web_reload_or_stop(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        let (is_loading, is_static, url, effective) = {
+            let store = &self.app_state.read(cx).store;
+            let tab = store.web_tabs.get(tab_id);
+            (
+                tab.is_some_and(|t| t.is_loading),
+                tab.is_some_and(|t| matches!(t.load_status, crate::domain::WebLoadStatus::StaticFallback)),
+                tab.map(|t| t.url.clone()).unwrap_or_default(),
+                store.web_runtime.effective_backend_kind(),
+            )
+        };
+        let use_wk = crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+            && effective == crate::domain::WebBackendKind::WkWebView;
+        if is_loading {
+            if use_wk {
+                let _ = self.wk_webview_host.stop(tab_id);
+            }
+            self.app_state.update(cx, |s, cx| {
+                s.store.web_stop(tab_id);
+                cx.notify();
+            });
+        } else if is_static && !url.trim().is_empty() {
+            self.app_state.update(cx, |s, cx| {
+                if let Some(tab) = s.store.web_tabs.get_mut(tab_id) {
+                    tab.is_loading = true;
+                    tab.load_status = crate::domain::WebLoadStatus::Loading;
+                }
+                s.store
+                    .web_runtime
+                    .send(crate::infra::web_viewer::WebViewerCommand::LoadStaticReader {
+                        tab_id: tab_id.to_owned(),
+                        url,
+                    });
+                cx.notify();
+            });
+        } else {
+            if use_wk {
+                let _ = self.wk_webview_host.reload(tab_id);
+            }
+            self.app_state.update(cx, |s, cx| {
+                s.store.web_reload(tab_id);
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn web_toggle_incognito(&mut self, tab_id: &str, cx: &mut Context<Self>) {
+        self.wk_webview_host.close_tab(tab_id);
+        self.web_wk_navigated_urls.remove(tab_id);
+        self.web_snapshot_cache.remove(tab_id);
+        self.app_state.update(cx, |s, cx| {
+            s.store.toggle_web_incognito(tab_id);
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn web_send_screenshot(
+        &mut self,
+        tab_id: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let has_cached = self
+            .app_state
+            .read(cx)
+            .store
+            .web_tabs
+            .get(tab_id)
+            .and_then(|t| t.last_snapshot_png.as_ref())
+            .is_some_and(|b| !b.is_empty());
+        if !has_cached
+            && crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+            && let Some(vp) = *self.web_viewport_bounds.borrow()
+        {
+            let rect = crate::infra::web_viewer_macos::compute_screen_rect_for_capture(
+                window.bounds(),
+                vp,
+            );
+            if let Ok(Some(png)) = self.wk_webview_host.capture_snapshot_png(tab_id, rect) {
+                self.app_state.update(cx, |s, _| {
+                    if let Some(tab) = s.store.web_tabs.get_mut(tab_id) {
+                        tab.last_snapshot_png = Some(png);
+                    }
+                });
+            }
+        }
+        self.app_state.update(cx, |s, cx| {
+            let locale = s.store.active_locale();
+            match s.store.send_web_screenshot_to_composer(tab_id) {
+                Ok(_) => s.store.push_toast(
+                    ToastLevel::Success,
+                    tr(
+                        locale,
+                        "Attached webpage screenshot to composer",
+                        "已附带网页截图到输入框",
+                    ),
+                    None,
+                ),
+                Err(err) => s.store.push_toast(
+                    ToastLevel::Warning,
+                    tr(
+                        locale,
+                        "No webpage screenshot available",
+                        "当前网页暂无可用截图",
+                    ),
+                    Some(err),
+                ),
+            }
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn toggle_web_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_handle.focus(window, cx);
+        self.app_state.update(cx, |s, cx| {
+            s.store.web_expanded = !s.store.web_expanded;
+            cx.notify();
+        });
+    }
+
+    pub(crate) fn cached_web_snapshot_image(
+        &mut self,
+        tab_id: &str,
+        png_bytes: Option<&[u8]>,
+    ) -> Option<std::sync::Arc<gpui_kit::RenderImage>> {
+        use std::hash::{Hash as _, Hasher as _};
+        let bytes = png_bytes.filter(|b| !b.is_empty())?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut hasher);
+        let hash = hasher.finish();
+        if let Some((len, prev_hash, img)) = self.web_snapshot_cache.get(tab_id)
+            && *len == bytes.len()
+            && *prev_hash == hash
+        {
+            return Some(std::sync::Arc::clone(img));
+        }
+        let frame = crate::infra::web_viewer::decode_image_bytes_to_bgra(bytes).ok()?;
+        let img = frame.to_render_image()?;
+        self.web_snapshot_cache
+            .insert(tab_id.to_owned(), (bytes.len(), hash, std::sync::Arc::clone(&img)));
+        Some(img)
+    }
 }
 
 impl Focusable for DesktopShell {
@@ -330,6 +562,7 @@ pub(super) fn expanded_workspace_dock(
         RightDockTab::Blackboard => store.blackboard_expanded,
         RightDockTab::Research => store.research_expanded,
         RightDockTab::ChildConversation => store.child_review_expanded,
+        RightDockTab::Web => store.web_expanded,
         _ => false,
     };
     expanded.then_some(tab)
@@ -368,9 +601,11 @@ impl Render for DesktopShell {
         let blackboard_expanded = expanded_dock == Some(RightDockTab::Blackboard);
         let research_expanded = expanded_dock == Some(RightDockTab::Research);
         let child_review_expanded = expanded_dock == Some(RightDockTab::ChildConversation);
+        let web_expanded = expanded_dock == Some(RightDockTab::Web);
         let dock_review_expanded = expanded_dock.is_some();
         let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
+        let web_occluded = overlays.is_web_viewport_occluded(store, cx);
         let room_member_modal_open = store.room_member_modal.is_some();
         let active_thread_id = store.active_thread_id.clone();
         let active_timeline = store.active_timeline();
@@ -433,6 +668,8 @@ impl Render for DesktopShell {
                 blackboard_expanded,
                 child_review_expanded,
                 research_expanded,
+                web_expanded,
+                occluded: web_occluded,
                 locale,
             },
             &palette,
@@ -529,6 +766,7 @@ impl Render for DesktopShell {
                 .child(render_composer(
                     &self.app_state,
                     &self.composer_input,
+                    &self.speech_state,
                     &self.model_search_input,
                     &self.project_search_input,
                     &self.branch_search_input,
@@ -607,6 +845,7 @@ impl Render for DesktopShell {
                 .child(render_composer(
                     &self.app_state,
                     &self.composer_input,
+                    &self.speech_state,
                     &self.model_search_input,
                     &self.project_search_input,
                     &self.branch_search_input,
@@ -739,6 +978,8 @@ impl Render for DesktopShell {
                     research_searxng_url: None,
                     research_custom_url: None,
                     research_blocked_domains: None,
+                    web_custom_browser_path: None,
+                    web_clear_flag: None,
                     resolved_ui_typography: None,
                 },
                 &palette,
@@ -769,6 +1010,8 @@ impl Render for DesktopShell {
                         research_searxng_url: Some(&self.research_searxng_url_input),
                         research_custom_url: Some(&self.research_custom_url_input),
                         research_blocked_domains: Some(&self.research_blocked_domains_input),
+                        web_custom_browser_path: None,
+                        web_clear_flag: None,
                         resolved_ui_typography: None,
                     }),
                     &palette,
@@ -798,6 +1041,8 @@ impl Render for DesktopShell {
                     research_searxng_url: Some(&self.research_searxng_url_input),
                     research_custom_url: Some(&self.research_custom_url_input),
                     research_blocked_domains: Some(&self.research_blocked_domains_input),
+                    web_custom_browser_path: Some(&self.web_custom_browser_path_input),
+                    web_clear_flag: Some(&self.web_clear_flag),
                     resolved_ui_typography: Some(&resolved_ui_typography),
                 },
                 &palette,
