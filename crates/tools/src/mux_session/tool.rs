@@ -195,7 +195,7 @@ impl Tool for MuxSessionTool {
                         "type": "integer",
                         "minimum": 0,
                         "maximum": MAX_WAIT_MS,
-                        "description": "Optional settle delay (ms) after send_keys or before capture_pane."
+                        "description": "Optional settle delay (ms) after new_session/send_keys or before capture_pane. When > 0 on new_session or send_keys, automatically captures and returns trailing pane output in the same call."
                     }),
                 ),
             ],
@@ -203,7 +203,7 @@ impl Tool for MuxSessionTool {
         );
         ToolSpec::new(
             "mux_session",
-            "Manage persistent background and interactive terminal sessions via host tmux, host rmux (rmux-sdk), or the built-in vt100 mux. Prefer mux_session over bash_pty backgrounding (nohup/setsid/&) for long-running servers, listeners, tunnels, relays, interactive SSH/shells, debuggers, and REPLs.",
+            "Manage persistent background and interactive terminal sessions via host tmux, host rmux (rmux-sdk), or the built-in vt100 mux. Prefer mux_session over bash_pty backgrounding (nohup/setsid/&) for long-running servers, listeners, tunnels, relays, interactive SSH/shells, debuggers, and REPLs. Passing wait_ms > 0 (or tail_lines) on send_keys/new_session returns the trailing pane output directly without needing a separate capture_pane call.",
             schema,
         )
         .with_read_only(false)
@@ -278,20 +278,47 @@ impl Tool for MuxSessionTool {
                     .manager
                     .new_session_for_session(&id, command, &resolved_cwd, &merged_env, owner)
                     .await?;
+                let should_capture = parsed.wait_ms.is_some_and(|ms| ms > 0)
+                    || parsed.tail_lines.is_some();
                 if let Some(ms) = parsed.wait_ms
                     && ms > 0
                 {
                     tokio::time::sleep(Duration::from_millis(ms.min(MAX_WAIT_MS))).await;
                 }
-                Ok(ToolOutput::ok(serde_json::to_string_pretty(&info)?)
+                let mut payload = serde_json::to_value(&info)?;
+                let mut captured = false;
+                if should_capture
+                    && let Ok(text) = self
+                        .manager
+                        .capture_pane_for_session(&id, parsed.tail_lines.or(Some(40)), owner)
+                        .await
+                    && !text.trim().is_empty()
+                {
+                    if let Some(obj) = payload.as_object_mut() {
+                        obj.insert("pane_output".to_owned(), json!(text));
+                    }
+                    captured = true;
+                }
+                Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
                     .with_metadata("session_id", json!(info.id))
                     .with_metadata("backend", json!(info.backend))
-                    .with_metadata("alive", json!(info.alive)))
+                    .with_metadata("alive", json!(info.alive))
+                    .with_metadata("captured", json!(captured)))
             }
             MuxAction::SendKeys => {
                 let id = require_id()?;
                 let keys = parsed.keys.as_deref().unwrap_or("");
                 let mode = parsed.send_mode.unwrap_or_default();
+                let should_capture = parsed.wait_ms.is_some_and(|ms| ms > 0)
+                    || parsed.tail_lines.is_some();
+                let before_pane = if should_capture {
+                    self.manager
+                        .capture_pane_for_session(&id, None, owner)
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
                 self.manager
                     .send_keys_with_mode_for_session(&id, keys, parsed.enter, mode, owner)
                     .await?;
@@ -299,6 +326,27 @@ impl Tool for MuxSessionTool {
                     && ms > 0
                 {
                     tokio::time::sleep(Duration::from_millis(ms.min(MAX_WAIT_MS))).await;
+                }
+                if should_capture
+                    && let Ok(after_pane) = self
+                        .manager
+                        .capture_pane_for_session(&id, None, owner)
+                        .await
+                {
+                    let max_lines = parsed.tail_lines.unwrap_or(60).clamp(1, MAX_PANE_LINES);
+                    let delta = match before_pane.as_deref() {
+                        Some(before) => extract_pane_delta(before, &after_pane, max_lines),
+                        None => tail_slice_lines(&after_pane, max_lines),
+                    };
+                    let content = if delta.trim().is_empty() {
+                        format!("sent keys to session '{id}'")
+                    } else {
+                        format!("sent keys to session '{id}'\n--- pane output ---\n{delta}")
+                    };
+                    return Ok(ToolOutput::ok(content)
+                        .with_metadata("session_id", json!(id))
+                        .with_metadata("backend", json!(self.manager.backend_kind()))
+                        .with_metadata("captured", json!(true)));
                 }
                 Ok(ToolOutput::ok(format!("sent keys to session '{id}'"))
                     .with_metadata("session_id", json!(id))
@@ -347,5 +395,70 @@ impl Tool for MuxSessionTool {
                     .with_metadata("backend", json!(self.manager.backend_kind())))
             }
         }
+    }
+}
+
+fn tail_slice_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
+/// Computes the newly appended pane lines between `before` and `after`, eliminating repeated
+/// scrollback headers/MOTDs on interactive `send_keys` turns while falling back to the trailing
+/// `max_lines` slice whenever full-screen TUIs redraw in place.
+fn extract_pane_delta(before: &str, after: &str, max_lines: usize) -> String {
+    if before.trim().is_empty() || before == after {
+        return tail_slice_lines(after, max_lines);
+    }
+    let before_lines: Vec<&str> = before.lines().collect();
+    let after_lines: Vec<&str> = after.lines().collect();
+    if before_lines.is_empty() || after_lines.is_empty() {
+        return tail_slice_lines(after, max_lines);
+    }
+
+    // 1. Common leading prefix (normal non-scrolled terminal append).
+    let mut common = 0usize;
+    while common < before_lines.len()
+        && common < after_lines.len()
+        && before_lines[common] == after_lines[common]
+    {
+        common += 1;
+    }
+    if common > 0 && common >= before_lines.len().saturating_sub(1) && common < after_lines.len() {
+        let delta = &after_lines[common..];
+        let start = delta.len().saturating_sub(max_lines);
+        return delta[start..].join("\n");
+    }
+
+    // 2. Scrolled terminal: match a 2-line anchor from the end of `before` (excluding its last
+    //    prompt line, which usually gets the echoed command appended) inside `after`.
+    if before_lines.len() >= 3 {
+        let anchor_end = before_lines.len() - 1;
+        let anchor = &before_lines[anchor_end - 2..anchor_end];
+        if let Some(pos) = after_lines.windows(2).rposition(|w| w == anchor) {
+            let new_start = (pos + 2).min(after_lines.len());
+            if new_start < after_lines.len() {
+                let delta = &after_lines[new_start..];
+                let start = delta.len().saturating_sub(max_lines);
+                return delta[start..].join("\n");
+            }
+        }
+    }
+
+    tail_slice_lines(after, max_lines)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_pane_delta;
+
+    #[test]
+    fn extract_pane_delta_omits_repeated_scrollback_and_keeps_new_output() {
+        let before = "Welcome to Alpine!\nLine 2\n~ $ ";
+        let after = "Welcome to Alpine!\nLine 2\n~ $ echo HELLO_DELTA\nHELLO_DELTA\n~ $ ";
+        let delta = extract_pane_delta(before, after, 60);
+        assert!(!delta.contains("Welcome to Alpine!"), "stale MOTD repeated: {delta}");
+        assert!(delta.contains("HELLO_DELTA"), "new output missing: {delta}");
     }
 }

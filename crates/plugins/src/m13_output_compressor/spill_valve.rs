@@ -228,6 +228,48 @@ fn tail_chars(s: &str, count: usize) -> String {
     s.chars().skip(total - count).collect()
 }
 
+/// Returns `true` when `raw` contains embedded NUL/control bytes (so it spills losslessly),
+/// yet its ANSI-stripped content is predominantly printable text (e.g., wire-protocol error
+/// tracebacks, `/proc/*/cmdline`, or C-string debug output) where escaping control bytes
+/// yields a safe, high-signal preview instead of blind omission.
+fn is_mostly_printable_with_sparse_controls(raw: &str) -> bool {
+    let sample_end = raw.floor_char_boundary(raw.len().min(4096));
+    let normalized = normalize_terminal_display(&raw[..sample_end]);
+    let s = normalized.as_ref();
+    if s.is_empty() {
+        return false;
+    }
+    let mut total_chars = 0usize;
+    let mut printable_chars = 0usize;
+    let mut ctrl_bytes = 0usize;
+    for ch in s.chars() {
+        total_chars += 1;
+        if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') {
+            printable_chars += 1;
+        } else {
+            ctrl_bytes += 1;
+        }
+    }
+    total_chars > 0
+        && printable_chars.saturating_mul(100) >= total_chars.saturating_mul(85)
+        && ctrl_bytes.saturating_mul(10) <= total_chars
+}
+
+fn escape_sparse_control_chars(raw: &str) -> String {
+    let normalized = normalize_terminal_display(raw);
+    let mut out = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        if !ch.is_control() || matches!(ch, '\t' | '\n' | '\r') {
+            out.push(ch);
+        } else if (ch as u32) <= 0xFF {
+            out.push_str(&format!("\\x{:02x}", ch as u32));
+        } else {
+            out.push_str(&format!("\\u{{{:x}}}", ch as u32));
+        }
+    }
+    out
+}
+
 /// Renders a verbatim Head (`VALVE_HEAD_LINES`) + Tail (`VALVE_TAIL_LINES`) preview for multi-line spills,
 /// or a safe UTF-8 head/tail char slice when a single minified line exceeds `max_line_bytes`.
 pub fn render_lossless_head_tail(raw: &str, max_line_bytes: usize) -> String {
@@ -242,6 +284,14 @@ pub fn render_lossless_head_tail_with_lines(
     tail_lines: usize,
 ) -> String {
     if contains_binary_garbage(raw) {
+        if is_mostly_printable_with_sparse_controls(raw) {
+            let escaped = escape_sparse_control_chars(raw);
+            let inner =
+                render_lossless_head_tail_with_lines(&escaped, max_line_bytes, head_lines, tail_lines);
+            return format!(
+                "[note: embedded NUL/control bytes escaped for preview; raw bytes preserved in spill file]\n{inner}"
+            );
+        }
         return format!(
             "[binary/non-text output omitted ({} bytes); inspect spill file with appropriate binary/file tools]",
             raw.len()
@@ -296,5 +346,20 @@ mod tests {
             normalize_terminal_display("head\x1b]unterminated\nkeep_me").as_ref(),
             "headunterminated\nkeep_me"
         );
+    }
+
+    #[test]
+    fn sparse_nul_printable_traceback_renders_escaped_preview_while_true_binary_omits() {
+        let traceback = "Traceback (most recent call last):\r\n  File \x1b[35m\"pg.py\"\x1b[0m, line 20\r\nException: SFATAL\x00VFATAL\x00Minvalid startup packet layout\x00\x00\r\n";
+        assert!(contains_binary_garbage(traceback));
+        let preview = render_lossless_head_tail(traceback, DEFAULT_MAX_LINE_BYTES);
+        assert!(preview.contains("Minvalid startup packet layout"), "got: {preview}");
+        assert!(preview.contains("\\x00"), "got: {preview}");
+        assert!(!preview.contains("binary/non-text output omitted"));
+
+        // True binary payload (dense NUL + control bytes) still gets omitted cleanly.
+        let binary = "\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x03\x00\x01\x00\x00\x00\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14";
+        let bin_preview = render_lossless_head_tail(binary, DEFAULT_MAX_LINE_BYTES);
+        assert!(bin_preview.contains("binary/non-text output omitted"), "got: {bin_preview}");
     }
 }

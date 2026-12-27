@@ -542,13 +542,19 @@ async fn background_jobs_are_isolated_per_owner_session_and_do_not_steal_done() 
         .background_status_projection_for_session(Some(ctx_a.session_id.as_str()))
         .await
         .expect("Worker A should see its job");
-    assert!(proj_a.contains(&sid_a) && !proj_a.contains(&sid_b), "proj_a={proj_a}");
+    assert!(
+        proj_a.contains(&format!("- {sid_a} ")) && !proj_a.contains(&format!("- {sid_b} ")),
+        "proj_a={proj_a}"
+    );
 
     let proj_b = mgr
         .background_status_projection_for_session(Some(ctx_b.session_id.as_str()))
         .await
         .expect("Worker B should see its job");
-    assert!(proj_b.contains(&sid_b) && !proj_b.contains(&sid_a), "proj_b={proj_b}");
+    assert!(
+        proj_b.contains(&format!("- {sid_b} ")) && !proj_b.contains(&format!("- {sid_a} ")),
+        "proj_b={proj_b}"
+    );
 
     // Wait for Worker A's job to finish, then poll Worker B FIRST to verify Worker B
     // CANNOT steal Worker A's one-shot DONE notification.
@@ -1071,6 +1077,103 @@ async fn list_background_jobs_snapshot_inspect_and_kill_lifecycle() {
         after.iter().all(|j| j.id != job_id || !j.alive),
         "killed background job must no longer report alive"
     );
+
+    mgr.cleanup_all().await.unwrap();
+}
+
+#[tokio::test]
+async fn mux_send_keys_with_wait_ms_captures_inline_and_replaces_dead_tmux_session() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                prefer_tmux: true,
+                force_builtin: false,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let tool = MuxSessionTool::new(Arc::clone(&mgr));
+    let ctx = test_ctx(ws.path());
+
+    // 1) send_keys with wait_ms > 0 returns captured pane output in a single round-trip.
+    let created = tool
+        .execute(
+            json!({"action": "new_session", "session_id": "inline1", "command": "sh", "wait_ms": 80}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created.metadata["session_id"], json!("inline1"));
+
+    let sent = tool
+        .execute(
+            json!({
+                "action": "send_keys",
+                "session_id": "inline1",
+                "keys": "echo INLINE_CAPTURE_OK",
+                "enter": true,
+                "wait_ms": 200,
+                "tail_lines": 20
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.metadata["captured"], json!(true));
+    assert!(
+        sent.content.contains("INLINE_CAPTURE_OK"),
+        "expected inline captured output, got: {}",
+        sent.content
+    );
+    tool.execute(json!({"action": "kill_session", "session_id": "inline1"}), &ctx)
+        .await
+        .unwrap();
+
+    // 2) On real tmux, recreating a session whose pane already exited auto-reaps instead of Conflict.
+    if mgr.backend_kind() == MuxBackendKind::Tmux {
+        let _ = tool
+            .execute(
+                json!({
+                    "action": "new_session",
+                    "session_id": "dead_reuse",
+                    "command": "echo FAST_CRASH_REASON; exit 7",
+                    "wait_ms": 300,
+                    "tail_lines": 10
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        let cap = tool
+            .execute(
+                json!({"action": "capture_pane", "session_id": "dead_reuse", "tail_lines": 10}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(
+            cap.content.contains("FAST_CRASH_REASON"),
+            "dead pane capture must preserve crash reason above dead footer: {}",
+            cap.content
+        );
+        // Recreate under the exact same session_id without calling kill_session first.
+        let recreated = tool
+            .execute(
+                json!({
+                    "action": "new_session",
+                    "session_id": "dead_reuse",
+                    "command": "sh",
+                    "wait_ms": 100
+                }),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert_eq!(recreated.metadata["session_id"], json!("dead_reuse"));
+    }
 
     mgr.cleanup_all().await.unwrap();
 }

@@ -19,9 +19,82 @@ use super::state::{FrontierStatus, IdentityScope, OutcomeClass};
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r#"https?://[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=%-]+"#)
+        Regex::new(r#"https?://[A-Za-z0-9._~:/?#\[\]@!$&()*+,;=%-]+"#)
             .expect("valid url regex")
     })
+}
+
+fn clean_extracted_url(raw: &str) -> Option<String> {
+    let stripped = raw.trim_end_matches([',', '.', ';', ')', ']', '}', '\'', '"', '\\', '`']);
+    let norm = canonicalize_surface(stripped);
+    if !is_valid_http_surface(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+fn is_valid_ipv4_host(host: &str) -> bool {
+    let mut octets = host.split('.');
+    let mut count = 0usize;
+    for (idx, part) in octets.by_ref().enumerate() {
+        let Ok(val) = part.parse::<u8>() else {
+            return false;
+        };
+        if idx == 0 && val == 0 {
+            return false;
+        }
+        count += 1;
+    }
+    count == 4
+}
+
+fn is_valid_http_surface(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let auth = rest.split('/').next().unwrap_or("");
+    let host_port = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .find(']')
+            .map(|i| &host_port[..=i])
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.starts_with('[') {
+        return true;
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return is_valid_ipv4_host(host);
+    }
+    host.contains('.') && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+}
+
+fn looks_like_completed_http_fetch(args_text: &str, output: &str, is_error: bool) -> bool {
+    if is_error || output.trim().is_empty() {
+        return false;
+    }
+    let lower_args = args_text.to_ascii_lowercase();
+    let is_http_client = lower_args.contains("curl ")
+        || lower_args.contains("curl\t")
+        || lower_args.contains("wget ")
+        || lower_args.contains("urllib.request")
+        || lower_args.contains("requests.")
+        || lower_args.contains("httpx.")
+        || lower_args.contains("http.get");
+    if !is_http_client {
+        return false;
+    }
+    let lower_out = output.to_ascii_lowercase();
+    !(lower_out.contains("could not connect")
+        || lower_out.contains("connection refused")
+        || lower_out.contains("connection timed out")
+        || lower_out.contains("could not resolve host")
+        || lower_out.contains("name or service not known"))
 }
 
 fn host_port_regex() -> &'static Regex {
@@ -154,48 +227,75 @@ pub fn extract_cyber_signals(
     parse_tsec_submit_output(&args_text, output, &mut signals);
 
     let mut args_urls: BTreeSet<String> = BTreeSet::new();
+    let mut args_urls_ordered: Vec<String> = Vec::new();
     let mut args_origins: BTreeSet<String> = BTreeSet::new();
     let mut discovered_urls: BTreeSet<String> = BTreeSet::new();
     for m in url_regex().find_iter(&args_text) {
-        let norm = canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')']));
-        if !norm.is_empty() {
+        if let Some(norm) = clean_extracted_url(m.as_str()) {
             if let Some(orig) = extract_origin(&norm) {
                 args_origins.insert(orig);
             }
-            args_urls.insert(norm.clone());
+            if args_urls.insert(norm.clone()) {
+                args_urls_ordered.push(norm.clone());
+            }
             discovered_urls.insert(norm);
         }
     }
     let mut body_urls: BTreeSet<String> = BTreeSet::new();
     for m in url_regex().find_iter(output) {
-        let norm = canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')']));
-        if !norm.is_empty() {
+        if let Some(norm) = clean_extracted_url(m.as_str()) {
             body_urls.insert(norm.clone());
-            discovered_urls.insert(norm);
+            if is_in_scope_body_url(&norm, &args_origins) {
+                discovered_urls.insert(norm);
+            }
         }
     }
 
     let method_cond = infer_http_method(&args_text);
     let active_identity = infer_active_identity(&args_text, known_identities);
-    let observed_target_url = url_regex()
-        .find(&args_text)
-        .map(|m| canonicalize_surface(m.as_str().trim_end_matches([',', '.', ';', ')'])))
-        .or_else(|| {
-            body_urls
-                .iter()
-                .find(|u| is_in_scope_body_url(u, &args_origins))
-                .cloned()
-        })
-        .filter(|u| !u.is_empty());
-    let observed_status = observed_target_url
-        .as_ref()
-        .and_then(|_| extract_final_http_status(output));
+    let explicit_status_lines: Vec<u16> = http_status_line_regex()
+        .captures_iter(output)
+        .filter_map(|c| c.get(1).and_then(|m| m.as_str().parse::<u16>().ok()))
+        .collect();
+    let completed_silent_fetch = looks_like_completed_http_fetch(&args_text, output, is_error);
+
+    let mut observed_outcomes: Vec<(String, Option<u16>, OutcomeClass)> = Vec::new();
+    if args_urls_ordered.len() == 1 {
+        let target = args_urls_ordered[0].clone();
+        if let Some(code) = extract_final_http_status(output) {
+            observed_outcomes.push((target, Some(code), OutcomeClass::from_status_code(code)));
+        } else if completed_silent_fetch {
+            observed_outcomes.push((target, None, OutcomeClass::Success));
+        }
+    } else if args_urls_ordered.len() > 1 {
+        if explicit_status_lines.len() == args_urls_ordered.len() {
+            for (url, code) in args_urls_ordered.iter().zip(explicit_status_lines.iter().copied()) {
+                observed_outcomes.push((url.clone(), Some(code), OutcomeClass::from_status_code(code)));
+            }
+        } else if completed_silent_fetch {
+            for url in &args_urls_ordered {
+                observed_outcomes.push((url.clone(), None, OutcomeClass::Success));
+            }
+        }
+    } else if let Some(body_target) = body_urls
+        .iter()
+        .find(|u| is_in_scope_body_url(u, &args_origins))
+        .cloned()
+        && let Some(code) = extract_final_http_status(output)
+    {
+        observed_outcomes.push((body_target, Some(code), OutcomeClass::from_status_code(code)));
+    }
+    let observed_set: BTreeSet<&str> = observed_outcomes
+        .iter()
+        .map(|(u, _, _)| u.as_str())
+        .collect();
 
     for url in &discovered_urls {
         // When the URL already has a concrete HTTP observation in this step, let
         // `record_observation` decide whether it counts as progress (preventing 404/5xx
-        // probes from falsely advancing `progress_epoch` via `upsert_frontier`).
-        if observed_status.is_some() && observed_target_url.as_deref() == Some(url.as_str()) {
+        // probes from falsely advancing `progress_epoch` via `upsert_frontier`, and ensuring
+        // already-fetched URLs are not re-queued as Unexplored).
+        if observed_set.contains(url.as_str()) {
             continue;
         }
         let prio = if args_urls.contains(url) || is_in_scope_body_url(url, &args_origins) {
@@ -252,7 +352,8 @@ pub fn extract_cyber_signals(
     for cap in host_port_regex().captures_iter(&args_text).chain(host_port_regex().captures_iter(output)) {
         let host = cap.get(1).map(|m| m.as_str()).unwrap_or("");
         let port = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        if !host.is_empty() && !port.is_empty() {
+        let valid_port = port.parse::<u16>().is_ok_and(|p| p > 0);
+        if is_valid_ipv4_host(host) && valid_port {
             let hp = format!("{host}:{port}");
             if http_host_ports.contains(&hp) {
                 continue;
@@ -274,14 +375,14 @@ pub fn extract_cyber_signals(
         }
     }
 
-    if let (Some(target_url), Some(code)) = (observed_target_url, observed_status) {
+    for (target_url, code, outcome_class) in observed_outcomes {
         signals.observations.push(ObservedOutcome {
             surface: target_url,
-            identity: active_identity,
-            condition: method_cond,
+            identity: active_identity.clone(),
+            condition: method_cond.clone(),
             vantage: String::new(),
-            outcome_code: Some(code),
-            outcome_class: OutcomeClass::from_status_code(code),
+            outcome_code: code,
+            outcome_class,
         });
     }
 
@@ -516,24 +617,50 @@ fn extract_identities(output: &str, signals: &mut ExtractedSignals) {
 fn parse_tsec_submit_output(args_text: &str, output: &str, signals: &mut ExtractedSignals) {
     let looks_like_submit = args_text.contains("tsec-submit")
         || output.contains("correct_flag_count")
-        || output.contains("\"all_solved\"");
+        || output.contains("\"all_solved\"")
+        || output.contains("\"solved_count\"");
     if !looks_like_submit {
         return;
     }
 
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-            continue;
+    let mut parsed_objects: Vec<Value> = Vec::new();
+    let whole = output.trim();
+    if whole.starts_with('{')
+        && whole.ends_with('}')
+        && let Ok(val) = serde_json::from_str::<Value>(whole)
+    {
+        parsed_objects.push(val);
+    } else {
+        for line in output.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                parsed_objects.push(val);
+            }
         }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+    }
+
+    for val in parsed_objects {
         let Some(obj) = val.as_object() else {
             continue;
         };
+        if let Some(total) = ["total_flags", "total_tokens", "target_flags"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(Value::as_u64))
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)
+        {
+            signals.reported_target_goals = Some(
+                signals
+                    .reported_target_goals
+                    .map_or(total, |cur| cur.max(total)),
+            );
+        }
         if let Some(count) = obj
             .get("correct_flag_count")
+            .or_else(|| obj.get("solved_count"))
             .and_then(Value::as_u64)
             .and_then(|n| usize::try_from(n).ok())
         {

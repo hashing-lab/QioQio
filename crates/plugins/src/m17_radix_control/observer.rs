@@ -58,7 +58,13 @@ pub fn canonicalize_surface(raw: &str) -> String {
         let (auth, path) = rest_clean
             .find('/')
             .map_or((rest_clean, ""), |i| (&rest_clean[..i], &rest_clean[i..]));
-        let norm_path = if path.len() > 1 { path.trim_end_matches('/') } else { path };
+        let norm_path = if matches!(scheme_l.as_str(), "http" | "https") && path.is_empty() {
+            "/"
+        } else if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
         format!("{scheme_l}://{}{norm_path}", auth.to_ascii_lowercase())
     } else if trimmed.starts_with('/') && trimmed.len() > 1 {
         trimmed.trim_end_matches('/').to_owned()
@@ -186,6 +192,7 @@ pub struct ExtractedSignals {
     pub verified_assets: Vec<String>,
     pub recall_cues: Vec<String>,
     pub reported_verified_goals: Option<usize>,
+    pub reported_target_goals: Option<usize>,
     pub goal_rejected_count: u32,
     pub all_solved: bool,
 }
@@ -353,6 +360,12 @@ pub fn observe_tool_call(
         }
         for asset in &signals.verified_assets {
             state.record_verified_asset(asset, now_ms);
+        }
+        if let Some(target_n) = signals.reported_target_goals
+            && state.telemetry.target_goals > 0
+            && target_n > state.telemetry.target_goals
+        {
+            state.telemetry.target_goals = target_n;
         }
         let goals_advanced =
             state.update_verified_goals(signals.reported_verified_goals, signals.all_solved, now_ms);
@@ -609,6 +622,9 @@ fn merge_signals(dst: &mut ExtractedSignals, src: ExtractedSignals) {
     dst.recall_cues.extend(src.recall_cues);
     if let Some(g) = src.reported_verified_goals {
         dst.reported_verified_goals = Some(dst.reported_verified_goals.map_or(g, |c| c.max(g)));
+    }
+    if let Some(t) = src.reported_target_goals {
+        dst.reported_target_goals = Some(dst.reported_target_goals.map_or(t, |c| c.max(t)));
     }
     dst.goal_rejected_count = dst.goal_rejected_count.saturating_add(src.goal_rejected_count);
     dst.all_solved |= src.all_solved;

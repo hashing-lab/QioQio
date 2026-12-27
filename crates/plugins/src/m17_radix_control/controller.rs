@@ -505,6 +505,17 @@ pub async fn handle_before_model(
         return Ok(HookDecision::Continue);
     }
 
+    // Once all target goals are verified solved, suppress exploration/stagnation nudges so
+    // post-completion cleanup (closing tunnels, writing summaries) is never interrupted.
+    let goals_already_satisfied = shared.read_state(|state| {
+        state.telemetry.target_goals > 0
+            && state.telemetry.verified_goals >= state.telemetry.target_goals
+    });
+    if goals_already_satisfied {
+        shared.stage2_notice_pending.store(false, Ordering::Release);
+        return Ok(HookDecision::Continue);
+    }
+
     // Priority 2: Bare Stage-2 transition notice (does NOT set advisor_absorbed_ms).
     if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
         let mut notice = build_stage2_notice(shared);

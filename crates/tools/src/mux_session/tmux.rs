@@ -98,11 +98,30 @@ impl TmuxBackend {
     ) -> ToolsResult<MuxSessionInfo> {
         validate_session_id(id)?;
         let mut sessions = self.sessions.lock().await;
-        if sessions.contains_key(id) {
-            return Err(ToolError::Conflict {
-                tool: "mux_session".to_owned(),
-                message: format!("session '{id}' already exists"),
-            });
+        if let Some(existing) = sessions.get(id) {
+            if !owner_matches(existing.owner_session.as_deref(), owner_session) {
+                return Err(ToolError::Conflict {
+                    tool: "mux_session".to_owned(),
+                    message: format!("session '{id}' already exists"),
+                });
+            }
+            // If a same-owner session's pane is already dead (remain-on-exit) or vanished,
+            // auto-reap it so callers can restart failed processes under the same session_id
+            // without burning an extra kill_session round-trip.
+            let empty_env = BTreeMap::new();
+            let (chk_code, chk_out, _) = self
+                .run(&["display-message", "-p", "-t", id, "#{pane_dead}"], &empty_env)
+                .await
+                .unwrap_or((-1, String::new(), String::new()));
+            let is_dead_or_gone = chk_code != 0 || chk_out.trim() == "1";
+            if !is_dead_or_gone {
+                return Err(ToolError::Conflict {
+                    tool: "mux_session".to_owned(),
+                    message: format!("session '{id}' already exists"),
+                });
+            }
+            let _ = self.run(&["kill-session", "-t", id], &empty_env).await;
+            sessions.remove(id);
         }
         if let Some(parent) = self.socket_path.parent() {
             super::routing::create_private_dir(parent)?;
@@ -129,6 +148,12 @@ impl TmuxBackend {
                     "sh",
                     "-c",
                     &shell_cmd,
+                    ";",
+                    "set-option",
+                    "-t",
+                    id,
+                    "remain-on-exit",
+                    "on",
                 ],
                 env,
             )
@@ -139,9 +164,6 @@ impl TmuxBackend {
                 message: format!("tmux new-session failed (exit {code}): {}", err.trim()),
             });
         }
-        let _ = self
-            .run(&["set-option", "-t", id, "remain-on-exit", "on"], env)
-            .await;
 
         let info = MuxSessionInfo {
             id: id.to_owned(),
@@ -307,10 +329,7 @@ impl TmuxBackend {
                 target: format!("{id} ({})", err.trim()),
             });
         }
-        let trimmed = stdout.trim_end_matches('\n');
-        let all_lines: Vec<&str> = trimmed.split('\n').collect();
-        let start = all_lines.len().saturating_sub(lines);
-        Ok(all_lines[start..].join("\n"))
+        Ok(trim_pane_viewport_tail(&stdout, lines))
     }
 
     pub(super) async fn list_sessions(
@@ -437,5 +456,54 @@ impl TmuxBackend {
             .stderr(Stdio::null())
             .status();
         self.cleanup_socket_files();
+    }
+}
+
+/// Strips empty trailing viewport padding rows emitted by `tmux capture-pane` before
+/// slicing `lines`, while preserving any trailing `Pane is dead (...)` footer right
+/// below the last non-empty output line so fast-crash diagnostics are never hidden
+/// behind blank terminal rows.
+pub(super) fn trim_pane_viewport_tail(raw: &str, lines: usize) -> String {
+    let trimmed = raw.trim_end_matches('\n');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut all_lines: Vec<&str> = trimmed.split('\n').collect();
+    while all_lines.len() > 1 && all_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        all_lines.pop();
+    }
+    let dead_footer = if all_lines
+        .last()
+        .is_some_and(|l| l.trim_start().starts_with("Pane is dead"))
+    {
+        all_lines.pop()
+    } else {
+        None
+    };
+    while all_lines.last().is_some_and(|l| l.trim().is_empty()) {
+        all_lines.pop();
+    }
+    if let Some(footer) = dead_footer {
+        all_lines.push(footer);
+    }
+    let start = all_lines.len().saturating_sub(lines);
+    all_lines[start..].join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_pane_viewport_tail;
+
+    #[test]
+    fn trim_pane_viewport_tail_preserves_error_above_dead_footer() {
+        let mut raw = String::from("ssh: Permission denied (publickey).\nConnection closed.\n");
+        for _ in 0..35 {
+            raw.push('\n');
+        }
+        raw.push_str("Pane is dead (status 255, Sat Dec 26 16:46:32 2026)\n");
+        let captured = trim_pane_viewport_tail(&raw, 10);
+        assert!(captured.contains("Permission denied (publickey)"), "got: {captured}");
+        assert!(captured.contains("Pane is dead (status 255"), "got: {captured}");
+        assert_eq!(captured.lines().count(), 3);
     }
 }

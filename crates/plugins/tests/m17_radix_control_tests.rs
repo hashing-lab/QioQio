@@ -2192,3 +2192,125 @@ async fn research_tools_404_probes_and_markdown_notes_never_pollute_or_reset_sta
         "stagnation must smoothly transition to Stage 2"
     );
 }
+
+#[tokio::test]
+async fn cyber_extractor_cleans_quoted_urls_pairs_multi_curl_marks_silent_fetches_and_parses_multiline_submit() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path),
+        target_goals: 1,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1) Quoted URLs, invalid fragments, wrapped 0.x.x.x IPs, and external MOTD URLs are sanitized/filtered.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "c1",
+        "bash_pty",
+        json!({"command": "curl -sS 'http://10.88.10.10:8080/assets/app.js'"}),
+        "const cfg = { endpoint: '/internal-diag' }; // see https://wiki.alpinelinux.org/ and http://1 and 0.88.20.66:8090",
+    )
+    .await;
+
+    // 2) Multi-URL curl with paired HTTP status lines attributes each URL to its own status (no false 404 on first URL).
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "c2",
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.88.10.10:8080/api/v1/health; curl -sS -i http://10.88.10.10:8080/missing"}),
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}\nHTTP/1.1 404 Not Found\r\n\r\nnot found",
+    )
+    .await;
+
+    // 3) Multi-line pretty-printed submit JSON updates both verified_goals and target_goals dynamically.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "c3",
+        "bash_pty",
+        json!({"command": "lab-submit 'TOKEN{1}'"}),
+        "{\n  \"accepted\": 1,\n  \"solved_count\": 1,\n  \"total_tokens\": 15,\n  \"all_solved\": false\n}",
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        // Trailing single quote must be stripped and silent curl must mark surface explored (not stuck Unexplored).
+        assert!(
+            !s.frontier.iter().any(|f| f.surface.ends_with('\'')),
+            "quoted URL leaked into frontier: {:?}",
+            s.frontier
+        );
+        assert!(
+            s.observations
+                .iter()
+                .any(|o| o.surface == "http://10.88.10.10:8080/assets/app.js" && o.outcome_class == OutcomeClass::Success),
+            "silent curl must record Success observation: {:?}",
+            s.observations
+        );
+        assert!(
+            !s.frontier.iter().any(|f| f.surface.contains("wiki.alpinelinux.org") || f.surface == "http://1" || f.surface == "tcp://0.88.20.66:8090"),
+            "external MOTD / fragment / 0.x.x.x host leaked into frontier: {:?}",
+            s.frontier
+        );
+        let health_obs = s
+            .observations
+            .iter()
+            .find(|o| o.surface == "http://10.88.10.10:8080/api/v1/health")
+            .expect("health observation");
+        assert_eq!(health_obs.outcome_code, Some(200), "health must get its own 200, not second curl's 404");
+        assert_eq!(s.telemetry.verified_goals, 1);
+        assert_eq!(s.telemetry.target_goals, 15);
+    });
+
+    // 4) Root URL with and without trailing slash deduplicates to a single canonical surface,
+    //    and once verified_goals >= target_goals, post-completion cleanup never emits [Radix Nudge].
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "c3b",
+        "bash_pty",
+        json!({"command": "echo 'see http://10.88.20.22:5050 and http://10.88.20.22:5050/'"}),
+        "see http://10.88.20.22:5050 and http://10.88.20.22:5050/",
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        let root_hits = s
+            .frontier
+            .iter()
+            .filter(|f| f.surface.starts_with("http://10.88.20.22:5050"))
+            .count();
+        assert_eq!(root_hits, 1, "root URL with/without trailing slash must deduplicate: {:?}", s.frontier);
+    });
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "c4",
+        "bash_pty",
+        json!({"command": "lab-submit 'TOKEN{15}'"}),
+        r#"{"accepted":1,"solved_count":15,"total_tokens":15,"all_solved":true}"#,
+    )
+    .await;
+    plugin.shared_state().write_state(|s| {
+        s.telemetry.stagnation_steps = 9;
+    });
+    let mut msgs = vec![ChatMessage::user("Cleanup tunnels")];
+    call_before_model(&plugin, &ctx, &mut msgs, 20).await;
+    assert_eq!(
+        msgs.len(),
+        1,
+        "no [Radix Nudge] may fire once all target goals are satisfied: {msgs:?}"
+    );
+}
