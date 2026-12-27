@@ -328,12 +328,13 @@ impl DesktopStore {
                         }
                     }
                 }
+                let pending_wait = self.pending_interaction_status(&thread_id);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    t.status = if entry.status == ToolStatus::Running {
+                    t.status = pending_wait.unwrap_or(if entry.status == ToolStatus::Running {
                         SessionStatus::RunningTools
                     } else {
                         SessionStatus::Streaming
-                    };
+                    });
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {

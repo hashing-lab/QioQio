@@ -463,6 +463,7 @@ async fn minimal_profile_with_desktop_m11_overlay_exposes_and_executes_spawn_sub
         disable_scaffolds: false,
         session_dir: Some(session_dir.clone()),
         resume: None,
+        resume_at: None,
         model: None,
         provider: None,
         context_window: None,

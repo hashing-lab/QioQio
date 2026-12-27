@@ -80,6 +80,7 @@ pub fn render_schedules_page(
 
     let page = store.schedule_page;
     let is_editor = page == SchedulePage::Editor;
+    let return_to_workspace = store.schedule_editor_return_to_workspace;
     let editing = draft.editing_id.is_some();
     let advanced = store.schedule_advanced_open;
     let delete_target = store.schedule_delete_target.clone();
@@ -763,7 +764,7 @@ pub fn render_schedules_page(
             )
             .on_click(move |_, _, cx| {
                 st_reset.update(cx, |s, cx| {
-                    s.store.open_schedules_page();
+                    s.store.close_schedule_editor();
                     cx.notify();
                 });
             }),
@@ -1215,10 +1216,15 @@ pub fn render_schedules_page(
                 .items_center()
                 .gap_3()
                 .when(is_editor, |row| {
+                    let back_label = if return_to_workspace {
+                        tr(locale, "Back", "返回对话")
+                    } else {
+                        tr(locale, "Schedules", "定时计划")
+                    };
                     row.child(
                         action_button(
                             "schedules-up",
-                            tr(locale, "Schedules", "定时计划"),
+                            back_label,
                             ControlTone::Ghost,
                             ControlSize::Compact,
                             palette,
@@ -1226,7 +1232,7 @@ pub fn render_schedules_page(
                         .icon(Icon::new(LucideIcon::ArrowLeft))
                         .on_click(move |_, _, cx| {
                             st_back.update(cx, |s, cx| {
-                                s.store.open_schedules_page();
+                                s.store.close_schedule_editor();
                                 cx.notify();
                             })
                         }),

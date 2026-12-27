@@ -380,9 +380,12 @@ pub(crate) fn classify_hitl_approval(
 ) -> ApprovalTier {
     if request.arguments.get("downgrade").and_then(serde_json::Value::as_bool) == Some(true)
         || request.reason.starts_with("High-risk action")
-        || request.tool_name == "sandbox_bypass"
     {
         ApprovalTier::HighRisk
+    } else if request.tool_name == "sandbox_bypass" {
+        // Classify sandbox bypass by the underlying command risk instead of forcing a
+        // HighRisk alert for benign commands in Auto mode.
+        classify_approval_tier("bash_pty", &request.arguments)
     } else {
         classify_approval_tier(&request.tool_name, &request.arguments)
     }

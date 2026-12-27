@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use super::SecretRedactor;
 
 pub const LLM_TRACE_FILE_NAME: &str = "llm_trace.jsonl";
+pub const REASONING_SALVAGE_FILE_NAME: &str = "reasoning_salvages.jsonl";
 pub const LLM_TRACE_SCHEMA_VERSION: u32 = 1;
 const MAX_TRACE_TEXT_BYTES: usize = 512 * 1024;
 
@@ -184,6 +185,70 @@ impl LlmTraceSink {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn reasoning_salvage_path(&self) -> PathBuf {
+        self.path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(REASONING_SALVAGE_FILE_NAME)
+    }
+
+    /// Returns a [`qioqio_llm::SalvageEventSink`] bound to this trace sink so aborted
+    /// `PureReasoning` streams are persisted (redacted) to `<session_dir>/reasoning_salvages.jsonl`.
+    pub fn salvage_sink(self: &Arc<Self>, role: impl Into<String>) -> qioqio_llm::SalvageEventSink {
+        let sink = Arc::clone(self);
+        let role = role.into();
+        Arc::new(move |event| {
+            sink.record_reasoning_salvage(&role, &event);
+        })
+    }
+
+    /// Fail-open redacted append of one aborted-reasoning salvage event to
+    /// `<session_dir>/reasoning_salvages.jsonl`.
+    pub fn record_reasoning_salvage(&self, role: &str, event: &qioqio_llm::ReasoningSalvageEvent) {
+        let payload = serde_json::json!({
+            "schema_version": LLM_TRACE_SCHEMA_VERSION,
+            "recorded_at": now_utc_rfc3339(),
+            "role": role,
+            "model": event.model,
+            "tier": event.tier,
+            "trigger": event.trigger,
+            "spin_signal": event.spin_signal,
+            "spin_score": event.spin_score,
+            "supervisor_pathology": event.supervisor_pathology,
+            "reasoning_chars": event.reasoning_chars,
+            "reasoning_secs": event.reasoning_secs,
+            "captured_truncated": event.captured_truncated,
+            "aborted_reasoning": cap_trace_text(&event.aborted_reasoning),
+            "salvage_excerpt": cap_trace_text(&event.salvage_excerpt),
+        });
+        let redacted = self.redactor.redact_value(payload);
+        let Ok(mut line) = serde_json::to_string(&redacted) else {
+            return;
+        };
+        line.push('\n');
+
+        let salvage_path = self.reasoning_salvage_path();
+        let Ok(_guard) = self.write_lock.lock() else {
+            return;
+        };
+        if let Some(parent) = salvage_path.parent()
+            && let Err(err) = fs::create_dir_all(parent)
+        {
+            tracing::warn!(path = %salvage_path.display(), error = %err, "failed creating reasoning salvage dir");
+            return;
+        }
+        match OpenOptions::new().create(true).append(true).open(&salvage_path) {
+            Ok(mut file) => {
+                if let Err(err) = file.write_all(line.as_bytes()) {
+                    tracing::warn!(path = %salvage_path.display(), error = %err, "failed writing reasoning salvage record");
+                }
+            }
+            Err(err) => {
+                tracing::warn!(path = %salvage_path.display(), error = %err, "failed opening reasoning salvage file");
+            }
+        }
     }
 
     pub fn next_seq(&self) -> u64 {

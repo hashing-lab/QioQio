@@ -70,10 +70,10 @@ impl DesktopCatalog for ZhCnCatalog {
             UiText::ComposerModelPickerDone => "完成",
             UiText::ComposerModeAuto => "全自动",
             UiText::ComposerModeAsk => "执行前确认",
-            UiText::ComposerModePlan => "仅规划",
+            UiText::ComposerModePlan => "规划模式",
             UiText::ComposerModeAutoDesc => "自动执行工具，无需逐步弹窗确认",
             UiText::ComposerModeAskDesc => "执行命令和修改文件前先请求确认",
-            UiText::ComposerModePlanDesc => "只读探索代码并生成方案",
+            UiText::ComposerModePlanDesc => "只读探查、追问对齐需求并生成方案",
 
             UiText::ActionCopy => "复制",
             UiText::ActionRevert => "撤回",

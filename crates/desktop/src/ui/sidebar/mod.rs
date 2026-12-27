@@ -80,6 +80,7 @@ pub fn render_sidebar(
     let sort_order = store.config.sidebar_sort_order;
     let expanded_project_lists = store.expanded_project_lists.clone();
     let pinned_open = store.pinned_group_open;
+    let recent_open = store.recent_group_open;
     let archived_open = store.archived_group_open;
     let active_thread_id =
         if matches!(
@@ -126,7 +127,13 @@ pub fn render_sidebar(
                 .to_ascii_lowercase();
             let project_match = find_project(&projects, &th.project_id)
                 .map(|p| p.name.to_ascii_lowercase().contains(&query))
-                .unwrap_or(false);
+                .unwrap_or_else(|| {
+                    th.project_id == crate::domain::NO_PROJECT_ID
+                        && ("general".contains(&query)
+                            || "no project".contains(&query)
+                            || "普通会话".contains(&query)
+                            || "无项目".contains(&query))
+                });
             th.title.to_ascii_lowercase().contains(&query)
                 || agent_name.contains(&query)
                 || project_match
@@ -150,9 +157,28 @@ pub fn render_sidebar(
             .then_with(|| b.last_activity_ms.cmp(&a.last_activity_ms))
     });
 
-    let recent_threads: Vec<Thread> = matching_threads
+    let mut standalone_threads: Vec<Thread> = matching_threads
         .iter()
-        .filter(|th| !th.archived && !th.pinned)
+        .filter(|th| !th.archived && !th.pinned && find_project(&projects, &th.project_id).is_none())
+        .cloned()
+        .collect();
+    standalone_threads.sort_by_key(|th| {
+        let ts = match sort_order {
+            crate::domain::SidebarSortOrder::RecentlyUpdated => th.last_activity_ms,
+            crate::domain::SidebarSortOrder::Created => {
+                if th.created_at_ms > 0 {
+                    th.created_at_ms
+                } else {
+                    th.last_activity_ms
+                }
+            }
+        };
+        std::cmp::Reverse(ts)
+    });
+
+    let project_threads: Vec<Thread> = matching_threads
+        .iter()
+        .filter(|th| !th.archived && !th.pinned && find_project(&projects, &th.project_id).is_some())
         .cloned()
         .collect();
 
@@ -178,15 +204,23 @@ pub fn render_sidebar(
     let st_search_top = app_state.clone();
     let st_search_unified = app_state.clone();
     let st_pinned_toggle = app_state.clone();
+    let st_recent_toggle = app_state.clone();
+    let st_standalone_new = app_state.clone();
     let st_archived_toggle = app_state.clone();
     let thread_counts_by_proj: std::collections::HashMap<String, usize> = {
         let mut counts = std::collections::HashMap::new();
-        for th in store.threads.iter().filter(|t| !t.archived) {
+        for th in store
+            .threads
+            .iter()
+            .filter(|t| !t.archived && find_project(&projects, &t.project_id).is_some())
+        {
             *counts.entry(th.project_id.clone()).or_insert(0) += 1;
         }
         counts
     };
-    let total_thread_count = store.threads.iter().filter(|t| !t.archived).count();
+    let total_project_thread_count: usize = thread_counts_by_proj.values().sum();
+    let show_recent_section =
+        active_project_filter.is_none() && (!standalone_threads.is_empty() || query.is_empty());
 
     let unified_top = use_unified_top_titlebar();
     let hints = crate::ui::shortcut_hints::ShortcutHints::for_window(window);
@@ -326,11 +360,9 @@ pub fn render_sidebar(
                             .id("sb-search-toggle")
                             .cursor_pointer()
                             .w_full()
-                            .h(px(32.0))
+                            .h(palette.controls.default_h)
                             .px_3()
-                            .border_1()
-                            .border_color(gpui_kit::transparent_black())
-                            .rounded_lg()
+                            .rounded(palette.controls.radius_md)
                             .items_center()
                             .justify_between()
                             .hover(|s| s.bg(palette.bg_row_hover))
@@ -367,52 +399,58 @@ pub fn render_sidebar(
                     )
                 })
                 .child(
-                    h_flex()
-                        .id("sb-new-thread")
-                        .cursor_pointer()
+                    crate::ui::controls::control_button(
+                        "sb-new-thread",
+                        crate::ui::controls::ControlTone::Ghost,
+                        crate::ui::controls::ControlSize::Default,
+                        palette,
+                    )
                         .w_full()
-                        .h(px(36.0))
-                        .px_3()
-                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
-                        .items_center()
-                        .justify_between()
-                        .hover(|s| {
-                            s.bg(palette.bg_row_hover)
-                                .border_color(palette.border)
-                        })
+                        .tab_stop(true)
+                        .accessibility_label(t(locale, UiText::SidebarNewThread))
                         .on_click(move |_, _, cx| {
                             st_new.update(cx, |s, cx| {
                                 s.store.primary_mode = PrimaryMode::Workspace;
                                 let scope_proj = s.store.sidebar_project_filter.clone();
                                 s.store.create_thread(scope_proj, None);
+                                s.probe_acp_models_for_backend(
+                                    s.store.active_agent_backend,
+                                    false,
+                                    cx,
+                                );
                                 cx.notify();
                             });
                         })
                         .child(
                             h_flex()
+                                .w_full()
                                 .items_center()
-                                .gap_2p5()
+                                .justify_between()
                                 .child(
-                                    Icon::new(LucideIcon::SquarePen)
-                                        .size(palette.icon(15.5))
-                                        .text_color(palette.accent),
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(
+                                            Icon::new(LucideIcon::SquarePen)
+                                                .size(palette.icon(15.5))
+                                                .text_color(palette.accent),
+                                        )
+                                        .child(
+                                            inline_label(
+                                                t(locale, UiText::SidebarNewThread),
+                                                palette.fonts.sm,
+                                                palette,
+                                            )
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary),
+                                        ),
                                 )
-                                .child(
-                                    inline_label(
-                                        t(locale, UiText::SidebarNewThread),
-                                        palette.fonts.sm,
-                                        palette,
+                                .when(show_shortcuts, |row| {
+                                    row.child(
+                                        sidebar_shortcut("sb-shortcut-new-thread", new_shortcut, palette),
                                     )
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(palette.text_primary),
-                                ),
-                        )
-                        .when(show_shortcuts, |row| {
-                            row.child(
-                                sidebar_shortcut("sb-shortcut-new-thread", new_shortcut, palette),
-                            )
-                        })
-                        .test_support(),
+                                })
+                        ),
                 )
                 .child(
                     crate::ui::controls::control_button("sb-assets", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
@@ -724,12 +762,150 @@ pub fn render_sidebar(
                             }),
                     )
                 })
+                // Recent section (standalone / general chats, strictly outside Projects)
+                .when(show_recent_section, |this| {
+                    let has_standalone = !standalone_threads.is_empty();
+                    let standalone_count = standalone_threads.len();
+                    let hdr_group: SharedString = "sb-no-project-hdr-grp".into();
+                    this.child(
+                        v_flex()
+                            .id("sb-no-project-grp")
+                            .pt_0p5()
+                            .pb_1()
+                            .gap(px(2.0))
+                            .child(
+                                h_flex()
+                                    .id("sb-no-project-hdr")
+                                    .group(hdr_group.clone())
+                                    .cursor_pointer()
+                                    .h(palette.controls.compact_h)
+                                    .px_2()
+                                    .rounded_md()
+                                    .items_center()
+                                    .justify_between()
+                                    .hover(|s| s.bg(palette.bg_row_hover))
+                                    .on_click(move |_, _, cx| {
+                                        if has_standalone {
+                                            st_recent_toggle.update(cx, |s, cx| {
+                                                s.store.recent_group_open =
+                                                    !s.store.recent_group_open;
+                                                cx.notify();
+                                            });
+                                        }
+                                    })
+                                    .child(
+                                        inline_label(
+                                            tr(locale, "Recent", "最近"),
+                                            palette.fonts.xs,
+                                            palette,
+                                        )
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .when(has_standalone, |d| {
+                                                        d.opacity(0.0).group_hover(
+                                                            hdr_group,
+                                                            |s| s.opacity(1.0),
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| {
+                                                            cx.stop_propagation();
+                                                        },
+                                                    )
+                                                    .child(
+                                                        row_icon_button(
+                                                            "sb-no-project-new",
+                                                            LucideIcon::Plus,
+                                                            ControlSize::Compact,
+                                                            palette,
+                                                            cx,
+                                                        )
+                                                        .w(px(20.0))
+                                                        .h(px(20.0))
+                                                        .tooltip(tr(
+                                                            locale,
+                                                            "New general chat",
+                                                            "新建普通会话",
+                                                        ))
+                                                        .on_click(move |_, _, cx| {
+                                                            st_standalone_new.update(cx, |s, cx| {
+                                                                s.store.create_standalone_thread();
+                                                                s.probe_acp_models_for_backend(
+                                                                    s.store.active_agent_backend,
+                                                                    false,
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                    ),
+                                            )
+                                            .when(has_standalone, |right| {
+                                                right
+                                                    .child(
+                                                        inline_label(
+                                                            standalone_count.to_string(),
+                                                            palette.fonts.micro,
+                                                            palette,
+                                                        )
+                                                        .text_color(palette.text_muted),
+                                                    )
+                                                    .child(
+                                                        Icon::new(if recent_open {
+                                                            LucideIcon::ChevronDown
+                                                        } else {
+                                                            LucideIcon::ChevronRight
+                                                        })
+                                                        .size(palette.icon(11.5))
+                                                        .text_color(palette.text_muted),
+                                                    )
+                                            }),
+                                    )
+                                    .test_support(),
+                            )
+                            .when(has_standalone && recent_open, |grp| {
+                                grp.child(v_flex().gap(px(1.5)).children(
+                                    standalone_threads.iter().map(|thread| {
+                                        render_orca_thread_row(
+                                            app_state,
+                                            store.active_context_menu.is_none(),
+                                            cx.reduce_motion(),
+                                            &rows,
+                                            thread,
+                                            store.thread_agent_backend(&thread.id),
+                                            None,
+                                            active_thread_id.as_deref()
+                                                == Some(thread.id.as_str()),
+                                            false,
+                                            false,
+                                            "recent",
+                                            timeline_scroll_y,
+                                            density,
+                                            locale,
+                                            palette,
+                                            cx,
+                                        )
+                                    }),
+                                ))
+                            })
+                            .test_support(),
+                    )
+                })
                 // Projects / Threads Section Bar (`项目 ⌄` + `[整理与排序]` + `[+]`)
                 .child(render_project_section_bar(
                     app_state,
                     &projects,
                     &thread_counts_by_proj,
-                    total_thread_count,
+                    total_project_thread_count,
                     &active_project_filter,
                     organize_mode,
                     sort_order,
@@ -737,12 +913,12 @@ pub fn render_sidebar(
                     locale,
                     palette,
                 ))
-                // Grouped-by-project or Chronological thread list
+                // Grouped-by-project or Chronological project thread list
                 .child(render_project_grouped_threads(
                     app_state,
                     &rows,
                     &projects,
-                    &recent_threads,
+                    &project_threads,
                     &active_project_filter,
                     organize_mode,
                     sort_order,
@@ -819,14 +995,12 @@ pub fn render_sidebar(
                         .cursor_pointer()
                         .w_full()
                         .min_w_0()
-                        .h(px(34.0))
+                        .h(palette.controls.default_h)
                         .px_3()
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
                         .gap_2()
                         .items_center()
                         .justify_between()
-                        .rounded_lg()
+                        .rounded(palette.controls.radius_md)
                         .bg(if active_mode == PrimaryMode::Settings {
                             palette.bg_row_active
                         } else {
@@ -917,15 +1091,15 @@ fn render_collapsible_group_header(
     h_flex()
         .id(id)
         .cursor_pointer()
+        .h(palette.controls.compact_h)
         .px_2()
-        .py_1()
         .rounded_md()
         .items_center()
         .justify_between()
         .hover(|s| s.bg(palette.bg_row_hover))
         .on_click(move |_, _, cx| on_toggle(cx))
         .child(
-            inline_label(label.to_owned(), palette.fonts.micro, palette)
+            inline_label(label.to_owned(), palette.fonts.xs, palette)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.text_muted),
         )

@@ -40,6 +40,7 @@ pub(crate) mod popup_items;
 mod popups;
 mod queue_tray;
 mod speech_controls;
+mod toolbar;
 mod workspace_shelf;
 
 pub(crate) use paste::expanded_paste_text;
@@ -50,24 +51,18 @@ pub use model_catalog::{
     PickerModelOrigin, PickerModelRow, acp_rail_key, assemble_model_picker_catalog,
     clean_model_display_label, filtered_model_picker_rows, parse_acp_rail_key,
 };
+pub(crate) use model_catalog::resolve_active_model_channel_info;
 use model_catalog::*;
 use model_picker::*;
 use pickers::*;
 use popups::*;
 use queue_tray::render_queue_tray;
-use speech_controls::render_composer_speech_button;
+use speech_controls::{build_speech_popover, render_active_waveform_pill};
 use workspace_shelf::render_workspace_top_shelf;
 
 pub const FAVORITES_PROVIDER_KEY: &str = "__favorites__";
 
-/// Unified ChatComposer:
-/// - Recessed outer tray (`rounded-[19px]`) pairing the Antigravity × Codex Top Context Shelf
-///   (`This Computer / Worktree`, `Project`, unified `Branch & Worktree Switcher`, `···` Git modal)
-///   seamlessly above the `rounded-2xl` elevated `cmp-card` (`max-w-[800px]`, aligned with timeline)
-/// - Inside bottom-left: `+` file attach, inline Agent Runtime switcher,
-///   Permission Mode switcher
-/// - Inside bottom-right: 2-column Model Switch, conditional independent Thinking Effort switcher,
-///   circular `ProgressCircle` context ring, single circular Send / Stop action button
+/// The empty and active conversation share one input, workspace shelf and adaptive footer.
 #[allow(clippy::too_many_arguments)]
 pub fn render_composer(
     app_state: &Entity<AppState>,
@@ -82,8 +77,11 @@ pub fn render_composer(
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
     window: &mut Window,
-    cx: &App,
+    cx: &mut App,
 ) -> impl IntoElement {
+    let toolbar_state = window.use_keyed_state("cmp-toolbar-state", cx, |_, _| {
+        toolbar::ToolbarState::default()
+    });
     let store = &app_state.read(cx).store;
     let composer_focused = composer_input.read(cx).focus_handle(cx).is_focused(window);
     let (skills, chips): (Vec<_>, Vec<_>) = store.composer_chips.iter().cloned()
@@ -134,7 +132,7 @@ pub fn render_composer(
         .unwrap_or_else(|| {
             (
                 false,
-                store.config.default_model_id.clone(),
+                store.preferred_model_for_backend(active_backend),
                 store.config.default_reasoning_effort,
                 store.config.default_work_mode,
                 false,
@@ -332,13 +330,50 @@ pub fn render_composer(
     };
     let model_picker_open = store.model_picker_open;
     let viewport_w = f32::from(window.viewport_size().width);
-    let compact_toolbar = viewport_w < 1020.0;
+    let speech_status = speech_state.read(cx).status();
+    let mut reserve = 0.0;
+    if speech_status.is_active() {
+        reserve += 110.0;
+    }
+    if is_working {
+        reserve += 36.0;
+    }
+    if can_steer || room_busy_steer_target.is_some() || queue_followup {
+        reserve += 100.0;
+    }
+    let toolbar = toolbar_state.read(cx);
+    let layout = toolbar.layout(palette.ui_scale, reserve);
+    // A command such as /context can open a controlled picker without clicking More.
+    // Keep that trigger mounted until the picker owning its state is dismissed.
+    let inline_context = ctx_popover_open && !toolbar.showing("cmp-more-context");
+    let inline_speech = store.speech_popover_open && !toolbar.showing("cmp-more-speech");
+    let compact_toolbar = layout.overflow;
+    let mut more = toolbar::MoreMenu::default();
+    let active_model_channel = resolve_active_model_channel_info(store, active_backend, &model_id);
+    let active_model_relay_tag = active_model_channel
+        .as_ref()
+        .filter(|(short_tag, _)| is_relay_channel_for_model(&model_id, short_tag))
+        .map(|(short_tag, _)| short_tag.clone());
+    let active_model_tooltip = active_model_channel.as_ref().map(|(short_tag, detail)| {
+        let ch_line = if detail.eq_ignore_ascii_case(short_tag) {
+            format!("{}: {short_tag}", tr(locale, "Channel", "渠道"))
+        } else {
+            format!("{}: {short_tag} ({detail})", tr(locale, "Channel", "渠道"))
+        };
+        if active_model_label.eq_ignore_ascii_case(&model_id) || model_id.trim().is_empty() {
+            format!("{active_model_label}\n{ch_line}")
+        } else {
+            format!("{active_model_label} ({model_id})\n{ch_line}")
+        }
+    });
     let model_trigger_max_w = if compact_toolbar {
-        px(164.0)
+        layout.label_width
+    } else if active_model_relay_tag.is_some() {
+        px((268.0 * palette.ui_scale).round().min(320.0))
     } else {
         px((224.0 * palette.ui_scale).round().min(280.0))
     };
-    let picker_trigger_max_w = compact_toolbar.then(|| px(124.0));
+    let picker_trigger_max_w = Some(px(124.0 * palette.ui_scale));
 
     let model_popover = build_model_popover(
         app_state,
@@ -346,6 +381,8 @@ pub fn render_composer(
         active_backend,
         &model_id,
         &active_model_label,
+        active_model_relay_tag.as_deref(),
+        active_model_tooltip,
         is_active_model_mock,
         model_picker_open,
         timeline_scroll_y,
@@ -354,7 +391,7 @@ pub fn render_composer(
         locale,
         *palette,
     );
-    let effort_popover = effort_support.map(|sup| {
+    let mut effort_popover = effort_support.map(|sup| {
         build_effort_popover(
             app_state,
             &active_model_label,
@@ -365,20 +402,20 @@ pub fn render_composer(
             *palette,
         )
     });
-    let backend_popover = build_backend_popover(
+    let mut backend_popover = (!is_room_thread).then(|| build_backend_popover(
         app_state,
         active_backend,
         acp_backends,
         timeline_scroll_y,
         picker_trigger_max_w,
         *palette,
-    );
+    ));
     let mode_popover = build_mode_popover(
         app_state,
         active_backend,
         work_mode,
         mode_text,
-        None,
+        Some(layout.label_width),
         *palette,
         locale,
         cx,
@@ -396,7 +433,9 @@ pub fn render_composer(
     let room_worktree_toggle = is_room_thread.then(|| {
         crate::ui::room::render_room_worktree_toggle(app_state, room_next_isolation, locale, palette)
     });
-    let ctx_ring_popover = build_context_ring_popover(
+    let context_label = ctx_usage.percent.map(|pct| format!("{pct}%"))
+        .unwrap_or_else(|| tr(locale, "Unknown", "未知").to_owned());
+    let mut ctx_ring_popover = Some(build_context_ring_popover(
         app_state,
         composer_input,
         ctx_popover_open,
@@ -407,7 +446,42 @@ pub fn render_composer(
             .unwrap_or_default(),
         locale,
         *palette,
-    );
+    ));
+    if compact_toolbar {
+        if let Some(backend) = backend_popover.take() {
+            more.push("cmp-more-backend", tr(locale, "Agent runtime", "运行后端"),
+                active_backend.short_label().to_string(), backend);
+        }
+        if !is_room_thread && let Some(effort) = effort_popover.take() {
+            more.push("cmp-more-effort", t(locale, UiText::ThinkingEffortLabel),
+                effective_effort.label_for(locale).to_string(), effort);
+        }
+    }
+    let speech_button = if speech_status.is_active() {
+        Some(render_active_waveform_pill(
+            app_state, speech_state, speech_status, palette, window, cx,
+        ))
+    } else {
+        let speech = build_speech_popover(
+            app_state, composer_input, speech_state, storage_blocked, timeline_scroll_y, palette, cx,
+        );
+        if compact_toolbar && !inline_speech && !storage_blocked && !store.is_speech_download_active() {
+            let engine = store.speech_recognizer.resolve_engine(cx);
+            let voice_label = if engine.is_ready() {
+                tr(locale, "Start dictation", "开始听写")
+            } else {
+                tr(locale, "Set up voice input", "设置语音输入")
+            };
+            more.push("cmp-more-speech", voice_label, String::new(), speech);
+            None
+        } else {
+            Some(speech.into_any_element())
+        }
+    };
+    if layout.hide_context && !inline_context && let Some(context) = ctx_ring_popover.take() {
+        more.push("cmp-more-context", tr(locale, "Context window", "上下文窗口"), context_label, context);
+    }
+    let more_popover = more.render(toolbar_state.clone(), locale, *palette);
 
     let gutters = compute_chat_column_gutters(store, window);
     let show_workspace_shelf = !store.is_active_thread_workspace_locked();
@@ -426,7 +500,15 @@ pub fn render_composer(
         )
     });
 
-    let pending_dock = render_pending_dock(app_state, palette, locale, pending_dock_state, window, cx);
+    let (pending_dock, fused_ask_composer) = render_pending_dock(
+        app_state,
+        composer_input,
+        palette,
+        locale,
+        pending_dock_state,
+        window,
+        cx,
+    );
     let composer_wrap = v_flex()
         .w_full()
         .flex_shrink_0()
@@ -455,30 +537,32 @@ pub fn render_composer(
                     ))
                 })
                 // Inline typing autocomplete popover (`@`, `/`, `#`) right above the textarea
-                .when_some(popup, |this, kind| {
-                    this.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom_full()
-                            .mb_1p5()
-                            .child(render_composer_popup(
-                                app_state,
-                                composer_input,
-                                popup_scroll,
-                                kind,
-                                palette,
-                                crate::ui::shortcut_hints::ShortcutHints::for_window(window),
-                                cx,
-                            )),
-                    )
+                .when(!fused_ask_composer, |this| {
+                    this.when_some(popup, |this, kind| {
+                        this.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_full()
+                                .mb_1p5()
+                                .child(render_composer_popup(
+                                    app_state,
+                                    composer_input,
+                                    popup_scroll,
+                                    kind,
+                                    palette,
+                                    crate::ui::shortcut_hints::ShortcutHints::for_window(window),
+                                    cx,
+                                )),
+                        )
+                    })
                 })
                 .when_some(pending_dock, gpui_kit::ParentElement::child)
-                // Clean vertical stack: the horizontally inset Codex-style Top Context Shelf is
-                // mounted ONLY on new/empty threads before a conversation starts; once started,
-                // workspace/branch/worktree context is locked and surfaced in the Summary Panel.
-                .child(
+                // Clean vertical stack: when an uncollapsed AskUserCard is active it fuses the
+                // composer input directly inside `pending-dock`, avoiding two stacked input boxes.
+                .when(!fused_ask_composer, |this| {
+                    this.child(
                     v_flex()
                         .id("cmp-unified-tray")
                         .w_full()
@@ -849,11 +933,14 @@ pub fn render_composer(
                                     )
                                 }),
                         )
-                        // Internal footer: Left = `+` attach + runtime + permission mode,
-                        // Right = Model · Effort + Ctx Ring + Mic (expands in-place into compact
-                        // blue waveform pill while recording) + Send/Stop
+                        // Measure the padded content lane, including live split and drawer changes.
                         .child(
                             h_flex()
+                                .id("cmp-toolbar")
+                                .relative()
+                                .w_full()
+                                .test_support()
+                                .child(toolbar::measure_toolbar(toolbar_state))
                                 .flex_wrap()
                                 .items_center()
                                 .justify_between()
@@ -867,7 +954,7 @@ pub fn render_composer(
                                         .items_center()
                                         .gap_1()
                                         .child(add_context_popover)
-                                        .when(!is_room_thread, |row| row.child(backend_popover))
+                                        .when_some(backend_popover, gpui_kit::ParentElement::child)
                                         .when_some(room_target_popover, gpui_kit::ParentElement::child)
                                         .child(mode_popover)
                                         .when_some(room_worktree_toggle, gpui_kit::ParentElement::child),
@@ -884,17 +971,9 @@ pub fn render_composer(
                                             row.child(model_popover)
                                                 .when_some(effort_popover, gpui_kit::ParentElement::child)
                                         })
-                                        .child(ctx_ring_popover)
-                                        .child(render_composer_speech_button(
-                                            app_state,
-                                            composer_input,
-                                            speech_state,
-                                            storage_blocked,
-                                            timeline_scroll_y,
-                                            palette,
-                                            window,
-                                            cx,
-                                        ))
+                                        .when_some(ctx_ring_popover, gpui_kit::ParentElement::child)
+                                        .when_some(more_popover, gpui_kit::ParentElement::child)
+                                        .when_some(speech_button, gpui_kit::ParentElement::child)
                                         .when(is_working, |row| {
                                             row.child(
                                                 icon_button(
@@ -1026,7 +1105,8 @@ pub fn render_composer(
                                 ),
                         ),
                         ),
-                ),
+                )
+                }),
         );
     if (gutters.target_pr - gutters.prev_pr).abs() > 0.5 {
         motion::animate_summary_gutter(

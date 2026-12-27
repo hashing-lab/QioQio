@@ -112,6 +112,22 @@ pub struct LiveTurnHandle {
 
 impl LiveTurnHandle {
     #[cfg(test)]
+    pub(crate) fn for_test_turn(
+        turn_id: impl Into<String>,
+    ) -> (Self, mpsc::UnboundedReceiver<LocalSessionInput>) {
+        let (input, rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                input,
+                turn_id: turn_id.into(),
+                is_turn: true,
+                is_room: false,
+            },
+            rx,
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_test_room(
         turn_id: impl Into<String>,
     ) -> (Self, mpsc::UnboundedReceiver<LocalSessionInput>) {
@@ -173,10 +189,22 @@ impl LiveTurnHandle {
     }
 
     pub fn resolve(&self, request_id: &str, choice: Option<usize>) -> bool {
-        self.input.send(LocalSessionInput::Resolve {
-            request_id: request_id.to_owned(),
-            choice,
-        }).is_ok()
+        self.resolve_with_answer(request_id, choice, None)
+    }
+
+    pub fn resolve_with_answer(
+        &self,
+        request_id: &str,
+        choice: Option<usize>,
+        answer: Option<String>,
+    ) -> bool {
+        self.input
+            .send(LocalSessionInput::Resolve {
+                request_id: request_id.to_owned(),
+                choice,
+                answer,
+            })
+            .is_ok()
     }
 
     pub fn send_room_message(

@@ -182,6 +182,10 @@ pub struct RunArgs {
     #[arg(long)]
     pub resume: Option<PathBuf>,
 
+    /// Roll back / fork resumed lineage to a specific checkpoint (`step:<N>`, event ID, or >=6-char prefix)
+    #[arg(long = "resume-at")]
+    pub resume_at: Option<String>,
+
     /// Override default model ID
     #[arg(long)]
     pub model: Option<String>,
@@ -512,9 +516,13 @@ pub struct TreeArgs {
     #[arg(long)]
     pub log: PathBuf,
 
-    /// Roll back head pointer (.head sidecar) to the given event ID without mutating history
+    /// Roll back head pointer (.head sidecar) to the given event ID, prefix, or `step:<N>` without mutating history
     #[arg(long)]
     pub rollback: Option<String>,
+
+    /// List 1-based safe step checkpoints along the active lineage
+    #[arg(long)]
+    pub steps: bool,
 
     /// Emit structured JSON to stdout
     #[arg(long)]
@@ -827,6 +835,10 @@ pub struct DaemonArgs {
     /// Resume conversation lineage from an existing `events.jsonl` log (or session directory)
     #[arg(long)]
     pub resume: Option<PathBuf>,
+
+    /// Roll back / fork resumed lineage to a specific checkpoint (`step:<N>`, event ID, or >=6-char prefix)
+    #[arg(long = "resume-at")]
+    pub resume_at: Option<String>,
 
     /// Optional offline MockLlmProvider script JSON path
     #[arg(long)]

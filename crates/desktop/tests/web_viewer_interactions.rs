@@ -662,12 +662,8 @@ fn lazy_restart_restore_remains_dormant_and_enforces_4_page_lru_pool(cx: &mut Te
     ui.assert_visible(cx, "web-hibernated-card");
     assert!(ui.store_read(cx, |s| s.web_lru_live_order.is_empty()));
 
-    // Expand dock width so all 5 restored web tabs fit visibly in the tab strip without clipping.
-    ui.click(cx, "web-toolbar-expand");
-    assert!(ui.store_read(cx, |s| s.web_lru_live_order.is_empty()));
-
-    // Activate tab 0..4 sequentially (clicking visible tabs directly, or activating clipped tabs
-    // via `activate_web_tab` which auto-scrolls `right_tabs_scroll`) to enforce the 4-page LRU cap.
+    // Activate tab 0..4 sequentially in split view (where the multi-tab strip stays visible)
+    // to enforce the 4-page LRU cap without waking dormant tabs prematurely.
     let strip_pos = ui.bounds(cx, "dock-tab-web-restored-0").center();
     for i in 0..5 {
         let id = format!("restored-{i}");
@@ -955,4 +951,62 @@ fn settings_ui_updates_backend_custom_path_incognito_and_clears_site_data(cx: &m
     ui.navigate_rail(cx, PrimaryMode::Workspace);
     let incog_id = ui.store_update(cx, DesktopStore::create_blank_web_tab);
     assert!(ui.store_read(cx, |s| s.web_tabs[&incog_id].incognito));
+}
+
+#[gpui_kit::test]
+fn web_single_fullscreen_button_focuses_only_active_tab_and_summary_panel_toggles_monitor(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = launch_en(cx);
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    let tab_id = ui.store_update(cx, |s| {
+        s.timelines.entry(tid.clone()).or_default().push(
+            qioqio_desktop::domain::TimelineItem::UserMessage {
+                id: "u-web-sum".into(),
+                text: "Run and monitor".into(),
+                chips: Vec::new(),
+                timestamp: "now".into(),
+                target_member_handles: Vec::new(),
+            },
+        );
+        s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Expanded;
+        s.summary_expand.narrow_overlay_expanded = true;
+        // Open Files first so right dock has 2 tabs (Files + Web).
+        s.open_right_dock_tab(RightDockTab::Files);
+        s.open_web_url("http://127.0.0.1:8788", OpenWebTabMode::ReuseMatchingUrl)
+            .unwrap()
+    });
+    ui.render(cx);
+
+    // 1. Split view: only ONE fullscreen button (`web-toolbar-expand`), NO duplicate `dock-web-expand-toggle`.
+    ui.assert_visible(cx, "web-toolbar-expand");
+    ui.assert_absent(cx, "dock-web-expand-toggle");
+    ui.assert_visible(cx, "dock-add-tab");
+
+    // 2. Fullscreen focuses ONLY the active Web tab — multi-tab strip and `+` launcher are hidden.
+    ui.click(cx, "web-toolbar-expand");
+    assert!(ui.store_read(cx, |s| s.web_expanded));
+    ui.assert_visible(cx, "web-toolbar-expand");
+    ui.assert_absent(cx, "dock-web-expand-toggle");
+    ui.assert_absent(cx, "dock-add-tab");
+
+    // Exit fullscreen back to split view.
+    ui.click(cx, "web-toolbar-expand");
+    assert!(!ui.store_read(cx, |s| s.web_expanded));
+    ui.assert_visible(cx, "dock-add-tab");
+
+    // 3. Summary Panel lists the monitor URL and clicking toggles right-dock visibility off & on.
+    let row_id = format!("sum-web-toggle-{tab_id}");
+    ui.assert_visible(cx, "summary-sec-web-views");
+    ui.assert_visible(cx, gpui_kit::ElementId::Name(row_id.clone().into()));
+    ui.click(cx, gpui_kit::ElementId::Name(row_id.clone().into()));
+    assert!(!ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_web_tabs().len()), 1);
+
+    // Clicking the Summary Panel monitor URL again reopens the right-dock Web panel.
+    ui.click(cx, gpui_kit::ElementId::Name(row_id.into()));
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::Web);
 }

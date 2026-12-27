@@ -34,29 +34,17 @@ use crate::ui::popover::FloatingPopover;
 /// Number of compact vertical dot/bar capsules inside the recording pill.
 const PILL_BAR_COUNT: usize = 10;
 
-/// Renders the composer microphone control in the bottom-right footer beside Send/Stop:
-/// - **Idle**: circular microphone icon (or compact circular download progress ring).
-///   Left-click starts recording immediately if ready, or opens the one-click model
-///   download popover; right-click always opens the quick model switcher.
-/// - **Recording / Connecting / Stopping**: expands in-place into a compact rounded
-///   translucent-blue pill with ~10 live vertical voice bars and a solid rounded-square
-///   stop glyph on the right, while leaving the rest of the footer untouched.
+/// Idle microphone, including download progress, setup and quick model switching.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_composer_speech_button(
+pub(super) fn build_speech_popover(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
     speech_state: &Entity<SpeechState>,
     storage_blocked: bool,
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
-    window: &mut Window,
     cx: &App,
-) -> AnyElement {
-    let status = speech_state.read(cx).status();
-    if status.is_active() {
-        return render_active_waveform_pill(app_state, speech_state, status, palette, window, cx);
-    }
-
+) -> FloatingPopover {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let popover_open = store.speech_popover_open;
@@ -244,7 +232,6 @@ pub(super) fn render_composer_speech_button(
                 Placement::Top,
             )
         })
-        .into_any_element()
 }
 
 /// Theme-harmonized sky-blue pill fill, hover fill, and crisp foreground ink matching
@@ -276,7 +263,7 @@ fn speech_pill_colors(palette: &DesktopPalette) -> (Hsla, Hsla, Hsla) {
 
 /// Compact rounded pill rendered in-place of the circular mic icon while recording
 /// or transcribing: `[ | · | · · · | · · ·   ■ ]`.
-fn render_active_waveform_pill(
+pub(super) fn render_active_waveform_pill(
     app_state: &Entity<AppState>,
     speech_state: &Entity<SpeechState>,
     status: SpeechStatus,

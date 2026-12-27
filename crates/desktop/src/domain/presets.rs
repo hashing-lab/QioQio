@@ -74,8 +74,8 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             command: "/plan",
             description: tr(
                 locale,
-                "Switch thread into Read-Only Plan Mode",
-                "切换到只读规划模式",
+                "Switch to Plan Mode (clarify requirements & draft plan; optional prompt)",
+                "切换到规划模式（先追问对齐需求再出方案，可直接附带问题）",
             ),
             shortcut: Some("Shift+Tab"),
         },

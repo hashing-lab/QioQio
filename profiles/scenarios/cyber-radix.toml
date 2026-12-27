@@ -66,6 +66,8 @@ disabled_tools = [
   "orchestrate_team",
   "harness_status",
   "list_available_executors",
+  "web_search",
+  "web_fetch",
 ]
 enabled = [
   "m01_exact_search",
@@ -161,8 +163,10 @@ read_vaults = ["global", "domain/cyber", "domain/code-audit", "domain/bench-card
 write_vault = "engagement/bench"
 inject_session_hint = true
 max_hint_chars = 1200
-allow_agent_writes = true
+allow_agent_writes = false
 auto_harvest_m14_on_stop = false
+curator_mode = "inline"
+curator_timeout_ms = 15000
 
 [plugins.config.m17_radix_control]
 extractor_mode = "cyber"
@@ -182,7 +186,7 @@ max_stop_retries = 3
 max_nudge_chars = 1500
 
 [plugins.config.web_research]
-enabled = true
+enabled = false
 primary_provider = "auto"
 enable_browser_extension = false
 enable_web_ai_assist = false

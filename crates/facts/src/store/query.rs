@@ -1,7 +1,7 @@
 //! 4-layer hybrid query engine (SQL facets + alias/surface expansion + Contentless FTS5 BM25
 //! + explainable ScoreBreakdown) with strict 4-state QueryStatus and column separation.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use rusqlite::{Connection, params, params_from_iter};
 
@@ -14,7 +14,7 @@ use crate::model::{
     DisputeState, EntityAlias, FactKind, FactRecord, LifecycleState, VerificationStatus,
 };
 use crate::scoring::{SearchReranker, compute_score_breakdown};
-use crate::surface::sanitize_fts5_query;
+use crate::surface::{extract_query_plain_terms, sanitize_fts5_or_query, sanitize_fts5_query};
 
 use super::schema::{
     FACT_SELECT_COLS, load_evidence_for_fact, load_fact_by_id, map_alias_row, map_curation_row,
@@ -39,8 +39,11 @@ pub(crate) fn search_facts(
     let aliases = load_aliases_for_vaults(conn, &searched_vaults)?;
     let (expanded_terms, alias_targets) = expand_alias_terms(&aliases, query);
 
-    // Layer 3: Contentless FTS5 BM25 candidate lookup (with column weights).
+    // Layer 3: Contentless FTS5 weighted BM25 lookup.
+    // Run relaxed OR BM25 directly so multi-word queries never collapse to 0 hits on a single
+    // unindexed word, while tracking strict all-term AND rowids so exact matches always rank first.
     let mut fts_scores: HashMap<i64, f64> = HashMap::new();
+    let mut exact_and_rowids: HashSet<i64> = HashSet::new();
     let mut fts_partial_note: Option<String> = None;
 
     let mut query_variants = Vec::new();
@@ -53,27 +56,32 @@ pub(crate) fn search_facts(
         }
     }
 
+    // Column weights: title(4.0), claim(2.0), surface(4.5), sub_anchors(4.0), scope(3.0),
+    // tags(2.5), excerpt(0.8), tested_scope(1.2), untested_gap(1.2)
+    const FTS_BM25_SQL: &str = "
+        SELECT rowid, bm25(facts_fts, 4.0, 2.0, 4.5, 4.0, 3.0, 2.5, 0.8, 1.2, 1.2) AS rank
+        FROM facts_fts
+        WHERE facts_fts MATCH ?1
+        ORDER BY rank ASC
+        LIMIT 250
+    ";
+
     for qv in &query_variants {
-        let Some(fts_expr) = sanitize_fts5_query(qv) else {
+        let Some(or_expr) = sanitize_fts5_or_query(qv) else {
             continue;
         };
-        // Column weights: title(4.0), claim(2.0), surface(4.5), sub_anchors(4.0), scope(3.0),
-        // tags(2.5), excerpt(0.8), tested_scope(1.2), untested_gap(1.2)
-        let fts_sql = "
-            SELECT rowid, bm25(facts_fts, 4.0, 2.0, 4.5, 4.0, 3.0, 2.5, 0.8, 1.2, 1.2) AS rank
-            FROM facts_fts
-            WHERE facts_fts MATCH ?1
-            ORDER BY rank ASC
-            LIMIT 250
-        ";
-        match conn.prepare(fts_sql) {
+        let plain_terms = extract_query_plain_terms(qv);
+        match conn.prepare(FTS_BM25_SQL) {
             Ok(mut stmt) => {
-                let rows = stmt.query_map(params![fts_expr], |r| {
+                // Pass 1: Relaxed OR BM25 retrieval.
+                match stmt.query_map(params![or_expr], |r| {
                     Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
-                });
-                match rows {
+                }) {
                     Ok(iter) => {
                         for item in iter.flatten() {
+                            if plain_terms.len() <= 1 {
+                                exact_and_rowids.insert(item.0);
+                            }
                             fts_scores
                                 .entry(item.0)
                                 .and_modify(|cur| {
@@ -90,6 +98,26 @@ pub(crate) fn search_facts(
                         ));
                     }
                 }
+                // Pass 2: Strict AND pass for multi-term queries to flag & boost full-coverage hits.
+                if plain_terms.len() >= 2
+                    && let Some(and_expr) = sanitize_fts5_query(qv)
+                    && let Ok(iter) = stmt.query_map(params![and_expr], |r| {
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+                    })
+                {
+                    for (rowid, rank) in iter.flatten() {
+                        exact_and_rowids.insert(rowid);
+                        let boosted = rank * 1.25;
+                        fts_scores
+                            .entry(rowid)
+                            .and_modify(|cur| {
+                                if boosted < *cur {
+                                    *cur = boosted;
+                                }
+                            })
+                            .or_insert(boosted);
+                    }
+                }
             }
             Err(e) => {
                 fts_partial_note = Some(format!(
@@ -101,11 +129,13 @@ pub(crate) fn search_facts(
 
     // Layer 1: SQL structured facet filter over canonical `facts` table.
     let candidates = load_filtered_candidates(conn, query, &searched_vaults, &fts_scores, &alias_targets)?;
+    let primary_terms = extract_query_plain_terms(&query.query);
 
-    // Build explainable hits.
-    let mut hits = Vec::with_capacity(candidates.len());
+    // Build explainable hits with term-coverage tracking for multi-word queries.
+    let mut scored_hits: Vec<(FactSearchHit, usize, bool, bool)> = Vec::with_capacity(candidates.len());
     for fact in candidates {
         let raw_bm25 = fts_scores.get(&fact.seq).copied();
+        let is_exact_and = exact_and_rowids.contains(&fact.seq);
         let alias_matched = alias_targets
             .iter()
             .any(|p| fact.surface.to_ascii_lowercase().starts_with(&p.to_ascii_lowercase()));
@@ -125,24 +155,53 @@ pub(crate) fn search_facts(
             }
         }
 
+        let matched_terms = if primary_terms.len() >= 2 {
+            count_matched_query_terms(&fact, &primary_terms)
+        } else {
+            primary_terms.len()
+        };
+
         let evidence = load_evidence_for_fact(conn, &fact.id)?;
         let evidence_count = evidence.iter().filter(|e| !e.retired).count();
         let independent_lineages = count_independent_lineages(&evidence);
         let related_edges_preview = load_edge_previews(conn, &fact.id, 4)?;
-        let (score_breakdown, scope_warning) =
+        let (mut score_breakdown, scope_warning) =
             compute_score_breakdown(&fact, query, raw_bm25, alias_matched);
+        if primary_terms.len() >= 2 && !is_exact_and {
+            let coverage = (matched_terms as f64 / primary_terms.len() as f64).clamp(0.0, 1.0);
+            apply_partial_coverage_scaling(&mut score_breakdown, coverage);
+        }
         let guardrail = (fact.kind == FactKind::NegativeFinding).then(|| NEGATIVE_GUARDRAIL.to_owned());
 
-        hits.push(FactSearchHit {
-            fact,
-            evidence_count,
-            independent_lineages,
-            scope_warning,
-            related_edges_preview,
-            score_breakdown,
-            guardrail,
-        });
+        scored_hits.push((
+            FactSearchHit {
+                fact,
+                evidence_count,
+                independent_lineages,
+                scope_warning,
+                related_edges_preview,
+                score_breakdown,
+                guardrail,
+            },
+            matched_terms,
+            is_exact_and,
+            alias_matched,
+        ));
     }
+
+    // For long multi-word queries (>=3 terms), if at least one candidate matches >=2 terms,
+    // prune incidental 1-term-only partial matches so noisy single-word hits don't clutter results.
+    let has_multi_term_hit = primary_terms.len() >= 3
+        && scored_hits
+            .iter()
+            .any(|(_, matched, is_exact, _)| *is_exact || *matched >= 2);
+    let mut hits: Vec<FactSearchHit> = scored_hits
+        .into_iter()
+        .filter(|(_, matched, is_exact, alias_hit)| {
+            !has_multi_term_hit || *is_exact || *alias_hit || *matched >= 2
+        })
+        .map(|(hit, _, _, _)| hit)
+        .collect();
 
     hits.sort_by(|a, b| {
         b.score_breakdown
@@ -195,6 +254,55 @@ pub(crate) fn search_facts(
         bounded_negative_findings,
         contested_warnings,
     })
+}
+
+fn count_matched_query_terms(fact: &FactRecord, terms: &[String]) -> usize {
+    let mut hay = String::with_capacity(512);
+    for part in [
+        fact.title.as_str(),
+        fact.claim.as_str(),
+        fact.surface.as_str(),
+        fact.scope.subject.as_str(),
+        fact.scope.component.as_str(),
+        fact.scope.version_range.as_str(),
+        fact.scope.environment.as_str(),
+        fact.excerpt.as_deref().unwrap_or(""),
+        fact.tested_scope.as_deref().unwrap_or(""),
+        fact.untested_gap.as_deref().unwrap_or(""),
+    ] {
+        if !part.is_empty() {
+            hay.push(' ');
+            hay.push_str(part);
+        }
+    }
+    for s in fact.sub_anchors.iter().chain(fact.tags.iter()) {
+        hay.push(' ');
+        hay.push_str(s);
+    }
+    let hay_low = hay.to_ascii_lowercase();
+    terms
+        .iter()
+        .filter(|t| !t.is_empty() && hay_low.contains(t.as_str()))
+        .count()
+}
+
+fn apply_partial_coverage_scaling(
+    breakdown: &mut crate::dto::ScoreBreakdown,
+    coverage: f64,
+) {
+    let scale = 0.35 + 0.55 * coverage.clamp(0.0, 1.0);
+    breakdown.additive.lexical_bm25 =
+        ((breakdown.additive.lexical_bm25 * scale) * 1000.0).round() / 1000.0;
+    let additive_sum = (breakdown.additive.lexical_bm25
+        + breakdown.additive.surface_anchor_match
+        + breakdown.additive.scope_match
+        + breakdown.additive.evidence_tier_bonus
+        + breakdown.additive.reuse_yield_bonus)
+        .max(0.01);
+    let mult = breakdown.multiplicative.scope_drift_factor
+        * breakdown.multiplicative.dispute_factor
+        * breakdown.multiplicative.lifecycle_factor;
+    breakdown.final_score = ((additive_sum * mult) * 1000.0).round() / 1000.0;
 }
 
 fn resolve_searched_vaults(conn: &Connection, requested: &[String]) -> FactResult<Vec<String>> {

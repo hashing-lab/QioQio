@@ -31,6 +31,7 @@ use rmux_backend::RmuxBackend;
 use rmux_sdk::RmuxEndpoint;
 use tmux::TmuxBackend;
 pub use tool::MuxSessionTool;
+pub use wait::WaitForOutcome;
 pub use routing::{describe_active_backend, detect_rmux, detect_tmux, resolve_backend_kind, rmux_host_available};
 use routing::{MUX_SEQ, allocate_scope_sockets, create_private_dir};
 
@@ -50,6 +51,7 @@ const DEFAULT_MAX_BUFFER_BYTES: usize = 1_048_576;
 const DEFAULT_COLS: u16 = 120;
 const DEFAULT_ROWS: u16 = 24;
 const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 10_000;
+pub const DEFAULT_MAX_WAIT_FOR_MS: u64 = 60_000;
 pub(super) const MAX_WAIT_MS: u64 = 10_000;
 
 /// Backend selection. `Auto` routes by host availability: Unix prefers host
@@ -92,10 +94,16 @@ pub struct MuxConfig {
     pub default_cols: u16,
     pub default_rows: u16,
     pub command_timeout_ms: u64,
+    #[serde(default = "default_max_wait_for_ms")]
+    pub max_wait_for_ms: u64,
 }
 
 fn default_rmux_binary() -> PathBuf {
     PathBuf::from("rmux")
+}
+
+fn default_max_wait_for_ms() -> u64 {
+    DEFAULT_MAX_WAIT_FOR_MS
 }
 
 impl Default for MuxConfig {
@@ -112,7 +120,21 @@ impl Default for MuxConfig {
             default_cols: DEFAULT_COLS,
             default_rows: DEFAULT_ROWS,
             command_timeout_ms: DEFAULT_COMMAND_TIMEOUT_MS,
+            max_wait_for_ms: DEFAULT_MAX_WAIT_FOR_MS,
         }
+    }
+}
+
+impl MuxConfig {
+    /// Derives a safe `max_wait_for_ms` ceiling strictly below an outer tool-execution or wall
+    /// timeout so `wait_for` returns its live pane snapshot before the caller's hard timeout fires.
+    pub fn with_outer_tool_timeout_ms(mut self, outer_timeout_ms: u64) -> Self {
+        if outer_timeout_ms > 0 {
+            let margin_ms = (outer_timeout_ms / 10).clamp(1_000, 5_000);
+            let budget_ms = outer_timeout_ms.saturating_sub(margin_ms).max(50);
+            self.max_wait_for_ms = self.max_wait_for_ms.min(budget_ms);
+        }
+        self
     }
 }
 
@@ -201,6 +223,7 @@ impl MuxSessionManager {
         config.default_rows = config.default_rows.max(4);
         config.max_buffer_bytes = config.max_buffer_bytes.max(1024);
         config.command_timeout_ms = config.command_timeout_ms.max(200);
+        config.max_wait_for_ms = config.max_wait_for_ms.max(50);
 
         let backend = resolve_backend_kind(&config);
         let backend_impl = match backend {
@@ -288,6 +311,10 @@ impl MuxSessionManager {
 
     pub fn config(&self) -> &MuxConfig {
         &self.config
+    }
+
+    pub fn max_wait_for_ms(&self) -> u64 {
+        self.config.max_wait_for_ms
     }
 
     pub fn backend_kind(&self) -> MuxBackendKind {

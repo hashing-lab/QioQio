@@ -35,6 +35,7 @@ enum MuxAction {
 #[serde(rename_all = "snake_case")]
 enum MuxPatternKind {
     #[default]
+    Auto,
     Substring,
     Regex,
 }
@@ -64,6 +65,8 @@ struct MuxToolArgs {
     pattern: Option<String>,
     #[serde(default)]
     pattern_kind: Option<MuxPatternKind>,
+    #[serde(default)]
+    is_regex: Option<bool>,
     #[serde(default)]
     timeout_ms: Option<u64>,
 }
@@ -150,9 +153,9 @@ impl Tool for MuxSessionTool {
                     "pattern_kind",
                     json!({
                         "type": "string",
-                        "enum": ["substring", "regex"],
-                        "default": "substring",
-                        "description": "How the wait_for pattern is interpreted."
+                        "enum": ["auto", "substring", "regex"],
+                        "default": "auto",
+                        "description": "How the wait_for pattern is interpreted (auto treats regex alternation/escapes like `a|b` or `\\{` as regex while keeping plain strings literal)."
                     }),
                 ),
                 (
@@ -185,8 +188,8 @@ impl Tool for MuxSessionTool {
                     json!({
                         "type": "integer",
                         "minimum": 50,
-                        "maximum": 60_000,
-                        "description": "Deadline for wait_for."
+                        "maximum": self.manager.max_wait_for_ms(),
+                        "description": "Deadline in ms for wait_for. If unmatched before the deadline while the session is still running, returns matched=false with the current trailing pane output."
                     }),
                 ),
                 (
@@ -363,6 +366,38 @@ impl Tool for MuxSessionTool {
                     .manager
                     .capture_pane_for_session(&id, parsed.tail_lines, owner)
                     .await?;
+                if text.trim().is_empty() {
+                    let info = self
+                        .manager
+                        .list_sessions_for_session(owner)
+                        .await
+                        .ok()
+                        .and_then(|list| list.into_iter().find(|s| s.id == id));
+                    if let Some(info) = info {
+                        let elapsed_s = super::now_ms().saturating_sub(info.created_at_ms) / 1000;
+                        let cmd_preview = clip_command_preview(&info.command, 80);
+                        let hint = if info.alive {
+                            format!(
+                                "[mux_session '{id}': pane output is currently empty (alive=true, elapsed={elapsed_s}s, command=\"{cmd_preview}\"; process is still running — output may be buffered by a pipe or still initializing)]"
+                            )
+                        } else {
+                            format!(
+                                "[mux_session '{id}': pane output is empty (alive=false, elapsed={elapsed_s}s, command=\"{cmd_preview}\"; process exited without visible pane output)]"
+                            )
+                        };
+                        return Ok(ToolOutput::ok(hint)
+                            .with_metadata("session_id", json!(id))
+                            .with_metadata("backend", json!(self.manager.backend_kind()))
+                            .with_metadata("pane_empty", json!(true))
+                            .with_metadata("alive", json!(info.alive)));
+                    }
+                    return Ok(ToolOutput::ok(format!(
+                        "[mux_session '{id}': pane output is currently empty]"
+                    ))
+                    .with_metadata("session_id", json!(id))
+                    .with_metadata("backend", json!(self.manager.backend_kind()))
+                    .with_metadata("pane_empty", json!(true)));
+                }
                 Ok(ToolOutput::ok(text)
                     .with_metadata("session_id", json!(id))
                     .with_metadata("backend", json!(self.manager.backend_kind())))
@@ -370,16 +405,52 @@ impl Tool for MuxSessionTool {
             MuxAction::WaitFor => {
                 let id = require_id()?;
                 let pattern = parsed.pattern.as_deref().unwrap_or("");
-                let is_regex = matches!(parsed.pattern_kind, Some(MuxPatternKind::Regex));
-                let timeout_ms = parsed.timeout_ms.unwrap_or(10_000);
-                let text = self
+                let is_regex = match (parsed.pattern_kind, parsed.is_regex) {
+                    (Some(MuxPatternKind::Regex), _) => true,
+                    (Some(MuxPatternKind::Substring), _) => false,
+                    (_, Some(explicit)) => explicit,
+                    (None | Some(MuxPatternKind::Auto), None) => {
+                        super::wait::looks_like_regex_pattern(pattern)
+                    }
+                };
+                let requested_timeout_ms = parsed.timeout_ms.unwrap_or(10_000);
+                let outcome = self
                     .manager
-                    .wait_for_session(&id, pattern, is_regex, timeout_ms, owner)
+                    .wait_for_session_outcome(&id, pattern, is_regex, requested_timeout_ms, owner)
                     .await?;
-                Ok(ToolOutput::ok(text)
-                    .with_metadata("session_id", json!(id))
-                    .with_metadata("backend", json!(self.manager.backend_kind()))
-                    .with_metadata("matched", json!(true)))
+                if outcome.matched {
+                    Ok(ToolOutput::ok(outcome.pane_text)
+                        .with_metadata("session_id", json!(id))
+                        .with_metadata("backend", json!(self.manager.backend_kind()))
+                        .with_metadata("matched", json!(true)))
+                } else {
+                    let max_lines = parsed.tail_lines.unwrap_or(60).clamp(1, MAX_PANE_LINES);
+                    let tail = tail_slice_lines(&outcome.pane_text, max_lines);
+                    let clamped_note = if requested_timeout_ms > outcome.effective_timeout_ms {
+                        format!(
+                            " (clamped from requested {requested_timeout_ms}ms to configured max_wait_for_ms)"
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let content = if tail.trim().is_empty() {
+                        format!(
+                            "wait_for timed out after {}ms{} without matching pattern '{}' (session '{}' is still running; pane output is empty).",
+                            outcome.effective_timeout_ms, clamped_note, pattern, id
+                        )
+                    } else {
+                        format!(
+                            "wait_for timed out after {}ms{} without matching pattern '{}' (session '{}' is still running).\n--- current pane tail ---\n{}",
+                            outcome.effective_timeout_ms, clamped_note, pattern, id, tail
+                        )
+                    };
+                    Ok(ToolOutput::ok(content)
+                        .with_metadata("session_id", json!(id))
+                        .with_metadata("backend", json!(self.manager.backend_kind()))
+                        .with_metadata("matched", json!(false))
+                        .with_metadata("timed_out", json!(true))
+                        .with_metadata("timeout_ms", json!(outcome.effective_timeout_ms)))
+                }
             }
             MuxAction::ListSessions => {
                 let list = self.manager.list_sessions_for_session(owner).await?;
@@ -402,6 +473,18 @@ fn tail_slice_lines(text: &str, max_lines: usize) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
     lines[start..].join("\n")
+}
+
+fn clip_command_preview(raw: &str, max_chars: usize) -> String {
+    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = compact.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let prefix: String = compact.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{prefix}...")
+    } else {
+        head
+    }
 }
 
 /// Computes the newly appended pane lines between `before` and `after`, eliminating repeated

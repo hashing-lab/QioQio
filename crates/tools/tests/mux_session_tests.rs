@@ -1177,3 +1177,155 @@ async fn mux_send_keys_with_wait_ms_captures_inline_and_replaces_dead_tmux_sessi
 
     mgr.cleanup_all().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wait_for_respects_configured_max_wait_for_ms_and_returns_live_pane_tail_on_timeout() {
+    // 1) Pure SSOT outer-timeout derivation leaves headroom below caller timeout.
+    assert_eq!(
+        MuxConfig::default()
+            .with_outer_tool_timeout_ms(60_000)
+            .max_wait_for_ms,
+        55_000
+    );
+    assert_eq!(
+        MuxConfig::default()
+            .with_outer_tool_timeout_ms(30_000)
+            .max_wait_for_ms,
+        27_000
+    );
+    assert_eq!(
+        MuxConfig::default()
+            .with_outer_tool_timeout_ms(180_000)
+            .max_wait_for_ms,
+        60_000
+    );
+
+    // 2) Custom `max_wait_for_ms` flows into ToolSpec schema and clamps long `wait_for` requests
+    //    while returning the live pane tail cleanly instead of failing blind.
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                max_wait_for_ms: 250,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let tool = MuxSessionTool::new(Arc::clone(&mgr));
+    let spec = tool.spec();
+    assert_eq!(
+        spec.parameters_schema["properties"]["timeout_ms"]["maximum"],
+        json!(250)
+    );
+
+    let ctx = test_ctx(ws.path());
+    tool.execute(
+        json!({
+            "action": "new_session",
+            "session_id": "slow_job",
+            "command": "sh -c 'echo LIVE_PROGRESS_LINE; sleep 10'",
+            "wait_ms": 100
+        }),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    let start = Instant::now();
+    let out = tool
+        .execute(
+            json!({
+                "action": "wait_for",
+                "session_id": "slow_job",
+                "pattern": "NEVER_MATCHES_MARKER",
+                "timeout_ms": 60_000
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "wait_for must clamp to configured max_wait_for_ms (250ms), took {elapsed:?}"
+    );
+    assert!(!out.is_error, "unmatched wait_for on live pane must not fail blind");
+    assert_eq!(out.metadata["matched"], json!(false));
+    assert_eq!(out.metadata["timed_out"], json!(true));
+    assert_eq!(out.metadata["timeout_ms"], json!(250));
+    assert!(
+        out.content.contains("LIVE_PROGRESS_LINE"),
+        "timed-out wait_for must include current pane tail, got: {}",
+        out.content
+    );
+    assert!(
+        out.content.contains("clamped from requested 60000ms"),
+        "timed-out wait_for must disclose timeout clamping, got: {}",
+        out.content
+    );
+
+    mgr.cleanup_all().await.unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn capture_pane_empty_output_returns_process_liveness_status_hint() {
+    let ws = tempdir().unwrap();
+    let mgr = Arc::new(
+        MuxSessionManager::new(
+            MuxConfig {
+                force_builtin: true,
+                ..MuxConfig::default()
+            },
+            ws.path(),
+        )
+        .unwrap(),
+    );
+    let tool = MuxSessionTool::new(Arc::clone(&mgr));
+    let ctx = test_ctx(ws.path());
+
+    tool.execute(
+        json!({
+            "action": "new_session",
+            "session_id": "silent_worker",
+            "command": "sh -c 'sleep 10'",
+            "wait_ms": 80
+        }),
+        &ctx,
+    )
+    .await
+    .unwrap();
+
+    let cap = tool
+        .execute(
+            json!({
+                "action": "capture_pane",
+                "session_id": "silent_worker",
+                "tail_lines": 20
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!cap.is_error);
+    assert_eq!(cap.metadata["pane_empty"], json!(true));
+    assert_eq!(cap.metadata["alive"], json!(true));
+    assert!(
+        cap.content.contains("alive=true") && cap.content.contains("sleep 10"),
+        "empty pane capture must include process liveness and command preview, got: {}",
+        cap.content
+    );
+
+    // Raw manager API still returns empty text so wait_for/delta internals remain unchanged.
+    let raw = mgr
+        .capture_pane_for_session("silent_worker", Some(20), Some(ctx.session_id.as_ref()))
+        .await
+        .unwrap();
+    assert!(raw.trim().is_empty(), "raw capture_pane must remain empty, got: {raw:?}");
+
+    mgr.cleanup_all().await.unwrap();
+}

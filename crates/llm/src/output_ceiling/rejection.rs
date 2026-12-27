@@ -13,6 +13,10 @@ use serde_json::Value;
 /// HTTP statuses providers use for request-shape rejections.
 pub const REJECTION_STATUSES: &[u16] = &[400, 413, 422];
 
+/// HTTP 402 Payment Required can carry an explicit affordable `max_tokens` cap on
+/// credit-reserving gateways (e.g. `"fewer max_tokens ... can only afford 9518"`).
+pub const CREDIT_CAP_STATUS: u16 = 402;
+
 const CONTEXT_MARKERS: &[&str] = &[
     "context_length_exceeded",
     "context length",
@@ -52,6 +56,12 @@ pub enum Rejection {
         /// Upper bound the server spelled out, always strictly below the rejected value.
         declared: Option<u32>,
     },
+    /// HTTP 402 payment/credit rejection where the server explicitly named an affordable
+    /// `max_tokens` bound (`>= MIN_HEADROOM_TOKENS` and strictly below `rejected`).
+    /// Handled as a transient per-request clamp without locking a permanent `hard_cap`.
+    CreditOutputLimit {
+        declared: u32,
+    },
     /// The total input window was exceeded.
     ContextLength {
         window: Option<u64>,
@@ -86,6 +96,18 @@ static RE_INPUT: LazyLock<Regex> = LazyLock::new(|| {
 /// Classifies a rejection body. `rejected` is the output cap we asked for (`None` when the
 /// field was omitted); it only filters which numbers may count as a declared bound.
 pub fn classify_rejection(status: u16, text: &str, rejected: Option<u32>) -> Option<Rejection> {
+    if status == CREDIT_CAP_STATUS {
+        let rejected_cap = rejected?;
+        let lower = text.to_ascii_lowercase();
+        if !OUTPUT_MARKERS.iter().any(|m| lower.contains(m)) {
+            return None;
+        }
+        let declared = declared_output_bound(&lower, rejected_cap)?;
+        if u64::from(declared) < super::math::MIN_HEADROOM_TOKENS {
+            return None;
+        }
+        return Some(Rejection::CreditOutputLimit { declared });
+    }
     if !REJECTION_STATUSES.contains(&status) {
         return None;
     }
@@ -211,6 +233,7 @@ const BOUND_WORDS: &[&str] = &[
     "upper",
     "cap",
     "only",
+    "afford",
     "beyond",
 ];
 const BOUND_BIGRAMS: &[(&str, &str)] = &[

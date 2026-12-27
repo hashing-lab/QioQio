@@ -299,6 +299,7 @@ impl RoomShared {
                         question: self.redactor.redact_str(&request.reason),
                         target: Some(self.redactor.redact_str(&target)),
                         options: vec!["Allow once".to_owned(), "Deny".to_owned()],
+                        multi_select: false,
                         default_choice: Some(usize::from(high_risk)),
                         allow_once_choice: Some(0),
                         member_id: Some(member_id.to_owned()),
@@ -362,6 +363,7 @@ impl RoomShared {
                             .iter()
                             .map(|s| self.redactor.redact_str(s))
                             .collect(),
+                        multi_select: !is_approval && request.multi_select,
                         default_choice,
                         allow_once_choice: is_approval.then_some(0),
                         member_id: Some(member_id.to_owned()),
@@ -404,6 +406,7 @@ fn resolve_pending_approval(
     pending: &StdMutex<HashMap<String, PendingReply>>,
     request_id: &str,
     choice: Option<usize>,
+    answer: Option<String>,
 ) {
     let reply = {
         let mut guard = pending
@@ -422,10 +425,13 @@ fn resolve_pending_approval(
             });
         }
         PendingReply::Question { reply: tx, options } => {
-            let answer = choice.and_then(|idx| options.get(idx)).cloned();
+            let resolved = answer
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| choice.and_then(|idx| options.get(idx)).cloned());
             let _ = tx.send(AskUserResponse {
-                answered: answer.is_some(),
-                answer: answer.unwrap_or_default(),
+                answered: resolved.is_some(),
+                answer: resolved.unwrap_or_default(),
             });
         }
     }
@@ -577,8 +583,12 @@ pub(super) async fn serve_room(
             LocalSessionInput::RoomResetMember { member_id } => {
                 let _ = handle_room_reset(&shared, member_id).await;
             }
-            LocalSessionInput::Resolve { request_id, choice } => {
-                resolve_pending_approval(&shared.pending_approvals, &request_id, choice);
+            LocalSessionInput::Resolve {
+                request_id,
+                choice,
+                answer,
+            } => {
+                resolve_pending_approval(&shared.pending_approvals, &request_id, choice, answer);
             }
             LocalSessionInput::RoomClose | LocalSessionInput::Cancel => break,
             LocalSessionInput::MessageChild { .. }

@@ -745,7 +745,12 @@ impl OrchestratorSubagentDelegate {
             .is_some_and(|tpl| tpl.preserve_processes_on_exit);
         let child_mux: Option<Arc<MuxSessionManager>> =
             if let Some(tpl) = &rt.subagent_mux_template {
-                let mgr = MuxSessionManager::new(tpl.mux_config.clone(), &sub_work_dir).map_err(
+                let mut child_mux_cfg = tpl.mux_config.clone();
+                if sub_budget.max_wall_secs > 0 {
+                    child_mux_cfg = child_mux_cfg
+                        .with_outer_tool_timeout_ms(sub_budget.max_wall_secs.saturating_mul(1_000));
+                }
+                let mgr = MuxSessionManager::new(child_mux_cfg, &sub_work_dir).map_err(
                     |e| {
                         CoreError::plugin(
                             PLUGIN_ID,

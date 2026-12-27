@@ -153,10 +153,8 @@ pub(super) fn render_checkpoint_marker(
                 .gap_2p5()
                 .px_3()
                 .py_1p5()
-                .rounded_xl()
-                .border_1()
+                .border_t_1()
                 .border_color(palette.border_subtle)
-                .bg(palette.bg_surface)
                 .child(
                     h_flex()
                         .flex_1()
@@ -302,6 +300,172 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_footer(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    id: &str,
+    _multi_select: bool,
+    has_options: bool,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> gpui_kit::Div {
+    let cid_sub = id.to_string();
+    let cid_skip = id.to_string();
+    let cid_explain = id.to_string();
+    let cid_stop = id.to_string();
+    let st_sub = app_state.clone();
+    let st_skip = app_state.clone();
+    let st_explain = app_state.clone();
+    let st_stop = app_state.clone();
+    let inp_sub = composer_input.clone();
+    let inp_skip = composer_input.clone();
+    let inp_explain = composer_input.clone();
+    let inp_stop = composer_input.clone();
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_1p5()
+        .child(
+            div()
+                .id(ElementId::Name(format!("ask-input-wrap-{id}").into()))
+                .w_full()
+                .min_w_0()
+                .min_h(px(34.0))
+                .px_1()
+                .child(
+                    crate::ui::context_menu::with_textarea_edit_context_menu(
+                        Textarea::new(composer_input)
+                            .appearance(false)
+                            .bordered(false),
+                        composer_input,
+                        app_state,
+                    ),
+                )
+                .test_support(),
+        )
+        .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            action_button(
+                                ElementId::Name(format!("ask-skip-{id}").into()),
+                                tr(locale, "Skip", "跳过"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(
+                                locale,
+                                "Skip this question and let QioQio proceed with its recommended default",
+                                "跳过此问题，让 QioQio 采用推荐默认值继续",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                let c = cid_skip.clone();
+                                if !inp_skip.read(cx).value().is_empty() {
+                                    inp_skip.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                }
+                                st_skip.update(cx, |s, cx| {
+                                    s.store.clear_active_composer_draft_text();
+                                    s.store.dismiss_composer_popup();
+                                    s.store.skip_ask_user(&c);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .when(has_options, |row| {
+                            row.child(
+                                action_button(
+                                    ElementId::Name(format!("ask-explain-{id}").into()),
+                                    tr(locale, "Explain", "解释选项"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .tooltip(tr(
+                                    locale,
+                                    "Ask QioQio to explain each option's pros/cons before deciding",
+                                    "让 QioQio 先通俗解释各选项优缺点，再重新确认",
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    let c = cid_explain.clone();
+                                    if !inp_explain.read(cx).value().is_empty() {
+                                        inp_explain
+                                            .update(cx, |inp, cx| inp.set_value("", window, cx));
+                                    }
+                                    st_explain.update(cx, |s, cx| {
+                                        s.store.clear_active_composer_draft_text();
+                                        s.store.dismiss_composer_popup();
+                                        s.store.explain_ask_user_options(&c);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        })
+                        .child(
+                            action_button(
+                                ElementId::Name(format!("ask-stop-{id}").into()),
+                                tr(locale, "Stop", "中断"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(
+                                locale,
+                                "Interrupt and cancel the current turn",
+                                "中断并停止当前回合",
+                            ))
+                            .on_click(move |_, window, cx| {
+                                let c = cid_stop.clone();
+                                if !inp_stop.read(cx).value().is_empty() {
+                                    inp_stop.update(cx, |inp, cx| inp.set_value("", window, cx));
+                                }
+                                st_stop.update(cx, |s, cx| {
+                                    s.store.clear_active_composer_draft_text();
+                                    s.store.dismiss_composer_popup();
+                                    s.store.interrupt_ask_user(&c);
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                )
+                .child(
+                    action_button(
+                        ElementId::Name(format!("ask-submit-{id}").into()),
+                        tr(locale, "Submit Answer", "提交回答"),
+                        ControlTone::Primary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, window, cx| {
+                        let c = cid_sub.clone();
+                        let raw =
+                            crate::ui::composer::expanded_paste_text(&inp_sub.read(cx).content());
+                        if !raw.is_empty() {
+                            inp_sub.update(cx, |inp, cx| inp.set_value("", window, cx));
+                        }
+                        st_sub.update(cx, |s, cx| {
+                            s.store.clear_active_composer_draft_text();
+                            s.store.dismiss_composer_popup();
+                            s.store.submit_ask_user_with_note(&c, Some(raw));
+                            cx.notify();
+                        });
+                    }),
+                ),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_ask_user_options_list(
     app_state: &Entity<AppState>,
     id: &str,
@@ -316,7 +480,7 @@ fn render_ask_user_options_list(
         .w_full()
         .min_w_0()
         .gap_1()
-        .children(options.iter().map(|opt| {
+        .children(options.iter().enumerate().map(|(idx, opt)| {
             let selected = selected_ids.iter().any(|s| s == &opt.id);
             let has_desc = !opt.description.trim().is_empty();
             let cid = id.to_string();
@@ -327,13 +491,13 @@ fn render_ask_user_options_list(
                 div()
                     .flex_shrink_0()
                     .mt(px(3.0))
-                    .size(px(14.0))
-                    .rounded_sm()
+                    .size(px(14.5))
+                    .rounded(px(4.0))
                     .border_1()
                     .border_color(if selected {
                         palette.accent
                     } else {
-                        palette.text_muted
+                        palette.text_muted.opacity(0.65)
                     })
                     .bg(if selected {
                         palette.accent
@@ -354,21 +518,45 @@ fn render_ask_user_options_list(
                 div()
                     .flex_shrink_0()
                     .mt(px(3.0))
-                    .size(px(14.0))
+                    .size(px(14.5))
                     .rounded_full()
                     .border_1()
                     .border_color(if selected {
                         palette.accent
                     } else {
-                        palette.text_muted
+                        palette.text_muted.opacity(0.65)
                     })
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(selected, |d| {
-                        d.child(div().size(px(6.0)).rounded_full().bg(palette.accent))
+                        d.child(div().size(px(6.5)).rounded_full().bg(palette.accent))
                     })
             };
+
+            let index_badge = div()
+                .flex_shrink_0()
+                .mt(px(2.0))
+                .min_w(px(16.0))
+                .h(px(16.0))
+                .px(px(3.0))
+                .rounded(px(4.0))
+                .bg(if selected {
+                    palette.accent.opacity(0.16)
+                } else {
+                    palette.bg_surface_elevated
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(palette.fonts.micro)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(if selected {
+                    palette.accent
+                } else {
+                    palette.text_muted
+                })
+                .child(format!("{}", idx + 1));
 
             h_flex()
                 .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
@@ -376,16 +564,16 @@ fn render_ask_user_options_list(
                 .min_w_0()
                 .px_2p5()
                 .py_1p5()
-                .gap_2p5()
+                .gap_2()
                 .items_start()
-                .rounded(palette.controls.radius_sm)
+                .rounded(palette.controls.radius_md)
                 .border_1()
                 .border_color(if selected {
-                    palette.accent.opacity(0.28)
+                    palette.accent.opacity(0.38)
                 } else {
-                    gpui_kit::transparent_black()
+                    palette.border_subtle.opacity(0.6)
                 })
-                .when(selected, |row| row.bg(palette.bg_row_active))
+                .when(selected, |row| row.bg(palette.accent_soft))
                 .when(!submitted, |row| {
                     row.cursor_pointer()
                         .when(!selected, |r| r.hover(move |s| s.bg(hover_bg)))
@@ -399,6 +587,7 @@ fn render_ask_user_options_list(
                         })
                 })
                 .child(indicator)
+                .child(index_badge)
                 .child(
                     v_flex()
                         .flex_1()
@@ -442,6 +631,7 @@ fn render_submitted_ask_user_row(
     options: &[QuestionOption],
     selected_ids: &[String],
     multi_select: bool,
+    custom_note: &str,
     participant: Option<&ParticipantTag>,
     expanded: bool,
     palette: &DesktopPalette,
@@ -453,12 +643,20 @@ fn render_submitted_ask_user_row(
         .map(|opt| opt.label.trim())
         .filter(|s| !s.is_empty())
         .collect();
-    let answer_summary = if !selected_labels.is_empty() {
-        compact_one_line_text(&selected_labels.join(" · "))
-    } else {
-        compact_one_line_text(question)
+    let note_clean = custom_note.trim();
+    let answer_summary = match (selected_labels.is_empty(), note_clean.is_empty()) {
+        (false, false) => compact_one_line_text(&format!(
+            "{} — {}",
+            selected_labels.join(" · "),
+            note_clean
+        )),
+        (false, true) => compact_one_line_text(&selected_labels.join(" · ")),
+        (true, false) => compact_one_line_text(note_clean),
+        (true, true) => compact_one_line_text(question),
     };
-    let tooltip_full = if !selected_labels.is_empty() && !question.trim().is_empty() {
+    let tooltip_full = if (!selected_labels.is_empty() || !note_clean.is_empty())
+        && !question.trim().is_empty()
+    {
         format!(
             "{}\n→ {}",
             compact_one_line_text(question),
@@ -591,15 +789,37 @@ fn render_submitted_ask_user_row(
                             .child(question.to_owned())
                             .test_support(),
                     )
-                    .child(render_ask_user_options_list(
-                        app_state,
-                        id,
-                        options,
-                        selected_ids,
-                        multi_select,
-                        true,
-                        palette,
-                    )),
+                    .when(!options.is_empty(), |col| {
+                        col.child(render_ask_user_options_list(
+                            app_state,
+                            id,
+                            options,
+                            selected_ids,
+                            multi_select,
+                            true,
+                            palette,
+                        ))
+                    })
+                    .when(!note_clean.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_2p5()
+                                .py_1p5()
+                                .rounded(palette.controls.radius_md)
+                                .bg(palette.bg_surface_elevated)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_secondary)
+                                .child(format!(
+                                    "{}: {}",
+                                    tr(locale, "Note", "补充说明"),
+                                    note_clean
+                                )),
+                        )
+                    }),
             )
         })
         .test_support()
@@ -614,6 +834,7 @@ pub(super) fn render_ask_user_card(
     options: &[QuestionOption],
     selected_ids: &[String],
     multi_select: bool,
+    custom_note: &str,
     submitted: bool,
     participant: Option<&ParticipantTag>,
     expanded: bool,
@@ -627,6 +848,7 @@ pub(super) fn render_ask_user_card(
         options,
         selected_ids,
         multi_select,
+        custom_note,
         submitted,
         participant,
         false,
@@ -644,6 +866,7 @@ pub(super) fn render_ask_user_card_ex(
     options: &[QuestionOption],
     selected_ids: &[String],
     multi_select: bool,
+    custom_note: &str,
     submitted: bool,
     participant: Option<&ParticipantTag>,
     docked: bool,
@@ -659,6 +882,7 @@ pub(super) fn render_ask_user_card_ex(
             options,
             selected_ids,
             multi_select,
+            custom_note,
             participant,
             expanded,
             palette,
@@ -723,15 +947,17 @@ pub(super) fn render_ask_user_card_ex(
                         .test_support(),
                 ),
         )
-        .child(render_ask_user_options_list(
-            app_state,
-            id,
-            options,
-            selected_ids,
-            multi_select,
-            submitted,
-            palette,
-        ))
+        .when(!options.is_empty(), |col| {
+            col.child(render_ask_user_options_list(
+                app_state,
+                id,
+                options,
+                selected_ids,
+                multi_select,
+                submitted,
+                palette,
+            ))
+        })
         .when(!submitted && !docked, |this| {
             this.child(render_ask_user_footer(app_state, id, palette, locale))
         })

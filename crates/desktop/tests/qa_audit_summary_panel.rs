@@ -2075,3 +2075,71 @@ fn ui_summary_overview_full_parity_nav_acp_subagents_bg_jobs_and_artifacts(
         IntegrationsTab::Capabilities
     );
 }
+
+#[gpui_kit::test]
+fn ui_summary_schedule_click_expands_inline_and_editor_back_returns_to_workspace(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::state::PrimaryMode;
+
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_empty_thread(cx);
+    let now = chrono::Utc::now().timestamp_millis();
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    ui.store_update(cx, |s| {
+        s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
+        s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Expanded;
+        s.summary_expand.narrow_overlay_expanded = true;
+        s.timelines.entry(tid.clone()).or_default().push(TimelineItem::UserMessage {
+            id: "u-sched-ux".into(),
+            text: "Monitor run".into(),
+            chips: Vec::new(),
+            timestamp: "now".into(),
+            target_member_handles: Vec::new(),
+        });
+        let task: ScheduledTask = serde_json::from_value(serde_json::json!({
+            "id": "sched-inline-1",
+            "title": "Run progress check",
+            "prompt": "Check benchmark progress and summarize findings",
+            "threadId": tid,
+            "trigger": { "kind": "once", "runAtMs": now + 600_000 },
+            "enabled": true,
+            "createdAtMs": now,
+            "updatedAtMs": now,
+            "nextRunAtMs": now + 600_000,
+            "lastStatus": "idle",
+            "runCount": 0,
+            "tzOffsetSecs": 28800
+        }))
+        .unwrap();
+        s.scheduled_tasks.push(task);
+    });
+    ui.render(cx);
+
+    // 1. Clicking the schedule row expands inline detail without leaving Workspace.
+    ui.assert_visible(cx, "sum-sched-open-sched-inline-1");
+    ui.click(cx, "sum-sched-open-sched-inline-1");
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Workspace,
+        "Clicking a schedule row in Summary Panel must not jump into the Schedules Editor"
+    );
+    ui.assert_visible(cx, "sum-sched-detail-sched-inline-1");
+    ui.assert_visible(cx, "sum-sched-edit-sched-inline-1");
+
+    // 2. Clicking explicit Edit enters Schedule Editor with return-to-workspace flag.
+    ui.click(cx, "sum-sched-edit-sched-inline-1");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Schedules);
+    ui.assert_visible(cx, "schedule-editor");
+    ui.assert_visible(cx, "schedules-up");
+
+    // 3. Clicking Back (`schedules-up`) returns directly to Workspace, NOT Schedules list.
+    ui.click(cx, "schedules-up");
+    assert_eq!(
+        ui.store_read(cx, |s| s.primary_mode),
+        PrimaryMode::Workspace,
+        "Back from Schedule Editor opened via Workspace must return directly to Workspace"
+    );
+    ui.assert_absent(cx, "schedules-page");
+}

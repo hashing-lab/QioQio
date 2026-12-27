@@ -316,16 +316,12 @@ fn nav_row_shell(
         .w_full()
         .min_w_0()
         .px_2()
-        .py_1p5()
-        .rounded_md()
+        .min_h(palette.controls.default_h)
+        .rounded(palette.controls.radius_md)
         .items_center()
         .justify_between()
         .gap_2()
-        .when(active, |row| {
-            row.bg(palette.bg_row_active)
-                .border_1()
-                .border_color(palette.border_subtle)
-        })
+        .when(active, |row| row.bg(palette.bg_row_active))
         .hover(move |s| s.bg(hover_bg))
 }
 

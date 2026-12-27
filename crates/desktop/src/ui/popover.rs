@@ -79,9 +79,9 @@ struct TriggerBoundsState {
 }
 
 type TriggerBuilder = Box<dyn FnOnce(bool, &Window, &App) -> AnyElement>;
-type ContentBuilder =
+pub(super) type ContentBuilder =
     Box<dyn FnOnce(&mut PopoverState, &mut Window, &mut Context<PopoverState>) -> AnyElement>;
-type OpenChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
+pub(super) type OpenChangeHandler = Rc<dyn Fn(&bool, &mut Window, &mut App)>;
 
 /// Auto-flipping floating popover backed by `gpui_kit::base::Positioner::side`.
 ///
@@ -127,6 +127,11 @@ impl FloatingPopover {
             overlay_closable: true,
             on_open_change: None,
         }
+    }
+
+    /// Reuse the picker in a shared popover, with a single focus and dismissal scope.
+    pub(super) fn into_panel(self) -> (ContentBuilder, Option<OpenChangeHandler>) {
+        (self.content.expect("embedded picker must have content"), self.on_open_change)
     }
 
     /// Preferred side of the trigger to open on; automatically flips to the opposite side if it

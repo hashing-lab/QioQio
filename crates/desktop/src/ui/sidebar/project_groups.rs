@@ -157,7 +157,7 @@ pub(super) fn render_project_section_bar(
                                 .py(px(4.5))
                                 .gap(px(9.0))
                                 .items_center()
-                                .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                                .map(crate::ui::controls::style_menu_row)
                                 .hover(|s| s.bg(pal_pop.action_hover()))
                                 .active(|s| s.bg(pal_pop.bg_row_active))
                                 .on_click(move |_, window, cx| {
@@ -192,7 +192,7 @@ pub(super) fn render_project_section_bar(
                                 .py(px(4.5))
                                 .gap(px(9.0))
                                 .items_center()
-                                .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+                                .map(crate::ui::controls::style_menu_row)
                                 .hover(|s| s.bg(pal_pop.action_hover()))
                                 .active(|s| s.bg(pal_pop.bg_row_active))
                                 .on_click(move |_, window, cx| {
@@ -368,13 +368,19 @@ pub(super) fn render_project_section_bar(
                 ControlSize::Compact,
                 palette,
             )
-            .tooltip(tr(locale, "Add project", "添加项目")),
+            .tooltip(tr(
+                locale,
+                "New general chat or add project",
+                "新建普通会话或添加项目",
+            )),
         )
         .content(move |_, _, cx| {
+            let pop_standalone = cx.entity();
             let pop_folder = cx.entity();
             let pop_ssh = cx.entity();
             let pop_new = cx.entity();
             let pop_clone = cx.entity();
+            let st_standalone = st_add_pop.clone();
             let st_folder = st_add_pop.clone();
             let st_ssh = st_add_pop.clone();
             let st_new = st_add_pop.clone();
@@ -388,9 +394,34 @@ pub(super) fn render_project_section_bar(
                         .p(px(FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                         .child(add_project_menu_row(
+                            "sb-add-standalone-chat",
+                            LucideIcon::MessageSquare,
+                            tr(locale, "New general chat", "新建普通会话"),
+                            Some(tr(
+                                locale,
+                                "No fixed project — allocates a clean per-session directory (~/.qioqio/workspaces/)",
+                                "不挂载固定项目，自动分配独立干净会话目录 (~/.qioqio/workspaces/)",
+                            )),
+                            &pal_add,
+                            move |window, cx| {
+                                pop_standalone.update(cx, |p, cx| p.dismiss(window, cx));
+                                st_standalone.update(cx, |s, cx| {
+                                    s.store.create_standalone_thread();
+                                    s.probe_acp_models_for_backend(
+                                        s.store.active_agent_backend,
+                                        false,
+                                        cx,
+                                    );
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(bubble_divider(&pal_add))
+                        .child(add_project_menu_row(
                             "sb-add-proj-new",
                             LucideIcon::FolderPlus,
                             tr(locale, "New project", "创建项目"),
+                            None,
                             &pal_add,
                             move |window, cx| {
                                 pop_new.update(cx, |p, cx| p.dismiss(window, cx));
@@ -412,6 +443,7 @@ pub(super) fn render_project_section_bar(
                             "sb-add-proj-folder",
                             LucideIcon::FolderOpen,
                             tr(locale, "Open local folder", "打开本地文件夹"),
+                            None,
                             &pal_add,
                             move |window, cx| {
                                 pop_folder.update(cx, |p, cx| p.dismiss(window, cx));
@@ -422,6 +454,7 @@ pub(super) fn render_project_section_bar(
                             "sb-add-proj-ssh",
                             LucideIcon::Terminal,
                             tr(locale, "Open remote SSH…", "SSH 打开远程文件夹…"),
+                            None,
                             &pal_add,
                             move |window, cx| {
                                 pop_ssh.update(cx, |p, cx| p.dismiss(window, cx));
@@ -434,6 +467,7 @@ pub(super) fn render_project_section_bar(
                             "sb-add-proj-clone",
                             LucideIcon::Link,
                             tr(locale, "Clone Git repo", "克隆 Git 仓库"),
+                            None,
                             &pal_add,
                             move |window, cx| {
                                 pop_clone.update(cx, |p, cx| p.dismiss(window, cx));
@@ -453,7 +487,7 @@ pub(super) fn render_project_section_bar(
         });
 
     h_flex()
-        .px_1()
+        .px_0()
         .pt_1()
         .pb_0p5()
         .items_center()
@@ -472,10 +506,12 @@ fn add_project_menu_row(
     id: &'static str,
     icon: LucideIcon,
     label: &str,
+    tooltip_text: Option<&str>,
     palette: &DesktopPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let pal = *palette;
+    let tip = tooltip_text.map(str::to_owned);
     h_flex()
         .id(id)
         .cursor_pointer()
@@ -485,9 +521,12 @@ fn add_project_menu_row(
         .py(px(4.5))
         .gap(px(9.0))
         .items_center()
-        .rounded(px(FLOATING_BUBBLE_ROW_RADIUS))
+        .map(crate::ui::controls::style_menu_row)
         .hover(move |s| s.bg(pal.action_hover()))
         .active(move |s| s.bg(pal.bg_row_active))
+        .when_some(tip, |el, tip_text| {
+            el.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
+        })
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(
             Icon::new(icon)
@@ -572,17 +611,14 @@ pub(super) fn render_project_grouped_threads(
             .into_any_element();
     }
 
-    // Group non-pinned threads by project_id
+    // Group non-pinned project threads by project_id (standalone chats live in "Recent" above Projects)
     let mut threads_by_proj: HashMap<&str, Vec<&Thread>> = HashMap::new();
-    let mut orphan_threads: Vec<&Thread> = Vec::new();
     for th in sorted_recent {
         if find_project(projects, &th.project_id).is_some() {
             threads_by_proj
                 .entry(th.project_id.as_str())
                 .or_default()
                 .push(th);
-        } else {
-            orphan_threads.push(th);
         }
     }
 
@@ -673,8 +709,8 @@ pub(super) fn render_project_grouped_threads(
                         .cursor_pointer()
                         .w_full()
                         .min_w_0()
-                        .h(px(30.0))
-                        .px(px(8.0))
+                        .h(palette.controls.default_h)
+                        .px_2()
                         .gap_2()
                         .items_center()
                         .rounded(palette.controls.radius_md)
@@ -886,7 +922,7 @@ pub(super) fn render_project_grouped_threads(
                                 .id(ElementId::Name(format!("sb-proj-more-{}", proj.id).into()))
                                 .cursor_pointer()
                                 .w_full()
-                                .h(px(28.0))
+                                .h(palette.controls.compact_h)
                                 .pl(px(28.0))
                                 .pr(px(8.0))
                                 .items_center()
@@ -929,43 +965,6 @@ pub(super) fn render_project_grouped_threads(
                     |group, delta| group.opacity(motion::incoming_opacity(delta)),
                 )
         }))
-        .when(!orphan_threads.is_empty(), |col| {
-            col.child(
-                v_flex()
-                    .id("sb-no-project-grp")
-                    .gap(px(1.5))
-                    .pt_1()
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .text_size(palette.fonts.micro)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(tr(locale, "No Project", "无项目")),
-                    )
-                    .children(orphan_threads.into_iter().map(|thread| {
-                        render_orca_thread_row(
-                            app_state,
-                            store.active_context_menu.is_none(),
-                            cx.reduce_motion(),
-                            rows,
-                            thread,
-                            store.thread_agent_backend(&thread.id),
-                            None,
-                            active_thread_id == Some(thread.id.as_str()),
-                            false,
-                            false,
-                            "recent",
-                            timeline_scroll_y,
-                            density,
-                            locale,
-                            palette,
-                            cx,
-                        )
-                    })),
-            )
-        })
         .test_support()
         .into_any_element()
 }

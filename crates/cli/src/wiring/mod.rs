@@ -101,7 +101,10 @@ pub use eval_cmd::exec_eval;
 pub use exec_run::{exec_run, exec_run_with_resume, exec_run_with_resume_continue};
 pub use mission_cmd::exec_mission;
 pub use worker_cmd::exec_worker;
-pub use stream_json::{exec_run_stream_json, exec_run_stream_json_with_resume};
+pub use stream_json::{
+    exec_run_stream_json, exec_run_stream_json_with_resume,
+    exec_run_stream_json_with_resume_continue,
+};
 pub(crate) use exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
 pub(crate) use external_exec::{
     build_external_sandbox_spec, execute_external_with_guards,

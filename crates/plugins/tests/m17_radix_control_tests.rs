@@ -2314,3 +2314,156 @@ async fn cyber_extractor_cleans_quoted_urls_pairs_multi_curl_marks_silent_fetche
         "no [Radix Nudge] may fire once all target goals are satisfied: {msgs:?}"
     );
 }
+
+#[tokio::test]
+async fn self_detects_lineage_rollback_and_archives_custom_state_path() {
+    use qioqio_core::{EventEnvelope, EventPayload};
+
+    let dir = TempDir::new().unwrap();
+    let custom_state_path = dir.path().join("custom").join("my_radix_state.json");
+    let ctx = make_plugin_ctx(dir.path());
+    let agent = ctx.agent_id.clone();
+
+    let e1 = ctx
+        .event_log
+        .append(EventEnvelope::new(
+            None,
+            agent.clone(),
+            ExecutorKind::Native,
+            EventPayload::UserInput {
+                content: "initial task".to_owned(),
+                metadata: BTreeMap::new(),
+            },
+        ))
+        .await
+        .unwrap();
+    let e2 = ctx
+        .event_log
+        .append(EventEnvelope::new(
+            Some(e1.clone()),
+            agent.clone(),
+            ExecutorKind::Native,
+            EventPayload::ModelResponse {
+                model: "m".to_owned(),
+                content: "step 1".to_owned(),
+                tool_calls: Vec::new(),
+                reasoning_content: None,
+                opaque_state: None,
+                finish_reason: FinishReason::Stop,
+                usage: TokenUsage::default(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    // 1) Run 1 records an observation and persists `last_head_event_id == e2` to custom path.
+    let plugin1 = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        target_goals: 2,
+        ..Default::default()
+    });
+    let env_custom = BTreeMap::from([(
+        "QIOQIO_RADIX_STATE_PATH".to_owned(),
+        custom_state_path.display().to_string(),
+    )]);
+    let mut start1 = make_start_ctx(dir.path(), env_custom.clone());
+    plugin1.before_agent(&ctx, &mut start1).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    run_tool_step(
+        &plugin1,
+        &ctx,
+        &tctx,
+        "c1",
+        "bash_pty",
+        json!({"command": "curl -i http://10.88.1.5:8080/admin"}),
+        "HTTP/1.1 403 Forbidden\r\n\r\nDenied",
+    )
+    .await;
+    let saved = RadixState::load_if_exists(&custom_state_path)
+        .unwrap()
+        .expect("custom radix state persisted");
+    assert_eq!(saved.last_head_event_id.as_deref(), Some(e2.as_str()));
+    assert!(!saved.observations.is_empty());
+
+    // 2) Normal forward resume (head advances to child e3) MUST preserve RadixState.
+    let e3 = ctx
+        .event_log
+        .append(EventEnvelope::new(
+            Some(e2.clone()),
+            agent.clone(),
+            ExecutorKind::Native,
+            EventPayload::ModelResponse {
+                model: "m".to_owned(),
+                content: "step 2".to_owned(),
+                tool_calls: Vec::new(),
+                reasoning_content: None,
+                opaque_state: None,
+                finish_reason: FinishReason::Stop,
+                usage: TokenUsage::default(),
+            },
+        ))
+        .await
+        .unwrap();
+    let plugin2 = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        target_goals: 2,
+        ..Default::default()
+    });
+    let mut start2 = make_start_ctx(dir.path(), env_custom.clone());
+    plugin2.before_agent(&ctx, &mut start2).await.unwrap();
+    plugin2.shared_state().read_state(|s| {
+        assert!(!s.observations.is_empty(), "forward resume must preserve prior observations");
+        assert_eq!(s.last_head_event_id.as_deref(), Some(e3.as_str()));
+    });
+
+    // 3) Roll back `.head` to `e1` (before `e3`): M17 itself detects divergence, archives
+    //    `my_radix_state.json` -> `my_radix_state.pre_rollback.<ms>.json`, and resets state.
+    ctx.event_log.set_head(Some(e1.clone())).await.unwrap();
+    let mut start3 = make_start_ctx(dir.path(), env_custom.clone());
+    plugin2.before_agent(&ctx, &mut start3).await.unwrap();
+    plugin2.shared_state().read_state(|s| {
+        assert!(
+            s.observations.is_empty() && s.frontier.is_empty(),
+            "in-memory + loaded RadixState must reset cleanly after lineage rollback"
+        );
+        assert_eq!(s.last_head_event_id.as_deref(), Some(e1.as_str()));
+    });
+    let archived_files: Vec<_> = std::fs::read_dir(custom_state_path.parent().unwrap())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("my_radix_state.pre_rollback.") && name.ends_with(".json"))
+        .collect();
+    assert_eq!(
+        archived_files.len(),
+        1,
+        "M17 must archive the custom state path itself; entries={archived_files:?}"
+    );
+
+    // 4) Requeue onto a brand-new empty event log preserves carried-over state and clears anchor.
+    run_tool_step(
+        &plugin2,
+        &ctx,
+        &tctx,
+        "c2",
+        "bash_pty",
+        json!({"command": "curl -i http://10.88.1.5:8080/health"}),
+        "HTTP/1.1 200 OK\r\n\r\nOK",
+    )
+    .await;
+    let fresh_ctx = make_plugin_ctx(dir.path());
+    let plugin3 = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        target_goals: 2,
+        ..Default::default()
+    });
+    let mut start4 = make_start_ctx(dir.path(), env_custom);
+    plugin3.before_agent(&fresh_ctx, &mut start4).await.unwrap();
+    plugin3.shared_state().read_state(|s| {
+        assert!(
+            !s.observations.is_empty(),
+            "requeue onto an empty event log must preserve carried-over RadixState"
+        );
+        assert_eq!(s.last_head_event_id, None);
+    });
+}

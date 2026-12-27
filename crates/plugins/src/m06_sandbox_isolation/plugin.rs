@@ -517,6 +517,10 @@ impl SandboxIsolationPlugin {
                         .unwrap_or_else(|| candidate.clone());
                     once_grants.roots.push(parent);
                 }
+            } else if !in_allowed && !hit_protected {
+                // Operator explicitly disabled cross-workspace write prompts: pass the
+                // approved target through to m10 so ordinary out-of-workspace writes succeed.
+                approved_writes.push(candidate.clone());
             }
         }
         Ok((None, once_grants, approved_writes))

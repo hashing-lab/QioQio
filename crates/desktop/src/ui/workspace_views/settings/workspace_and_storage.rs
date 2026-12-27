@@ -40,6 +40,11 @@ pub(super) fn render_settings_git_worktrees_tab(
                 .border_t_1()
                 .border_color(palette.border_subtle)
                 .child(flat_info_row(
+                    tr(locale, "Default agent", "默认 Agent"),
+                    cfg.default_agent_backend.display_name(),
+                    palette,
+                ))
+                .child(flat_info_row(
                     tr(locale, "Default model", "默认模型"),
                     &cfg.default_model_id,
                     palette,

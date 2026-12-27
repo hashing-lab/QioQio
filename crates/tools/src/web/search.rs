@@ -384,7 +384,17 @@ impl WebSearchTool {
             }
         }
 
-        // 3. Final keyless public academic/reference fallback
+        // 3. Final keyless public academic/reference fallback (opt-in for research profiles only;
+        //    general/dev/audit profiles fail fast instead of returning unrelated academic papers).
+        if !self.config.allow_academic_fallback {
+            if attempt_errors.is_empty() {
+                attempt_errors.push(
+                    "no general web search provider configured (configure TAVILY_API_KEY / BRAVE_API_KEY / EXA_API_KEY / SEARXNG_URL or enable browser extension; pass provider=\"public_academic\"|\"wikipedia\"|\"arxiv\" explicitly for academic lookup)"
+                        .to_owned(),
+                );
+            }
+            return None;
+        }
         match PublicAcademicFallbackProvider.search(query, rt).await {
             Ok(out) => Some(out),
             Err(err) => {

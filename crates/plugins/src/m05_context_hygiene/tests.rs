@@ -908,3 +908,51 @@ async fn m05_l1_spills_minified_long_line_and_binary_while_skipping_clean_self_b
     assert!(read_out.offloaded_path.is_none());
     assert_eq!(read_out.content, clean_read);
 }
+
+#[tokio::test]
+async fn m05_compaction_digest_retains_early_observed_endpoints_across_tail_window() {
+    let bb = InMemoryBlackboardStore::new();
+    let mut msgs = vec![
+        ChatMessage::user("Investigate service workflow"),
+        ChatMessage::assistant_tool_calls(
+            "Confirmed service route http://10.93.10.10:80/resume?name=alice&secret=very_long_value and relay 10.93.10.10:1080",
+            vec![ToolCallSpec::new(
+                ToolCallId::from_string("c0"),
+                "bash_pty",
+                json!({ "command": "curl http://10.93.10.10:80/resume?name=alice" }),
+            )],
+        ),
+        ChatMessage::tool_result(ToolCallId::from_string("c0"), "bash_pty", "HTTP/1.1 200 OK"),
+    ];
+    // Push 35 later tool turns so the early entry ages past MAX_TOOL_LEDGER_ITEMS (28).
+    for i in 1..=35 {
+        let cid = ToolCallId::from_string(format!("c{i}"));
+        msgs.push(ChatMessage::assistant_tool_calls(
+            format!("Step {i} probe"),
+            vec![ToolCallSpec::new(
+                cid.clone(),
+                "bash_pty",
+                json!({ "command": format!("echo step_{i}") }),
+            )],
+        ));
+        msgs.push(ChatMessage::tool_result(cid, "bash_pty", format!("step_{i}")));
+    }
+
+    let summary = digest::build_compaction_digest(&msgs, 0, None, &bb).await;
+    assert!(
+        summary.contains("[Observed Endpoints & Handles]"),
+        "digest must include observed endpoints section:\n{summary}"
+    );
+    assert!(
+        summary.contains("http://10.93.10.10:80/resume?name=&secret="),
+        "early URL path + param keys (without query values) must survive compaction:\n{summary}"
+    );
+    assert!(
+        !summary.contains("very_long_value"),
+        "query values must be stripped when normalizing endpoints:\n{summary}"
+    );
+    assert!(
+        summary.contains("10.93.10.10:1080"),
+        "early host:port handle must survive compaction:\n{summary}"
+    );
+}

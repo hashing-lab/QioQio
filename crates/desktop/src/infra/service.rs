@@ -857,6 +857,12 @@ impl AgentBackend {
         }
     }
 
+    /// Stable TOML map key for persisting per-backend preferences (e.g. last selected model).
+    #[must_use]
+    pub fn config_key(self) -> &'static str {
+        self.executor_flag().unwrap_or("native")
+    }
+
     #[must_use]
     pub fn primary_binary(self) -> &'static str {
         match self {

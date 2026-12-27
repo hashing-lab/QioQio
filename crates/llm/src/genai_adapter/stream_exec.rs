@@ -12,6 +12,7 @@ use genai::chat::{ChatStream, ChatStreamEvent};
 
 use qioqio_core::{
     CoreError, CoreResult, FinishReason, LlmRequest, LlmResponse, LlmStream, LlmStreamChunk,
+    ToolCallId,
 };
 use tokio::sync::mpsc;
 
@@ -52,22 +53,63 @@ pub(super) fn hint_stream(resp: LlmResponse) -> LlmStream {
     rx
 }
 
-fn finish_stream(response: LlmResponse) -> CoreResult<LlmStreamChunk> {
-    // The SDK preserves an unparseable argument buffer as a JSON string.
-    // Function calls use object arguments. Length stops are handled by the
-    // output-ceiling recovery path and the engine never dispatches their calls.
-    if !matches!(
+/// Argument object marker left in place of a tool call whose streamed/returned
+/// JSON arguments could not be parsed into a JSON object.
+pub(super) const MALFORMED_TOOL_ARG_KEY: &str = "__qioqio_malformed_tool_arguments";
+
+/// Sanitizes non-object tool call arguments into a recoverable turn instead of
+/// aborting the session mid-run.
+///
+/// The SDK preserves an unparseable argument buffer as a JSON string. Function
+/// calls require object arguments on the wire (Anthropic/OpenAI reject string
+/// `tool_use.input` on the next turn). Replacing malformed arguments with a
+/// valid placeholder object and marking `FinishReason::Length` causes the
+/// engine to skip executing the broken wave, return paired error `ToolResult`s,
+/// and let the model retry cleanly on the next step.
+pub(super) fn sanitize_malformed_tool_calls(response: &mut LlmResponse) {
+    if matches!(
         response.finish_reason,
         FinishReason::Length | FinishReason::ContentFilter
-    ) && response
+    ) {
+        return;
+    }
+    let malformed_names: Vec<String> = response
         .tool_calls
         .iter()
-        .any(|call| !call.arguments.is_object())
-    {
-        return Err(CoreError::Model(
-            "model stream ended with invalid tool arguments".to_owned(),
-        ));
+        .filter(|call| !call.arguments.is_object())
+        .map(|call| call.name.clone())
+        .collect();
+    if malformed_names.is_empty() {
+        return;
     }
+    tracing::warn!(
+        model = %response.model,
+        tools = %malformed_names.join(","),
+        "model emitted malformed non-object tool arguments; converting to recoverable turn instead of aborting"
+    );
+    for (index, call) in response.tool_calls.iter_mut().enumerate() {
+        if !call.arguments.is_object() {
+            call.arguments = serde_json::json!({ MALFORMED_TOOL_ARG_KEY: true });
+        }
+        if call.call_id.as_str().is_empty() {
+            call.call_id = ToolCallId::from(format!("malformed-{index}").as_str());
+        }
+    }
+    response.finish_reason = FinishReason::Length;
+    let note = format!(
+        "[malformed_tool_arguments] Tool call(s) ({}) emitted invalid JSON arguments and were NOT executed. Re-emit the call with valid JSON object arguments (keep payloads concise and escape quotes carefully).",
+        malformed_names.join(", ")
+    );
+    if response.content.trim().is_empty() {
+        response.content = note;
+    } else {
+        response.content.push_str("\n\n");
+        response.content.push_str(&note);
+    }
+}
+
+fn finish_stream(mut response: LlmResponse) -> CoreResult<LlmStreamChunk> {
+    sanitize_malformed_tool_calls(&mut response);
     Ok(LlmStreamChunk::Done(response))
 }
 
@@ -270,5 +312,87 @@ impl GenaiLlmProvider {
         });
 
         rx
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::{TokenUsage, ToolCallSpec};
+    use serde_json::json;
+
+    fn sample_response(tool_calls: Vec<ToolCallSpec>, finish_reason: FinishReason) -> LlmResponse {
+        LlmResponse {
+            model: "test-model".to_owned(),
+            content: String::new(),
+            reasoning_content: None,
+            tool_calls,
+            usage: TokenUsage::default(),
+            finish_reason,
+            opaque_state: None,
+        }
+    }
+
+    #[test]
+    fn finish_stream_keeps_valid_tool_calls_intact() {
+        let resp = sample_response(
+            vec![ToolCallSpec::new(
+                ToolCallId::from("call_1"),
+                "bash_pty",
+                json!({"command": "echo ok"}),
+            )],
+            FinishReason::ToolCalls,
+        );
+        let chunk = finish_stream(resp).expect("valid call must succeed");
+        let LlmStreamChunk::Done(done) = chunk else {
+            panic!("expected Done chunk");
+        };
+        assert_eq!(done.finish_reason, FinishReason::ToolCalls);
+        assert_eq!(done.tool_calls[0].arguments, json!({"command": "echo ok"}));
+        assert!(done.content.is_empty());
+    }
+
+    #[test]
+    fn finish_stream_recovers_malformed_tool_arguments_without_aborting() {
+        let resp = sample_response(
+            vec![ToolCallSpec {
+                call_id: ToolCallId::from("call_bad"),
+                name: "fact_record".to_owned(),
+                arguments: json!("{\"claim\":\"unterminated"),
+                opaque_state: None,
+            }],
+            FinishReason::ToolCalls,
+        );
+        let chunk = finish_stream(resp).expect("malformed args must recover instead of Err");
+        let LlmStreamChunk::Done(done) = chunk else {
+            panic!("expected Done chunk");
+        };
+        assert_eq!(done.finish_reason, FinishReason::Length);
+        assert!(done.tool_calls[0].arguments.is_object());
+        assert_eq!(
+            done.tool_calls[0].arguments,
+            json!({ MALFORMED_TOOL_ARG_KEY: true })
+        );
+        assert!(done.content.contains("[malformed_tool_arguments]"));
+        assert!(done.content.contains("fact_record"));
+    }
+
+    #[test]
+    fn finish_stream_leaves_length_responses_untouched() {
+        let resp = sample_response(
+            vec![ToolCallSpec {
+                call_id: ToolCallId::from("call_len"),
+                name: "write".to_owned(),
+                arguments: json!("{\"content\":\"cut"),
+                opaque_state: None,
+            }],
+            FinishReason::Length,
+        );
+        let chunk = finish_stream(resp).expect("length stop passes through");
+        let LlmStreamChunk::Done(done) = chunk else {
+            panic!("expected Done chunk");
+        };
+        assert_eq!(done.finish_reason, FinishReason::Length);
+        assert!(done.content.is_empty());
     }
 }

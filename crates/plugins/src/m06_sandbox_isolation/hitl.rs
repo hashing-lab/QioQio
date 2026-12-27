@@ -62,6 +62,7 @@ impl SandboxIsolationPlugin {
                 question: question.clone(),
                 options: options.clone(),
                 default_option: Some(default_choice.to_owned()),
+                multi_select: false,
                 high_risk,
             })
             .await?;
@@ -100,6 +101,7 @@ impl SandboxIsolationPlugin {
                     ),
                     options: vec!["y) Confirm Allow".to_owned(), "n) Cancel".to_owned()],
                     default_option: Some("n) Cancel".to_owned()),
+                    multi_select: false,
                     high_risk: true,
                 })
                 .await?;

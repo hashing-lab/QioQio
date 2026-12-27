@@ -130,6 +130,10 @@ impl AppState {
         let new_title = format!("{base_title} · {}", req.to_backend.short_label());
 
         self.store.active_agent_backend = req.to_backend;
+        if self.store.config.default_agent_backend != req.to_backend {
+            self.store.config.default_agent_backend = req.to_backend;
+            let _ = self.store.config.save(&self.store.config_path);
+        }
         if req.to_backend != AgentBackend::Native {
             self.store.model_picker_provider = None;
         }

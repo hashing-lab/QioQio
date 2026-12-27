@@ -1875,9 +1875,9 @@ fn render_assistant_turn_inner(
                                     options,
                                     selected_ids,
                                     multi_select,
+                                    custom_note,
                                     submitted: true,
                                     participant,
-                                    ..
                                 } => {
                                     prev_was_process = true;
                                     seg_els.push(
@@ -1892,6 +1892,7 @@ fn render_assistant_turn_inner(
                                                 options,
                                                 selected_ids,
                                                 *multi_select,
+                                                custom_note,
                                                 true,
                                                 participant.as_ref(),
                                                 view.expanded_submitted_ask_users

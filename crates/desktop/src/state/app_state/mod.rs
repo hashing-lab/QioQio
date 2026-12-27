@@ -604,6 +604,9 @@ pub struct DesktopStore {
     pub summary_anim_generation: u64,
     pub(crate) schedule_capture_workspace_scroll: bool,
     pub(crate) schedule_page: SchedulePage,
+    /// True when the user entered `SchedulePage::Editor` directly from `PrimaryMode::Workspace`
+    /// so Back / Cancel returns straight to the active conversation instead of the Schedules list.
+    pub(crate) schedule_editor_return_to_workspace: bool,
     pub(crate) schedule_advanced_open: bool,
     pub(crate) schedule_delete_target: Option<String>,
     pub schedule_draft: ScheduleDraftState,
@@ -627,6 +630,8 @@ pub struct DesktopStore {
     pub integrations_tab: IntegrationsTab,
     pub rail_open: bool,
     pub approvals_drawer_open: bool,
+    pub pending_dock_collapsed: bool,
+    pub pending_dock_selected_id: Option<String>,
     pub sidebar_open: bool,
     pub sidebar_search_open: bool,
     pub dev_mock_mode: bool,
@@ -654,6 +659,9 @@ pub struct DesktopStore {
     pub research_ui: ResearchUiState,
     pub web_expanded: bool,
     pub web_tabs: HashMap<WebTabId, WebTabState>,
+    /// Tracks loopback preview/monitor URLs already auto-opened per thread so manually
+    /// closing or hiding a preview tab does not re-open it on subsequent updates.
+    pub(crate) auto_opened_web_urls: HashMap<ThreadId, std::collections::HashSet<String>>,
     pub web_lru_live_order: Vec<WebTabId>,
     pub(crate) web_live_frames: HashMap<WebTabId, Arc<gpui_kit::RenderImage>>,
     pub web_viewport_bounds: Option<(u32, u32, f32)>,

@@ -745,6 +745,75 @@ fn clip_inline_chars(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn normalize_ident_tokens(raw: &str) -> Vec<String> {
+    raw.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 2)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Checks whether a search hit provides enough specificity to justify unsolicited passive
+/// injection when a cue matches multiple distinct components (ambiguity disambiguation).
+fn hit_disambiguates_cue(
+    hit: &FactSearchHit,
+    product: &str,
+    observed_version: Option<&str>,
+    all_cue_tokens: &BTreeSet<String>,
+) -> bool {
+    let prod_tokens = normalize_ident_tokens(product);
+    let comp_tokens = normalize_ident_tokens(&hit.fact.scope.component);
+    if !comp_tokens.is_empty() {
+        // (a) Exact normalized component match (e.g. component="Vendor" for cue="vendor").
+        if comp_tokens == prod_tokens {
+            return true;
+        }
+        // (b) Component fully covered by observed cue tokens, or a non-leading distinguishing
+        //     token (beyond the umbrella prefix) appears in the cue batch.
+        if comp_tokens.iter().all(|tok| all_cue_tokens.contains(tok))
+            || comp_tokens
+                .iter()
+                .skip(1)
+                .any(|tok| !prod_tokens.contains(tok) && all_cue_tokens.contains(tok))
+        {
+            return true;
+        }
+    }
+    // (c) Explicit numeric version-range match confirmed without scope drift.
+    let fact_ver = hit.fact.scope.version_range.trim();
+    observed_version.is_some()
+        && !fact_ver.is_empty()
+        && fact_ver.chars().any(|c| c.is_ascii_digit())
+        && hit.score_breakdown.multiplicative.scope_drift_factor >= 1.0
+}
+
+/// Filters candidate hits for a single passive-recall cue.
+///
+/// Unambiguous cues (at most one distinct normalized `scope.component` among hits) pass through
+/// unchanged with zero recall loss. Ambiguous umbrella cues (hitting >=2 distinct components)
+/// only inject hits that pass [`hit_disambiguates_cue`].
+fn filter_cue_hits_for_passive_recall(
+    cue_hits: Vec<(FactSearchHit, &'static str)>,
+    product: &str,
+    observed_version: Option<&str>,
+    all_cue_tokens: &BTreeSet<String>,
+) -> Vec<(FactSearchHit, &'static str)> {
+    let distinct_components: BTreeSet<String> = cue_hits
+        .iter()
+        .filter_map(|(hit, _)| {
+            let toks = normalize_ident_tokens(&hit.fact.scope.component);
+            (!toks.is_empty()).then(|| toks.join(" "))
+        })
+        .collect();
+    if distinct_components.len() <= 1 {
+        return cue_hits;
+    }
+    cue_hits
+        .into_iter()
+        .filter(|(hit, _)| hit_disambiguates_cue(hit, product, observed_version, all_cue_tokens))
+        .collect()
+}
+
 impl FactRecallProvider for FactCloudPlugin {
     fn provider_id(&self) -> &str {
         PLUGIN_ID
@@ -773,9 +842,9 @@ impl FactRecallProvider for FactCloudPlugin {
             .open_store_checked(&ctx.workspace_root, &ctx.work_dir)
             .ok()?;
 
-        let mut best_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
+        let mut parsed_cues: Vec<(String, Option<String>)> = Vec::new();
         let mut seen_queries: BTreeSet<String> = BTreeSet::new();
-
+        let mut all_cue_tokens: BTreeSet<String> = BTreeSet::new();
         for raw_cue in cues.iter().take(6) {
             let Some((product, version)) = split_cue_product_version(raw_cue) else {
                 continue;
@@ -787,32 +856,54 @@ impl FactRecallProvider for FactCloudPlugin {
             if !seen_queries.insert(dedup_key) {
                 continue;
             }
+            for tok in normalize_ident_tokens(&product) {
+                all_cue_tokens.insert(tok);
+            }
+            parsed_cues.push((product, version));
+        }
+        if parsed_cues.is_empty() {
+            return None;
+        }
+
+        let mut best_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
+        let candidate_limit = limit.clamp(1, 5).max(8);
+
+        for (product, version) in parsed_cues {
             let query = FactQuery {
-                query: product,
+                query: product.clone(),
                 vaults: self.config.read_vaults.clone(),
-                target_version: version,
-                limit: limit.clamp(1, 5),
+                target_version: version.clone(),
+                limit: candidate_limit,
                 ..FactQuery::default()
             };
             let Ok(resp) = store.search(&query) else {
                 continue;
             };
+            let mut cue_hits: Vec<(FactSearchHit, &'static str)> = Vec::new();
             for (bucket_label, hits) in [
                 ("verified", resp.verified_and_active),
                 ("hypothesis", resp.hypotheses),
                 ("bounded_neg", resp.bounded_negative_findings),
             ] {
                 for hit in hits {
-                    let score = hit.score_breakdown.final_score;
-                    best_by_id
-                        .entry(hit.fact.id.clone())
-                        .and_modify(|cur| {
-                            if score > cur.0.score_breakdown.final_score {
-                                *cur = (hit.clone(), bucket_label);
-                            }
-                        })
-                        .or_insert((hit, bucket_label));
+                    cue_hits.push((hit, bucket_label));
                 }
+            }
+            for (hit, bucket_label) in filter_cue_hits_for_passive_recall(
+                cue_hits,
+                &product,
+                version.as_deref(),
+                &all_cue_tokens,
+            ) {
+                let score = hit.score_breakdown.final_score;
+                best_by_id
+                    .entry(hit.fact.id.clone())
+                    .and_modify(|cur| {
+                        if score > cur.0.score_breakdown.final_score {
+                            *cur = (hit.clone(), bucket_label);
+                        }
+                    })
+                    .or_insert((hit, bucket_label));
             }
         }
 

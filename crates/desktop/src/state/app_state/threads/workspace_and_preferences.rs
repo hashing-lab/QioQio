@@ -7,22 +7,48 @@ impl DesktopStore {
     }
 
     pub fn set_active_work_mode(&mut self, mode: WorkMode) {
+        if self.config.default_work_mode != mode {
+            self.config.default_work_mode = mode;
+            let _ = self.config.save(&self.config_path);
+        }
+        self.update_active_thread(|t| t.work_mode = mode);
+        self.refresh_db_stats();
+    }
+
+    pub(in crate::state::app_state) fn set_active_thread_work_mode_only(&mut self, mode: WorkMode) {
         self.update_active_thread(|t| t.work_mode = mode);
         self.refresh_db_stats();
     }
 
     pub fn cycle_work_mode(&mut self) {
-        self.update_active_thread(|t| t.work_mode = t.work_mode.next());
-        self.refresh_db_stats();
+        let next = self
+            .active_thread()
+            .map(|t| t.work_mode)
+            .unwrap_or(self.config.default_work_mode)
+            .next();
+        self.set_active_work_mode(next);
     }
 
     pub fn set_active_model(&mut self, model_id: &str) {
-        self.set_active_model_with_close(model_id, true);
+        self.apply_active_model_with_options(model_id, true, true);
     }
 
-    pub(in crate::state::app_state) fn set_active_model_with_close(&mut self, model_id: &str, close_picker: bool) {
+    pub(in crate::state::app_state) fn apply_active_model_with_options(
+        &mut self,
+        model_id: &str,
+        close_picker: bool,
+        persist_default: bool,
+    ) {
         let limit = self.known_model_context_limit(model_id);
         let model_owned = model_id.to_string();
+        if persist_default && !model_owned.trim().is_empty() {
+            let backend = self.active_agent_backend;
+            let prev = self.config.default_model_for_backend(backend).map(str::to_owned);
+            if prev.as_deref() != Some(model_owned.trim()) {
+                self.config.set_default_model_for_backend(backend, &model_owned);
+                let _ = self.config.save(&self.config_path);
+            }
+        }
         self.update_active_thread(|t| {
             t.model_id = model_owned;
             t.context_limit_tokens = limit;
@@ -36,11 +62,20 @@ impl DesktopStore {
     }
 
     pub fn set_active_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        if self.config.default_reasoning_effort != effort {
+            self.config.default_reasoning_effort = effort;
+            let _ = self.config.save(&self.config_path);
+        }
         self.update_active_thread(|t| t.reasoning_effort = effort);
     }
 
     pub fn cycle_reasoning_effort(&mut self) {
-        self.update_active_thread(|t| t.reasoning_effort = t.reasoning_effort.next());
+        let next = self
+            .active_thread()
+            .map(|t| t.reasoning_effort)
+            .unwrap_or(self.config.default_reasoning_effort)
+            .next();
+        self.set_active_reasoning_effort(next);
     }
 
     pub fn toggle_workspace_strategy(&mut self) {

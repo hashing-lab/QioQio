@@ -19,6 +19,8 @@ pub(super) fn build_model_popover(
     active_backend: AgentBackend,
     active_model_id: &str,
     active_model_label: &str,
+    active_model_relay_tag: Option<&str>,
+    active_model_tooltip: Option<String>,
     is_active_model_mock: bool,
     model_picker_open: bool,
     timeline_scroll_y: f32,
@@ -43,7 +45,7 @@ pub(super) fn build_model_popover(
     let pop_w = 376.0_f32.min((viewport_w - 24.0).max(280.0));
 
     let st_trigger_probe = app_state.clone();
-    let mock_badge = if is_active_model_mock {
+    let trailing_badge = if is_active_model_mock {
         Some(
             div()
                 .id("cmp-model-mock-badge")
@@ -61,18 +63,37 @@ pub(super) fn build_model_popover(
                 .into_any_element(),
         )
     } else {
-        None
+        active_model_relay_tag
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| {
+                div()
+                    .id("cmp-model-channel-badge")
+                    .flex_shrink_0()
+                    .px_1()
+                    .py(px(1.0))
+                    .rounded_sm()
+                    .bg(palette.bg_sidebar)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(palette.fs(9.5))
+                    .text_color(palette.text_muted)
+                    .child(tag.to_owned())
+                    .test_support()
+                    .into_any_element()
+            })
     };
     let trigger_btn = toolbar_select_trigger(
         "cmp-model-btn",
         Some(trigger_icon.into_any_element()),
         trigger_label,
-        mock_badge,
+        trailing_badge,
         None,
         palette.text_primary,
         Some(trigger_max_w),
         &palette,
     )
+    .tooltip(active_model_tooltip.unwrap_or_else(|| active_model_label.to_string()))
     .on_click(move |_, _, cx| {
         st_trigger_probe.update(cx, |s, cx| {
             let b = s.store.active_agent_backend;
@@ -135,11 +156,19 @@ pub(super) fn build_model_popover(
             let is_dev_mode = store_snap.is_dev_mode();
 
             let catalog_all = assemble_model_picker_catalog(store_snap);
-            let usable_vendor_keys: std::collections::HashSet<&'static str> = catalog_all
+            let mut usable_vendor_keys: std::collections::HashSet<&'static str> = catalog_all
                 .iter()
                 .filter(|r| !r.is_disabled() && parse_acp_rail_key(r.provider_key).is_none())
                 .map(|r| r.provider_key)
                 .collect();
+            if catalog_all.iter().any(|r| {
+                !r.is_disabled()
+                    && r.source_tag
+                        .as_deref()
+                        .is_some_and(|t| t.eq_ignore_ascii_case("openrouter"))
+            }) {
+                usable_vendor_keys.insert("openrouter");
+            }
             let live_provider_keys: std::collections::HashSet<&'static str> = catalog_all
                 .iter()
                 .filter(|r| !r.is_disabled() && !r.is_mock)

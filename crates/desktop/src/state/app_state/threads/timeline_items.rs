@@ -378,26 +378,247 @@ impl DesktopStore {
     }
 
     pub fn submit_ask_user(&mut self, card_id: &str) {
+        self.submit_ask_user_with_note(card_id, None);
+    }
+
+    pub fn submit_ask_user_with_note(&mut self, card_id: &str, custom_note: Option<String>) {
+        let clean_note = custom_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         if self.local_approvals.contains_key(card_id)
             || card_id.starts_with("local-hitl-")
             || card_id.starts_with("room-hitl-")
         {
-            self.submit_local_answer(card_id);
+            self.submit_local_answer(card_id, clean_note.as_deref());
             return;
         }
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
             for item in items {
-                if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                if let TimelineItem::AskUserCard {
+                    id,
+                    custom_note: note_slot,
+                    submitted,
+                    ..
+                } = item
                     && id == card_id
                 {
+                    if let Some(ref note) = clean_note {
+                        *note_slot = note.clone();
+                    }
                     *submitted = true;
                 }
             }
         }
         self.set_active_status(SessionStatus::Completed);
         self.push_toast(ToastLevel::Success, "Submitted answer to agent", None);
+    }
+
+    /// Skips an unresolved `AskUserCard` without selecting a preset option, instructing the agent
+    /// to proceed using its recommended default / best judgment.
+    pub fn skip_ask_user(&mut self, card_id: &str) {
+        let locale = self.active_locale();
+        let display_note = tr(
+            locale,
+            "Skipped (use recommended default)",
+            "已跳过（采用默认建议继续）",
+        )
+        .to_owned();
+        let wire_answer = tr(
+            locale,
+            "User skipped this question. Proceed using your recommended default / best judgment without re-asking.",
+            "用户跳过了该问题，请直接采用你的推荐默认值继续，无需重复追问。",
+        )
+        .to_owned();
+        self.clear_ask_user_selection(card_id);
+        self.submit_ask_user_custom_directive(card_id, &display_note, &wire_answer);
+    }
+
+    /// Asks the agent to briefly explain each option's trade-offs in plain language and re-ask.
+    pub fn explain_ask_user_options(&mut self, card_id: &str) {
+        let locale = self.active_locale();
+        let display_note = tr(
+            locale,
+            "Requested explanation of options",
+            "请求先解释各选项",
+        )
+        .to_owned();
+        let wire_answer = tr(
+            locale,
+            "Before I choose, please briefly explain each option's meaning, pros/cons, and when to pick it in plain language, then re-ask this question.",
+            "在我选择之前，请先用通俗简洁的语言解释上述各个选项的含义、优缺点和适用场景，解释完后再重新向我提问确认。",
+        )
+        .to_owned();
+        self.clear_ask_user_selection(card_id);
+        self.submit_ask_user_custom_directive(card_id, &display_note, &wire_answer);
+    }
+
+    /// Interrupts the active turn and settles the pending `AskUserCard` immediately so the
+    /// normal Composer and idle sidebar status restore cleanly.
+    pub fn interrupt_ask_user(&mut self, card_id: &str) {
+        let locale = self.active_locale();
+        let interrupted_label = tr(locale, "Interrupted", "已中断").to_owned();
+        let owner_tid = self
+            .local_approvals
+            .remove(card_id)
+            .map(|(tid, _)| tid)
+            .or_else(|| self.active_thread_id.clone());
+        if let Some(ref tid) = owner_tid
+            && let Some(handle) = self.local_sessions.get(tid)
+        {
+            let _ = handle.resolve_with_answer(card_id, None, None);
+        }
+        if let Some(ref tid) = owner_tid
+            && let Some(items) = self.timelines.get_mut(tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::AskUserCard {
+                    id,
+                    selected_ids,
+                    custom_note,
+                    submitted,
+                    ..
+                } = item
+                    && id == card_id
+                {
+                    selected_ids.clear();
+                    *custom_note = interrupted_label.clone();
+                    *submitted = true;
+                }
+            }
+            let _ = self.db.replace_thread_timeline(tid, items);
+        }
+        self.pending_dock_collapsed = false;
+        self.pending_dock_selected_id = None;
+        if let Some(tid) = owner_tid {
+            self.stop_thread(&tid);
+        } else {
+            self.stop_active_stream();
+        }
+    }
+
+    fn clear_ask_user_selection(&mut self, card_id: &str) {
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::AskUserCard {
+                    id, selected_ids, ..
+                } = item
+                    && id == card_id
+                {
+                    selected_ids.clear();
+                }
+            }
+        }
+    }
+
+    fn submit_ask_user_custom_directive(
+        &mut self,
+        card_id: &str,
+        display_note: &str,
+        wire_answer: &str,
+    ) {
+        if self.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
+            self.submit_local_answer_directive(card_id, display_note, wire_answer);
+            return;
+        }
+        if let Some(tid) = self.active_thread_id.clone()
+            && let Some(items) = self.timelines.get_mut(&tid)
+        {
+            for item in items.iter_mut() {
+                if let TimelineItem::AskUserCard {
+                    id,
+                    custom_note,
+                    submitted,
+                    ..
+                } = item
+                    && id == card_id
+                {
+                    *custom_note = display_note.to_owned();
+                    *submitted = true;
+                }
+            }
+            let _ = self.db.replace_thread_timeline(&tid, items);
+        }
+        self.set_active_status(SessionStatus::Completed);
+    }
+
+    /// Returns the currently active unresolved `AskUserCard` ID when the active thread has a
+    /// pending interactive question that is not collapsed.
+    #[must_use]
+    pub fn active_pending_ask_user_id(&self) -> Option<String> {
+        if self.pending_dock_collapsed {
+            return None;
+        }
+        let pending: Vec<&TimelineItem> = self
+            .active_timeline()
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    TimelineItem::ApprovalCard {
+                        resolution: None,
+                        ..
+                    } | TimelineItem::AskUserCard {
+                        submitted: false,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let selected = self
+            .pending_dock_selected_id
+            .as_deref()
+            .and_then(|sel| pending.iter().find(|it| it.id() == sel))
+            .copied()
+            .unwrap_or(pending[0]);
+        match selected {
+            TimelineItem::AskUserCard {
+                id,
+                submitted: false,
+                ..
+            } => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn ask_user_has_selection(&self, card_id: &str) -> bool {
+        self.active_timeline().iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::AskUserCard {
+                    id,
+                    selected_ids,
+                    submitted: false,
+                    ..
+                } if id == card_id && !selected_ids.is_empty()
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn active_pending_ask_has_options(&self) -> Option<bool> {
+        let ask_id = self.active_pending_ask_user_id()?;
+        self.active_timeline().iter().find_map(|item| match item {
+            TimelineItem::AskUserCard {
+                id,
+                options,
+                submitted: false,
+                ..
+            } if *id == ask_id => Some(!options.is_empty()),
+            _ => None,
+        })
     }
 
     pub fn resolve_plan(&mut self, card_id: &str, approve: bool) {
@@ -422,7 +643,7 @@ impl DesktopStore {
             }
         }
         if approve {
-            self.set_active_work_mode(WorkMode::Act);
+            self.set_active_thread_work_mode_only(WorkMode::Act);
             self.set_active_status(SessionStatus::Completed);
             self.push_toast(
                 ToastLevel::Success,
@@ -502,22 +723,27 @@ impl DesktopStore {
         }
         if !self.active_thread_has_messages() {
             self.active_agent_backend = target;
+            if self.config.default_agent_backend != target {
+                self.config.default_agent_backend = target;
+                let _ = self.config.save(&self.config_path);
+            }
             if let Some(tid) = self.active_thread_id.clone() {
                 self.set_thread_agent_backend(&tid, target);
-                let resolved_model = self.effective_turn_model_id(&tid, target);
+                let resolved_model = self.preferred_model_for_backend(target);
+                let resolved_limit = self.known_model_context_limit(&resolved_model);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
-                    && t.model_id != resolved_model
+                    && (t.model_id != resolved_model || t.context_limit_tokens != resolved_limit)
                 {
                     t.model_id = resolved_model;
+                    t.context_limit_tokens = resolved_limit;
                     let _ = self.db.upsert_thread(t);
                 }
             }
             if target != AgentBackend::Native {
                 self.model_picker_provider = None;
                 self.sync_active_thread_model_for_acp(target);
-            } else {
-                self.reconcile_active_reasoning_effort();
             }
+            self.reconcile_active_reasoning_effort();
             self.pending_agent_switch = None;
             self.push_toast(
                 ToastLevel::Info,
@@ -529,6 +755,10 @@ impl DesktopStore {
 
         let Some(src_tid) = self.active_thread_id.clone() else {
             self.active_agent_backend = target;
+            if self.config.default_agent_backend != target {
+                self.config.default_agent_backend = target;
+                let _ = self.config.save(&self.config_path);
+            }
             if target != AgentBackend::Native {
                 self.model_picker_provider = None;
                 self.sync_active_thread_model_for_acp(target);

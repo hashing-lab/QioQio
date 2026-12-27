@@ -313,7 +313,13 @@ pub struct DesktopConfig {
     pub right_dock_width: f32,
     pub terminal_height: f32,
     pub diff_view_mode: DiffViewMode,
+    #[serde(default)]
+    pub default_agent_backend: crate::infra::service::AgentBackend,
     pub default_model_id: String,
+    /// Per-backend last selected model IDs (`backend.config_key()` -> `model_id`) so switching
+    /// between Native and external ACP agents remembers each backend's model cleanly.
+    #[serde(default)]
+    pub default_models_by_backend: BTreeMap<String, String>,
     pub default_reasoning_effort: ReasoningEffort,
     pub default_work_mode: WorkMode,
     pub worktree_prefix: String,
@@ -535,7 +541,9 @@ impl Default for DesktopConfig {
             right_dock_width: 460.0,
             terminal_height: 220.0,
             diff_view_mode: DiffViewMode::Unified,
+            default_agent_backend: crate::infra::service::AgentBackend::Native,
             default_model_id: "claude-sonnet-4-5".to_string(),
+            default_models_by_backend: BTreeMap::new(),
             default_reasoning_effort: ReasoningEffort::High,
             default_work_mode: WorkMode::Act,
             worktree_prefix: "qioqio/".to_string(),
@@ -572,6 +580,41 @@ impl Default for DesktopConfig {
 }
 
 impl DesktopConfig {
+    /// Returns the last remembered model ID for `backend`, if any.
+    #[must_use]
+    pub fn default_model_for_backend(
+        &self,
+        backend: crate::infra::service::AgentBackend,
+    ) -> Option<&str> {
+        if backend == crate::infra::service::AgentBackend::Native {
+            let trimmed = self.default_model_id.trim();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+        self.default_models_by_backend
+            .get(backend.config_key())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Remembers `model_id` as the preferred new-thread model for `backend`.
+    pub fn set_default_model_for_backend(
+        &mut self,
+        backend: crate::infra::service::AgentBackend,
+        model_id: &str,
+    ) {
+        let trimmed = model_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if backend == crate::infra::service::AgentBackend::Native {
+            self.default_model_id = trimmed.to_owned();
+        } else {
+            self.default_models_by_backend
+                .insert(backend.config_key().to_owned(), trimmed.to_owned());
+        }
+    }
+
     /// Resolves effective capabilities for `scenario_id` after applying saved overrides.
     #[must_use]
     pub fn effective_scenario_capabilities(&self, scenario_id: &str) -> EffectiveScenarioCapabilities {

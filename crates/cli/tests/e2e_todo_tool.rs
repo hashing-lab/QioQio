@@ -177,6 +177,7 @@ async fn minimal_profile_exposes_todo_tool_syncs_todos_json_and_allows_plan_mode
         disable_scaffolds: false,
         session_dir: Some(session_dir.clone()),
         resume: None,
+        resume_at: None,
         model: None,
         provider: None,
         context_window: None,

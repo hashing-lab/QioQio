@@ -2413,6 +2413,7 @@ fn external_read_local_approval_exposes_dir_and_always_read_session_options() {
             "3) Allow all external reads for this session".to_owned(),
             "4) Deny".to_owned(),
         ],
+        multi_select: false,
         default_choice: Some(0),
         allow_once_choice: Some(0),
         member_id: None,
@@ -2532,6 +2533,7 @@ fn mid_turn_approval_anchors_chronologically_and_orphaned_card_resolves_cleanly(
                 question: "Read access outside workspace: 'read' requests read-only access to /data/report.md. Allow?".to_owned(),
                 target: Some("/data/report.md".to_owned()),
                 options: vec!["1) Allow once".to_owned(), "2) Deny".to_owned()],
+                multi_select: false,
                 default_choice: Some(0),
                 allow_once_choice: Some(0),
                 member_id: None,
@@ -2572,4 +2574,315 @@ fn mid_turn_approval_anchors_chronologically_and_orphaned_card_resolves_cleanly(
         Some(ApprovalDecision::AllowOnce),
         "orphaned or live local approval must settle cleanly upon user decision"
     );
+}
+
+#[test]
+fn plan_slash_switches_mode_and_submits_trailing_prompt() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Plan Mode Test".into()));
+    store.select_thread(&tid);
+    assert_eq!(store.active_thread().unwrap().work_mode, WorkMode::Act);
+
+    // Bare `/plan` switches work mode without submitting an empty turn.
+    assert!(store.submit_composer_text("/plan").is_none());
+    assert_eq!(store.active_thread().unwrap().work_mode, WorkMode::Plan);
+
+    // `/act` switches back, then `/plan <prompt>` switches to Plan Mode AND submits `<prompt>`.
+    assert!(store.submit_composer_text("/act").is_none());
+    assert_eq!(store.active_thread().unwrap().work_mode, WorkMode::Act);
+    let (_, _, prompt) = store
+        .submit_composer_text("/plan design a live monitor dashboard")
+        .expect("trailing prompt after /plan must submit immediately");
+    assert_eq!(store.active_thread().unwrap().work_mode, WorkMode::Plan);
+    assert_eq!(prompt, "design a live monitor dashboard");
+}
+
+#[test]
+fn ask_user_multi_select_custom_note_and_waiting_status_survive_tool_updates() {
+    use crate::state::live_turn::{LiveTurnEvent, LiveTurnHandle};
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionInput, LocalSessionOutput};
+
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("AskUser Multi+Note".into()));
+    store.select_thread(&tid);
+    let (_, turn_id, _) = store
+        .submit_composer_text("/plan build health monitor")
+        .expect("submit turn");
+
+    let (handle, mut wire_rx) = LiveTurnHandle::for_test_turn(turn_id.clone());
+    store.local_sessions.insert(tid.clone(), handle);
+
+    let card_id = "local-hitl-ask-multi-1".to_owned();
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        output: LocalSessionOutput::LocalApproval {
+            approval: LocalApproval {
+                id: card_id.clone(),
+                high_risk: false,
+                tool: None,
+                question: "Which dashboard metrics do you want?".to_owned(),
+                target: None,
+                options: vec![
+                    "Latency P95".to_owned(),
+                    "Error Rate".to_owned(),
+                    "Throughput".to_owned(),
+                ],
+                multi_select: true,
+                default_choice: Some(0),
+                allow_once_choice: None,
+                member_id: None,
+                member_handle: None,
+            },
+        },
+    });
+    assert_eq!(
+        store.active_thread().unwrap().status,
+        SessionStatus::WaitingUserInput
+    );
+    assert_eq!(
+        store.active_pending_ask_user_id().as_deref(),
+        Some(card_id.as_str())
+    );
+
+    // Racing ToolUpdate(Running) for ask_user must NOT clobber WaitingUserInput back to blue dot!
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "call-ask-1".into(),
+            kind: ToolKind::Read,
+            title: "ask_user".into(),
+            target: String::new(),
+            summary: "ask_user".into(),
+            detail_output: String::new(),
+            status: ToolStatus::Running,
+            duration_ms: 0,
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+    assert_eq!(
+        store.active_thread().unwrap().status,
+        SessionStatus::WaitingUserInput,
+        "racing ToolUpdate must preserve WaitingUserInput so sidebar keeps the ? badge"
+    );
+
+    // Toggle second checkbox (0 is default-selected, add 1) and submit with custom note.
+    store.toggle_ask_user_option(&card_id, "1");
+    store.submit_ask_user_with_note(&card_id, Some("also alert on 5xx".to_owned()));
+    assert_eq!(
+        wire_rx.try_recv().expect("wire resolve"),
+        LocalSessionInput::Resolve {
+            request_id: card_id.clone(),
+            choice: None,
+            answer: Some("Latency P95, Error Rate — also alert on 5xx".to_owned()),
+        }
+    );
+    assert_eq!(store.active_pending_ask_user_id(), None);
+    let stored_note = store.active_timeline().iter().find_map(|item| match item {
+        TimelineItem::AskUserCard {
+            id,
+            custom_note,
+            submitted,
+            ..
+        } if id == &card_id && *submitted => Some(custom_note.clone()),
+        _ => None,
+    });
+    assert_eq!(stored_note.as_deref(), Some("also alert on 5xx"));
+
+    // Verify Skip, Explain Options, and Interrupt actions cleanly settle AskUserCard & wire frames.
+    for (suffix, action_kind) in [("skip", "skip"), ("explain", "explain"), ("stop", "stop")] {
+        let cid = format!("local-hitl-ask-{suffix}");
+        let (h, mut rx) = LiveTurnHandle::for_test_turn(format!("turn-{suffix}"));
+        store.local_sessions.insert(tid.clone(), h);
+        store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+            thread_id: tid.clone(),
+            turn_id: format!("turn-{suffix}"),
+            output: LocalSessionOutput::LocalApproval {
+                approval: LocalApproval {
+                    id: cid.clone(),
+                    high_risk: false,
+                    tool: None,
+                    question: "Pick interval?".to_owned(),
+                    target: None,
+                    options: vec!["10s".to_owned(), "30s".to_owned()],
+                    multi_select: false,
+                    default_choice: Some(0),
+                    allow_once_choice: None,
+                    member_id: None,
+                    member_handle: None,
+                },
+            },
+        });
+        assert_eq!(store.active_pending_ask_user_id().as_deref(), Some(cid.as_str()));
+        match action_kind {
+            "skip" => {
+                store.skip_ask_user(&cid);
+                let frame = rx.try_recv().expect("skip wire frame");
+                assert!(matches!(
+                    frame,
+                    LocalSessionInput::Resolve { choice: None, answer: Some(ref a), .. }
+                    if a.contains("skipped") || a.contains("跳过")
+                ));
+            }
+            "explain" => {
+                store.explain_ask_user_options(&cid);
+                let frame = rx.try_recv().expect("explain wire frame");
+                assert!(matches!(
+                    frame,
+                    LocalSessionInput::Resolve { choice: None, answer: Some(ref a), .. }
+                    if a.contains("explain") || a.contains("解释")
+                ));
+            }
+            _ => {
+                store.interrupt_ask_user(&cid);
+                let frame1 = rx.try_recv().expect("interrupt resolve frame");
+                assert!(matches!(
+                    frame1,
+                    LocalSessionInput::Resolve { choice: None, answer: None, .. }
+                ));
+                let frame2 = rx.try_recv().expect("interrupt cancel frame");
+                assert_eq!(frame2, LocalSessionInput::Cancel);
+                assert_eq!(store.active_thread().unwrap().status, SessionStatus::Idle);
+            }
+        }
+        assert_eq!(store.active_pending_ask_user_id(), None);
+    }
+}
+
+#[test]
+fn new_thread_remembers_last_agent_model_effort_and_work_mode_across_restart() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cfg_path = tmp.path().join("desktop.toml");
+    let db_path = tmp.path().join("desktop.db");
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let logs = TracingRingBuffer::new();
+
+    let mut store =
+        DesktopStore::bootstrap(rt.clone(), cfg_path.clone(), db_path.clone(), true, logs.clone());
+
+    // 1. Configure Native preferences on an active thread (`glm-5.3-flash` supports Low/High/Max)
+    let t1 = store.create_thread(None, Some("Native Session".into()));
+    store.select_thread(&t1);
+    store.set_active_model("glm-5.3-flash");
+    store.set_active_reasoning_effort(ReasoningEffort::Max);
+    store.set_active_work_mode(WorkMode::Plan);
+
+    // Next created thread inherits Native preferences automatically
+    let t2 = store.create_thread(None, Some("Second Native".into()));
+    let th2 = store.threads.iter().find(|t| t.id == t2).expect("t2");
+    assert_eq!(th2.agent_backend, AgentBackend::Native);
+    assert_eq!(th2.model_id, "glm-5.3-flash");
+    assert_eq!(th2.reasoning_effort, ReasoningEffort::Max);
+    assert_eq!(th2.work_mode, WorkMode::Plan);
+
+    // 2. Switch to an ACP backend on an empty thread and configure its own model/effort/mode
+    assert!(store.request_agent_backend_switch(AgentBackend::AcpCodex));
+    store.set_active_model("gpt-5.4");
+    store.set_active_reasoning_effort(ReasoningEffort::Low);
+    store.set_active_work_mode(WorkMode::Auto);
+
+    // 3. Viewing an older thread with different settings must NOT overwrite remembered defaults
+    if let Some(old) = store.threads.iter_mut().find(|t| t.id == t1) {
+        old.work_mode = WorkMode::Act;
+        old.reasoning_effort = ReasoningEffort::High;
+    }
+    store.select_thread(&t1);
+    assert_eq!(store.active_agent_backend, AgentBackend::Native);
+    assert_eq!(store.config.default_agent_backend, AgentBackend::AcpCodex);
+
+    // Creating a new thread still inherits the remembered ACP Codex defaults
+    let t3 = store.create_thread(None, Some("Third Codex".into()));
+    let th3 = store.threads.iter().find(|t| t.id == t3).expect("t3");
+    assert_eq!(th3.agent_backend, AgentBackend::AcpCodex);
+    assert_eq!(th3.model_id, "gpt-5.4");
+    assert_eq!(th3.reasoning_effort, ReasoningEffort::Low);
+    assert_eq!(th3.work_mode, WorkMode::Auto);
+    assert_eq!(store.active_agent_backend, AgentBackend::AcpCodex);
+
+    // Switching back to Native on an empty thread restores Native's remembered model
+    assert!(store.request_agent_backend_switch(AgentBackend::Native));
+    assert_eq!(
+        store.active_thread().expect("active").model_id,
+        "glm-5.3-flash"
+    );
+
+    // Switch back to Codex so we verify ACP backend + per-backend models survive full restart
+    assert!(store.request_agent_backend_switch(AgentBackend::AcpCodex));
+    assert_eq!(store.active_thread().expect("active").model_id, "gpt-5.4");
+
+    // 4. Reload a brand-new DesktopStore from the persisted desktop.toml
+    let mut reloaded = DesktopStore::bootstrap(rt, cfg_path, db_path, true, logs);
+    assert_eq!(reloaded.config.default_agent_backend, AgentBackend::AcpCodex);
+    assert_eq!(reloaded.config.default_model_id, "glm-5.3-flash");
+    assert_eq!(
+        reloaded.config.default_model_for_backend(AgentBackend::AcpCodex),
+        Some("gpt-5.4")
+    );
+    assert_eq!(reloaded.config.default_reasoning_effort, ReasoningEffort::Low);
+    assert_eq!(reloaded.config.default_work_mode, WorkMode::Auto);
+
+    let t4 = reloaded.create_thread(None, Some("After Restart".into()));
+    let th4 = reloaded.threads.iter().find(|t| t.id == t4).expect("t4");
+    assert_eq!(th4.agent_backend, AgentBackend::AcpCodex);
+    assert_eq!(th4.model_id, "gpt-5.4");
+    assert_eq!(th4.reasoning_effort, ReasoningEffort::Low);
+    assert_eq!(th4.work_mode, WorkMode::Auto);
+}
+
+#[test]
+fn create_standalone_thread_allocates_clean_dir_and_inherits_preferences() {
+    let mut store = test_store();
+    let proj_id = store
+        .user_projects()
+        .next()
+        .expect("preset project")
+        .id
+        .clone();
+    store.sidebar_project_filter = Some(proj_id);
+    store.set_active_model("glm-5.3-flash");
+    store.set_active_reasoning_effort(ReasoningEffort::Max);
+    store.set_active_work_mode(WorkMode::Plan);
+
+    // First standalone chat clears incompatible project filter, allocates clean dir, inherits config
+    let tid1 = store.create_standalone_thread();
+    assert!(store.is_active_thread_no_project());
+    assert!(store.active_project().is_none());
+    assert!(store.sidebar_project_filter.is_none());
+    let th1 = store.threads.iter().find(|t| t.id == tid1).expect("tid1");
+    assert_eq!(th1.project_id, NO_PROJECT_ID);
+    assert_eq!(th1.model_id, "glm-5.3-flash");
+    assert_eq!(th1.reasoning_effort, ReasoningEffort::Max);
+    assert_eq!(th1.work_mode, WorkMode::Plan);
+    let wd1 = store
+        .active_workdir()
+        .expect("standalone thread must resolve clean scratch dir");
+    assert!(wd1.is_dir(), "scratch dir must exist on disk: {}", wd1.display());
+    assert!(wd1.starts_with(DesktopConfig::scratch_workspaces_root_dir()));
+
+    // Mark first standalone thread non-empty so second call allocates a distinct directory
+    store.timelines.entry(tid1.clone()).or_default().push(
+        TimelineItem::UserMessage {
+            id: "u-standalone-1".into(),
+            text: "hello".into(),
+            chips: Vec::new(),
+            timestamp: "12:00".into(),
+            target_member_handles: Vec::new(),
+        },
+    );
+    let tid2 = store.create_standalone_thread();
+    assert_ne!(tid1, tid2);
+    let wd2 = store
+        .active_workdir()
+        .expect("second standalone thread must resolve clean scratch dir");
+    assert!(wd2.is_dir());
+    assert_ne!(wd1, wd2);
+
+    // Clean up empty scratch dirs created by test
+    store.delete_thread(&tid1);
+    store.delete_thread(&tid2);
+    assert!(!wd1.exists());
+    assert!(!wd2.exists());
 }

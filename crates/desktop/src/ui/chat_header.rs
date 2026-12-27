@@ -314,7 +314,7 @@ pub fn render_chat_header(
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| tr(locale, "No Project", "无项目").to_owned());
+        .unwrap_or_else(|| tr(locale, "General", "普通会话").to_owned());
     let thread_title = store
         .active_thread()
         .map(|th| th.display_title(locale).to_owned())
@@ -818,10 +818,8 @@ pub fn render_chat_header(
                                 .gap_1p5()
                                 .items_center()
                                 .rounded(palette.controls.radius_sm)
-                                .bg(palette.accent_soft)
-                                .border_1()
-                                .border_color(palette.accent.opacity(0.28))
-                                .hover(|s| s.border_color(palette.accent))
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .active(|s| s.bg(palette.bg_row_active))
                                 .tooltip(move |window, cx| Tooltip::new(fb_tip).build(window, cx))
                                 .on_mouse_down(MouseButton::Left, |_, window, _| {
                                     window.prevent_default();
@@ -835,7 +833,7 @@ pub fn render_chat_header(
                                 .child(
                                     Icon::new(LucideIcon::MessageSquare)
                                         .size(palette.icon(12.5))
-                                        .text_color(palette.accent),
+                                        .text_color(palette.text_secondary),
                                 )
                                 .when(approx_bar_w >= 660.0, |btn| {
                                     btn.child(
@@ -845,7 +843,7 @@ pub fn render_chat_header(
                                             palette,
                                         )
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.accent),
+                                        .text_color(palette.text_secondary),
                                     )
                                 })
                                 .test_support()

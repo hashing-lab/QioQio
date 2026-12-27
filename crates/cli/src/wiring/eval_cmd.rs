@@ -121,6 +121,7 @@ impl EvalTrialExecutor for CliTrialExecutor {
             disable_scaffolds: req.disable_scaffolds,
             session_dir: Some(req.session_dir),
             resume: None,
+            resume_at: None,
             model: None,
             provider: None,
             context_window: None,

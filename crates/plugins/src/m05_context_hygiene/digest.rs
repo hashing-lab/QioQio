@@ -35,6 +35,8 @@ const MAX_TOOL_LEDGER_ITEMS: usize = 28;
 const MAX_ASSISTANT_FINDINGS: usize = 8;
 const MAX_ASSISTANT_SNIPPET_CHARS: usize = 280;
 const MAX_SPILL_INDEX_ITEMS: usize = 24;
+const MAX_OBSERVED_ENDPOINTS: usize = 16;
+const MAX_ENDPOINT_CHARS: usize = 96;
 pub const MAX_AUTHORITATIVE_STATE_CHARS: usize = 3_600;
 
 /// Wraps deterministic ledger/blackboard ground truth in an explicit `<authoritative_state>`
@@ -645,6 +647,8 @@ async fn build_compaction_digest_inner(
     let mut tool_ledger: Vec<String> = Vec::new();
     let mut spill_index: Vec<String> = Vec::new();
     let mut seen_spill_paths: BTreeSet<String> = BTreeSet::new();
+    let mut observed_endpoints: Vec<String> = Vec::new();
+    let mut seen_endpoints: BTreeSet<String> = BTreeSet::new();
     let mut assistant_findings: Vec<String> = Vec::new();
 
     // Consecutive empty-poll fold state: (tool_name, arg_hint, count)
@@ -667,8 +671,16 @@ async fn build_compaction_digest_inner(
             Role::Assistant => {
                 for tc in &msg.tool_calls {
                     let arg = extract_tool_arg_summary(tc);
+                    if let Some(ref a) = arg {
+                        collect_observed_endpoints(a, &mut observed_endpoints, &mut seen_endpoints);
+                    }
                     call_meta.insert(tc.call_id.as_str().to_owned(), (tc.name.clone(), arg));
                 }
+                collect_observed_endpoints(
+                    &msg.content,
+                    &mut observed_endpoints,
+                    &mut seen_endpoints,
+                );
                 let snippet = head_chars_safe(&compact_ws(msg.content.trim()), MAX_ASSISTANT_SNIPPET_CHARS);
                 if !snippet.is_empty() {
                     assistant_findings.push(format!("- {snippet}"));
@@ -842,6 +854,14 @@ async fn build_compaction_digest_inner(
     if let Some(bb) = bb_section {
         sections.push(format!("[Blackboard Verified Facts & Frontier Progress]\n{bb}"));
     }
+    if !observed_endpoints.is_empty() {
+        let ep_body = observed_endpoints
+            .into_iter()
+            .map(|ep| format!("- {ep}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("[Observed Endpoints & Handles]\n{ep_body}"));
+    }
     sections.push(format!(
         "[Executed Tools & Offloaded Paths]\n{tools_section}"
     ));
@@ -850,4 +870,80 @@ async fn build_compaction_digest_inner(
     }
     sections.push(format!("[Latest Assistant Findings]\n{findings_section}"));
     sections.join("\n\n")
+}
+
+/// Domain-agnostic extractor that retains concrete URLs (path + parameter keys, stripping long
+/// query values) and `IPv4:port` network endpoints seen across compacted messages so early
+/// verified hosts/routes are not lost behind the trailing tool ledger window.
+fn collect_observed_endpoints(
+    text: &str,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<String>,
+) {
+    if out.len() >= MAX_OBSERVED_ENDPOINTS || text.is_empty() {
+        return;
+    }
+    static URL_RE: OnceLock<Regex> = OnceLock::new();
+    static IP_PORT_RE: OnceLock<Regex> = OnceLock::new();
+    let url_re = URL_RE.get_or_init(|| {
+        Regex::new(r#"(?i)\b(?:https?|wss?)://[A-Za-z0-9.\-:\[\]]+(?:/[^\s"'`<>()\[\]{}\\]*)?"#)
+            .expect("valid URL regex")
+    });
+    let ip_port_re = IP_PORT_RE.get_or_init(|| {
+        Regex::new(r"\b((?:\d{1,3}\.){3}\d{1,3}):(\d{1,5})\b").expect("valid ip:port regex")
+    });
+
+    for m in url_re.find_iter(text) {
+        if out.len() >= MAX_OBSERVED_ENDPOINTS {
+            return;
+        }
+        let raw = m
+            .as_str()
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}', '\'', '"']);
+        let normalized = normalize_endpoint_url(raw);
+        if !normalized.is_empty() && seen.insert(normalized.clone()) {
+            out.push(normalized);
+        }
+    }
+    for cap in ip_port_re.captures_iter(text) {
+        if out.len() >= MAX_OBSERVED_ENDPOINTS {
+            return;
+        }
+        let ip = &cap[1];
+        let port: u32 = cap[2].parse().unwrap_or(0);
+        let valid_ip = ip.split('.').all(|oct| oct.parse::<u8>().is_ok());
+        if valid_ip && (1..=65535).contains(&port) {
+            let ep = format!("{ip}:{port}");
+            let already_in_url = seen.iter().any(|u| u.contains(&ep));
+            if !already_in_url && seen.insert(ep.clone()) {
+                out.push(ep);
+            }
+        }
+    }
+}
+
+fn normalize_endpoint_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let compact = if let Some((base, query)) = trimmed.split_once('?') {
+        let mut keys = Vec::new();
+        for pair in query.split('&').take(4) {
+            if let Some((k, _)) = pair.split_once('=') {
+                let k = k.trim();
+                if !k.is_empty() && k.len() <= 32 {
+                    keys.push(format!("{k}="));
+                }
+            }
+        }
+        if keys.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}?{}", keys.join("&"))
+        }
+    } else {
+        trimmed.to_owned()
+    };
+    head_chars_safe(&compact, MAX_ENDPOINT_CHARS)
 }

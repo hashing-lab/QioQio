@@ -278,6 +278,23 @@ pub(super) fn subscribe_composer(
                     );
                     return;
                 }
+                if let Some(ask_id) = st_cmp.read(cx).store.active_pending_ask_user_id() {
+                    let raw = crate::ui::composer::expanded_paste_text(&input.read(cx).content());
+                    let can_submit = !raw.trim().is_empty()
+                        || st_cmp.read(cx).store.ask_user_has_selection(&ask_id);
+                    if can_submit {
+                        if !raw.is_empty() {
+                            input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        st_cmp.update(cx, |s, cx| {
+                            s.store.clear_active_composer_draft_text();
+                            s.store.dismiss_composer_popup();
+                            s.store.submit_ask_user_with_note(&ask_id, Some(raw));
+                            cx.notify();
+                        });
+                    }
+                    return;
+                }
                 let raw = crate::ui::composer::expanded_paste_text(&input.read(cx).content());
                 let has_chips = !st_cmp.read(cx).store.composer_chips.is_empty();
                 if (raw.trim().is_empty() && !has_chips)

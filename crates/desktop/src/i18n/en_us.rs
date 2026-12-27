@@ -70,10 +70,10 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::ComposerModelPickerDone => "Done",
             UiText::ComposerModeAuto => "Full Auto",
             UiText::ComposerModeAsk => "Ask First",
-            UiText::ComposerModePlan => "Plan Only",
+            UiText::ComposerModePlan => "Plan Mode",
             UiText::ComposerModeAutoDesc => "Execute tools automatically without prompting",
             UiText::ComposerModeAskDesc => "Confirm shell commands and file edits before running",
-            UiText::ComposerModePlanDesc => "Read-only exploration and plan synthesis",
+            UiText::ComposerModePlanDesc => "Read-only inspection, clarifying questions & plan",
 
             UiText::ActionCopy => "Copy",
             UiText::ActionRevert => "Revert",

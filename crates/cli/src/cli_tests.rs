@@ -62,6 +62,7 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         disable_scaffolds: false,
         session_dir: Some(session_dir.to_path_buf()),
         resume: None,
+        resume_at: None,
         model: None,
         provider: None,
         context_window: None,

@@ -215,6 +215,7 @@ fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
         deepseek_base_url: web.deepseek_base_url.clone(),
         enable_browser_extension: web.enable_browser_extension,
         enable_web_ai_assist: web.enable_web_ai_assist,
+        allow_academic_fallback: web.allow_academic_fallback,
         max_fetch_bytes: web.max_fetch_bytes,
         fetch_timeout_secs: web.fetch_timeout_secs,
         max_redirects: web.max_redirects,
@@ -362,11 +363,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(EditTool::new()))?;
     reg.register_builtin(Arc::new(GlobTool::new()))?;
     reg.register_builtin(Arc::new(LsTool::new()))?;
-    let unsandboxed_pty = matches!(
-        super::plugin_configs::resolve_sandbox_mode(profile),
-        qioqio_sandbox::SandboxMode::Off
-    );
-    let mux_manager = Arc::new(MuxSessionManager::new(MuxConfig::default(), workspace_root)?);
+    let sandbox_mode = super::plugin_configs::resolve_sandbox_mode(profile);
+    let unsandboxed_pty = matches!(sandbox_mode, qioqio_sandbox::SandboxMode::Off);
+    let local_bg_detach = !matches!(sandbox_mode, qioqio_sandbox::SandboxMode::StrictUntrusted);
+    let mut mux_cfg = MuxConfig::default();
+    if profile.safety.budget.max_wall_secs > 0 {
+        mux_cfg = mux_cfg.with_outer_tool_timeout_ms(
+            profile.safety.budget.max_wall_secs.saturating_mul(1_000),
+        );
+    }
+    let mux_manager = Arc::new(MuxSessionManager::new(mux_cfg, workspace_root)?);
     let auto_detach_cfg = AutoDetachConfig {
         sync_detach_ms: profile.sandbox.bash_sync_detach_ms,
         max_background_jobs: profile.sandbox.max_background_jobs,
@@ -375,6 +381,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     reg.register_builtin(Arc::new(
         BashPtyTool::new()
             .with_unsandboxed_fallback(unsandboxed_pty)
+            .with_local_background_detach(local_bg_detach)
             .with_mux_detach(Arc::clone(&mux_manager), auto_detach_cfg),
     ))?;
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
@@ -623,11 +630,16 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .as_ref()
                     .map(|root| {
                         if is_hosted {
-                            ["qioqio-desktop-ui", "deep-research"]
-                                .into_iter()
-                                .map(|sub| root.join(sub))
-                                .filter(|dir| dir.is_dir())
-                                .collect()
+                            [
+                                "qioqio-desktop-ui",
+                                "deep-research",
+                                "task-monitor-web",
+                                "grill-me",
+                            ]
+                            .into_iter()
+                            .map(|sub| root.join(sub))
+                            .filter(|dir| dir.is_dir())
+                            .collect()
                         } else {
                             vec![root.clone()]
                         }
@@ -1271,9 +1283,20 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         runtime.base_plugins.push(Arc::new(comp.clone_without_slot_clock()));
                         runtime.output_compressor = Some(Arc::clone(comp));
                     }
+                    let mut subagent_mux_cfg = mux_manager.config().clone();
+                    if m11_cfg.frontier_pump_tool_timeout_secs > 0 {
+                        let scale = super::timeout_scale::timeout_scale();
+                        let outer_secs = super::timeout_scale::scale_u64(
+                            m11_cfg.frontier_pump_tool_timeout_secs.max(30),
+                            scale,
+                            30,
+                        );
+                        subagent_mux_cfg = subagent_mux_cfg
+                            .with_outer_tool_timeout_ms(outer_secs.saturating_mul(1_000));
+                    }
                     runtime.subagent_mux_template = Some(
                         qioqio_plugins::m11_multi_agent_orchestrator::SubagentMuxTemplate {
-                            mux_config: mux_manager.config().clone(),
+                            mux_config: subagent_mux_cfg,
                             auto_detach: Some(auto_detach_cfg),
                             unsandboxed_fallback: unsandboxed_pty,
                             preserve_processes_on_exit: m11_cfg.preserve_subagent_processes_on_exit,

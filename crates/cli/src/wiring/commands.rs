@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use qioqio_core::{
     DefaultSessionState, EventEnvelope, EventId, EventLog, EventPayload, ExecutorKind,
     ExecutorRegistry, JsonlTreeEventLog, SessionId, SessionOwnerInfo, SessionState, TokenUsage,
@@ -275,23 +275,42 @@ pub async fn exec_tree(args: TreeArgs) -> Result<Value> {
         JsonlTreeEventLog::open_read_only(&args.log)?
     };
     if let Some(target_str) = &args.rollback {
-        let target = EventId::from_string(target_str.clone());
-        if log.get(&target).await?.is_none() {
-            bail!(
-                "cannot rollback: event id '{target_str}' not found in '{}'",
+        let all = log.all_events().await?;
+        let active_lineage = match log.head().await? {
+            Some(hid) => log.lineage(&hid).await?,
+            None => Vec::new(),
+        };
+        let target = crate::interactive::history::resolve_checkpoint_target(
+            &all,
+            &active_lineage,
+            target_str,
+        )
+        .with_context(|| {
+            format!(
+                "cannot rollback '{}' to '{target_str}'",
                 args.log.display()
-            );
-        }
+            )
+        })?;
         log.set_head(Some(target)).await?;
     }
 
-    let head = log.head().await?.map(|h| h.as_str().to_owned());
+    let head_id = log.head().await?;
+    let head = head_id.as_ref().map(|h| h.as_str().to_owned());
     let all = log.all_events().await?;
-    Ok(json!({
+    let mut out = json!({
         "log": args.log.display().to_string(),
         "head": head,
         "total_events": all.len(),
-    }))
+    });
+    if args.steps {
+        let lineage = match &head_id {
+            Some(hid) => log.lineage(hid).await?,
+            None => Vec::new(),
+        };
+        let checkpoints = crate::interactive::history::list_step_checkpoints(&lineage);
+        out["checkpoints"] = serde_json::to_value(checkpoints)?;
+    }
+    Ok(out)
 }
 
 pub async fn exec_agents(args: AgentsArgs) -> Result<Value> {

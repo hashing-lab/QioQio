@@ -614,6 +614,19 @@ pub(super) fn render_tool_group(
     if is_running && awaiting_action {
         is_running = false;
         summary_label = tr(locale, "Work log", "执行记录").to_owned();
+    } else if is_running && !collapsed && entries.len() == 1 {
+        // When the single running step is expanded right underneath, avoid repeating
+        // the exact same command/target verbatim in both the group header and child row.
+        summary_label = match entries[0].kind {
+            ToolKind::Bash => tr(locale, "Running command…", "正在运行命令…"),
+            ToolKind::Read => tr(locale, "Reading file…", "正在读取文件…"),
+            ToolKind::Search => tr(locale, "Searching…", "正在搜索…"),
+            ToolKind::Edit | ToolKind::Write => tr(locale, "Editing file…", "正在编辑文件…"),
+            ToolKind::Blackboard => tr(locale, "Updating blackboard…", "正在更新黑板…"),
+            ToolKind::SubAgent => tr(locale, "Running subagent…", "正在运行子代理…"),
+            ToolKind::Mcp => tr(locale, "Running tool…", "正在调用工具…"),
+        }
+        .to_owned();
     }
     let completed = !entries.is_empty()
         && entries.iter().all(|entry| entry.status == ToolStatus::Success);
@@ -1094,15 +1107,10 @@ fn render_tool_step_row(
             let is_file_step = matches!(entry.kind, ToolKind::Read | ToolKind::Edit | ToolKind::Write);
             let key = format!("{id_prefix}{turn_id}-{}", entry.id);
             let card_bg = palette.bg_terminal;
-            let card_border = if is_failed {
-                palette.danger.opacity(0.42)
-            } else {
-                palette.border_subtle
-            };
             let output_fg = if is_failed {
                 palette.danger.opacity(0.88)
             } else {
-                palette.text_secondary.opacity(0.84)
+                palette.text_secondary
             };
 
             col.child(
@@ -1115,10 +1123,9 @@ fn render_tool_step_row(
                     .px_3()
                     .py_2p5()
                     .gap_2()
-                    .rounded_lg()
+                    .rounded(palette.controls.radius_md)
                     .bg(card_bg)
-                    .border_1()
-                    .border_color(card_border)
+                    .when(is_failed, |card| card.border_1().border_color(palette.danger.opacity(0.42)))
                     .overflow_hidden()
                     .when(has_target, |card| {
                         card.child(

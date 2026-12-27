@@ -82,32 +82,32 @@ impl DesktopStore {
             );
             return None;
         }
-        let text = raw_text.trim();
+        let mut text = raw_text.trim();
         if text.is_empty() && self.composer_chips.is_empty() {
             return None;
         }
         self.prompt_history_cursor = None;
         self.prompt_history_draft = None;
 
-        // Handle slash commands directly
+        // Handle slash commands directly; `/plan <prompt>`, `/act <prompt>`, and `/auto <prompt>`
+        // switch mode and immediately submit the trailing prompt in the new mode.
         if let Some(cmd) = text.split_whitespace().next()
             && cmd.starts_with('/')
         {
             match cmd {
-                "/plan" => {
-                    self.set_active_work_mode(WorkMode::Plan);
-                    self.push_toast(ToastLevel::Info, "Switched to Plan mode", None);
-                    return None;
-                }
-                "/act" => {
-                    self.set_active_work_mode(WorkMode::Act);
-                    self.push_toast(ToastLevel::Info, "Switched to Act mode", None);
-                    return None;
-                }
-                "/auto" => {
-                    self.set_active_work_mode(WorkMode::Auto);
-                    self.push_toast(ToastLevel::Info, "Switched to Auto mode", None);
-                    return None;
+                "/plan" | "/act" | "/auto" => {
+                    let (mode, label) = match cmd {
+                        "/plan" => (WorkMode::Plan, "Switched to Plan mode"),
+                        "/act" => (WorkMode::Act, "Switched to Act mode"),
+                        _ => (WorkMode::Auto, "Switched to Auto mode"),
+                    };
+                    self.set_active_work_mode(mode);
+                    let rest = text.strip_prefix(cmd).unwrap_or("").trim();
+                    if rest.is_empty() && self.composer_chips.is_empty() {
+                        self.push_toast(ToastLevel::Info, label, None);
+                        return None;
+                    }
+                    text = rest;
                 }
                 "/diff" => {
                     self.toggle_right_dock(RightDockTab::Diff);

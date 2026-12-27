@@ -668,3 +668,53 @@ async fn reasoning_observation_reports_salvaged_and_stream_end_completions() {
     assert_eq!(obs2[0].ended_by, ReasoningEndedBy::StreamEnd);
     assert_eq!(obs2[0].cache_read_tokens, Some(64));
 }
+
+#[tokio::test]
+async fn salvage_event_sink_captures_full_aborted_reasoning_stream() {
+    let payload_a = "Step-by-step protocol byte check: 0x01 0x00 0x43 ".repeat(4);
+    let inner = Arc::new(ScriptedStreamProvider::new(vec![
+        vec![
+            LlmStreamChunk::ReasoningDelta(payload_a.clone()),
+            LlmStreamChunk::Done(text_response("never reached", "test-model")),
+        ],
+        vec![
+            LlmStreamChunk::TextDelta("salvaged ok".to_owned()),
+            LlmStreamChunk::Done(text_response("salvaged ok", "test-model")),
+        ],
+    ], Duration::ZERO));
+
+    let captured = Arc::new(std::sync::Mutex::new(Vec::<ReasoningSalvageEvent>::new()));
+    let captured_cb = Arc::clone(&captured);
+    let guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>,
+        ReasoningPhaseGuardConfig {
+            enabled: true,
+            wrapup: ReasoningPhaseLimits {
+                max_reasoning_chars: 80,
+                max_reasoning_secs: 0,
+            },
+            salvage_settle_delay_ms: 0,
+            repetition: RepetitionDetectorConfig::disabled(),
+            ..ReasoningPhaseGuardConfig::default()
+        },
+    )
+    .with_salvage_sink(Arc::new(move |ev| {
+        captured_cb.lock().unwrap().push(ev);
+    }));
+
+    let mut stream = scope_reasoning_guard_tier(
+        ReasoningGuardTier::WrapUp,
+        guard.stream(sample_request(ReasoningEffort::Low)),
+    )
+    .await
+    .unwrap();
+    while stream.recv().await.is_some() {}
+
+    let events = captured.lock().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].trigger, "reasoning_chars_exceeded");
+    assert_eq!(events[0].tier, "wrapup");
+    assert_eq!(events[0].aborted_reasoning, payload_a);
+    assert!(!events[0].captured_truncated);
+    assert_eq!(events[0].reasoning_chars, payload_a.chars().count());
+}

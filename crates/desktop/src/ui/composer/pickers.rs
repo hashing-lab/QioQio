@@ -179,7 +179,7 @@ pub(super) fn build_backend_popover(
                             .min_h(palette.controls.compact_h)
                             .px(px(9.0))
                             .py(px(4.5))
-                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                            .map(crate::ui::controls::style_menu_row)
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -188,7 +188,7 @@ pub(super) fn build_backend_popover(
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .hover(|s| s.bg(palette.action_hover()))
                             .active(|s| s.bg(palette.bg_row_active))
                             .tooltip(move |window, cx| {
                                 Tooltip::new(runtime_tip.clone()).build(window, cx)
@@ -281,8 +281,8 @@ pub(super) fn build_backend_popover(
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
-                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .map(crate::ui::controls::style_menu_row)
+                            .hover(|s| s.bg(palette.action_hover()))
                             .active(|s| s.bg(palette.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 st_manage.update(cx, |s, cx| {
@@ -369,10 +369,10 @@ pub(super) fn build_mode_popover(
         gpui_kit::rgba(0x9a4b1e14).into()
     };
 
-    let (trigger_icon, trigger_fg) = match current {
-        WorkMode::Act => (LucideIcon::Shield, palette.text_secondary),
-        WorkMode::Plan => (LucideIcon::Eye, palette.text_secondary),
-        WorkMode::Auto => (LucideIcon::ShieldAlert, palette.warning),
+    let (trigger_icon, trigger_fg, trigger_bg) = match current {
+        WorkMode::Act => (LucideIcon::Shield, palette.text_secondary, None),
+        WorkMode::Plan => (LucideIcon::Eye, palette.accent, Some(palette.accent_soft)),
+        WorkMode::Auto => (LucideIcon::ShieldAlert, palette.warning, Some(palette.warning_soft)),
     };
 
     let trigger_btn = toolbar_select_trigger(
@@ -385,11 +385,12 @@ pub(super) fn build_mode_popover(
         ),
         mode_text.to_owned(),
         None,
-        (current == WorkMode::Auto).then_some(palette.warning_soft),
+        trigger_bg,
         trigger_fg,
         trigger_max_w,
         &palette,
-    );
+    )
+    .tooltip(mode_text.to_string());
 
     FloatingPopover::new("cmp-mode-popover")
         .placement(Placement::Top)
@@ -408,9 +409,9 @@ pub(super) fn build_mode_popover(
                         .gap(px(2.0))
                     .child(crate::ui::controls::bubble_section_heading(
                         if locale == Locale::ZhCn {
-                            "选择 QioQio 操作审批模式"
+                            "选择工作模式"
                         } else {
-                            "How should QioQio approve actions?"
+                            "Work Mode"
                         },
                         &palette,
                     ))
@@ -442,7 +443,7 @@ pub(super) fn build_mode_popover(
                             .w_full()
                             .px(px(9.0))
                             .py(px(6.0))
-                            .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                            .map(crate::ui::controls::style_menu_row)
                             .items_center()
                             .justify_between()
                             .gap_2()
@@ -455,7 +456,7 @@ pub(super) fn build_mode_popover(
                             } else {
                                 gpui_kit::transparent_black()
                             })
-                            .hover(|s| s.bg(palette.bg_row_hover))
+                            .hover(|s| s.bg(palette.action_hover()))
                             .active(|s| s.bg(palette.bg_row_active))
                             .on_click(move |_, window, cx| {
                                 st.update(cx, |s, cx| {

@@ -669,6 +669,121 @@ pub fn assemble_model_picker_catalog(
     rows
 }
 
+/// Returns `true` when `short_tag` is a relay/aggregator channel distinct from the model's
+/// native vendor family (e.g. `OpenRouter` serving `z-ai/glm-5.3` or `anthropic/claude-*`),
+/// meaning the UI should explicitly surface the channel badge alongside the model label.
+#[must_use]
+pub(crate) fn is_relay_channel_for_model(model_id: &str, short_tag: &str) -> bool {
+    let tag = short_tag.trim();
+    if tag.is_empty() || model_id.trim().is_empty() {
+        return false;
+    }
+    let vendor_key = provider_filter_key(BrandIcon::for_provider_or_model(model_id));
+    !source_tag_matches_vendor(vendor_key, tag)
+}
+
+/// Resolves the active Gateway upstream channel `(short_tag, detail_source)` for `(backend, model_id)`.
+/// Returns `None` for non-Gateway / live ACP models or when no ready provider matches `model_id`.
+#[must_use]
+pub(crate) fn resolve_active_model_channel_info(
+    store_snap: &crate::state::DesktopStore,
+    backend: AgentBackend,
+    model_id: &str,
+) -> Option<(String, String)> {
+    let mid = model_id.trim();
+    if mid.is_empty() || backend == AgentBackend::AcpAntigravity {
+        return None;
+    }
+    let ready_ids = ready_native_provider_ids(store_snap);
+    if ready_ids.is_empty() {
+        return None;
+    }
+    // 1. Exact Gateway catalog entry
+    if let Some(cat) = store_snap
+        .live_model_catalog
+        .iter()
+        .find(|m| m.enabled && m.id == mid)
+    {
+        let mut short_tags = Vec::new();
+        let mut detail_names = Vec::new();
+        for pid in &cat.providers {
+            if !ready_ids.contains(pid.as_str()) {
+                continue;
+            }
+            if let Some(prov) = store_snap.live_providers.iter().find(|p| p.id == *pid) {
+                let tag = short_provider_tag(prov);
+                let detail = prov.display_name().trim().to_owned();
+                if !short_tags.contains(&tag) {
+                    short_tags.push(tag);
+                }
+                if !detail.is_empty() && !detail_names.contains(&detail) {
+                    detail_names.push(detail);
+                }
+            } else if let Some(sub) = store_snap
+                .live_subscriptions
+                .iter()
+                .find(|s| s.id == *pid || s.adapter_id == *pid)
+            {
+                let tag = short_subscription_tag(sub);
+                let detail = sub.label.trim().to_owned();
+                if !short_tags.contains(&tag) {
+                    short_tags.push(tag);
+                }
+                if !detail.is_empty() && !detail_names.contains(&detail) {
+                    detail_names.push(detail);
+                }
+            }
+        }
+        if let Some(first_tag) = short_tags.first().cloned() {
+            let detail = if detail_names.is_empty() {
+                short_tags.join(", ")
+            } else {
+                detail_names.join(", ")
+            };
+            return Some((first_tag, detail));
+        }
+    }
+    // 2. Ready Gateway provider's discovered models
+    if let Some(prov) = store_snap.live_providers.iter().find(|p| {
+        ready_ids.contains(p.id.as_str())
+            && p.discovered_models
+                .as_ref()
+                .is_some_and(|ms| ms.iter().any(|m| m == mid))
+    }) {
+        let tag = short_provider_tag(prov);
+        let detail = prov.display_name().trim().to_owned();
+        return Some((tag.clone(), if detail.is_empty() { tag } else { detail }));
+    }
+    // 3. Ready Gateway OAuth subscription
+    if let Some(sub) = store_snap.live_subscriptions.iter().find(|s| {
+        s.enabled
+            && s.token_stored
+            && (s.available_models.iter().any(|m| m == mid)
+                || s.discovered_models
+                    .iter()
+                    .any(|m| m.available && m.id == mid))
+    }) {
+        let tag = short_subscription_tag(sub);
+        let detail = sub.label.trim().to_owned();
+        return Some((tag.clone(), if detail.is_empty() { tag } else { detail }));
+    }
+    None
+}
+
+/// Returns `true` when a catalog row belongs to left-rail filter key `rail_key`.
+/// For `"openrouter"`, matches both `openrouter/*` models and models from other vendors
+/// relayed through the `OpenRouter` channel (e.g. `z-ai/glm-5.3`).
+pub(super) fn row_matches_vendor_rail(row: &PickerModelRow, rail_key: &str) -> bool {
+    if row.provider_key == rail_key {
+        return true;
+    }
+    rail_key == "openrouter"
+        && row
+            .source_tag
+            .as_deref()
+            .is_some_and(|tag| tag.eq_ignore_ascii_case("openrouter"))
+}
+
 /// Resolves the effective left-rail selection key against the current catalog so stale
 /// selections automatically fall back to `None` (`All`).
 #[must_use]
@@ -680,7 +795,7 @@ pub(super) fn resolve_effective_rail_key<'a>(
     if key == FAVORITES_PROVIDER_KEY {
         return Some(key);
     }
-    if rows.iter().any(|r| r.provider_key == key) {
+    if rows.iter().any(|r| row_matches_vendor_rail(r, key)) {
         Some(key)
     } else {
         None
@@ -712,7 +827,7 @@ pub(super) fn filter_model_picker_rows_with_catalog(
                     !r.is_disabled() && store_snap.is_favorite_model(&r.id)
                 }
                 Some(p) if parse_acp_rail_key(p).is_some() => r.provider_key == p,
-                Some(p) => !r.is_disabled() && r.provider_key == p,
+                Some(p) => !r.is_disabled() && row_matches_vendor_rail(r, p),
             };
             let q_ok = query.is_empty()
                 || r.label.to_ascii_lowercase().contains(&query)
@@ -822,5 +937,27 @@ mod tests {
         assert!(!source_tag_matches_vendor("zhipu", "OpenRouter"));
         assert!(source_tag_matches_vendor("zhipu", "BigModel"));
         assert!(source_tag_matches_vendor("openai", "Codex"));
+        assert!(is_relay_channel_for_model("z-ai/glm-5.3", "OpenRouter"));
+        assert!(!is_relay_channel_for_model("glm-5.3", "BigModel"));
+        assert!(is_relay_channel_for_model("anthropic/claude-sonnet-5.5", "OpenRouter"));
+        assert!(!is_relay_channel_for_model("claude-sonnet-4-5", "Anthropic"));
+        assert!(!is_relay_channel_for_model("openrouter/free", "OpenRouter"));
+
+        let relayed_glm = PickerModelRow {
+            id: "z-ai/glm-5.3".into(),
+            label: "z-ai/glm-5.3".into(),
+            subtitle: "OpenRouter z-ai/glm-5.3".into(),
+            source_tag: Some("OpenRouter".into()),
+            tooltip_detail: String::new(),
+            provider_key: "zhipu",
+            brand: BrandIcon::Zhipu,
+            origin: PickerModelOrigin::GatewayCatalog,
+            is_live_acp: false,
+            is_mock: false,
+            requires_agent_switch: None,
+        };
+        assert!(row_matches_vendor_rail(&relayed_glm, "zhipu"));
+        assert!(row_matches_vendor_rail(&relayed_glm, "openrouter"));
+        assert!(!row_matches_vendor_rail(&relayed_glm, "openai"));
     }
 }

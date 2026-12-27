@@ -488,8 +488,57 @@ impl DesktopStore {
         }
     }
 
+    fn reconciled_default_reasoning_effort(
+        &self,
+        backend: AgentBackend,
+        model_id: &str,
+    ) -> ReasoningEffort {
+        let desired = self.config.default_reasoning_effort;
+        let opts = self
+            .acp_config_options
+            .get(&backend)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        if let Some(support) = supported_reasoning_efforts(backend, model_id, opts)
+            && !support.levels.contains(&desired)
+        {
+            return support.default;
+        }
+        desired
+    }
+
+    /// Creates a standalone general chat session (not attached to any fixed project), allocating a
+    /// clean per-session directory under `~/.qioqio/workspaces/<thread_id>/` and inheriting the
+    /// user's remembered agent, model, reasoning effort, and work mode.
+    pub fn create_standalone_thread(&mut self) -> ThreadId {
+        self.ensure_no_project_sentinel();
+        self.primary_mode = PrimaryMode::Workspace;
+        self.recent_group_open = true;
+        if self
+            .sidebar_project_filter
+            .as_deref()
+            .is_some_and(|pid| pid != NO_PROJECT_ID)
+        {
+            self.sidebar_project_filter = None;
+        }
+        self.draft_execution_location = ExecutionLocationKind::Local;
+        self.draft_remote_host = None;
+        let id = self.create_thread(Some(NO_PROJECT_ID.to_owned()), None);
+        let _ = DesktopConfig::ensure_session_scratch_dir(&id);
+        self.git_branches.clear();
+        self.git_worktrees.clear();
+        self.sync_terminal_cwd_to_active_project();
+        id
+    }
+
     pub fn create_thread(&mut self, project_id: Option<String>, title: Option<String>) -> ThreadId {
         let is_draft_request = title.as_deref().is_none_or(Self::is_default_draft_title);
+        let initial_backend = self.config.default_agent_backend;
+        let initial_model_id = self.preferred_model_for_backend(initial_backend);
+        let initial_limit = self.known_model_context_limit(&initial_model_id);
+        let initial_work_mode = self.config.default_work_mode;
+        let initial_effort =
+            self.reconciled_default_reasoning_effort(initial_backend, &initial_model_id);
 
         if is_draft_request
             && let Some(existing_id) = self
@@ -499,12 +548,27 @@ impl DesktopStore {
                 .map(|t| t.id.clone())
         {
             let target_proj_id = project_id.clone();
+            let target_is_no_project = target_proj_id.as_deref() == Some(NO_PROJECT_ID);
+            if target_is_no_project {
+                self.ensure_no_project_sentinel();
+                let _ = DesktopConfig::ensure_session_scratch_dir(&existing_id);
+            }
             if let Some(t) = self.threads.iter_mut().find(|t| t.id == existing_id) {
-                if let Some(pid) = target_proj_id {
+                if let Some(pid) = target_proj_id
+                    && t.project_id != pid
+                {
                     t.project_id = pid;
+                    t.workspace_strategy = WorkspaceStrategy::Local;
+                    t.diff_added = 0;
+                    t.diff_removed = 0;
                 }
                 t.title = "New thread".to_string();
                 t.title_source = ThreadTitleSource::Provisional;
+                t.agent_backend = initial_backend;
+                t.model_id = initial_model_id;
+                t.context_limit_tokens = initial_limit;
+                t.work_mode = initial_work_mode;
+                t.reasoning_effort = initial_effort;
                 t.updated_at = "just now".to_string();
                 t.last_activity_ms = Utc::now().timestamp_millis();
                 let proj_to_expand = t.project_id.clone();
@@ -512,6 +576,13 @@ impl DesktopStore {
                 if let Some(proj) = self.projects.iter_mut().find(|p| p.id == proj_to_expand) {
                     proj.collapsed = false;
                 }
+            }
+            self.thread_backends.insert(existing_id.clone(), initial_backend);
+            if target_is_no_project {
+                self.draft_execution_location = ExecutionLocationKind::Local;
+                self.draft_remote_host = None;
+                self.git_branches.clear();
+                self.git_worktrees.clear();
             }
             self.schedule_guided_threads.remove(&existing_id);
             self.select_thread(&existing_id);
@@ -537,12 +608,6 @@ impl DesktopStore {
         if proj_id == NO_PROJECT_ID {
             let _ = DesktopConfig::ensure_session_scratch_dir(&id);
         }
-        let initial_model_id = if self.active_agent_backend == AgentBackend::Native {
-            self.config.default_model_id.clone()
-        } else {
-            self.effective_turn_model_id(&id, self.active_agent_backend)
-        };
-        let initial_limit = self.known_model_context_limit(&initial_model_id);
         let resolved_title = title.unwrap_or_else(|| "New thread".to_string());
         let title_source = if is_draft_request {
             ThreadTitleSource::Provisional
@@ -556,11 +621,11 @@ impl DesktopStore {
             title_source,
             pinned: false,
             status: SessionStatus::Idle,
-            work_mode: self.config.default_work_mode,
+            work_mode: initial_work_mode,
             workspace_strategy: WorkspaceStrategy::Local,
             model_id: initial_model_id,
-            agent_backend: self.active_agent_backend,
-            reasoning_effort: self.config.default_reasoning_effort,
+            agent_backend: initial_backend,
+            reasoning_effort: initial_effort,
             context_used_tokens: 0,
             context_limit_tokens: initial_limit,
             last_input_tokens: None,
@@ -591,8 +656,7 @@ impl DesktopStore {
         self.threads.insert(0, thread);
         self.timelines.insert(id.clone(), Vec::new());
         self.diffs.insert(id.clone(), Vec::new());
-        self.thread_backends
-            .insert(id.clone(), self.active_agent_backend);
+        self.thread_backends.insert(id.clone(), initial_backend);
         self.select_thread(&id);
         tracing::info!(thread_id = %id, "created new thread");
         id

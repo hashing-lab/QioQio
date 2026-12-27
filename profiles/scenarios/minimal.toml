@@ -72,6 +72,7 @@ visible_tools = [
   "glob",
   "ls",
   "bash_pty",
+  "mux_session",
   "audited_rg",
   "web_search",
   "web_fetch",

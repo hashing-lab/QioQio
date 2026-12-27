@@ -1,0 +1,10 @@
+# Enable M16 Asset Space (session/project/global 3-layer structured entity & relation graph)
+# on top of any base scenario profile (e.g. cyber-radix) for long multi-hop or audit sessions.
+
+[plugins.enabled]
+"$append" = ["m16_asset_space"]
+
+[plugins.config.m16_asset_space]
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true

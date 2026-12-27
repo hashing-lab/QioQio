@@ -89,13 +89,12 @@ impl DesktopShell {
                 research_expanded,
                 tr(locale, "Expand Research reader", "全宽阅读研究面板"),
             )),
-            RightDockTab::Web => Some((
-                "dock-web-expand-toggle",
-                web_expanded,
-                tr(locale, "Expand Web viewer", "全宽浏览网页"),
-            )),
+            // `RightDockTab::Web` owns a dedicated single fullscreen button (`web-toolbar-expand`)
+            // inside its own toolbar, so do not render a duplicate toggle in the dock tab strip.
             _ => None,
         };
+        let hide_dock_header = right_dock_tab == RightDockTab::Web && web_expanded;
+        let single_tab_focused = expansion.is_some_and(|(_, expanded, _)| expanded);
 
         v_flex()
             .id("ws-right-dock")
@@ -111,86 +110,96 @@ impl DesktopShell {
             })
             .border_l_1()
             .border_color(palette.border_subtle)
-            .child(
-                h_flex()
-                    .h(palette.controls.default_h + px(12.))
-                    .pl_2()
-                    .pr_2()
-                    .items_center()
-                    .justify_between()
-                    .bg(palette.bg_sidebar)
-                    .border_b_1()
-                    .border_color(palette.border_subtle)
-                    .child(super::right_tabs::render_tab_strip(
-                        &self.app_state,
-                        palette,
-                        &self.right_tabs_scroll,
-                        &self.right_dock_add_focus,
-                        &self.right_dock_toggle_focus,
-                        show_dev_tools,
-                        cx,
-                    ))
-                    .when_some(expansion, |header, (id, expanded, expand_label)| {
-                        let (icon, label) = if expanded {
-                            (
-                                LucideIcon::Minimize2,
-                                tr(locale, "Return to split view (Esc)", "返回分栏（Esc）"),
+            .when(!hide_dock_header, |dock| {
+                dock.child(
+                    h_flex()
+                        .h(palette.controls.default_h + px(12.))
+                        .pl_2()
+                        .pr_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(palette.bg_sidebar)
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(if single_tab_focused {
+                            super::right_tabs::render_focused_tab_header(
+                                &self.app_state,
+                                palette,
+                                cx,
                             )
                         } else {
-                            (LucideIcon::Maximize2, expand_label)
-                        };
-                        let state = self.app_state.clone();
-                        let shell = self.focus_handle.clone();
-                        let toggle = if right_dock_tab == RightDockTab::Files {
-                            let caption = if expanded {
-                                tr(locale, "Split", "返回分栏")
+                            super::right_tabs::render_tab_strip(
+                                &self.app_state,
+                                palette,
+                                &self.right_tabs_scroll,
+                                &self.right_dock_add_focus,
+                                &self.right_dock_toggle_focus,
+                                show_dev_tools,
+                                cx,
+                            )
+                        })
+                        .when_some(expansion, |header, (id, expanded, expand_label)| {
+                            let (icon, label) = if expanded {
+                                (
+                                    LucideIcon::Minimize2,
+                                    tr(locale, "Return to split view (Esc)", "返回分栏（Esc）"),
+                                )
                             } else {
-                                tr(locale, "Expand", "展开")
+                                (LucideIcon::Maximize2, expand_label)
                             };
-                            action_button(id, caption, ControlTone::Ghost, ControlSize::Compact, palette)
-                                .icon(Icon::new(icon).size(palette.controls.icon_sm))
-                                .px_1p5()
-                        } else {
-                            icon_button(id, icon, ControlSize::Compact, palette)
-                        };
-                        header.child(
-                            h_flex().ml_2().flex_shrink_0().child(
-                                toggle
-                                    .aria_expanded(expanded)
-                                    .accessibility_label(label)
-                                    .tooltip(label)
-                                    .on_click(move |_, window, cx| {
-                                        // Never leave focus in the now-hidden composer.
-                                        shell.focus(window, cx);
-                                        state.update(cx, |s, cx| {
-                                            match right_dock_tab {
-                                                RightDockTab::Files => {
-                                                    s.store.set_file_preview_expanded(!expanded)
+                            let state = self.app_state.clone();
+                            let shell = self.focus_handle.clone();
+                            let toggle = if right_dock_tab == RightDockTab::Files {
+                                let caption = if expanded {
+                                    tr(locale, "Split", "返回分栏")
+                                } else {
+                                    tr(locale, "Expand", "展开")
+                                };
+                                action_button(id, caption, ControlTone::Ghost, ControlSize::Compact, palette)
+                                    .icon(Icon::new(icon).size(palette.controls.icon_sm))
+                                    .px_1p5()
+                            } else {
+                                icon_button(id, icon, ControlSize::Compact, palette)
+                            };
+                            header.child(
+                                h_flex().ml_2().flex_shrink_0().child(
+                                    toggle
+                                        .aria_expanded(expanded)
+                                        .accessibility_label(label)
+                                        .tooltip(label)
+                                        .on_click(move |_, window, cx| {
+                                            // Never leave focus in the now-hidden composer.
+                                            shell.focus(window, cx);
+                                            state.update(cx, |s, cx| {
+                                                match right_dock_tab {
+                                                    RightDockTab::Files => {
+                                                        s.store.set_file_preview_expanded(!expanded)
+                                                    }
+                                                    RightDockTab::Diff => {
+                                                        s.store.diff_review_expanded = !expanded
+                                                    }
+                                                    RightDockTab::Blackboard => {
+                                                        s.store.blackboard_expanded = !expanded
+                                                    }
+                                                    RightDockTab::ChildConversation => {
+                                                        s.store.child_review_expanded = !expanded
+                                                    }
+                                                    RightDockTab::Research => {
+                                                        s.store.research_expanded = !expanded
+                                                    }
+                                                    RightDockTab::Web => {
+                                                        s.store.web_expanded = !expanded
+                                                    }
+                                                    _ => return,
                                                 }
-                                                RightDockTab::Diff => {
-                                                    s.store.diff_review_expanded = !expanded
-                                                }
-                                                RightDockTab::Blackboard => {
-                                                    s.store.blackboard_expanded = !expanded
-                                                }
-                                                RightDockTab::ChildConversation => {
-                                                    s.store.child_review_expanded = !expanded
-                                                }
-                                                RightDockTab::Research => {
-                                                    s.store.research_expanded = !expanded
-                                                }
-                                                RightDockTab::Web => {
-                                                    s.store.web_expanded = !expanded
-                                                }
-                                                _ => return,
-                                            }
-                                            cx.notify();
-                                        });
-                                    }),
-                            ),
-                        )
-                    }),
-            )
+                                                cx.notify();
+                                            });
+                                        }),
+                                ),
+                            )
+                        }),
+                )
+            })
             .child(
                 v_flex()
                     .flex_1()

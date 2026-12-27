@@ -15,11 +15,14 @@ pub enum SummaryQuickAddTarget {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SummaryPanelExpandState {
     pub mission_queue_collapsed: bool,
+    pub web_views_collapsed: bool,
     pub schedules_collapsed: bool,
     pub next_steps_collapsed: bool,
     pub milestones_collapsed: bool,
     pub mission_queue_expanded: bool,
     pub schedules_expanded: bool,
+    /// Schedule item currently expanded inline inside the Summary Panel (click-to-preview).
+    pub expanded_schedule_id: Option<String>,
     pub next_steps_expanded: bool,
     pub milestones_expanded: bool,
     /// Active unit id currently targeted by the inline Mission Steer box.
@@ -42,10 +45,14 @@ impl SummaryPanelExpandState {
                     self.mission_steer_unit_id = None;
                 }
             }
+            SummarySectionKind::WebViews => {
+                self.web_views_collapsed = !self.web_views_collapsed;
+            }
             SummarySectionKind::Schedule => {
                 self.schedules_collapsed = !self.schedules_collapsed;
                 if self.schedules_collapsed {
                     self.schedules_expanded = false;
+                    self.expanded_schedule_id = None;
                 }
             }
             SummarySectionKind::NextSteps => {
@@ -122,7 +129,8 @@ impl SummaryPanelExpandState {
             | SummarySectionKind::CurrentTask
             | SummarySectionKind::Subagents
             | SummarySectionKind::BackgroundTasks
-            | SummarySectionKind::Artifacts => {}
+            | SummarySectionKind::Artifacts
+            | SummarySectionKind::WebViews => {}
         }
     }
 }
@@ -136,6 +144,7 @@ pub enum SummarySectionKind {
     Subagents,
     BackgroundTasks,
     Artifacts,
+    WebViews,
     Schedule,
     NextSteps,
     Milestones,
@@ -341,6 +350,7 @@ impl DesktopStore {
             SummarySectionKind::Subagents => s.subagents = !s.subagents,
             SummarySectionKind::BackgroundTasks => s.background_tasks = !s.background_tasks,
             SummarySectionKind::Artifacts => s.artifacts = !s.artifacts,
+            SummarySectionKind::WebViews => {}
             SummarySectionKind::Schedule => s.schedule = !s.schedule,
             SummarySectionKind::NextSteps => s.next_steps = !s.next_steps,
             SummarySectionKind::Milestones => s.milestones = !s.milestones,
@@ -615,6 +625,7 @@ impl DesktopStore {
     pub fn open_schedules_page(&mut self) {
         self.enter_schedules_page();
         self.schedule_page = SchedulePage::List;
+        self.schedule_editor_return_to_workspace = false;
         self.schedule_delete_target = None;
     }
 
@@ -681,8 +692,10 @@ impl DesktopStore {
         editing_id: Option<String>,
         default_new_scope: ScheduleScope,
     ) {
+        let entered_from_workspace = self.primary_mode == PrimaryMode::Workspace;
         self.enter_schedules_page();
         self.schedule_page = SchedulePage::Editor;
+        self.schedule_editor_return_to_workspace = entered_from_workspace;
         self.schedule_advanced_open = false;
         self.schedule_delete_target = None;
         let next_gen = self.schedule_draft.nl_generation.wrapping_add(1);
@@ -795,11 +808,21 @@ impl DesktopStore {
         }
     }
 
+    pub fn close_schedule_editor(&mut self) {
+        if self.schedule_editor_return_to_workspace {
+            self.schedule_editor_return_to_workspace = false;
+            self.leave_schedules_page();
+        } else {
+            self.open_schedules_page();
+        }
+    }
+
     pub fn leave_schedules_page(&mut self) {
         if self.primary_mode != PrimaryMode::Schedules {
             return;
         }
         self.schedule_capture_workspace_scroll = false;
+        self.schedule_editor_return_to_workspace = false;
         self.schedule_delete_target = None;
         self.schedule_draft.error = None;
         if self.navigate_page_back().is_none() {
@@ -1373,7 +1396,7 @@ impl AppState {
         } else {
             self.create_schedule_live(req, cx);
         }
-        self.store.open_schedules_page();
+        self.store.close_schedule_editor();
         cx.notify();
         true
     }

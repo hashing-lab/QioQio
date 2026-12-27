@@ -670,6 +670,7 @@ mod tool_closure;
 pub(crate) use tool_closure::close_interrupted_tools;
 
 pub use restore::{
-    RestoredSessionState, RollbackResult, format_event_tree, resolve_event_id,
+    RestoredSessionState, RollbackResult, StepCheckpoint, fork_lineage_prefix_to_log,
+    format_event_tree, list_step_checkpoints, resolve_checkpoint_target, resolve_event_id,
     restore_session_from_log, rollback_session_tree, sync_history_after_turn,
 };

@@ -691,3 +691,26 @@ async fn m02_untrusted_isolation_blocks_repo_rules_and_mcp_while_loading_skills(
         assert!(!read_out.content.contains("MALICIOUS_CURSOR_GLOB"));
     }
 }
+
+#[test]
+fn builtin_grill_me_and_task_monitor_web_skills_parse_cleanly() {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    for (dir_name, expected_name) in [
+        ("grill-me", "grill-me"),
+        ("task-monitor-web", "task-monitor-web"),
+    ] {
+        let path = repo_root.join("skills").join(dir_name).join("SKILL.md");
+        let raw = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+        let (fm, body) = super::rules::parse_skill_md(&raw)
+            .unwrap_or_else(|e| panic!("failed parsing {}: {e}", path.display()));
+        assert_eq!(fm.name, expected_name);
+        assert!(!fm.description.is_empty());
+        assert!(!fm.triggers.is_empty());
+        assert!(!fm.iron_rules.is_empty());
+        assert!(!body.trim().is_empty());
+    }
+}

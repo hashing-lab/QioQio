@@ -225,9 +225,59 @@ fn flush_word_for_query(word: &mut String, terms: &mut Vec<String>) {
     }
 }
 
-/// Sanitizes an arbitrary query into a safe quoted FTS5 `MATCH` expression, neutralizing FTS5
-/// boolean operators and syntax characters while supporting CJK bigrams and prefix matching.
-pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
+fn is_query_stopword(bare: &str) -> bool {
+    matches!(
+        bare,
+        "a" | "an"
+            | "the"
+            | "and"
+            | "or"
+            | "of"
+            | "to"
+            | "in"
+            | "on"
+            | "for"
+            | "with"
+            | "from"
+            | "by"
+            | "at"
+            | "as"
+            | "is"
+            | "are"
+            | "was"
+            | "were"
+            | "be"
+            | "been"
+            | "has"
+            | "have"
+            | "had"
+            | "do"
+            | "does"
+            | "did"
+            | "not"
+            | "but"
+            | "if"
+            | "that"
+            | "this"
+            | "these"
+            | "those"
+            | "it"
+            | "its"
+            | "into"
+            | "over"
+            | "under"
+            | "via"
+            | "using"
+            | "use"
+            | "when"
+            | "where"
+            | "what"
+            | "how"
+            | "why"
+    )
+}
+
+fn extract_fts5_terms(raw: &str) -> Vec<String> {
     let mut terms = Vec::new();
     let mut word = String::new();
     let mut cjk = Vec::new();
@@ -248,5 +298,53 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     }
     flush_word_for_query(&mut word, &mut terms);
     flush_cjk_for_query(&mut cjk, &mut terms);
+
+    let mut deduped = Vec::with_capacity(terms.len());
+    for term in terms {
+        if !deduped.contains(&term) {
+            deduped.push(term);
+        }
+    }
+    deduped
+}
+
+fn filter_query_terms_for_relaxed_bm25(terms: Vec<String>) -> Vec<String> {
+    let non_stop: Vec<String> = terms
+        .iter()
+        .filter(|t| {
+            let bare = t.trim_end_matches('*').trim_matches('"');
+            !is_query_stopword(bare)
+        })
+        .cloned()
+        .collect();
+    if non_stop.is_empty() {
+        terms
+    } else {
+        non_stop
+    }
+}
+
+/// Extracts deduplicated bare lowercase search terms (dropping common English function stopwords
+/// when substantive terms remain) for term-coverage scoring alongside relaxed FTS5 BM25.
+pub fn extract_query_plain_terms(raw: &str) -> Vec<String> {
+    filter_query_terms_for_relaxed_bm25(extract_fts5_terms(raw))
+        .into_iter()
+        .map(|t| t.trim_end_matches('*').trim_matches('"').to_owned())
+        .filter(|t| !t.is_empty())
+        .collect()
+}
+
+/// Sanitizes an arbitrary query into a strict quoted FTS5 `MATCH` expression (implicit `AND`),
+/// neutralizing FTS5 boolean operators and syntax characters while supporting CJK bigrams and
+/// prefix matching.
+pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let terms = extract_fts5_terms(raw);
     (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+/// Sanitizes an arbitrary query into a relaxed `OR` FTS5 `MATCH` expression for weighted BM25
+/// ranking, filtering common English function stopwords when substantive terms exist.
+pub fn sanitize_fts5_or_query(raw: &str) -> Option<String> {
+    let terms = filter_query_terms_for_relaxed_bm25(extract_fts5_terms(raw));
+    (!terms.is_empty()).then(|| terms.join(" OR "))
 }

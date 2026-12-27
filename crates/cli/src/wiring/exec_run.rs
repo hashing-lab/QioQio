@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use qioqio_adapters::{NativeExecutor, NativeExecutorConfig};
 use qioqio_core::{
@@ -457,33 +457,116 @@ pub(super) async fn exec_run_inner(
         SessionOwnerInfo::current("cli-run", Some(session_id.as_str())),
     )?;
     let log_path = concrete_log.path().to_path_buf();
-    let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
-    let resolved_resume_log: Option<PathBuf> = resume_log.as_ref().and_then(|p| {
-        if p.is_dir() {
-            let candidate = p.join("events.jsonl");
-            candidate.is_file().then_some(candidate)
+    let resolved_resume_log: Option<PathBuf> = resume_log
+        .as_ref()
+        .and_then(|p| {
+            if p.is_dir() {
+                let candidate = p.join("events.jsonl");
+                candidate.is_file().then_some(candidate)
+            } else {
+                p.is_file().then(|| p.clone())
+            }
+        })
+        .or_else(|| {
+            // Allow `--resume-at` against an existing `--session-dir` in-place.
+            (args.resume_at.is_some() && log_path.is_file()).then(|| log_path.clone())
+        });
+    if args.resume_at.is_some() && resolved_resume_log.is_none() {
+        bail!(
+            "--resume-at requires --resume <events.jsonl|session_dir> (or an existing --session-dir)"
+        );
+    }
+
+    // Prepare the checkpoint lineage BEFORE reading budget totals or initializing plugins:
+    // - In-place (`canonical_rlog == log_path`) with `--resume-at`: move `.head` back to the
+    //   target checkpoint (stateful plugins self-detect lineage rollbacks on `before_agent`).
+    // - Forked (`canonical_rlog != log_path`): copy the exact ancestor prefix `[root ..= checkpoint]`
+    //   into the fresh destination `concrete_log` without mutating the source log or its `.head`.
+    let mut forked_into_session_log = false;
+    let prior_lineage: Vec<EventEnvelope> = if let Some(rlog_path) = resolved_resume_log.as_ref() {
+        let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
+        if canonical_rlog == log_path {
+            if let Some(target_str) = args.resume_at.as_deref() {
+                let all = concrete_log.all_events().await?;
+                let current_lineage = match concrete_log.head().await? {
+                    Some(hid) => concrete_log.lineage(&hid).await?,
+                    None => Vec::new(),
+                };
+                let target_id = crate::interactive::history::resolve_checkpoint_target(
+                    &all,
+                    &current_lineage,
+                    target_str,
+                )
+                .with_context(|| {
+                    format!(
+                        "cannot resolve --resume-at '{target_str}' in '{}'",
+                        log_path.display()
+                    )
+                })?;
+                concrete_log.set_head(Some(target_id.clone())).await?;
+                concrete_log.lineage(&target_id).await?
+            } else {
+                match concrete_log.head().await? {
+                    Some(hid) => concrete_log.lineage(&hid).await?,
+                    None => Vec::new(),
+                }
+            }
         } else {
-            p.is_file().then(|| p.clone())
+            let ext_log = JsonlTreeEventLog::open_read_only(&canonical_rlog)?;
+            let src_head = ext_log.head().await?;
+            let src_lineage = match &src_head {
+                Some(hid) => ext_log.lineage(hid).await?,
+                None => Vec::new(),
+            };
+            let checkpoint_id = if let Some(target_str) = args.resume_at.as_deref() {
+                let all = ext_log.all_events().await?;
+                Some(
+                    crate::interactive::history::resolve_checkpoint_target(
+                        &all,
+                        &src_lineage,
+                        target_str,
+                    )
+                    .with_context(|| {
+                        format!(
+                            "cannot resolve --resume-at '{target_str}' in '{}'",
+                            canonical_rlog.display()
+                        )
+                    })?,
+                )
+            } else {
+                src_head
+            };
+            if let Some(cid) = checkpoint_id {
+                if concrete_log.all_events().await?.is_empty() {
+                    let copied = crate::interactive::history::fork_lineage_prefix_to_log(
+                        &ext_log,
+                        &cid,
+                        &concrete_log,
+                    )
+                    .await?;
+                    forked_into_session_log = true;
+                    copied
+                } else if args.resume_at.is_some() {
+                    bail!(
+                        "cannot fork --resume-at checkpoint into non-empty --session-dir '{}'; pass a fresh --session-dir or resume in-place",
+                        session_dir.display()
+                    );
+                } else {
+                    ext_log.lineage(&cid).await?
+                }
+            } else {
+                Vec::new()
+            }
         }
-    });
+    } else {
+        Vec::new()
+    };
+    let event_log: Arc<dyn EventLog> = Arc::new(concrete_log);
     // When resuming a prior session lineage, `restore_session_from_log` replays past step
     // counts and token totals for accurate cumulative accounting. Add those prior totals onto
     // the configured per-invocation limits so `--max-steps` / `--max-tokens` grant fresh
     // headroom for the resumed run instead of immediately tripping BudgetExceeded.
-    if let Some(rlog_path) = resolved_resume_log.as_ref() {
-        let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
-        let prior_lineage = if canonical_rlog == log_path {
-            match event_log.head().await? {
-                Some(hid) => event_log.lineage(&hid).await?,
-                None => Vec::new(),
-            }
-        } else {
-            let ext_log = JsonlTreeEventLog::open_read_only(&canonical_rlog)?;
-            match ext_log.head().await? {
-                Some(hid) => ext_log.lineage(&hid).await?,
-                None => Vec::new(),
-            }
-        };
+    if !prior_lineage.is_empty() {
         let (prior_steps, prior_tokens) =
             prior_lineage
                 .iter()
@@ -760,7 +843,7 @@ pub(super) async fn exec_run_inner(
     }
     let restored_history = if let Some(rlog_path) = resolved_resume_log.as_ref() {
         let canonical_rlog = qioqio_core::canonical_event_log_path(rlog_path, false)?;
-        let restored = if canonical_rlog == log_path {
+        let restored = if canonical_rlog == log_path || forked_into_session_log {
             crate::interactive::history::restore_session_from_log(
                 event_log.as_ref(),
                 session.as_ref(),
@@ -886,13 +969,17 @@ pub(super) async fn exec_run_inner(
                                             raw_llm,
                                             guard_cfg.clone(),
                                         )
-                                        .with_supervisor_provider(sup_llm),
+                                        .with_supervisor_provider(sup_llm)
+                                        .with_salvage_sink(llm_trace.salvage_sink(role_name.clone())),
                                     )
                                 }
-                                Err(_) => Arc::new(qioqio_llm::ReasoningPhaseGuardProvider::new(
-                                    raw_llm,
-                                    guard_cfg.clone(),
-                                )),
+                                Err(_) => Arc::new(
+                                    qioqio_llm::ReasoningPhaseGuardProvider::new(
+                                        raw_llm,
+                                        guard_cfg.clone(),
+                                    )
+                                    .with_salvage_sink(llm_trace.salvage_sink(role_name.clone())),
+                                ),
                             }
                         } else {
                             raw_llm
@@ -1136,7 +1223,8 @@ pub(super) async fn exec_run_inner(
         );
         let guarded_synth_llm: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
             qioqio_llm::ReasoningPhaseGuardProvider::new(raw_synth_llm, synth_guard_cfg.clone())
-                .with_supervisor_provider(Arc::clone(&synth_sup_llm)),
+                .with_supervisor_provider(Arc::clone(&synth_sup_llm))
+                .with_salvage_sink(llm_trace.salvage_sink(synth_trace_label.clone())),
         );
         let synth_llm = TracingLlmProvider::wrap(
             guarded_synth_llm,
@@ -1167,7 +1255,8 @@ pub(super) async fn exec_run_inner(
             );
             let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
                 qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone())
-                    .with_supervisor_provider(deep_sup_llm),
+                    .with_supervisor_provider(deep_sup_llm)
+                    .with_salvage_sink(llm_trace.salvage_sink("frontier-synth-deep-replan")),
             );
             Some(TracingLlmProvider::wrap(
                 guarded,
@@ -1213,7 +1302,8 @@ pub(super) async fn exec_run_inner(
                 );
                 let guarded: Arc<dyn qioqio_core::LlmProvider> = Arc::new(
                     qioqio_llm::ReasoningPhaseGuardProvider::new(pool, synth_guard_cfg.clone())
-                        .with_supervisor_provider(member_sup_llm),
+                        .with_supervisor_provider(member_sup_llm)
+                        .with_salvage_sink(llm_trace.salvage_sink(format!("frontier-{}", member.label))),
                 );
                 let traced = TracingLlmProvider::wrap(
                     guarded,
@@ -1889,5 +1979,152 @@ mod resume_continue_tests {
         ] {
             assert!(re.is_match(cmd), "expected destructive_write to match `{cmd}`");
         }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_step_rollback_and_non_destructive_fork_resume_work_end_to_end() {
+        use qioqio_core::{FinishReason, ToolCallId, ToolCallSpec};
+
+        let dir = TempDirGuard::new("qioqio_ckpt_fork");
+        let src_dir = dir.0.join("src_session");
+        let dst_dir = dir.0.join("fork_session");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&dst_dir).unwrap();
+
+        let src_log_path = src_dir.join("events.jsonl");
+        let src_log = JsonlTreeEventLog::open_exclusive(
+            &src_log_path,
+            SessionOwnerInfo::current("test-src", None),
+        )
+        .unwrap();
+        let agent = AgentId::from_string("planner");
+
+        let e_user = src_log
+            .append(EventEnvelope::new(
+                None,
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::UserInput {
+                    content: "initial task".to_owned(),
+                    metadata: BTreeMap::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        let e_step1_resp = src_log
+            .append(EventEnvelope::new(
+                Some(e_user),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "m".to_owned(),
+                    content: String::new(),
+                    tool_calls: vec![ToolCallSpec {
+                        call_id: ToolCallId::from("c1"),
+                        name: "read".to_owned(),
+                        arguments: json!({"path": "a.txt"}),
+                        opaque_state: None,
+                    }],
+                    reasoning_content: None,
+                    opaque_state: None,
+                    finish_reason: FinishReason::ToolCalls,
+                    usage: TokenUsage::default(),
+                },
+            ))
+            .await
+            .unwrap();
+        let e_step1_tool = src_log
+            .append(EventEnvelope::new(
+                Some(e_step1_resp),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ToolResult {
+                    call_id: ToolCallId::from("c1"),
+                    tool_name: "read".to_owned(),
+                    output: qioqio_core::ToolOutput::ok("step1-ok"),
+                    duration_ms: 5,
+                },
+            ))
+            .await
+            .unwrap();
+        let e_step2_resp = src_log
+            .append(EventEnvelope::new(
+                Some(e_step1_tool.clone()),
+                agent.clone(),
+                ExecutorKind::Native,
+                EventPayload::ModelResponse {
+                    model: "m".to_owned(),
+                    content: "bad step 2".to_owned(),
+                    tool_calls: Vec::new(),
+                    reasoning_content: None,
+                    opaque_state: None,
+                    finish_reason: FinishReason::Stop,
+                    usage: TokenUsage::default(),
+                },
+            ))
+            .await
+            .unwrap();
+        // Write an arbitrary plugin-owned sibling file in src_dir to verify generic rollback
+        // stays plugin-agnostic and leaves plugin state management to each plugin itself.
+        std::fs::write(src_dir.join("radix_state.json"), r#"{"stale":true}"#).unwrap();
+
+        let all = src_log.all_events().await.unwrap();
+        let lineage = src_log.lineage(&e_step2_resp).await.unwrap();
+        let cps = crate::interactive::history::list_step_checkpoints(&lineage);
+        assert_eq!(cps.len(), 2);
+        assert_eq!(cps[0].step, 1);
+        assert_eq!(cps[0].event_id, e_step1_tool, "step:1 must end at its closing ToolResult");
+        assert_eq!(cps[1].step, 2);
+        assert_eq!(cps[1].event_id, e_step2_resp);
+
+        // Resolve step:1 and fork into a fresh destination log without mutating source head.
+        let resolved =
+            crate::interactive::history::resolve_checkpoint_target(&all, &lineage, "step:1")
+                .unwrap();
+        assert_eq!(resolved, e_step1_tool);
+
+        let dst_log = JsonlTreeEventLog::open_exclusive(
+            dst_dir.join("events.jsonl"),
+            SessionOwnerInfo::current("test-dst", None),
+        )
+        .unwrap();
+        let forked = crate::interactive::history::fork_lineage_prefix_to_log(
+            &src_log,
+            &resolved,
+            &dst_log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(forked.len(), 3, "fork must contain [UserInput, Step1Resp, Step1ToolResult]");
+        assert_eq!(dst_log.head().await.unwrap(), Some(e_step1_tool.clone()));
+        assert_eq!(
+            src_log.head().await.unwrap(),
+            Some(e_step2_resp),
+            "non-destructive fork must leave source head untouched"
+        );
+        // Refuses to clobber non-empty destination log.
+        assert!(
+            crate::interactive::history::fork_lineage_prefix_to_log(&src_log, &resolved, &dst_log)
+                .await
+                .is_err()
+        );
+
+        // In-place `tree --rollback step:1` moves `.head` without touching plugin-owned files.
+        drop(src_log);
+        let tree_out = crate::wiring::exec_tree(crate::commands::TreeArgs {
+            log: src_log_path.clone(),
+            rollback: Some("step:1".to_owned()),
+            steps: true,
+            json: true,
+        })
+        .await
+        .unwrap();
+        assert_eq!(tree_out["head"], e_step1_tool.as_str());
+        assert!(tree_out.get("archived_radix_state").is_none());
+        assert!(
+            src_dir.join("radix_state.json").exists(),
+            "generic `tree --rollback` must not hardcode or mutate plugin-private state files"
+        );
+        assert_eq!(tree_out["checkpoints"].as_array().unwrap().len(), 1);
     }
 }

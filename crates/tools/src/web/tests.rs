@@ -1053,3 +1053,43 @@ async fn web_fetch_upstream_failure_notes_per_url_scope_when_local_fallback_fail
 
     gw.abort();
 }
+
+#[tokio::test]
+async fn web_search_auto_does_not_silently_fallback_to_academic_unless_opted_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx =
+        ToolContext::new(SessionId::new(), AgentId::from("test"), dir.path().to_path_buf());
+    for key in [
+        "DEEPSEEK_API_KEY",
+        "BIGMODEL_API_KEY",
+        "ZHIPU_API_KEY",
+        "TAVILY_API_KEY",
+        "BRAVE_API_KEY",
+        "EXA_API_KEY",
+        "SEARXNG_URL",
+        "QIOQIO_WEB_SEARCH_URL",
+    ] {
+        ctx.env.insert(key.to_owned(), String::new());
+    }
+    // Default config (`allow_academic_fallback = false`, browser extension off, no API keys)
+    // must fail fast without silently hitting arXiv/Crossref.
+    let tool = WebSearchTool::new(WebToolsConfig {
+        enable_browser_extension: false,
+        ..WebToolsConfig::default()
+    });
+    let out = tool
+        .execute(json!({ "query": "tokio select macro example" }), &ctx)
+        .await
+        .unwrap();
+    assert!(out.is_error, "expected fast failure, got: {}", out.content);
+    assert!(
+        out.content.contains("no general web search provider configured"),
+        "expected explicit unconfigured-provider guidance, got: {}",
+        out.content
+    );
+    assert!(
+        !out.content.contains("arxiv") || out.content.contains("provider=\"public_academic\""),
+        "must not have silently queried academic APIs: {}",
+        out.content
+    );
+}

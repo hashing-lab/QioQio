@@ -231,6 +231,27 @@ impl AppState {
             }
         }
 
+        // Allow `/plan <prompt>`, `/act <prompt>`, `/auto <prompt>` to switch mode and immediately
+        // dispatch the trailing prompt through the full Room / Native model guard pipeline.
+        let mode_prefix_rewrite = trimmed.split_whitespace().next().and_then(|cmd| {
+            let mode = match cmd {
+                "/plan" => WorkMode::Plan,
+                "/act" => WorkMode::Act,
+                "/auto" => WorkMode::Auto,
+                _ => return None,
+            };
+            let rest = trimmed.strip_prefix(cmd).unwrap_or("").trim();
+            (!rest.is_empty() || !self.store.composer_chips.is_empty())
+                .then(|| (mode, rest.to_owned()))
+        });
+        let raw_text = if let Some((mode, rest)) = mode_prefix_rewrite {
+            self.store.set_active_work_mode(mode);
+            rest
+        } else {
+            raw_text
+        };
+        let trimmed = raw_text.trim();
+
         // Multi-agent Room threads dispatch non-slash prompts via the persistent Room Host
         // without blocking on busy sibling members or single-agent model checks.
         let is_store_slash_cmd = matches!(
@@ -760,8 +781,62 @@ impl AppState {
                             };
                             let schedule_updated =
                                 matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
+                            let preview_probe_text: Option<String> = match &ev {
+                                LiveTurnEvent::ToolUpdate { entry, .. }
+                                    if entry.status == ToolStatus::Success =>
+                                {
+                                    let combined = format!("{}\n{}", entry.target, entry.detail_output);
+                                    (combined.contains("http://127.0.0.1:")
+                                        || combined.contains("http://localhost:")
+                                        || combined.contains("http://[::1]:"))
+                                    .then_some(combined)
+                                }
+                                LiveTurnEvent::MarkdownChunk { chunk, .. }
+                                    if chunk.contains("http://127.0.0.1:")
+                                        || chunk.contains("http://localhost:")
+                                        || chunk.contains("http://[::1]:") =>
+                                {
+                                    Some(chunk.clone())
+                                }
+                                LiveTurnEvent::TurnComplete { final_text: Some(text), .. }
+                                    if text.contains("http://127.0.0.1:")
+                                        || text.contains("http://localhost:")
+                                        || text.contains("http://[::1]:") =>
+                                {
+                                    Some(text.clone())
+                                }
+                                _ => None,
+                            };
                             let ok = weak.update(cx, |this, cx| {
                                 this.store.apply_live_turn_event(ev);
+                                if let Some(ref probe_text) = preview_probe_text {
+                                    this.maybe_auto_open_loopback_web_preview(
+                                        &completed_tid,
+                                        probe_text,
+                                        cx,
+                                    );
+                                } else if is_complete {
+                                    let turn_md = this
+                                        .store
+                                        .timelines
+                                        .get(&completed_tid)
+                                        .and_then(|items| {
+                                            items.iter().rev().find_map(|item| match item {
+                                                TimelineItem::AssistantTurn { id, markdown, .. }
+                                                    if *id == completed_turn_id =>
+                                                {
+                                                    Some(markdown.clone())
+                                                }
+                                                _ => None,
+                                            })
+                                        })
+                                        .unwrap_or_default();
+                                    this.maybe_auto_open_loopback_web_preview(
+                                        &completed_tid,
+                                        &turn_md,
+                                        cx,
+                                    );
+                                }
                                 if schedule_updated {
                                     this.refresh_schedules_from_daemon(cx);
                                 }

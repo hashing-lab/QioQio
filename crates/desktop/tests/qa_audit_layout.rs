@@ -54,7 +54,13 @@ fn qa_layout_workspace_key_controls_at_all_sizes(cx: &mut gpui_kit::TestAppConte
         assert_in_viewport(&ui, cx, "cmp-send-circle", vp, &format!("{w}x{h} send"));
         assert_in_viewport(&ui, cx, "cmp-model-btn", vp, &format!("{w}x{h} model btn"));
         assert_in_viewport(&ui, cx, "sb-new-thread", vp, &format!("{w}x{h} new thread"));
-        assert_no_overlap(&ui, cx, "cmp-send-circle", "cmp-ctx-ring-btn", &format!("{w}x{h}"));
+        let context = if ui.exists(cx, "cmp-ctx-ring-btn") {
+            "cmp-ctx-ring-btn"
+        } else {
+            ui.assert_visible(cx, "cmp-more-btn");
+            "cmp-more-btn"
+        };
+        assert_no_overlap(&ui, cx, "cmp-send-circle", context, &format!("{w}x{h}"));
     }
     qa.pass();
 }
@@ -62,22 +68,28 @@ fn qa_layout_workspace_key_controls_at_all_sizes(cx: &mut gpui_kit::TestAppConte
 #[gpui_kit::test]
 fn qa_layout_min_window_compact_toolbar(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_layout_min_window_compact_toolbar");
-    // 1024x680 is the product minimum; composer compact mode kicks in below 1120 width.
+    // Keep the main actions reachable at the product minimum, including nested pickers.
     let ui = launch_sized(cx, 1024.0, 680.0, ThemePreference::QioQioCream);
     let vp = (1024.0, 680.0);
     for id in [
         "cmp-attach-btn",
-        "cmp-backend-btn",
         "cmp-mode-btn",
         "cmp-model-btn",
-        "cmp-effort-btn",
         "cmp-ctx-ring-btn",
         "cmp-send-circle",
     ] {
         assert_in_viewport(&ui, cx, id, vp, &format!("min-window {id}"));
     }
-    // Toolbar rows must not collide with the send button.
-    assert_no_overlap(&ui, cx, "cmp-backend-btn", "cmp-send-circle", "min window toolbar");
+    if ui.exists(cx, "cmp-more-btn") {
+        ui.click(cx, "cmp-more-btn");
+        ui.assert_visible(cx, "cmp-more-backend");
+        ui.assert_visible(cx, "cmp-more-effort");
+    } else {
+        for id in ["cmp-backend-btn", "cmp-effort-btn"] {
+            assert_in_viewport(&ui, cx, id, vp, "min-window picker");
+            assert_no_overlap(&ui, cx, id, "cmp-send-circle", "min window toolbar");
+        }
+    }
     qa.pass();
 }
 
@@ -144,7 +156,15 @@ fn qa_layout_right_dock_open_narrow_window(cx: &mut gpui_kit::TestAppContext) {
     let vp = (1024.0, 680.0);
     assert_in_viewport(&ui, cx, "dock-tab-files", vp, "dock tab files");
     assert_in_viewport(&ui, cx, "cmp-send-circle", vp, "send with dock open");
-    assert_in_viewport(&ui, cx, "cmp-ctx-ring-btn", vp, "ctx ring with dock open");
+    if ui.exists(cx, "cmp-ctx-ring-btn") {
+        assert_in_viewport(&ui, cx, "cmp-ctx-ring-btn", vp, "ctx ring with dock open");
+    } else {
+        ui.click(cx, "cmp-more-btn");
+        ui.click(cx, "cmp-more-context");
+        ui.assert_visible(cx, "cmp-ctx-popover-body");
+        ui.press(cx, "escape");
+        ui.press(cx, "escape");
+    }
     ui.click(cx, "hdr-toggle-right-dock");
     ui.render(cx);
     ui.assert_absent(cx, "dock-tab-files");

@@ -102,23 +102,23 @@ pub async fn check_denied_and_hitl(
         return Ok(());
     }
 
-    let high_risk = cmds
+    let matched_high_risk = cmds
             .iter()
             .any(|c| high_risk_regexes.iter().any(|re| re.is_match(c)))
-        || cmds
-            .iter()
-            .any(|c| hitl_regexes.iter().any(|re| re.is_match(c)))
         || (require_approval_on_patch_delete
             && tool_name == "apply_patch"
             && is_apply_patch_deletion(args));
-    if high_risk || require_approval_tools.contains(tool_name) {
+    let matched_standard_hitl = cmds
+        .iter()
+        .any(|c| hitl_regexes.iter().any(|re| re.is_match(c)));
+    if matched_high_risk || matched_standard_hitl || require_approval_tools.contains(tool_name) {
         let resp = hitl
             .request_approval(ApprovalRequest {
                 session_id: ctx.session_id.clone(),
                 agent_id: ctx.agent_id.clone(),
                 tool_name: tool_name.to_owned(),
                 arguments: args.clone(),
-                reason: if high_risk {
+                reason: if matched_high_risk {
                     format!("High-risk action in tool '{tool_name}' requires HITL approval")
                 } else {
                     format!("tool '{tool_name}' requires HITL approval")

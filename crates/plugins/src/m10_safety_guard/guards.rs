@@ -409,13 +409,18 @@ impl Tool for AskUserTool {
             json!({
                 "question": {"type": "string"},
                 "options": {"type": "array", "items": {"type": "string"}},
-                "default_option": {"type": "string"}
+                "default_option": {"type": "string"},
+                "multi_select": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Set true when the user may select multiple options simultaneously (e.g. choosing metrics, modules, or feature checkboxes)."
+                }
             }),
         );
         s.insert("required".to_owned(), json!(["question"]));
         ToolSpec::new(
             "ask_user",
-            "Requests interactive clarification or confirmation from the human operator via HitlApprover. Write 'question' and every entry in 'options' in the user's preferred language (matching the user's messages and UI locale).",
+            "Requests interactive clarification or confirmation from the human operator via HitlApprover. Write 'question' and every entry in 'options' in the user's preferred language (matching the user's messages and UI locale). Set 'multi_select: true' when multiple choices can apply together; the operator can also type a custom free-text response or note directly.",
             s,
         )
         .with_read_only(true)
@@ -442,6 +447,10 @@ impl Tool for AskUserTool {
             .get("default_option")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let multi_select = args
+            .get("multi_select")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let resp = self
             .hitl
             .ask_user(AskUserRequest {
@@ -450,7 +459,8 @@ impl Tool for AskUserTool {
                 question,
                 options,
                 default_option,
-                            high_risk: false,
+                multi_select,
+                high_risk: false,
             })
             .await?;
         if !resp.answered {

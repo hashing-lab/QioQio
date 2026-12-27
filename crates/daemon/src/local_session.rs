@@ -139,6 +139,8 @@ pub enum LocalSessionInput {
     Resolve {
         request_id: String,
         choice: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<String>,
     },
     Cancel,
     RoomSend {
@@ -182,6 +184,8 @@ pub struct LocalApproval {
     pub question: String,
     pub target: Option<String>,
     pub options: Vec<String>,
+    #[serde(default)]
+    pub multi_select: bool,
     pub default_choice: Option<usize>,
     pub allow_once_choice: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -49,6 +49,7 @@ pub fn prompt_open_local_folder(app_state: &Entity<AppState>, locale: Locale, cx
 #[derive(Clone)]
 enum QuickSearchAction {
     NewThread,
+    NewStandaloneThread,
     OpenFolder,
     OpenNewProjectModal,
     OpenFeedbackModal,
@@ -189,6 +190,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 action: QuickSearchAction::NewThread,
             },
             "new thread chat conversation 新对话 新聊天",
+            true,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-new-standalone-thread".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::MessageSquare),
+                title: tr(locale, "New general chat", "新建普通会话").into(),
+                trailing: Some(tr(locale, "Clean dir", "独立目录").into()),
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::NewStandaloneThread,
+            },
+            "general standalone scratch no project chat 普通会话 独立目录 无项目",
             true,
         ),
         (
@@ -637,6 +651,15 @@ fn execute_quick_search_action(
                 s.store.primary_mode = PrimaryMode::Workspace;
                 let scope_proj = s.store.sidebar_project_filter.clone();
                 s.store.create_thread(scope_proj, None);
+                s.probe_acp_models_for_backend(s.store.active_agent_backend, false, cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::NewStandaloneThread => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.create_standalone_thread();
+                s.probe_acp_models_for_backend(s.store.active_agent_backend, false, cx);
                 cx.notify();
             });
         }

@@ -241,6 +241,8 @@ pub struct RadixHudSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RadixState {
     pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_head_event_id: Option<String>,
     pub identities: Vec<IdentityScope>,
     pub observations: Vec<ScopedObservation>,
     pub frontier: Vec<FrontierEntry>,
@@ -437,6 +439,7 @@ impl RadixState {
     pub fn new(now_ms: u64, target_goals: usize, initial_verified_goals: usize) -> Self {
         Self {
             schema_version: RADIX_STATE_SCHEMA_VERSION,
+            last_head_event_id: None,
             identities: vec![IdentityScope {
                 id: "anonymous".to_owned(),
                 label: "unauthenticated".to_owned(),

@@ -21,7 +21,7 @@ use crate::policy::SecretRedactor;
 
 pub async fn exec_run_stream_json(args: RunArgs) -> Result<AgentRunOutcome> {
     let resume_log = args.resume.clone();
-    exec_run_stream_json_inner(args, resume_log, true).await
+    exec_run_stream_json_inner(args, resume_log, true, false).await
 }
 
 pub async fn exec_run_stream_json_with_resume(
@@ -31,13 +31,23 @@ pub async fn exec_run_stream_json_with_resume(
     // Conversational `chat --print --output-format stream-json` matches interactive `chat`:
     // skip M07 stop verification on pure Q&A turns that performed no writes.
     let effective_resume = resume_log.or_else(|| args.resume.clone());
-    exec_run_stream_json_inner(args, effective_resume, false).await
+    exec_run_stream_json_inner(args, effective_resume, false, false).await
+}
+
+pub async fn exec_run_stream_json_with_resume_continue(
+    args: RunArgs,
+    resume_log: Option<std::path::PathBuf>,
+    resume_continue: bool,
+) -> Result<AgentRunOutcome> {
+    let effective_resume = resume_log.or_else(|| args.resume.clone());
+    exec_run_stream_json_inner(args, effective_resume, true, resume_continue).await
 }
 
 async fn exec_run_stream_json_inner(
     args: RunArgs,
     resume_log: Option<std::path::PathBuf>,
     run_stop_without_writes: bool,
+    resume_continue: bool,
 ) -> Result<AgentRunOutcome> {
     let (started_tx, started_rx) = oneshot::channel();
     let (finished_tx, finished_rx) = oneshot::channel();
@@ -47,7 +57,7 @@ async fn exec_run_stream_json_inner(
             resume_log,
             Some(started_tx),
             run_stop_without_writes,
-            false,
+            resume_continue,
         )
         .await;
         let _ = finished_tx.send(());

@@ -847,7 +847,26 @@ impl DesktopShell {
             (ghost, is_room)
         };
         let composer_schedule_guided = self.app_state.read(cx).store.is_active_schedule_guided();
-        let desired_ph = if composer_ghost_active {
+        let active_ask_has_options = self
+            .app_state
+            .read(cx)
+            .store
+            .active_pending_ask_has_options();
+        let desired_ph = if let Some(has_options) = active_ask_has_options {
+            if has_options {
+                tr(
+                    active_locale,
+                    "Type a custom answer or extra note (optional), Enter to submit...",
+                    "输入自定义回答或补充说明（可选），Enter 直接提交…",
+                )
+            } else {
+                tr(
+                    active_locale,
+                    "Type your answer, Enter to submit...",
+                    "请输入你的回答，Enter 直接提交…",
+                )
+            }
+        } else if composer_ghost_active {
             ""
         } else if composer_schedule_guided {
             tr(
@@ -865,12 +884,13 @@ impl DesktopShell {
             t(active_locale, UiText::ComposerPlaceholder)
         };
         let room_ph_state = window.use_keyed_state("shell-cmp-room-ph", cx, |_, _| {
-            (false, false, false, Locale::EnUs)
+            (false, false, false, None::<bool>, Locale::EnUs)
         });
         let desired_key = (
             composer_ghost_active,
             composer_schedule_guided,
             composer_is_room,
+            active_ask_has_options,
             active_locale,
         );
         if *room_ph_state.read(cx) != desired_key

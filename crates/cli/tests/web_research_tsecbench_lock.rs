@@ -171,6 +171,7 @@ async fn research_fast_exec_run_mounts_web_tools_and_preserves_prefix_stability(
         disable_scaffolds: false,
         session_dir: Some(session_dir.clone()),
         resume: None,
+        resume_at: None,
         model: None,
         provider: None,
         context_window: None,

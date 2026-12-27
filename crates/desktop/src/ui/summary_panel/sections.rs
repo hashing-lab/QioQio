@@ -22,10 +22,17 @@ use crate::domain::{
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
 use crate::theme::DesktopPalette;
-use crate::ui::controls::inline_label;
+use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
 use crate::ui::motion;
 
 use super::SummaryRowBudget;
+
+fn section_count(value: String, palette: &DesktopPalette) -> AnyElement {
+    inline_label(value, palette.fonts.micro, palette)
+        .text_color(palette.text_secondary)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .into_any_element()
+}
 
 fn static_section_header_row(
     icon: LucideIcon,
@@ -36,12 +43,13 @@ fn static_section_header_row(
     h_flex()
         .w_full()
         .min_w_0()
-        .px_1p5()
+        .px_2()
+        .min_h(palette.controls.compact_h)
         .items_center()
         .gap_1p5()
         .child(
             Icon::new(icon)
-                .size(palette.icon(12.5))
+                .size(palette.controls.icon_sm)
                 .text_color(palette.text_muted),
         )
         .child(
@@ -49,19 +57,7 @@ fn static_section_header_row(
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_secondary),
         )
-        .when_some(meta, |row, m| {
-            row.child(
-                div()
-                    .px_1p5()
-                    .py(px(1.0))
-                    .rounded_full()
-                    .bg(palette.bg_row_hover)
-                    .child(
-                        inline_label(m, palette.fonts.micro, palette)
-                            .text_color(palette.text_muted),
-                    ),
-            )
-        })
+        .when_some(meta, |row, value| row.child(section_count(value, palette)))
         .into_any_element()
 }
 
@@ -99,8 +95,8 @@ pub(super) fn collapsible_section_header_row(
                 .min_w_0()
                 .cursor_pointer()
                 .px_1()
-                .py_0p5()
-                .rounded_sm()
+                .min_h(palette.controls.compact_h)
+                .rounded(palette.controls.radius_md)
                 .items_center()
                 .gap_1p5()
                 .hover(|s| s.bg(palette.bg_row_hover))
@@ -122,7 +118,7 @@ pub(super) fn collapsible_section_header_row(
                 )
                 .child(
                     Icon::new(icon)
-                        .size(palette.icon(12.5))
+                        .size(palette.controls.icon_sm)
                         .text_color(palette.text_muted),
                 )
                 .child(
@@ -130,19 +126,7 @@ pub(super) fn collapsible_section_header_row(
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_secondary),
                 )
-                .when_some(meta, |row, m| {
-                    row.child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(palette.bg_row_hover)
-                            .child(
-                                inline_label(m, palette.fonts.micro, palette)
-                                    .text_color(palette.text_muted),
-                            ),
-                    )
-                })
+                .when_some(meta, |row, value| row.child(section_count(value, palette)))
                 .test_support(),
         )
         .when_some(trailing, gpui_kit::ParentElement::child)
@@ -265,6 +249,161 @@ pub(super) fn render_current_task_section(
         .into_any_element()
 }
 
+pub(super) fn render_web_views_section(
+    app_state: &Entity<AppState>,
+    locale: Locale,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> Option<AnyElement> {
+    let store = &app_state.read(cx).store;
+    let tabs: Vec<(String, String, String, bool)> = store
+        .active_thread_web_tabs()
+        .into_iter()
+        .filter(|t| !t.url.trim().is_empty())
+        .map(|t| {
+            let visible = store.right_dock_open
+                && store.right_dock_tab == crate::domain::RightDockTab::Web
+                && store.active_web_tab().map(|w| w.id.as_str()) == Some(t.id.as_str());
+            (
+                t.id.clone(),
+                t.display_title().to_owned(),
+                t.url.clone(),
+                visible,
+            )
+        })
+        .collect();
+    if tabs.is_empty() {
+        return None;
+    }
+    let collapsed = store.summary_expand.web_views_collapsed;
+    let count_badge = tabs.len().to_string();
+    let mut sec = v_flex()
+        .id("summary-sec-web-views")
+        .w_full()
+        .min_w_0()
+        .gap_1()
+        .child(collapsible_section_header_row(
+            "summary-sec-web-views-toggle",
+            SummarySectionKind::WebViews,
+            collapsed,
+            LucideIcon::Globe,
+            tr(locale, "Web monitor", "网页监控"),
+            Some(count_badge),
+            None,
+            app_state,
+            locale,
+            palette,
+        ));
+    if !collapsed {
+        let mut list = v_flex().w_full().min_w_0().gap_0p5();
+        for (tab_id, title, url, is_visible) in tabs {
+            let st_toggle = app_state.clone();
+            let tid_toggle = tab_id.clone();
+            let toggle_tip = if is_visible {
+                tr(locale, "Click to hide right-dock Web monitor", "点击隐藏右侧网页监控面板")
+            } else {
+                tr(locale, "Click to open in right-dock Web monitor", "点击在右侧网页监控面板中查看")
+            };
+            let action_label = if is_visible {
+                tr(locale, "Viewing", "查看中")
+            } else {
+                tr(locale, "View", "查看")
+            };
+            list = list.child(
+                h_flex()
+                    .id(ElementId::Name(format!("sum-web-toggle-{tab_id}").into()))
+                    .w_full()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .px_2()
+                    .py_1()
+                    .gap_1p5()
+                    .items_center()
+                    .rounded_md()
+                    .when(is_visible, |row| row.bg(palette.accent_soft))
+                    .hover(|s| s.bg(palette.bg_row_hover))
+                    .tooltip(move |window, cx| Tooltip::new(toggle_tip).build(window, cx))
+                    .on_click(move |_, _, cx| {
+                        st_toggle.update(cx, |s, cx| {
+                            s.store.toggle_web_tab_visibility(&tid_toggle);
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .size(px(6.0))
+                            .rounded_full()
+                            .bg(if is_visible {
+                                palette.status_running
+                            } else {
+                                palette.text_muted
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(palette.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(palette.mono_font_family)
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(url),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_1()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(if is_visible {
+                                palette.bg_surface
+                            } else {
+                                palette.bg_row_hover
+                            })
+                            .text_size(palette.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(if is_visible {
+                                palette.accent
+                            } else {
+                                palette.text_secondary
+                            })
+                            .child(
+                                Icon::new(if is_visible {
+                                    LucideIcon::Eye
+                                } else {
+                                    LucideIcon::EyeOff
+                                })
+                                .size(palette.icon(10.5))
+                                .text_color(if is_visible {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .child(action_label),
+                    )
+                    .test_support(),
+            );
+        }
+        sec = sec.child(list);
+    }
+    Some(sec.test_support().into_any_element())
+}
+
 pub(super) fn render_schedule_section(
     app_state: &Entity<AppState>,
     snap: &ThreadSummarySnapshot,
@@ -334,14 +473,20 @@ pub(super) fn render_schedule_section(
         } else {
             budget.preview_limit.min(total)
         };
+        let expanded_sched_id = store.summary_expand.expanded_schedule_id.clone();
         let mut list = v_flex().w_full().min_w_0().gap_0p5();
         for sched in snap.schedules.iter().take(limit) {
+            let sid_preview = sched.id.clone();
             let sid_edit = sched.id.clone();
+            let sid_history = sched.id.clone();
             let sid_toggle = sched.id.clone();
             let sid_run = sched.id.clone();
+            let st_preview = app_state.clone();
             let st_edit = app_state.clone();
+            let st_history = app_state.clone();
             let st_toggle = app_state.clone();
             let st_run = app_state.clone();
+            let is_item_expanded = expanded_sched_id.as_deref() == Some(sched.id.as_str());
             let trigger_str = format_schedule_trigger_label(
                 &sched.trigger,
                 now_ms,
@@ -392,124 +537,225 @@ pub(super) fn render_schedule_section(
                 tr(locale, "Resume schedule", "恢复定时任务")
             };
             let run_tip = tr(locale, "Run now", "立即执行");
+            let full_prompt = store
+                .scheduled_tasks
+                .iter()
+                .find(|t| t.id == sched.id)
+                .map(|t| t.prompt.trim().to_owned())
+                .unwrap_or_default();
 
-            list = list.child(
-                h_flex()
-                    .id(ElementId::Name(format!("sum-sched-{}", sched.id).into()))
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(palette.bg_row_hover))
-                    .child(
-                        h_flex()
-                            .id(ElementId::Name(format!("sum-sched-open-{}", sched.id).into()))
-                            .flex_1()
-                            .min_w_0()
-                            .cursor_pointer()
-                            .items_center()
-                            .gap_1p5()
-                            .on_click(move |_, _, cx| {
-                                st_edit.update(cx, |s, cx| {
-                                    s.store.open_schedule_editor(Some(sid_edit.clone()));
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .size(px(6.0))
-                                    .rounded_full()
-                                    .bg(status_color),
-                            )
-                            .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(palette.fonts.xs)
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(if sched.enabled {
-                                                palette.text_primary
-                                            } else {
-                                                palette.text_muted
-                                            })
-                                            .child(sched.title.clone()),
+            let mut item_box = v_flex()
+                .id(ElementId::Name(format!("sum-sched-{}", sched.id).into()))
+                .w_full()
+                .min_w_0()
+                .rounded_md()
+                .when(is_item_expanded, |box_el| {
+                    box_el.bg(palette.bg_surface).border_1().border_color(palette.border_subtle)
+                })
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .py_1()
+                        .gap_1p5()
+                        .items_center()
+                        .rounded_md()
+                        .hover(|s| s.bg(palette.bg_row_hover))
+                        .child(
+                            h_flex()
+                                .id(ElementId::Name(format!("sum-sched-open-{}", sched.id).into()))
+                                .flex_1()
+                                .min_w_0()
+                                .cursor_pointer()
+                                .items_center()
+                                .gap_1p5()
+                                .on_click(move |_, _, cx| {
+                                    st_preview.update(cx, |s, cx| {
+                                        if s.store.summary_expand.expanded_schedule_id.as_deref()
+                                            == Some(sid_preview.as_str())
+                                        {
+                                            s.store.summary_expand.expanded_schedule_id = None;
+                                        } else {
+                                            s.store.summary_expand.expanded_schedule_id =
+                                                Some(sid_preview.clone());
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .size(px(6.0))
+                                        .rounded_full()
+                                        .bg(status_color),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(palette.fonts.xs)
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(if sched.enabled {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_muted
+                                                })
+                                                .child(sched.title.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .child(meta_line),
+                                        ),
+                                )
+                                .test_support(),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .id(ElementId::Name(
+                                            format!("sum-sched-toggle-{}", sched.id).into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .size(px(20.0))
+                                        .rounded_sm()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(palette.bg_row_active))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(toggle_tip).build(window, cx)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_toggle.update(cx, |s, cx| {
+                                                s.toggle_schedule_enabled_live(
+                                                    sid_toggle.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(
+                                            Icon::new(toggle_icon)
+                                                .size(palette.icon(11.0))
+                                                .text_color(palette.text_secondary),
+                                        )
+                                        .test_support(),
+                                )
+                                .child(
+                                    h_flex()
+                                        .id(ElementId::Name(
+                                            format!("sum-sched-run-{}", sched.id).into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .size(px(20.0))
+                                        .rounded_sm()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(|s| s.bg(palette.bg_row_active))
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(run_tip).build(window, cx)
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            st_run.update(cx, |s, cx| {
+                                                s.run_schedule_now_live(sid_run.clone(), cx);
+                                            });
+                                        })
+                                        .child(
+                                            Icon::new(LucideIcon::RefreshCw)
+                                                .size(palette.icon(11.0))
+                                                .text_color(palette.text_muted),
+                                        )
+                                        .test_support(),
+                                ),
+                        ),
+                )
+                .test_support();
+
+            if is_item_expanded {
+                let prompt_preview = if full_prompt.is_empty() {
+                    tr(locale, "No prompt content", "无执行说明").to_owned()
+                } else {
+                    let chars: Vec<char> = full_prompt.chars().collect();
+                    if chars.len() > 140 {
+                        format!("{}…", chars[..140].iter().collect::<String>())
+                    } else {
+                        full_prompt
+                    }
+                };
+                item_box = item_box.child(
+                    v_flex()
+                        .id(ElementId::Name(format!("sum-sched-detail-{}", sched.id).into()))
+                        .w_full()
+                        .min_w_0()
+                        .px_2()
+                        .pb_1p5()
+                        .pt_1()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_secondary)
+                                .child(prompt_preview),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_end()
+                                .gap_1()
+                                .child(
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("sum-sched-history-{}", sched.id).into(),
+                                        ),
+                                        tr(locale, "History", "记录"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
                                     )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(meta_line),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .id(ElementId::Name(
-                                        format!("sum-sched-toggle-{}", sched.id).into(),
-                                    ))
-                                    .cursor_pointer()
-                                    .size(px(20.0))
-                                    .rounded_sm()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(palette.bg_row_active))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(toggle_tip).build(window, cx)
-                                    })
                                     .on_click(move |_, _, cx| {
-                                        st_toggle.update(cx, |s, cx| {
-                                            s.toggle_schedule_enabled_live(sid_toggle.clone(), cx);
+                                        st_history.update(cx, |s, cx| {
+                                            s.store.open_observed_schedule_run(&sid_history, None);
+                                            cx.notify();
                                         });
-                                    })
-                                    .child(
-                                        Icon::new(toggle_icon)
-                                            .size(palette.icon(11.0))
-                                            .text_color(palette.text_secondary),
+                                    }),
+                                )
+                                .child(
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("sum-sched-edit-{}", sched.id).into(),
+                                        ),
+                                        tr(locale, "Edit", "编辑"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
                                     )
-                                    .test_support(),
-                            )
-                            .child(
-                                h_flex()
-                                    .id(ElementId::Name(
-                                        format!("sum-sched-run-{}", sched.id).into(),
-                                    ))
-                                    .cursor_pointer()
-                                    .size(px(20.0))
-                                    .rounded_sm()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(palette.bg_row_active))
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(run_tip).build(window, cx)
-                                    })
                                     .on_click(move |_, _, cx| {
-                                        st_run.update(cx, |s, cx| {
-                                            s.run_schedule_now_live(sid_run.clone(), cx);
+                                        st_edit.update(cx, |s, cx| {
+                                            s.store.open_schedule_editor(Some(sid_edit.clone()));
+                                            cx.notify();
                                         });
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::RefreshCw)
-                                            .size(palette.icon(11.0))
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .test_support(),
-                            ),
-                    )
-                    .test_support(),
-            );
+                                    }),
+                                ),
+                        )
+                        .test_support(),
+                );
+            }
+
+            list = list.child(item_box);
         }
 
         if total > budget.preview_limit {

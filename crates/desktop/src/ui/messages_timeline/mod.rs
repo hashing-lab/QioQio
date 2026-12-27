@@ -4,7 +4,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::base::text::{TableData, TextView as BaseTextView};
-use gpui_kit::component::input::{InputState, TextareaState};
+use gpui_kit::component::input::{InputState, Textarea, TextareaState};
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::text::{TextView, TextViewStyle};
@@ -1699,9 +1699,9 @@ fn render_timeline_item(
             options,
             selected_ids,
             multi_select,
+            custom_note,
             submitted,
             participant,
-            ..
         } => render_ask_user_card(
             app_state,
             &id,
@@ -1709,6 +1709,7 @@ fn render_timeline_item(
             &options,
             &selected_ids,
             multi_select,
+            &custom_note,
             submitted,
             participant.as_ref(),
             expanded_submitted_ask_users.contains(&id),

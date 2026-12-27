@@ -111,6 +111,11 @@ pub struct WebResearchToolsConfig {
     pub enable_browser_extension: bool,
     #[serde(default = "default_true")]
     pub enable_web_ai_assist: bool,
+    /// Allow `web_search` in `auto` mode to fall back to keyless academic/reference APIs
+    /// (arXiv / OpenAlex / Wikipedia / Crossref) when no general search provider is configured.
+    /// Defaults to `false` so engineering/general queries fail fast instead of returning papers.
+    #[serde(default)]
+    pub allow_academic_fallback: bool,
     #[serde(default = "default_web_research_max_fetch_bytes")]
     pub max_fetch_bytes: usize,
     #[serde(default = "default_web_research_fetch_timeout_secs")]
@@ -131,6 +136,7 @@ impl Default for WebResearchToolsConfig {
             deepseek_base_url: None,
             enable_browser_extension: true,
             enable_web_ai_assist: true,
+            allow_academic_fallback: false,
             max_fetch_bytes: default_web_research_max_fetch_bytes(),
             fetch_timeout_secs: default_web_research_fetch_timeout_secs(),
             max_redirects: default_web_research_max_redirects(),

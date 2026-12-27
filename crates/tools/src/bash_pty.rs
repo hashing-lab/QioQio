@@ -40,6 +40,7 @@ struct BashPtyArgs {
 #[derive(Clone, Default)]
 pub struct BashPtyTool {
     unsandboxed_fallback: bool,
+    local_background_detach: bool,
     mux_detach: Option<(Arc<MuxSessionManager>, AutoDetachConfig)>,
 }
 
@@ -47,6 +48,7 @@ impl fmt::Debug for BashPtyTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BashPtyTool")
             .field("unsandboxed_fallback", &self.unsandboxed_fallback)
+            .field("local_background_detach", &self.local_background_detach)
             .field("mux_detach", &self.mux_detach.as_ref().map(|(_, cfg)| cfg))
             .finish()
     }
@@ -56,6 +58,7 @@ impl BashPtyTool {
     pub fn new() -> Self {
         Self {
             unsandboxed_fallback: false,
+            local_background_detach: false,
             mux_detach: None,
         }
     }
@@ -65,6 +68,14 @@ impl BashPtyTool {
     /// outer container sandbox).
     pub fn with_unsandboxed_fallback(mut self, enabled: bool) -> Self {
         self.unsandboxed_fallback = enabled;
+        self
+    }
+
+    /// Allows `background: true` to detach through `mux_detach` even when a local host
+    /// `SandboxProvider` (`SandboxKind::Local` or `SandboxKind::GitWorktree`, never Docker)
+    /// is attached, avoiding forced `nohup ... &` workarounds in guard mode.
+    pub fn with_local_background_detach(mut self, enabled: bool) -> Self {
+        self.local_background_detach = enabled;
         self
     }
 
@@ -149,7 +160,7 @@ impl Tool for BashPtyTool {
                         "minimum": 1,
                         "maximum": MAX_TIMEOUT_MS,
                         "default": DEFAULT_TIMEOUT_MS,
-                        "description": "Execution timeout in milliseconds."
+                        "description": "Execution timeout in milliseconds (values above maximum are clamped to 300000ms)."
                     }),
                 ),
             ],
@@ -193,14 +204,15 @@ impl Tool for BashPtyTool {
             .into());
         }
 
-        let timeout_ms = parsed.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
-        if timeout_ms == 0 || timeout_ms > MAX_TIMEOUT_MS {
+        let requested_timeout_ms = parsed.timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
+        if requested_timeout_ms == 0 {
             return Err(ToolError::InvalidInput {
                 tool: "bash_pty".to_owned(),
-                message: format!("timeout_ms must be between 1 and {MAX_TIMEOUT_MS}"),
+                message: format!("timeout_ms must be >= 1 (max {MAX_TIMEOUT_MS})"),
             }
             .into());
         }
+        let timeout_ms = requested_timeout_ms.min(MAX_TIMEOUT_MS);
         let max_output_bytes = parsed.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
         if max_output_bytes == 0 || max_output_bytes > MAX_OUTPUT_BYTES_CAP {
             return Err(ToolError::InvalidInput {
@@ -226,7 +238,17 @@ impl Tool for BashPtyTool {
         let mut merged_env = ctx.env.clone();
         merged_env.extend(parsed.env);
 
-        if let Some(provider) = &ctx.sandbox {
+        let allow_local_bg_detach = parsed.background
+            && self.local_background_detach
+            && self.mux_detach.is_some()
+            && ctx
+                .sandbox_handle
+                .as_ref()
+                .is_some_and(|h| !matches!(h.kind, qioqio_core::SandboxKind::Docker));
+
+        if let Some(provider) = &ctx.sandbox
+            && !allow_local_bg_detach
+        {
             if parsed.background {
                 return Err(ToolError::InvalidInput {
                     tool: "bash_pty".to_owned(),
@@ -286,7 +308,7 @@ impl Tool for BashPtyTool {
         }
 
         let cancel = ctx.cancel.clone();
-        let pty_res = if self.unsandboxed_fallback
+        let pty_res = if (self.unsandboxed_fallback || allow_local_bg_detach)
             && let Some((mux, detach_cfg)) = &self.mux_detach
             && (parsed.background || detach_cfg.sync_detach_ms > 0)
         {
@@ -619,10 +641,24 @@ mod tests {
         assert!(!out.is_error);
         assert!(out.content.contains("from_mock_sandbox"));
         assert_eq!(out.metadata["sandbox"], json!(true));
+        {
+            let recorded = sb.recorded.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].program, "bash");
+            assert_eq!(recorded[0].args, vec!["-c", "echo hi"]);
+            assert_eq!(recorded[0].env.get("FOO").map(String::as_str), Some("bar"));
+        }
+
+        // timeout_ms above MAX_TIMEOUT_MS is clamped cleanly instead of returning InvalidInput.
+        let clamped_out = tool
+            .execute(
+                json!({"command": "echo clamped", "timeout_ms": MAX_TIMEOUT_MS + 120_000}),
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!clamped_out.is_error);
         let recorded = sb.recorded.lock().unwrap();
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].program, "bash");
-        assert_eq!(recorded[0].args, vec!["-c", "echo hi"]);
-        assert_eq!(recorded[0].env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(recorded[1].timeout_ms, Some(MAX_TIMEOUT_MS));
     }
 }

@@ -134,6 +134,7 @@ async fn host_with_input(
                         serde_json::to_value(LocalSessionInput::Resolve {
                             request_id: approval.id,
                             choice,
+                            answer: None,
                         })
                         .unwrap(),
                     ))
@@ -803,6 +804,7 @@ async fn run_desktop_host_with_extra_args(
                         serde_json::to_string(&LocalSessionInput::Resolve {
                             request_id: approval.id,
                             choice: Some(0),
+                            answer: None,
                         })
                         .unwrap()
                     );

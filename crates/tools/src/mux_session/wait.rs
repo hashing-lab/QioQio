@@ -9,9 +9,17 @@ use crate::error::{ToolError, ToolsResult};
 
 use super::{MuxBackendKind, MuxSessionManager};
 
-pub(super) const MAX_WAIT_FOR_MS: u64 = 60_000;
 const POLL_START_MS: u64 = 25;
 const POLL_MAX_MS: u64 = 200;
+
+/// Structured result of [`MuxSessionManager::wait_for_session_outcome`], preserving the latest
+/// pane snapshot even when the deadline elapses before `pattern` appears.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WaitForOutcome {
+    pub matched: bool,
+    pub effective_timeout_ms: u64,
+    pub pane_text: String,
+}
 
 fn compile_regex(pattern: &str) -> ToolsResult<regex::Regex> {
     regex::Regex::new(pattern).map_err(|err| ToolError::InvalidInput {
@@ -20,9 +28,30 @@ fn compile_regex(pattern: &str) -> ToolsResult<regex::Regex> {
     })
 }
 
+/// Heuristic for `pattern_kind = auto` (omitted): treats patterns containing explicit regex
+/// alternation (`|`), wildcard quantifiers (`.*`, `.+`), or backslash regex escapes (`\{`, `\d`,
+/// `\w`, `\s`, `\b`, `\[`, `\(`) as regular expressions when they compile cleanly, while keeping
+/// plain strings like `[DONE]` or `foo.bar` as literal substrings.
+pub(super) fn looks_like_regex_pattern(pattern: &str) -> bool {
+    let has_regex_syntax = pattern.contains('|')
+        || pattern.contains(".*")
+        || pattern.contains(".+")
+        || pattern.contains(r"\{")
+        || pattern.contains(r"\}")
+        || pattern.contains(r"\[")
+        || pattern.contains(r"\]")
+        || pattern.contains(r"\(")
+        || pattern.contains(r"\)")
+        || pattern.contains(r"\d")
+        || pattern.contains(r"\w")
+        || pattern.contains(r"\s")
+        || pattern.contains(r"\b");
+    has_regex_syntax && regex::Regex::new(pattern).is_ok()
+}
+
 fn matches_pattern(text: &str, pattern: &str, regex: Option<&regex::Regex>) -> bool {
     match regex {
-        Some(re) => re.is_match(text),
+        Some(re) => text.contains(pattern) || re.is_match(text),
         None => text.contains(pattern),
     }
 }
@@ -50,20 +79,50 @@ impl MuxSessionManager {
         timeout_ms: u64,
         owner_session: Option<&str>,
     ) -> ToolsResult<String> {
+        let outcome = self
+            .wait_for_session_outcome(id, pattern, is_regex, timeout_ms, owner_session)
+            .await?;
+        if outcome.matched {
+            Ok(outcome.pane_text)
+        } else {
+            Err(ToolError::Timeout {
+                tool: "mux_session".to_owned(),
+                timeout_ms: outcome.effective_timeout_ms,
+            })
+        }
+    }
+
+    /// Waits until `pattern` appears in pane `id` or the configured `max_wait_for_ms`-clamped
+    /// deadline elapses. On timeout while the session is still running, returns `matched = false`
+    /// along with the latest pane snapshot instead of discarding terminal output.
+    pub async fn wait_for_session_outcome(
+        &self,
+        id: &str,
+        pattern: &str,
+        is_regex: bool,
+        timeout_ms: u64,
+        owner_session: Option<&str>,
+    ) -> ToolsResult<WaitForOutcome> {
         if pattern.is_empty() {
             return Err(ToolError::InvalidInput {
                 tool: "mux_session".to_owned(),
                 message: "wait_for pattern must not be empty".to_owned(),
             });
         }
-        let timeout_ms = timeout_ms.clamp(50, MAX_WAIT_FOR_MS);
+        let effective_timeout_ms = timeout_ms.clamp(50, self.config.max_wait_for_ms);
         let compiled = is_regex.then(|| compile_regex(pattern)).transpose()?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_timeout_ms);
 
         // Enforce ownership before attempting rmux native wait.
-        let initial = self.capture_pane_for_session(id, None, owner_session).await?;
-        if matches_pattern(&initial, pattern, compiled.as_ref()) {
-            return Ok(initial);
+        let mut last_text = self
+            .capture_pane_for_session(id, None, owner_session)
+            .await?;
+        if matches_pattern(&last_text, pattern, compiled.as_ref()) {
+            return Ok(WaitForOutcome {
+                matched: true,
+                effective_timeout_ms,
+                pane_text: last_text,
+            });
         }
 
         // rmux SDK native wait stream for plain substrings: the daemon arms
@@ -73,7 +132,11 @@ impl MuxSessionManager {
             && !self.has_builtin_session(id).await
             && let Some(text) = self.rmux_native_wait(id, pattern, deadline).await?
         {
-            return Ok(text);
+            return Ok(WaitForOutcome {
+                matched: true,
+                effective_timeout_ms,
+                pane_text: text,
+            });
         }
 
         let mut delay_ms = POLL_START_MS;
@@ -83,7 +146,11 @@ impl MuxSessionManager {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 let final_text = self.capture_pane_for_session(id, None, owner_session).await?;
                 if matches_pattern(&final_text, pattern, compiled.as_ref()) {
-                    return Ok(final_text);
+                    return Ok(WaitForOutcome {
+                        matched: true,
+                        effective_timeout_ms,
+                        pane_text: final_text,
+                    });
                 }
                 let tail: String = final_text
                     .lines()
@@ -104,9 +171,15 @@ impl MuxSessionManager {
 
             let now = tokio::time::Instant::now();
             if now >= deadline {
-                return Err(ToolError::Timeout {
-                    tool: "mux_session".to_owned(),
-                    timeout_ms,
+                let final_text = self
+                    .capture_pane_for_session(id, None, owner_session)
+                    .await
+                    .unwrap_or(last_text);
+                let matched = matches_pattern(&final_text, pattern, compiled.as_ref());
+                return Ok(WaitForOutcome {
+                    matched,
+                    effective_timeout_ms,
+                    pane_text: final_text,
                 });
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -116,8 +189,13 @@ impl MuxSessionManager {
 
             let text = self.capture_pane_for_session(id, None, owner_session).await?;
             if matches_pattern(&text, pattern, compiled.as_ref()) {
-                return Ok(text);
+                return Ok(WaitForOutcome {
+                    matched: true,
+                    effective_timeout_ms,
+                    pane_text: text,
+                });
             }
+            last_text = text;
         }
     }
 
@@ -155,5 +233,23 @@ impl MuxSessionManager {
             }
             Ok(Err(_)) | Err(_) => Ok(None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compile_regex, looks_like_regex_pattern, matches_pattern};
+
+    #[test]
+    fn auto_regex_detects_alternation_and_escapes_while_keeping_literals_safe() {
+        assert!(looks_like_regex_pattern(r"flag\{|empty|===REQ"));
+        assert!(looks_like_regex_pattern(r"status=\d+"));
+        assert!(looks_like_regex_pattern("ready.*ok"));
+        assert!(!looks_like_regex_pattern("[DONE]"));
+        assert!(!looks_like_regex_pattern("foo.bar"));
+        assert!(!looks_like_regex_pattern("Server listening on 127.0.0.1:8788"));
+
+        let re = compile_regex(r"flag\{|empty|===REQ").unwrap();
+        assert!(matches_pattern("===REQ /EX8=\n-rw-------", r"flag\{|empty|===REQ", Some(&re)));
     }
 }

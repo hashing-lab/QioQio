@@ -1,6 +1,6 @@
 //! Antigravity × Codex integrated Composer Top Context Shelf & unified Branch / Worktree Switcher.
 //!
-//! Renders a compact recessed top tray nestled seamlessly above `cmp-card` containing:
+//! Workspace selectors share the conversation column with the composer below.
 //! - Environment selector (`This Computer` / `Worktree` / Remote Daemon)
 //! - Project selector (instant project switching + Open Folder / Clone Repo)
 //! - Branch selector: live Git branches and linked-worktree attachment.
@@ -60,13 +60,7 @@ pub(super) fn render_workspace_top_shelf(
     let project_name = active_project
         .map(|p| p.name.clone())
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| {
-            if viewport_w < 1120.0 {
-                tr(locale, "No Project", "无项目").to_string()
-            } else {
-                tr(locale, "No Project", "不在项目中工作").to_string()
-            }
-        });
+        .unwrap_or_else(|| tr(locale, "General", "普通会话").to_string());
     let env_open = store.env_switcher_open;
     let proj_open = store.project_switcher_open;
     let branch_open = store.branch_switcher_open;
@@ -76,7 +70,7 @@ pub(super) fn render_workspace_top_shelf(
         app_state,
         exec_loc,
         remote_host.as_deref(),
-        active_directory,
+        active_directory.clone(),
         env_open,
         locale,
         viewport_w,
@@ -88,6 +82,7 @@ pub(super) fn render_workspace_top_shelf(
         exec_loc,
         &project_name,
         is_no_project,
+        active_directory,
         proj_open,
         locale,
         viewport_w,
@@ -131,16 +126,6 @@ pub(super) fn render_workspace_top_shelf(
         });
     }));
 
-    let shelf_bg = if palette.is_dark {
-        palette.bg_sidebar
-    } else {
-        palette.bg_sidebar.opacity(0.68)
-    };
-    let shelf_border = if palette.is_dark {
-        palette.border_subtle
-    } else {
-        palette.border.opacity(0.55)
-    };
     let shelf_sep = || {
         div()
             .w(px(1.0))
@@ -152,14 +137,10 @@ pub(super) fn render_workspace_top_shelf(
 
     h_flex()
         .id("cmp-workspace-shelf")
-        .mx_3p5()
-        .h(px(32.0))
-        .px_2p5()
-        .rounded_t(px(12.0))
-        .bg(shelf_bg)
-        .border_t_1()
-        .border_x_1()
-        .border_color(shelf_border)
+        .w_full()
+        .min_h(palette.controls.default_h)
+        .px_2()
+        .py_1()
         .items_center()
         .justify_between()
         .gap_1()
@@ -171,7 +152,7 @@ pub(super) fn render_workspace_top_shelf(
                 .min_w_0()
                 .items_center()
                 .gap(px(2.0))
-                .overflow_hidden()
+                .flex_wrap()
                 .child(env_popover)
                 .child(shelf_sep())
                 .child(project_popover)
@@ -332,7 +313,7 @@ fn build_env_popover(
                                 .py(px(4.5))
                                 .gap_2()
                                 .items_center()
-                                .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                                .map(crate::ui::controls::style_menu_row)
                                 .bg(if !is_remote {
                                     palette.bg_row_active
                                 } else {
@@ -406,7 +387,7 @@ fn build_env_popover(
                                 .py(px(4.5))
                                 .gap_2()
                                 .items_center()
-                                .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                                .map(crate::ui::controls::style_menu_row)
                                 .bg(if is_remote {
                                     palette.bg_row_active
                                 } else if submenu_open {
@@ -624,6 +605,7 @@ fn build_project_popover(
     exec_loc: crate::domain::ExecutionLocationKind,
     project_name: &str,
     is_no_project: bool,
+    active_directory: Option<PathBuf>,
     open: bool,
     locale: Locale,
     viewport_w: f32,
@@ -641,14 +623,21 @@ fn build_project_popover(
         px(188.0)
     };
     let trigger_icon = if is_no_project {
-        LucideIcon::X
+        LucideIcon::MessageSquare
     } else {
         LucideIcon::Folder
     };
-    let trigger_fg = if is_no_project {
-        palette.text_muted
+    let trigger_fg = palette.text_secondary;
+    let trigger_tip = if is_no_project {
+        active_directory.as_deref().map(|dir| {
+            format!(
+                "{} · {}",
+                tr(locale, "Isolated session directory", "独立会话目录"),
+                dir.display(),
+            )
+        })
     } else {
-        palette.text_secondary
+        Some(project_name.to_string())
     };
     let trigger_btn = toolbar_select_trigger(
         "cmp-project-trigger",
@@ -664,7 +653,8 @@ fn build_project_popover(
         trigger_fg,
         Some(max_trigger_w),
         &palette,
-    );
+    )
+    .when_some(trigger_tip, gpui_kit::component::button::Button::tooltip);
 
     FloatingPopover::new("cmp-project-popover")
         .placement(Placement::Top)
@@ -967,12 +957,12 @@ fn build_project_popover(
                                     },
                                 ))
                         })
-                        // Pinned bottom row: 不在项目中工作 (per-session scratch workspace under ~/.qioqio/workspaces/<thread_id>)
+                        // Pinned bottom row: 普通会话（不挂载固定项目，独立临时工作区 ~/.qioqio/workspaces/<thread_id>）
                         .child(crate::ui::controls::bubble_divider(&palette))
                         .child(crate::ui::controls::bubble_menu_row(
                             "cmp-proj-no-project",
                             Some(
-                                Icon::new(LucideIcon::X)
+                                Icon::new(LucideIcon::MessageSquare)
                                     .size(palette.controls.icon_sm)
                                     .text_color(if is_no_project {
                                         palette.accent
@@ -981,13 +971,13 @@ fn build_project_popover(
                                     })
                                     .into_any_element(),
                             ),
-                            tr(locale, "No Project", "不在项目中工作"),
+                            tr(locale, "General (No Project)", "普通会话（不挂载项目）"),
                             None,
                             Some(
                                 tr(
                                     locale,
-                                    "Use an isolated per-session workspace under ~/.qioqio/workspaces/",
-                                    "在 ~/.qioqio/workspaces/ 下为当前会话创建独立临时工作区",
+                                    "Use an isolated clean workspace under ~/.qioqio/workspaces/",
+                                    "在 ~/.qioqio/workspaces/ 下分配独立干净会话目录",
                                 )
                                 .to_owned(),
                             ),
@@ -1064,11 +1054,7 @@ fn build_branch_switcher_popover(
         Some(max_trigger_w),
         &palette,
     )
-    .tooltip(tr(
-        locale,
-        "Switch Git branch",
-        "切换 Git 分支",
-    ));
+    .tooltip(format!("{} · {branch_label}", tr(locale, "Switch Git branch", "切换 Git 分支")));
 
     let pop_w = 344.0_f32.min((viewport_w - 24.0).max(280.0));
 
@@ -1582,7 +1568,7 @@ fn build_branch_switcher_popover(
                                 .py(px(4.5))
                                 .gap_2()
                                 .items_center()
-                                .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+                                .map(crate::ui::controls::style_menu_row)
                                 .hover(|s| s.bg(palette.bg_row_hover))
                                 .active(|s| s.bg(palette.bg_row_active))
                                 .on_click(move |_, window, cx| {
@@ -1839,7 +1825,7 @@ fn render_previous_worktree_row(
         .py(px(4.5))
         .gap_2()
         .items_center()
-        .rounded(px(crate::ui::controls::FLOATING_BUBBLE_ROW_RADIUS))
+        .map(crate::ui::controls::style_menu_row)
         .bg(if is_attached {
             palette.bg_row_active
         } else {

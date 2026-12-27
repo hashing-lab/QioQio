@@ -143,6 +143,11 @@ impl HarnessPlugin for PlanModePlugin {
             }
         }
 
+        let has_ask_user = model_ctx.tools.iter().any(|t| t.name == "ask_user")
+            && model_ctx
+                .visible_tool_mask
+                .as_ref()
+                .is_none_or(|mask| mask.contains("ask_user"));
         let insert_idx = model_ctx
             .messages
             .iter()
@@ -150,8 +155,10 @@ impl HarnessPlugin for PlanModePlugin {
             .unwrap_or(model_ctx.messages.len());
         let prompt = if self.is_read_only_only() {
             "[Read-Only Mode] Mutating and execution tools (write, edit, apply_patch, bash_pty, mux_session, code_mode, bb_delete) are masked and blocked. Perform read-only inspection and analysis only."
+        } else if has_ask_user {
+            "[Plan Mode (Read-Only)] Mutating and execution tools (write, edit, apply_patch, bash_pty, mux_session, code_mode, bb_delete) are masked and blocked. Inspect the workspace read-only first; when key goals, scope boundaries, design trade-offs, or verification/monitoring preferences are ambiguous, use `ask_user` with ONE focused question per call (concrete options, a recommended default first, and `multi_select: true` when multiple choices can apply together) to align before finalizing. Once aligned (or if unambiguous), respond with a concrete step-by-step plan (persisted to core:plan pending /approve)."
         } else {
-            "[Plan Mode (Read-Only)] Mutating and execution tools (write, edit, bash_pty, code_mode, bb_delete) are masked and blocked. Perform read-only inspection only and respond with a concrete step-by-step plan (persisted to core:plan pending /approve)."
+            "[Plan Mode (Read-Only)] Mutating and execution tools (write, edit, apply_patch, bash_pty, mux_session, code_mode, bb_delete) are masked and blocked. Perform read-only inspection only and respond with a concrete step-by-step plan (persisted to core:plan pending /approve)."
         };
         model_ctx.messages.insert(insert_idx, ChatMessage::system(prompt));
 
@@ -559,5 +566,84 @@ impl HarnessPlugin for TaskScopedLeaseManager {
             plugin.after_agent(ctx, outcome).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::{
+        BudgetLimits, DefaultSessionState, InMemoryBlackboardStore, InMemoryEventLog, ToolSpec,
+    };
+    use std::collections::BTreeMap;
+
+    fn make_ctx() -> PluginContext {
+        let log = Arc::new(InMemoryEventLog::new());
+        let session = Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            log.clone(),
+            BudgetLimits::default(),
+            Vec::new(),
+        ));
+        PluginContext {
+            session_id: session.session_id().clone(),
+            agent_id: AgentId::from_string("plan-test"),
+            executor_kind: ExecutorKind::Native,
+            workspace_root: std::path::PathBuf::from("."),
+            work_dir: std::path::PathBuf::from("."),
+            session,
+            event_log: log,
+            blackboard: Arc::new(InMemoryBlackboardStore::new()),
+            sandbox: None,
+            sandbox_handle: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn plan_mode_guides_ask_user_alignment_only_when_ask_user_is_visible() {
+        let plugin = PlanModePlugin::new();
+        plugin.set_active(true);
+        let ctx = make_ctx();
+
+        let tools_with_ask = vec![
+            ToolSpec::new("read", "read", BTreeMap::new()),
+            ToolSpec::new("write", "write", BTreeMap::new()),
+            ToolSpec::new("ask_user", "ask_user", BTreeMap::new()),
+        ];
+        let mut msgs_with = vec![ChatMessage::user("build a monitor")];
+        let mut mask_with = None;
+        let mut mctx_with = ModelHookContext {
+            step: 1,
+            static_system_prefix: "SYS",
+            messages: &mut msgs_with,
+            tools: &tools_with_ask,
+            visible_tool_mask: &mut mask_with,
+            pinned_constraints: &[],
+            role: "planner",
+        };
+        plugin.before_model(&ctx, &mut mctx_with).await.unwrap();
+        assert!(msgs_with[0].content.contains("ask_user"));
+        assert!(!mask_with.as_ref().unwrap().contains("write"));
+        assert!(mask_with.as_ref().unwrap().contains("ask_user"));
+
+        let tools_without_ask = vec![
+            ToolSpec::new("read", "read", BTreeMap::new()),
+            ToolSpec::new("write", "write", BTreeMap::new()),
+        ];
+        let mut msgs_without = vec![ChatMessage::user("build a monitor")];
+        let mut mask_without = None;
+        let mut mctx_without = ModelHookContext {
+            step: 1,
+            static_system_prefix: "SYS",
+            messages: &mut msgs_without,
+            tools: &tools_without_ask,
+            visible_tool_mask: &mut mask_without,
+            pinned_constraints: &[],
+            role: "planner",
+        };
+        plugin.before_model(&ctx, &mut mctx_without).await.unwrap();
+        assert!(!msgs_without[0].content.contains("ask_user"));
+        assert!(msgs_without[0].content.contains("[Plan Mode (Read-Only)]"));
     }
 }

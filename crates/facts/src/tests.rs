@@ -437,3 +437,86 @@ fn open_custom_enums_and_ext_json_roundtrip_losslessly() {
     assert_eq!(loaded.kind, FactKind::Custom("experiment_result".to_owned()));
     assert_eq!(loaded.ext.get("future_metric"), Some(&json!({"p99_ms": 6.5})));
 }
+
+#[test]
+fn relaxed_bm25_multi_word_query_recalls_partial_matches_ranks_exact_first_and_trims_single_word_noise()
+{
+    let store = FactStore::open_in_memory().unwrap();
+    let origin = OriginRef::human("tester");
+
+    // Fact 1: matches 4 terms of the long query (alpha, protocol, checksum, cache)
+    let mut f_target = base_fact(
+        "domain/net",
+        FactKind::Mechanism,
+        "Alpha protocol strict checksum cache behavior",
+        "Strict Alpha servers verify DER checksums and omit optional cache timestamps.",
+        origin.clone(),
+    );
+    f_target.requested_status = Some(VerificationStatus::Verified);
+    f_target.surface = "alpha::checksum".to_owned();
+    let (saved_target, _) = store.record_fact(f_target).unwrap();
+
+    // Fact 2: matches ALL terms of a 2-word query ("alpha parser")
+    let mut f_exact = base_fact(
+        "domain/net",
+        FactKind::Mechanism,
+        "Alpha parser frame boundary",
+        "Alpha parser rejects oversized header frames.",
+        origin.clone(),
+    );
+    f_exact.requested_status = Some(VerificationStatus::Verified);
+    f_exact.surface = "alpha::parser".to_owned();
+    let (saved_exact, _) = store.record_fact(f_exact).unwrap();
+
+    // Fact 3: unrelated fact matching only a single generic word ("client")
+    let mut f_noise = base_fact(
+        "domain/net",
+        FactKind::Mechanism,
+        "Generic HTTP client retry header",
+        "Standard client honors Retry-After delay headers.",
+        origin,
+    );
+    f_noise.requested_status = Some(VerificationStatus::Verified);
+    let (saved_noise, _) = store.record_fact(f_noise).unwrap();
+
+    // 1) Long 6-word query where 2 words ("interop", "mit") are absent from all facts:
+    //    must STILL recall `saved_target` (4/6 terms) via relaxed BM25 and drop 1-term `saved_noise`.
+    let long_resp = store
+        .search(&FactQuery {
+            query: "Alpha client interop protocol mit checksum cache".to_owned(),
+            vaults: vec!["domain/net".to_owned()],
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(long_resp.query_status, QueryStatus::Found);
+    let ids: Vec<&str> = long_resp
+        .verified_and_active
+        .iter()
+        .map(|h| h.fact.id.as_str())
+        .collect();
+    assert_eq!(ids.first().copied(), Some(saved_target.id.as_str()));
+    assert!(
+        !ids.contains(&saved_noise.id.as_str()),
+        "single-term incidental hit should be pruned when multi-term hits exist: {ids:?}"
+    );
+
+    // 2) Two-word query ("alpha parser"): exact all-term AND match (`saved_exact`) MUST outrank
+    //    partial 1/2 match (`saved_target`).
+    let two_resp = store
+        .search(&FactQuery {
+            query: "alpha parser".to_owned(),
+            vaults: vec!["domain/net".to_owned()],
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(two_resp.query_status, QueryStatus::Found);
+    assert!(two_resp.verified_and_active.len() >= 2);
+    assert_eq!(two_resp.verified_and_active[0].fact.id, saved_exact.id);
+    assert!(
+        two_resp.verified_and_active[0].score_breakdown.final_score
+            > two_resp.verified_and_active[1].score_breakdown.final_score,
+        "exact all-term AND match must strictly outrank partial OR match"
+    );
+}

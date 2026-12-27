@@ -252,6 +252,128 @@ impl DesktopStore {
         }
     }
 
+    /// Toggles right-dock visibility for a thread web tab from the Summary Panel:
+    /// if the tab is currently displayed in the open right dock, hides the right dock
+    /// while preserving the tab so one click reopens it; otherwise opens and focuses it.
+    pub fn toggle_web_tab_visibility(&mut self, tab_id: &str) -> bool {
+        if !self.web_tabs.contains_key(tab_id) {
+            return false;
+        }
+        let currently_showing = self.right_dock_open
+            && self.right_dock_tab == RightDockTab::Web
+            && self.active_web_tab().map(|w| w.id.as_str()) == Some(tab_id);
+        if currently_showing {
+            self.right_dock_open = false;
+            self.web_expanded = false;
+            false
+        } else {
+            self.activate_web_tab(tab_id);
+            true
+        }
+    }
+
+    /// Registers a verified local web URL on a specific thread without switching the
+    /// user's currently active thread; opens the right-dock Web panel immediately when
+    /// `thread_id` is the active thread.
+    pub fn open_or_register_web_url_for_thread(
+        &mut self,
+        thread_id: &str,
+        raw_url: &str,
+    ) -> Result<WebTabId, WebUrlError> {
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            return self.open_web_url(raw_url, OpenWebTabMode::ReuseMatchingUrl);
+        }
+        let parsed = normalize_address_bar_input(raw_url)?;
+        let normalized = parsed.to_string();
+        if let Some(existing_id) = self
+            .web_tabs
+            .values()
+            .filter(|t| t.thread_id == thread_id && t.url == normalized)
+            .map(|t| t.id.clone())
+            .next()
+        {
+            return Ok(existing_id);
+        }
+        let id = Uuid::new_v4().to_string();
+        let now_ms = Utc::now().timestamp_millis();
+        let title = parsed.host_str().unwrap_or("Web").to_owned();
+        let tab = WebTabState {
+            id: id.clone(),
+            thread_id: thread_id.to_owned(),
+            position: self.next_web_tab_position(thread_id),
+            url: normalized.clone(),
+            address_bar_draft: normalized,
+            title,
+            lifecycle: WebLifecycleState::Dormant,
+            load_status: WebLoadStatus::Idle,
+            incognito: self.config.web_viewer.default_incognito,
+            can_go_back: false,
+            can_go_forward: false,
+            is_loading: false,
+            zoom_factor: 1.0,
+            console_drawer_open: false,
+            console_entries: Vec::new(),
+            unread_error_count: 0,
+            last_snapshot_png: None,
+            last_active_ms: now_ms,
+            static_document: None,
+            active_backend: None,
+        };
+        let _ = self.db.upsert_web_tab(&tab);
+        self.web_tabs.insert(id.clone(), tab);
+        self.seed_lazy_web_dock_item(thread_id, &id);
+        Ok(id)
+    }
+
+    /// Returns loopback ports owned by QioQio's own control plane so auto-preview never
+    /// opens the internal daemon/gateway HTTP endpoint.
+    pub(crate) fn excluded_loopback_preview_ports(&self) -> Vec<u16> {
+        let mut ports = vec![18082, 18086];
+        if let Some(gw) = self.http_client.gateway_config()
+            && let Ok(parsed) = url::Url::parse(&gw.base_url)
+            && let Some(port) = parsed.port_or_known_default()
+            && !ports.contains(&port)
+        {
+            ports.push(port);
+        }
+        ports
+    }
+
+    /// Claims newly discovered loopback preview URLs for `thread_id` so each URL is
+    /// probed/auto-opened at most once per thread (respecting manual user dismissal).
+    pub(crate) fn take_unprobed_loopback_preview_urls(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+    ) -> Vec<String> {
+        let excluded = self.excluded_loopback_preview_ports();
+        let candidates = extract_loopback_http_urls(text, &excluded);
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let existing_urls: std::collections::HashSet<String> = self
+            .web_tabs
+            .values()
+            .filter(|t| t.thread_id == thread_id && !t.url.trim().is_empty())
+            .map(|t| t.url.clone())
+            .collect();
+        let seen = self
+            .auto_opened_web_urls
+            .entry(thread_id.to_owned())
+            .or_default();
+        let mut fresh = Vec::new();
+        for url in candidates {
+            if existing_urls.contains(&url) {
+                seen.insert(url);
+                continue;
+            }
+            if seen.insert(url.clone()) {
+                fresh.push(url);
+            }
+        }
+        fresh
+    }
+
     pub(crate) fn activate_web_tab_in_store(&mut self, tab_id: &str) {
         if !self.web_tabs.contains_key(tab_id) {
             return;
@@ -870,6 +992,140 @@ impl DesktopStore {
     }
 }
 
+/// Extracts unique loopback HTTP UI URLs (`http://127.0.0.1:<port>...`, `http://localhost:<port>...`,
+/// `http://[::1]:<port>...`) from arbitrary assistant or tool text, excluding internal control-plane
+/// ports and raw JSON/API sub-endpoints.
+pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> Vec<String> {
+    const PREFIXES: [&str; 3] = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"];
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let mut cursor = 0usize;
+    while cursor < bytes.len() {
+        let next = PREFIXES
+            .iter()
+            .filter_map(|p| text[cursor..].find(p).map(|off| cursor + off))
+            .min();
+        let Some(start) = next else {
+            break;
+        };
+        let mut end = start;
+        for (off, ch) in text[start..].char_indices() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '\\'
+                )
+            {
+                break;
+            }
+            end = start + off + ch.len_utf8();
+        }
+        let raw = text[start..end].trim_end_matches([
+            '.', ',', ';', ':', '!', '?', '。', '，', '；', '）', '】',
+        ]);
+        if let Ok(parsed) = url::Url::parse(raw)
+            && parsed.scheme() == "http"
+            && let Some(port) = parsed.port()
+            && !excluded_ports.contains(&port)
+        {
+            let path = parsed.path();
+            let is_raw_api = path.starts_with("/api/")
+                || path == "/api"
+                || path == "/health"
+                || path == "/healthz"
+                || path == "/metrics"
+                || path.ends_with(".json")
+                || path.ends_with(".jsonl");
+            if !is_raw_api {
+                let normalized = parsed.to_string();
+                if !out.contains(&normalized) {
+                    out.push(normalized);
+                }
+            }
+        }
+        cursor = end.max(start + 7);
+    }
+    out
+}
+
+async fn probe_loopback_html_url(url: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_millis(600))
+        .build()
+    else {
+        return false;
+    };
+    let Ok(resp) = client.get(url).send().await else {
+        return false;
+    };
+    if !(resp.status().is_success() || resp.status().is_redirection()) {
+        return false;
+    }
+    let ct = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ct.contains("text/html") || ct.contains("application/xhtml") {
+        return true;
+    }
+    if ct.is_empty()
+        && let Ok(body) = resp.text().await
+    {
+        let trimmed = body.trim_start();
+        return trimmed.starts_with("<!")
+            || trimmed.starts_with("<html")
+            || trimmed.starts_with("<HTML");
+    }
+    false
+}
+
+impl AppState {
+    /// Inspects live turn text/tool output for newly mentioned loopback HTTP UI URLs,
+    /// verifies reachability asynchronously (loopback-only, HTML response), and opens
+    /// the verified URL inside the thread's right-dock Web panel once per `(thread, url)`.
+    pub fn maybe_auto_open_loopback_web_preview(
+        &mut self,
+        thread_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !text.contains("http://127.0.0.1:")
+            && !text.contains("http://localhost:")
+            && !text.contains("http://[::1]:")
+        {
+            return;
+        }
+        let candidates = self.store.take_unprobed_loopback_preview_urls(thread_id, text);
+        if candidates.is_empty() {
+            return;
+        }
+        let rt = self.store.runtime.clone();
+        let tid = thread_id.to_owned();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            for url in candidates {
+                let probe_url = url.clone();
+                let reachable = rt
+                    .spawn(async move { probe_loopback_html_url(&probe_url).await })
+                    .await
+                    .unwrap_or(false);
+                if !reachable {
+                    continue;
+                }
+                let _ = weak.update(cx, |this, cx| {
+                    if this.store.open_or_register_web_url_for_thread(&tid, &url).is_ok() {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1236,5 +1492,60 @@ mod tests {
             assert_eq!(db_tabs.len(), 1);
             assert_eq!(db_tabs[0].id, w2);
         });
+    }
+
+    #[test]
+    fn extract_loopback_http_urls_filters_control_ports_and_api_paths() {
+        let sample = "Monitor ready at http://127.0.0.1:8788 (health: http://127.0.0.1:8788/api/health), \
+                      gateway http://127.0.0.1:18082/, dev http://localhost:3000/dashboard., external https://example.com.";
+        let urls = extract_loopback_http_urls(sample, &[18082, 18086]);
+        assert_eq!(
+            urls,
+            vec![
+                "http://127.0.0.1:8788/".to_owned(),
+                "http://localhost:3000/dashboard".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn toggle_web_tab_visibility_switches_open_and_hidden_preserving_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = test_store(&dir);
+        let tab_id = store
+            .open_web_url("http://127.0.0.1:8788", OpenWebTabMode::ReuseMatchingUrl)
+            .unwrap();
+        assert!(store.right_dock_open);
+        assert_eq!(store.right_dock_tab, RightDockTab::Web);
+
+        // First toggle hides right dock while keeping the tab registered for Summary Panel.
+        assert!(!store.toggle_web_tab_visibility(&tab_id));
+        assert!(!store.right_dock_open);
+        assert_eq!(store.active_thread_web_tabs().len(), 1);
+
+        // Second toggle reopens the right-dock Web panel on the same tab.
+        assert!(store.toggle_web_tab_visibility(&tab_id));
+        assert!(store.right_dock_open);
+        assert_eq!(store.right_dock_tab, RightDockTab::Web);
+        assert_eq!(
+            store.active_web_tab().map(|t| t.id.as_str()),
+            Some(tab_id.as_str())
+        );
+
+        // Unprobed dedup returns empty for URLs already registered on the thread.
+        let tid = store.active_thread_id.clone().unwrap();
+        assert!(
+            store
+                .take_unprobed_loopback_preview_urls(&tid, "Check http://127.0.0.1:8788")
+                .is_empty()
+        );
+        let fresh =
+            store.take_unprobed_loopback_preview_urls(&tid, "New UI: http://127.0.0.1:9001");
+        assert_eq!(fresh, vec!["http://127.0.0.1:9001/".to_owned()]);
+        assert!(
+            store
+                .take_unprobed_loopback_preview_urls(&tid, "Repeat: http://127.0.0.1:9001")
+                .is_empty()
+        );
     }
 }

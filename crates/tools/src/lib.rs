@@ -42,10 +42,10 @@ pub use mission::{
     register_mission_tools,
 };
 pub use mux_session::{
-    AutoDetachConfig, BackgroundJobSnapshot, BashRunOrDetach, INTERACTIVE_TERMINAL_RULE,
-    MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo, MuxSessionManager, MuxSessionTool,
-    describe_active_backend, detect_rmux, detect_tmux, resolve_backend_kind, rmux_host_available,
-    validate_session_id,
+    AutoDetachConfig, BackgroundJobSnapshot, BashRunOrDetach, DEFAULT_MAX_WAIT_FOR_MS,
+    INTERACTIVE_TERMINAL_RULE, MuxBackendKind, MuxConfig, MuxSendMode, MuxSessionInfo,
+    MuxSessionManager, MuxSessionTool, WaitForOutcome, describe_active_backend, detect_rmux,
+    detect_tmux, resolve_backend_kind, rmux_host_available, validate_session_id,
 };
 pub use qioqio_core::{Tool, ToolRegistry};
 pub use rule_globs::{

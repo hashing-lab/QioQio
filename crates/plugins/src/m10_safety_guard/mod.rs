@@ -53,6 +53,9 @@ pub struct AskUserRequest {
     pub question: String,
     pub options: Vec<String>,
     pub default_option: Option<String>,
+    /// When `true`, the UI renders multi-select checkboxes and allows choosing multiple options.
+    #[serde(default)]
+    pub multi_select: bool,
     /// High-risk escalation: the UI renders a red alert banner, the default stays on the
     /// safe option, and the caller runs a second confirmation before granting.
     #[serde(default)]
@@ -202,6 +205,7 @@ pub struct SafetyGuardPlugin {
     pub(super) redactor: Arc<redaction::Redactor>,
     pub(super) tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
     pub(super) session_created_files: Mutex<BTreeMap<SessionId, BTreeSet<PathBuf>>>,
+    pub(super) session_sandbox_bypass: Mutex<BTreeSet<SessionId>>,
     pub(super) read_approval_gate: Mutex<()>,
     pub(super) compile_error: Option<String>,
     pub(super) untrusted_flag: AtomicBool,
@@ -253,6 +257,7 @@ impl SafetyGuardPlugin {
             sensitive_globset,
             tool_calls_by_session: Mutex::new(BTreeMap::new()),
             session_created_files: Mutex::new(BTreeMap::new()),
+            session_sandbox_bypass: Mutex::new(BTreeSet::new()),
             read_approval_gate: Mutex::new(()),
             compile_error: compile_error.clone(),
             untrusted_flag: AtomicBool::new(false),
@@ -385,6 +390,7 @@ impl SafetyGuardPlugin {
                     question,
                     options,
                     default_option: Some("1) Allow once".to_owned()),
+                    multi_select: false,
                     high_risk: false,
                 })
                 .await?;
@@ -636,23 +642,45 @@ impl HarnessPlugin for SafetyGuardPlugin {
         }
         if let Some(ref bargs) = bash_retry_args
             && out.is_error
+            && out.metadata.get("sandbox").and_then(Value::as_bool) == Some(true)
             && crate::m07_deterministic_verifier::is_sandbox_permission_denial(&out.content)
             && let Some(cmd_str) = bargs.get("command").and_then(Value::as_str)
         {
-            let snippet =
-                crate::m07_deterministic_verifier::first_permission_denial_line(&out.content);
-            let req = ApprovalRequest {
-                session_id: ctx.session_id.clone(),
-                agent_id: ctx.agent_id.clone(),
-                tool_name: "sandbox_bypass".to_owned(),
-                arguments: serde_json::json!({ "command": cmd_str }),
-                reason: format!(
-                    "OS sandbox blocked bash_pty ({snippet}). Run unsandboxed on host?"
-                ),
+            let already_granted = self
+                .session_sandbox_bypass
+                .lock()
+                .await
+                .contains(&ctx.session_id);
+            let approved = if already_granted {
+                true
+            } else {
+                let snippet =
+                    crate::m07_deterministic_verifier::first_permission_denial_line(&out.content);
+                let req = ApprovalRequest {
+                    session_id: ctx.session_id.clone(),
+                    agent_id: ctx.agent_id.clone(),
+                    tool_name: "sandbox_bypass".to_owned(),
+                    arguments: serde_json::json!({ "command": cmd_str }),
+                    reason: format!(
+                        "OS sandbox blocked bash_pty ({snippet}). Run unsandboxed on host?"
+                    ),
+                };
+                match self.hitl.request_approval(req).await {
+                    Ok(resp) if resp.approved => {
+                        if resp.note.as_deref().is_some_and(|n| {
+                            n.contains("session") || n == "auto-mode-standard"
+                        }) {
+                            self.session_sandbox_bypass
+                                .lock()
+                                .await
+                                .insert(ctx.session_id.clone());
+                        }
+                        true
+                    }
+                    _ => false,
+                }
             };
-            if let Ok(resp) = self.hitl.request_approval(req).await
-                && resp.approved
-            {
+            if approved {
                 let mut vc = crate::m07_deterministic_verifier::VerifierCommand::new(
                     "bash_pty",
                     "bash",

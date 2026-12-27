@@ -119,6 +119,97 @@ fn output_limit_bodies_yield_the_declared_bound() {
     assert_eq!(rejection(429, "max_tokens too large", Some(32_768)), None);
 }
 
+#[test]
+fn http_402_credit_output_limit_retries_transiently_without_poisoning_cache() {
+    // 1. OpenRouter-style 402 with explicit affordable max_tokens classifies as CreditOutputLimit
+    let body = r#"{"error":{"message":"This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 9518. To increase, visit https://openrouter.ai/settings/credits","code":402,"metadata":{"previous_errors":[{"code":402,"message":"You requested up to 64000 tokens, but can only afford 8075."}]}}}"#;
+    assert_eq!(
+        rejection(402, body, Some(64_000)),
+        Some(Rejection::CreditOutputLimit { declared: 9_518 })
+    );
+
+    // 2. Empty/near-empty account or generic 402 balance exhaustion must NOT be treated as clampable
+    assert_eq!(
+        rejection(
+            402,
+            "This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 0.",
+            Some(64_000)
+        ),
+        None
+    );
+    assert_eq!(
+        rejection(
+            402,
+            "This request requires more credits, or fewer max_tokens. You requested up to 64000 tokens, but can only afford 256.",
+            Some(64_000)
+        ),
+        None
+    );
+    assert_eq!(
+        rejection(402, "Insufficient balance; please top up your account.", Some(64_000)),
+        None
+    );
+
+    // 3. Ceiling manager retries once with declared affordable cap WITHOUT persisting hard_cap
+    let ceiling = isolated(OutputCeilingPolicy::default());
+    let endpoint = EndpointInfo::new("openai", Some("http://127.0.0.1:18082/v1"));
+    let mut req = plain_request("z-ai/glm-5.3", "hi");
+    req.reasoning_effort = Some(ReasoningEffort::High);
+    let plan = ceiling.plan(&req, &endpoint);
+    assert_eq!(plan.max_tokens, Some(TIER_REASONING_TOKENS));
+
+    let mut budget = super::ProbeBudget::new(2);
+    let facts = super::RejectionFacts {
+        http_status: Some(402),
+        text: body.to_owned(),
+        truncated_tool_calls: None,
+        usage: (0, 0),
+        estimated_input_tokens: None,
+    };
+    let action = ceiling.on_rejection(&plan, &facts, &mut budget);
+    let retry_plan = match action {
+        super::RejectionAction::Retry(p) => p,
+        other => panic!("expected Retry(9518), got {other:?}"),
+    };
+    assert_eq!(retry_plan.max_tokens, Some(9_518));
+    assert_eq!(retry_plan.hard_cap, None);
+
+    // Next fresh request must NOT be permanently pinned to 9518 in learned cache
+    let fresh = ceiling.plan(&req, &endpoint);
+    assert_eq!(fresh.max_tokens, Some(TIER_REASONING_TOKENS));
+    assert_eq!(fresh.source, CeilingSource::Tier);
+
+    // Once probe budget is exhausted on 402, PassThrough surfaces normal [tier:402] failover
+    let body2 = "This request requires more credits, or fewer max_tokens. You requested up to 9518 tokens, but can only afford 6056.";
+    let facts2 = super::RejectionFacts {
+        http_status: Some(402),
+        text: body2.to_owned(),
+        truncated_tool_calls: None,
+        usage: (0, 0),
+        estimated_input_tokens: None,
+    };
+    let action2 = ceiling.on_rejection(&retry_plan, &facts2, &mut budget);
+    let retry_plan2 = match action2 {
+        super::RejectionAction::Retry(p) => p,
+        other => panic!("expected 2nd Retry(6056), got {other:?}"),
+    };
+    assert_eq!(retry_plan2.max_tokens, Some(6_056));
+
+    let body3 = "This request requires more credits, or fewer max_tokens. You requested up to 6056 tokens, but can only afford 4096.";
+    let facts3 = super::RejectionFacts {
+        http_status: Some(402),
+        text: body3.to_owned(),
+        truncated_tool_calls: None,
+        usage: (0, 0),
+        estimated_input_tokens: None,
+    };
+    assert_eq!(
+        ceiling.on_rejection(&retry_plan2, &facts3, &mut budget),
+        super::RejectionAction::PassThrough,
+        "exhausted 402 probe budget must pass through to [tier:402] failover"
+    );
+}
+
 
 #[test]
 fn context_window_errors_are_told_apart_from_output_caps() {

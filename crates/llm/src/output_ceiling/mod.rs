@@ -480,6 +480,33 @@ impl OutputCeiling {
         RejectionAction::Retry(plan.with_cap(next, CeilingSource::Learned, hard_cap))
     }
 
+    /// Transient per-request clamp after an HTTP 402 credit-capped `max_tokens` rejection.
+    /// Does NOT write into `learned_model_limits.json` because account balance fluctuates
+    /// across keys and top-ups; falls back to `PassThrough` (`[tier:402]`) once exhausted.
+    fn probe_down_credit(
+        &self,
+        plan: &CeilingPlan,
+        declared: u32,
+        budget: &mut ProbeBudget,
+    ) -> RejectionAction {
+        let Some(rejected) = plan.max_tokens else {
+            return RejectionAction::PassThrough;
+        };
+        if u64::from(declared) < MIN_HEADROOM_TOKENS
+            || declared >= rejected
+            || !budget.take_probe()
+        {
+            return RejectionAction::PassThrough;
+        }
+        tracing::info!(
+            model = %plan.model,
+            from = rejected,
+            to = declared,
+            "output ceiling transiently clamped from HTTP 402 credit cap"
+        );
+        RejectionAction::Retry(plan.with_cap(declared, plan.source, plan.hard_cap))
+    }
+
     /// Remembers the wall and raises the tagged, non-failover error.
     fn exhausted(&self, plan: &CeilingPlan, rejected: u32) -> RejectionAction {
         let wall = rejected.saturating_sub(1);
@@ -542,6 +569,9 @@ impl OutputCeiling {
         };
         match classify_rejection(status, &facts.text, plan.max_tokens) {
             Some(Rejection::OutputLimit { declared }) => self.probe_down(plan, declared, budget),
+            Some(Rejection::CreditOutputLimit { declared }) => {
+                self.probe_down_credit(plan, declared, budget)
+            }
             Some(Rejection::ContextLength {
                 window,
                 input_tokens,

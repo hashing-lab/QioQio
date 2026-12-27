@@ -230,6 +230,41 @@ pub(super) fn render_tab_strip(
         .into_any_element()
 }
 
+/// Renders a single-tab focused header title when a right-dock pane is expanded fullscreen,
+/// hiding sibling tabs and the `+` launcher so fullscreen strictly focuses the active tab.
+pub(super) fn render_focused_tab_header(
+    app: &Entity<AppState>,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> AnyElement {
+    let store = &app.read(cx).store;
+    let locale = store.active_locale();
+    let (label, icon) = if let Some((_, member, _)) = store.active_room_inspector() {
+        (format!("@{}", member.handle), IconName::Users)
+    } else if let Some(item) = store.selected_dock_item() {
+        item_label(item, store, locale)
+    } else {
+        (tr(locale, "Expanded view", "全屏视图").to_owned(), IconName::Maximize2)
+    };
+    h_flex()
+        .id("dock-focused-tab-header")
+        .min_w_0()
+        .items_center()
+        .gap_1p5()
+        .px_1p5()
+        .text_size(palette.fonts.sm)
+        .font_weight(gpui_kit::FontWeight::MEDIUM)
+        .text_color(palette.text_primary)
+        .child(
+            Icon::new(icon)
+                .size(palette.controls.icon_sm)
+                .text_color(palette.text_secondary)
+                .flex_shrink_0(),
+        )
+        .child(div().min_w_0().truncate().child(label))
+        .into_any_element()
+}
+
 fn activate(app: &Entity<AppState>, item: &DockItem, cx: &mut App) {
     app.update(cx, |s, cx| {
         s.store.selected_room_inspector = None;

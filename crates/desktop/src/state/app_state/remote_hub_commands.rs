@@ -479,7 +479,8 @@ impl AppState {
             }
         }
         if card_id.starts_with("local-hitl-") {
-            self.store.submit_local_answer(card_id);
+            self.store
+                .submit_local_answer(card_id, Some(custom_note.as_str()));
             return Ok(());
         }
         if let Some(items) = self.store.timelines.get_mut(thread_id) {

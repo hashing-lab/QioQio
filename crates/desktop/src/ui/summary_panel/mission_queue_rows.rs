@@ -314,8 +314,7 @@ pub(super) fn render_unit_row(
         .px_2()
         .py_1p5()
         .gap_1()
-        .rounded_md()
-        .bg(palette.bg_row_hover.opacity(0.55))
+        .rounded(palette.controls.radius_md)
         .child(
             h_flex()
                 .w_full()
@@ -510,8 +509,7 @@ pub(super) fn render_cloud_tasks_subblock(
                 .gap_1p5()
                 .items_center()
                 .justify_between()
-                .rounded_md()
-                .bg(palette.bg_row_hover.opacity(0.45))
+                .rounded(palette.controls.radius_md)
                 .child(
                     v_flex()
                         .flex_1()

@@ -309,7 +309,7 @@ impl DesktopStore {
             .active_thread_id
             .as_ref()
             .and_then(|tid| initial_thread_backends.get(tid).copied())
-            .unwrap_or_default();
+            .unwrap_or(config.default_agent_backend);
 
         let web_profile = {
             let mut profile = config.web_profile_config(config.web_viewer.default_incognito);
@@ -366,6 +366,7 @@ impl DesktopStore {
             summary_anim_generation: 0,
             schedule_capture_workspace_scroll: false,
             schedule_page: SchedulePage::List,
+            schedule_editor_return_to_workspace: false,
             schedule_advanced_open: false,
             schedule_delete_target: None,
             schedule_draft: ScheduleDraftState::default(),
@@ -411,6 +412,7 @@ impl DesktopStore {
             research_ui: ResearchUiState::default(),
             web_expanded: false,
             web_tabs: HashMap::new(),
+            auto_opened_web_urls: HashMap::new(),
             web_lru_live_order: Vec::new(),
             web_live_frames: HashMap::new(),
             web_viewport_bounds: None,
@@ -488,6 +490,8 @@ impl DesktopStore {
             file_tree_focus_dir: None,
             expanded_resolved_approvals: std::collections::HashSet::new(),
             expanded_submitted_ask_users: std::collections::HashSet::new(),
+            pending_dock_collapsed: false,
+            pending_dock_selected_id: None,
             session_changes_collapsed: std::collections::HashSet::new(),
             file_tree_preview_path: None,
             file_tree_preview_content: None,
@@ -715,6 +719,7 @@ impl DesktopStore {
                 Some("Rate limiter middleware audit · Codex".to_owned()),
             );
             store.set_thread_agent_backend(&new_tid, AgentBackend::AcpCodex);
+            store.active_agent_backend = AgentBackend::AcpCodex;
             let _ = store.submit_session_handoff(&req, &payload);
             if let Some(items) = store.timelines.get_mut(&new_tid) {
                 for item in items.iter_mut() {

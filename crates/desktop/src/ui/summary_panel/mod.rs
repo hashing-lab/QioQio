@@ -839,6 +839,10 @@ fn render_summary_card(
     let show_subagents = sections.subagents && !overview.subagents.is_empty();
     let show_background = sections.background_tasks && !background_records.is_empty();
     let show_artifacts = sections.artifacts && !overview.artifacts.is_empty();
+    let show_web_views = store
+        .active_thread_web_tabs()
+        .iter()
+        .any(|t| !t.url.trim().is_empty());
     let hidden_active_task = !sections.current_task
         && snap
             .current_task
@@ -852,6 +856,7 @@ fn render_summary_card(
     let show_milestones = sections.milestones && (!snap.milestones.is_empty() || adding_ms);
 
     let active_list_sections = usize::from(show_mission_queue)
+        + usize::from(show_web_views)
         + usize::from(show_schedule)
         + usize::from(show_next)
         + usize::from(show_milestones)
@@ -1122,6 +1127,13 @@ fn render_summary_card(
             locale,
             palette,
         ));
+    }
+
+    if show_web_views
+        && let Some(web_sec) = render_web_views_section(app_state, locale, palette, cx)
+    {
+        body = body.child(bubble_divider(palette));
+        body = body.child(web_sec);
     }
 
     if show_schedule {

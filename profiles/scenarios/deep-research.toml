@@ -138,6 +138,7 @@ enabled = true
 primary_provider = "auto"
 enable_browser_extension = true
 enable_web_ai_assist = true
+allow_academic_fallback = true
 max_fetch_bytes = 10485760
 fetch_timeout_secs = 20
 max_redirects = 5

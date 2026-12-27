@@ -20,14 +20,14 @@ pub mod trace;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, CoreResult, Durability, HarnessPlugin, HookDecision,
-    LlmProvider, ModelHookContext, PluginContext, PluginMetadata, StopContext, Tool, ToolCallNext,
-    ToolCallSpec, ToolContext, ToolOutput,
+    AgentRunOutcome, AgentStartContext, CoreResult, Durability, EventId, EventLog, HarnessPlugin,
+    HookDecision, LlmProvider, ModelHookContext, PluginContext, PluginMetadata, StopContext, Tool,
+    ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -308,6 +308,67 @@ impl RadixControlPlugin {
             .filter(|p| !p.as_os_str().is_empty())
             .cloned()
     }
+
+    async fn sync_head_event_id(&self, ctx: &PluginContext) {
+        if let Ok(Some(head)) = ctx.event_log.head().await {
+            let head_str = head.as_str().to_owned();
+            self.shared.write_state(|state| {
+                state.last_head_event_id = Some(head_str);
+            });
+        }
+    }
+}
+
+fn archive_rolled_back_state_file(state_path: &Path, now_ms: u64) -> Option<PathBuf> {
+    if !state_path.is_file() {
+        return None;
+    }
+    let parent = state_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = state_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("radix_state");
+    let ext = state_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("json");
+    let backup = parent.join(format!("{stem}.pre_rollback.{now_ms}.{ext}"));
+    match std::fs::rename(state_path, &backup) {
+        Ok(()) => Some(backup),
+        Err(err) => {
+            tracing::warn!(
+                path = %state_path.display(),
+                error = %err,
+                "failed archiving rolled-back radix state file"
+            );
+            None
+        }
+    }
+}
+
+async fn is_lineage_rolled_back(
+    event_log: &dyn EventLog,
+    prev_head_id: &str,
+    current_head: Option<&EventId>,
+) -> bool {
+    match current_head {
+        Some(curr) => {
+            if curr.as_str() == prev_head_id {
+                return false;
+            }
+            match event_log.lineage(curr).await {
+                Ok(lineage) => !lineage.iter().any(|ev| ev.id.as_str() == prev_head_id),
+                Err(_) => false,
+            }
+        }
+        None => event_log
+            .all_events()
+            .await
+            .map(|all| !all.is_empty())
+            .unwrap_or(false),
+    }
 }
 
 fn parse_env_usize(env: &BTreeMap<String, String>, key: &str) -> Option<usize> {
@@ -409,13 +470,37 @@ impl HarnessPlugin for RadixControlPlugin {
             .or_else(|| parse_env_string(&start.env, "QIOQIO_ENV_EPOCH"));
         let now_ms = self.shared.now_ms();
 
-        let loaded = match RadixState::load_if_exists(&state_path) {
+        let current_head = ctx.event_log.head().await.ok().flatten();
+        let current_head_str = current_head.as_ref().map(|h| h.as_str().to_owned());
+
+        let mut loaded = match RadixState::load_if_exists(&state_path) {
             Ok(opt) => opt,
             Err(err) => {
                 tracing::warn!(path = %state_path.display(), error = %err, "ignoring corrupted radix_state.json");
                 None
             }
         };
+
+        let prev_head_id = loaded
+            .as_ref()
+            .and_then(|s| s.last_head_event_id.clone())
+            .or_else(|| self.shared.read_state(|s| s.last_head_event_id.clone()));
+        let mut rolled_back_from: Option<(String, Option<PathBuf>)> = None;
+        if let Some(prev_head) = prev_head_id
+            && is_lineage_rolled_back(ctx.event_log.as_ref(), &prev_head, current_head.as_ref())
+                .await
+        {
+            let backup = archive_rolled_back_state_file(&state_path, now_ms);
+            tracing::info!(
+                previous_head = %prev_head,
+                current_head = ?current_head_str,
+                archived_state = ?backup,
+                "M17 detected event-log lineage rollback; archived stale radix state and reset cleanly"
+            );
+            loaded = None;
+            rolled_back_from = Some((prev_head, backup));
+        }
+        let was_rolled_back = rolled_back_from.is_some();
 
         let trigger_requeue_advisor = self.shared.write_state(|state| {
             if let Some(prev) = loaded {
@@ -477,7 +562,9 @@ impl HarnessPlugin for RadixControlPlugin {
                     state.telemetry.yield_reason = None;
                 }
             } else {
-                if state.telemetry.total_steps == 0 {
+                if was_rolled_back {
+                    *state = RadixState::new(now_ms, target_goals, initial_verified);
+                } else if state.telemetry.total_steps == 0 {
                     state.telemetry.last_progress_ms = now_ms;
                     state.telemetry.started_at_ms = now_ms;
                 }
@@ -486,6 +573,7 @@ impl HarnessPlugin for RadixControlPlugin {
                 }
             }
 
+            state.last_head_event_id = current_head_str.clone();
             state.set_primary_hosts(primary_hosts);
             if env_epoch.is_some() {
                 state.telemetry.last_env_epoch = env_epoch;
@@ -564,6 +652,18 @@ impl HarnessPlugin for RadixControlPlugin {
             }
         }
 
+        if let Some((prev_head, backup)) = rolled_back_from {
+            self.shared.emit_state_trace(
+                "rollback_reset",
+                "",
+                json!({
+                    "previous_head": prev_head,
+                    "current_head": current_head_str,
+                    "archived_path": backup.as_ref().map(|p| p.display().to_string()),
+                }),
+            );
+        }
+
         self.shared.persist();
 
         if trigger_requeue_advisor {
@@ -584,6 +684,9 @@ impl HarnessPlugin for RadixControlPlugin {
         ctx: &PluginContext,
         model_ctx: &mut ModelHookContext<'_>,
     ) -> CoreResult<HookDecision> {
+        if !self.config.is_subagent {
+            self.sync_head_event_id(ctx).await;
+        }
         controller::handle_before_model(
             &self.config,
             &self.shared,
@@ -601,12 +704,15 @@ impl HarnessPlugin for RadixControlPlugin {
 
     async fn wrap_tool_call<'a>(
         &self,
-        _ctx: &PluginContext,
+        ctx: &PluginContext,
         tool_ctx: &ToolContext,
         call: ToolCallSpec,
         next: ToolCallNext<'a>,
     ) -> CoreResult<ToolOutput> {
         let output = next.call(call.clone()).await?;
+        if !self.config.is_subagent {
+            self.sync_head_event_id(ctx).await;
+        }
         observer::observe_tool_call(
             &self.shared,
             &self.sink_cursors,
@@ -631,6 +737,9 @@ impl HarnessPlugin for RadixControlPlugin {
         ctx: &PluginContext,
         stop_ctx: &StopContext,
     ) -> CoreResult<HookDecision> {
+        if !self.config.is_subagent {
+            self.sync_head_event_id(ctx).await;
+        }
         controller::handle_on_stop(&self.config, &self.shared, ctx, stop_ctx).await
     }
 
@@ -641,6 +750,7 @@ impl HarnessPlugin for RadixControlPlugin {
     ) -> CoreResult<()> {
         if !self.config.is_subagent {
             self.shared.set_cancelled(true);
+            self.sync_head_event_id(ctx).await;
             if let Some(provider) = &self.asset_sync {
                 let items = controller::collect_sync_assets(&self.shared);
                 if !items.is_empty() {

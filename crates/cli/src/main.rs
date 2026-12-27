@@ -99,6 +99,7 @@ async fn run_chat_or_print(
         disable_scaffolds: args.disable_scaffolds,
         session_dir: args.session_dir,
         resume: None,
+        resume_at: None,
         model: args.model,
         provider: args.provider,
         context_window: args.context_window,
@@ -174,7 +175,14 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             qioqio_cli::interactive::onboarding::run_setup_cli(args).await?;
         }
         Some(Commands::Run(mut args)) => {
-            if resume_continue && args.resume.is_none() {
+            if resume_continue
+                && args.resume.is_none()
+                && !(args.resume_at.is_some()
+                    && args
+                        .session_dir
+                        .as_deref()
+                        .is_some_and(|d| d.join("events.jsonl").is_file()))
+            {
                 anyhow::bail!("--resume-continue requires --resume <events.jsonl>");
             }
             if resume_continue
@@ -190,7 +198,9 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             let as_json = args.json;
             let as_stream_json = args.stream_json;
             let outcome = if as_stream_json {
-                wiring::exec_run_stream_json(*args).await?
+                let resume_log = args.resume.clone();
+                wiring::exec_run_stream_json_with_resume_continue(*args, resume_log, resume_continue)
+                    .await?
             } else {
                 let outcome = if resume_continue {
                     let resume_log = args.resume.clone();
@@ -257,6 +267,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         }
         Some(Commands::Tree(args)) => {
             let as_json = args.json;
+            let show_steps = args.steps;
             let val = wiring::exec_tree(args).await?;
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&val)?);
@@ -266,6 +277,17 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                     .and_then(serde_json::Value::as_str)
                     .unwrap_or("<none>");
                 println!("head={head}");
+                if show_steps
+                    && let Some(cps) = val.get("checkpoints").and_then(serde_json::Value::as_array)
+                {
+                    for cp in cps {
+                        let step = cp.get("step").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        let eid = cp.get("event_id").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let tc = cp.get("tool_count").and_then(serde_json::Value::as_u64).unwrap_or(0);
+                        let summary = cp.get("summary").and_then(serde_json::Value::as_str).unwrap_or("");
+                        println!("step:{step:<4} {eid} tools={tc} {summary}");
+                    }
+                }
             }
         }
         Some(Commands::Compact(args)) => {
@@ -399,6 +421,7 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 disable_scaffolds: false,
                 session_dir: None,
                 resume: None,
+                resume_at: None,
                 model: args.model,
                 provider: args.provider,
                 context_window: None,

@@ -1956,6 +1956,21 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("compact_1024_20px_zh.png"));
     }
 
+    if should_run(&filter, "composer_more_compact") {
+        let mut h = HeadlessHarness::launch(
+            size(px(920.0), px(720.0)),
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            s.set_ui_font_size(20.0);
+        });
+        h.click("cmp-more-btn");
+        h.capture_png(&out_dir.join("composer_more_compact.png"));
+    }
+
     if should_run(&filter, "settings_toast_bottom_right") {
         let mut h = HeadlessHarness::launch(
             std_size,

@@ -575,6 +575,42 @@ impl DesktopStore {
         self.right_tabs.1.as_ref()
     }
 
+    /// Resolves the remembered preferred model ID for creating or switching to `backend`.
+    /// For Native, returns `config.default_model_id`. For ACP backends, prefers the backend's
+    /// remembered model (validating against live probed choices when available) and falls back to
+    /// the backend's advertised `currentValue` or first live choice.
+    #[must_use]
+    pub fn preferred_model_for_backend(&self, backend: AgentBackend) -> String {
+        if backend == AgentBackend::Native {
+            return self.config.default_model_id.clone();
+        }
+        let remembered = self.config.default_model_for_backend(backend);
+        let live_opts = self.acp_config_options.get(&backend).and_then(|opts| {
+            opts.iter().find(|o| {
+                o.category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                    || o.id.eq_ignore_ascii_case("model")
+            })
+        });
+        let Some(model_opt) = live_opts else {
+            return remembered.unwrap_or_default().to_owned();
+        };
+        if let Some(rem) = remembered
+            && (model_opt.choices.iter().any(|c| c.value == rem)
+                || (backend != AgentBackend::AcpAntigravity && self.has_gateway_pool_model(rem)))
+        {
+            return rem.to_owned();
+        }
+        model_opt
+            .current_value
+            .as_deref()
+            .filter(|cv| model_opt.choices.iter().any(|c| c.value == *cv))
+            .map(str::to_owned)
+            .or_else(|| model_opt.choices.first().map(|c| c.value.clone()))
+            .unwrap_or_default()
+    }
+
     /// Synchronizes the active thread's `model_id` to an ACP backend's live advertised model
     /// (`currentValue` or first live choice) whenever the active backend is `backend` and the
     /// thread currently holds a stale or non-ACP model ID.
@@ -608,13 +644,24 @@ impl DesktopStore {
             self.reconcile_active_reasoning_effort();
             return;
         }
-        let preferred = model_opt
-            .current_value
-            .as_deref()
-            .filter(|cv| model_opt.choices.iter().any(|c| c.value == *cv))
+        let preferred = self
+            .config
+            .default_model_for_backend(backend)
+            .filter(|rem| {
+                model_opt.choices.iter().any(|c| c.value == *rem)
+                    || (backend != AgentBackend::AcpAntigravity
+                        && self.has_gateway_pool_model(rem))
+            })
             .map(str::to_owned)
+            .or_else(|| {
+                model_opt
+                    .current_value
+                    .as_deref()
+                    .filter(|cv| model_opt.choices.iter().any(|c| c.value == *cv))
+                    .map(str::to_owned)
+            })
             .unwrap_or_else(|| model_opt.choices[0].value.clone());
-        self.set_active_model_with_close(&preferred, false);
+        self.apply_active_model_with_options(&preferred, false, false);
     }
 
     /// Resolves the model ID recorded onto a newly dispatched turn for `(thread_id, backend)`.
@@ -827,16 +874,14 @@ impl DesktopStore {
     #[must_use]
     pub fn active_supported_reasoning_efforts(&self) -> Option<ReasoningEffortSupport> {
         let backend = self.active_agent_backend;
-        let model_id = self
-            .active_thread()
-            .map(|t| t.model_id.as_str())
-            .unwrap_or_else(|| {
-                if backend == AgentBackend::Native {
-                    self.config.default_model_id.as_str()
-                } else {
-                    ""
-                }
-            });
+        let fallback_model;
+        let model_id = match self.active_thread() {
+            Some(t) => t.model_id.as_str(),
+            None => {
+                fallback_model = self.preferred_model_for_backend(backend);
+                fallback_model.as_str()
+            }
+        };
         let opts = self
             .acp_config_options
             .get(&backend)

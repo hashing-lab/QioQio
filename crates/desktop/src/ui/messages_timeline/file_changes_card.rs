@@ -166,9 +166,7 @@ pub(super) fn render_session_file_changes_card(
         .w_full()
         .min_w_0()
         .mt_2()
-        .rounded_xl()
-        .border_1()
-        .border_color(palette.border_subtle)
+        .rounded(palette.controls.radius_lg)
         .bg(palette.bg_surface)
         .overflow_hidden()
         .child(

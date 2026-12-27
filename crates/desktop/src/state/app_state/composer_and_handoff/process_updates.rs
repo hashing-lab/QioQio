@@ -189,12 +189,15 @@ impl DesktopStore {
                     if self.apply_private_room_tool_update(&turn_id, &entry) {
                         return;
                     }
-                } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-                    t.status = if entry.status == ToolStatus::Running {
-                        SessionStatus::RunningTools
-                    } else {
-                        SessionStatus::Streaming
-                    };
+                } else {
+                    let pending_wait = self.pending_interaction_status(&thread_id);
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.status = pending_wait.unwrap_or(if entry.status == ToolStatus::Running {
+                            SessionStatus::RunningTools
+                        } else {
+                            SessionStatus::Streaming
+                        });
+                    }
                 }
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -391,6 +394,32 @@ impl DesktopStore {
             } => {
                 self.finish_local_session(&thread_id, &turn_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
+                let thread_route_prefix = self
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| {
+                        crate::ui::composer::resolve_active_model_channel_info(
+                            self,
+                            t.agent_backend,
+                            &t.model_id,
+                        )
+                        .map(|(tag, detail)| {
+                            let ch = if detail.eq_ignore_ascii_case(&tag) {
+                                tag
+                            } else {
+                                format!("{tag} ({detail})")
+                            };
+                            match self.active_locale() {
+                                crate::i18n::Locale::ZhCn => {
+                                    format!("模型: {} · 渠道: {ch}\n\n", t.model_id)
+                                }
+                                crate::i18n::Locale::EnUs => {
+                                    format!("Model: {} · Channel: {ch}\n\n", t.model_id)
+                                }
+                            }
+                        })
+                    });
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -417,8 +446,13 @@ impl DesktopStore {
                             break;
                         }
                     }
-                    let (error_kind, title, enriched_detail) =
+                    let (error_kind, title, mut enriched_detail) =
                         classify_live_turn_error(&message);
+                    if let Some(prefix) = thread_route_prefix
+                        && !enriched_detail.starts_with(&prefix)
+                    {
+                        enriched_detail.insert_str(0, &prefix);
+                    }
                     items.push(TimelineItem::ErrorBanner {
                         id: format!("live-err-{}", &Uuid::new_v4().to_string()[..6]),
                         error_kind,

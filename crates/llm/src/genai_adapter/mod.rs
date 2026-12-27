@@ -33,7 +33,7 @@ use request_map::{
     should_preserve_wrapup_tools, to_genai_options, to_genai_request,
 };
 use response_map::from_genai_response;
-use stream_exec::hint_stream;
+use stream_exec::{hint_stream, sanitize_malformed_tool_calls};
 
 const OPAQUE_STATE_VERSION: u64 = 1;
 
@@ -317,6 +317,7 @@ impl LlmProvider for GenaiLlmProvider {
                     self.config
                         .output_ceiling
                         .observe_response(&attempt, &mut resp);
+                    sanitize_malformed_tool_calls(&mut resp);
                     return Ok(resp);
                 }
                 Err(AttemptError::Genai {

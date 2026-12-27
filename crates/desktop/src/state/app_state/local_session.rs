@@ -288,7 +288,7 @@ impl DesktopStore {
                         description: String::new(),
                     })
                     .collect(),
-                multi_select: false,
+                multi_select: approval.multi_select,
                 selected_ids: approval
                     .default_choice
                     .map(|value| value.to_string())
@@ -389,22 +389,85 @@ impl DesktopStore {
             .is_some_and(|(_, approval)| approval.allow_session_all_choice().is_some())
     }
 
-    pub(super) fn submit_local_answer(&mut self, card_id: &str) {
+    pub(super) fn submit_local_answer_directive(
+        &mut self,
+        card_id: &str,
+        display_note: &str,
+        wire_answer: &str,
+    ) {
         if let Some((thread_id, _)) = self.local_approvals.get(card_id).cloned() {
-            let choice = self.timelines.get(&thread_id).and_then(|items| {
-                items.iter().find_map(|item| {
+            if let Some(items) = self.timelines.get_mut(&thread_id) {
+                for item in items.iter_mut() {
                     if let TimelineItem::AskUserCard {
-                        id, selected_ids, ..
+                        id,
+                        selected_ids,
+                        custom_note,
+                        ..
                     } = item
                         && id == card_id
                     {
-                        return selected_ids.first().and_then(|id| id.parse().ok());
+                        selected_ids.clear();
+                        *custom_note = display_note.to_owned();
+                    }
+                }
+            }
+            if let Some(handle) = self.local_sessions.get(&thread_id) {
+                let _ = handle.resolve_with_answer(card_id, None, Some(wire_answer.to_owned()));
+            }
+            self.close_local_approval(card_id, ApprovalDecision::AllowOnce);
+            return;
+        }
+        self.submit_local_answer(card_id, Some(display_note));
+    }
+
+    pub(super) fn submit_local_answer(&mut self, card_id: &str, custom_note: Option<&str>) {
+        let clean_note = custom_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some((thread_id, _)) = self.local_approvals.get(card_id).cloned() {
+            let resolved_payload = self.timelines.get_mut(&thread_id).and_then(|items| {
+                items.iter_mut().find_map(|item| {
+                    if let TimelineItem::AskUserCard {
+                        id,
+                        options,
+                        selected_ids,
+                        custom_note: note_slot,
+                        ..
+                    } = item
+                        && id == card_id
+                    {
+                        if let Some(ref note) = clean_note {
+                            *note_slot = note.clone();
+                        }
+                        let selected_labels: Vec<String> = options
+                            .iter()
+                            .filter(|opt| selected_ids.iter().any(|sel| sel == &opt.id))
+                            .map(|opt| opt.label.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let choice = if selected_ids.len() == 1 && note_slot.trim().is_empty() {
+                            selected_ids.first().and_then(|s| s.parse::<usize>().ok())
+                        } else {
+                            None
+                        };
+                        let note_trimmed = note_slot.trim();
+                        let answer = match (selected_labels.is_empty(), note_trimmed.is_empty()) {
+                            (false, false) => {
+                                Some(format!("{} — {}", selected_labels.join(", "), note_trimmed))
+                            }
+                            (false, true) => Some(selected_labels.join(", ")),
+                            (true, false) => Some(note_trimmed.to_owned()),
+                            (true, true) => None,
+                        };
+                        return Some((choice, answer));
                     }
                     None
                 })
             });
+            let (choice, answer) = resolved_payload.unwrap_or((None, clean_note));
             if let Some(handle) = self.local_sessions.get(&thread_id) {
-                let _ = handle.resolve(card_id, choice);
+                let _ = handle.resolve_with_answer(card_id, choice, answer);
             }
             self.close_local_approval(card_id, ApprovalDecision::AllowOnce);
             return;
@@ -414,9 +477,16 @@ impl DesktopStore {
         for (tid, items) in &mut self.timelines {
             let mut changed = false;
             for item in items.iter_mut().filter(|item| item.id() == card_id) {
-                if let TimelineItem::AskUserCard { submitted, .. } = item
+                if let TimelineItem::AskUserCard {
+                    submitted,
+                    custom_note: note_slot,
+                    ..
+                } = item
                     && !*submitted
                 {
+                    if let Some(ref note) = clean_note {
+                        *note_slot = note.clone();
+                    }
                     *submitted = true;
                     changed = true;
                 }
@@ -473,12 +543,45 @@ impl DesktopStore {
         self.refresh_local_approval_status(&thread_id);
     }
 
+    /// Returns the authoritative waiting status (`PendingApproval` or `WaitingUserInput`) whenever
+    /// `thread_id` has an active unresolved approval or `ask_user` card in flight, so racing tool
+    /// stream updates never overwrite the sidebar's waiting `?` indicator with a running blue dot.
+    #[must_use]
+    pub fn pending_interaction_status(&self, thread_id: &str) -> Option<SessionStatus> {
+        let mut found_question = false;
+        for (owner, approval) in self.local_approvals.values() {
+            if owner != thread_id {
+                continue;
+            }
+            if approval.allow_once_choice.is_some() {
+                return Some(SessionStatus::PendingApproval);
+            }
+            found_question = true;
+        }
+        if let Some(items) = self.timelines.get(thread_id) {
+            for item in items {
+                match item {
+                    TimelineItem::ApprovalCard {
+                        resolution: None, ..
+                    } => return Some(SessionStatus::PendingApproval),
+                    TimelineItem::AskUserCard {
+                        submitted: false, ..
+                    } => found_question = true,
+                    _ => {}
+                }
+            }
+        }
+        found_question.then_some(SessionStatus::WaitingUserInput)
+    }
+
     fn refresh_local_approval_status(&mut self, thread_id: &str) {
         if self.is_room_thread(thread_id) {
             self.refresh_room_aggregate_status(thread_id);
             return;
         }
-        let mut status = if self
+        let status = if let Some(waiting) = self.pending_interaction_status(thread_id) {
+            waiting
+        } else if self
             .local_sessions
             .get(thread_id)
             .is_some_and(|handle| handle.is_turn)
@@ -487,16 +590,6 @@ impl DesktopStore {
         } else {
             SessionStatus::Idle
         };
-        for (owner, approval) in self.local_approvals.values() {
-            if owner != thread_id {
-                continue;
-            }
-            if approval.allow_once_choice.is_some() {
-                status = SessionStatus::PendingApproval;
-                break;
-            }
-            status = SessionStatus::WaitingUserInput;
-        }
         if let Some(thread) = self
             .threads
             .iter_mut()

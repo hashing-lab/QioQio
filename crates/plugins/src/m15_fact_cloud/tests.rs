@@ -662,3 +662,168 @@ async fn m15_on_stop_async_harvests_and_curates_verified_session_deliverables_an
         "re-curating identical finding must deduplicate against existing active fact"
     );
 }
+
+fn seed_component_fact(
+    store: &qioqio_facts::FactStore,
+    component: &str,
+    version_range: &str,
+    title: &str,
+    claim: &str,
+    surface: &str,
+) {
+    store
+        .record_fact(qioqio_facts::NewFactInput {
+            vault: "domain/demo".to_owned(),
+            visibility: qioqio_facts::Visibility::Private,
+            kind: qioqio_facts::FactKind::Invariant,
+            title: title.to_owned(),
+            claim: claim.to_owned(),
+            excerpt: None,
+            surface: surface.to_owned(),
+            dimension: qioqio_facts::AnalysisAspect::StructureAndSurface,
+            sub_anchors: vec![],
+            scope: qioqio_facts::ScopeSpec {
+                component: component.to_owned(),
+                version_range: version_range.to_owned(),
+                ..qioqio_facts::ScopeSpec::default()
+            },
+            testability: qioqio_facts::Testability::TestableNow,
+            requested_status: Some(qioqio_facts::VerificationStatus::Verified),
+            lifecycle: None,
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: qioqio_facts::OutcomeClass::TargetBehavior,
+            wait_condition: None,
+            skill_refs: vec![],
+            tags: vec![],
+            origin: qioqio_facts::OriginRef::human("tester"),
+            evidence: vec![],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        })
+        .unwrap();
+}
+
+#[test]
+fn m15_passive_recall_disambiguates_ambiguous_umbrella_cues_without_hurting_unambiguous_or_manual_search()
+{
+    use crate::state_bridge::FactRecallProvider;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let facts_dir = tmp.path().join("facts_home");
+    let ws = tmp.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let store = qioqio_facts::FactStore::open_dir(&facts_dir).unwrap();
+    // Two distinct sub-components sharing an umbrella prefix ("Vendor"):
+    seed_component_fact(
+        &store,
+        "Vendor Alpha",
+        "1.2..1.4",
+        "Vendor Alpha cookie parser nuance",
+        "Vendor Alpha validates session token lengths strictly before decode.",
+        "web::session",
+    );
+    seed_component_fact(
+        &store,
+        "Vendor Beta Connector",
+        "7.0..9.0",
+        "Vendor Beta binary frame header limit",
+        "Vendor Beta Connector caps frame attribute length at 8192 bytes.",
+        "proto::connector",
+    );
+    // Single unambiguous component under its own keyword ("Engine"):
+    seed_component_fact(
+        &store,
+        "Engine API",
+        "24.0..27.0",
+        "Engine API socket permission requirement",
+        "Engine API requires explicit daemon socket group membership.",
+        "runtime::daemon",
+    );
+
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["domain/demo".to_owned()],
+        write_vault: "domain/demo".to_owned(),
+        inject_session_hint: true,
+        max_hint_chars: 1200,
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    });
+    let pctx = test_plugin_ctx(&ws);
+
+    // 1) Ambiguous umbrella cue ("vendor/2.4.65") hits 2 distinct components with drifted versions
+    //    -> passive recall suppresses noisy unsolicited injection, while manual store.search still returns both.
+    let passive_ambiguous =
+        plugin.recall_compact(&pctx, &["vendor/2.4.65".to_owned()], 3, 1000);
+    assert!(
+        passive_ambiguous.is_none(),
+        "ambiguous umbrella cue without disambiguation should not passively inject unrelated sub-components, got: {passive_ambiguous:?}"
+    );
+    let manual = store
+        .search(&qioqio_facts::FactQuery {
+            query: "vendor".to_owned(),
+            vaults: vec!["domain/demo".to_owned()],
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        manual.verified_and_active.len(),
+        2,
+        "interactive fact_search must retain full recall for umbrella queries"
+    );
+
+    // 2) Ambiguous umbrella cue paired with a specific secondary cue ("alpha/1.3") disambiguates
+    //    to only "Vendor Alpha" and excludes "Vendor Beta Connector".
+    let passive_corroborated = plugin
+        .recall_compact(
+            &pctx,
+            &["vendor/2.4.65".to_owned(), "alpha/1.3".to_owned()],
+            3,
+            1000,
+        )
+        .expect("corroborated sub-component cue should recall matching component");
+    assert!(
+        passive_corroborated.contains("Vendor Alpha"),
+        "expected Vendor Alpha in recall: {passive_corroborated}"
+    );
+    assert!(
+        !passive_corroborated.contains("Vendor Beta"),
+        "must not leak unrelated Vendor Beta: {passive_corroborated}"
+    );
+
+    // 3) Unambiguous single-component cue ("engine") passes through untouched (zero recall loss).
+    let passive_unambiguous = plugin
+        .recall_compact(&pctx, &["engine".to_owned()], 3, 1000)
+        .expect("unambiguous single-component cue must pass through");
+    assert!(
+        passive_unambiguous.contains("Engine API"),
+        "expected Engine API in recall: {passive_unambiguous}"
+    );
+
+    // 4) Adding an exact component match ("Vendor" with matching version 2.4..2.5) allows
+    //    "vendor/2.4.65" to recall ONLY the exact component without leaking Alpha/Beta.
+    seed_component_fact(
+        &store,
+        "Vendor",
+        "2.4..2.5",
+        "Vendor core request router rule",
+        "Vendor core normalizes trailing slashes before routing rules execute.",
+        "http::router",
+    );
+    let passive_exact = plugin
+        .recall_compact(&pctx, &["vendor/2.4.65".to_owned()], 3, 1000)
+        .expect("exact component match should survive ambiguity disambiguation");
+    assert!(
+        passive_exact.contains("Vendor core request router rule"),
+        "expected exact Vendor component fact: {passive_exact}"
+    );
+    assert!(
+        !passive_exact.contains("Vendor Alpha") && !passive_exact.contains("Vendor Beta"),
+        "exact match must not leak sibling sub-components: {passive_exact}"
+    );
+}

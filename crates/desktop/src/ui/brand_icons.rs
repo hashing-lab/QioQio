@@ -277,7 +277,7 @@ const AGENT_SWEEP_FADE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" 
 const PI_SWEEP_TERMINAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>"#;
 
 /// A bare question glyph, without the outer circle of the standard help icon.
-const AGENT_WAITING_QUESTION_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 3.8C3.6 2.4 4.6 1.7 6 1.7c1.5 0 2.6.9 2.6 2.2C8.6 6 6 6 6 7.7"/><circle cx="6" cy="10" r=".9" fill="currentColor" stroke="none"/></svg>"#;
+pub(crate) const AGENT_WAITING_QUESTION_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 3.8C3.6 2.4 4.6 1.7 6 1.7c1.5 0 2.6.9 2.6 2.2C8.6 6 6 6 6 7.7"/><circle cx="6" cy="10" r=".95" fill="currentColor" stroke="none"/></svg>"#;
 
 /// Corner badges stay legible; only the waiting ripple or the error glyph moves.
 pub fn render_agent_runtime_icon_with_activity(
@@ -556,11 +556,11 @@ pub fn render_sidebar_session_status_dot(
                     .id(ElementId::Name(
                         format!("{status_id}-waiting-question").into(),
                     ))
-                    .size(px(9.0))
+                    .size(px(9.5))
                     .child(
                         svg()
                             .data(AGENT_WAITING_QUESTION_SVG)
-                            .size(px(9.0))
+                            .size(px(9.5))
                             .text_color(surface_bg),
                     )
                     .test_support(),

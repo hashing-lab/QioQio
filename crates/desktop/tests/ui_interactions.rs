@@ -2538,8 +2538,96 @@ fn ui_context_ring_honest_capabilities_and_escape_focus_restore(cx: &mut TestApp
     ui.assert_visible(cx, "ctx-compact-unsupported");
 }
 
+#[gpui_kit::test]
+fn ui_composer_overflow_keeps_pickers_and_draft_across_resize(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_size(cx, size(px(1280.), px(900.)));
+    let empty_models = tempfile::tempdir().expect("isolated voice model directory");
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        s.clear_toasts();
+        s.set_speech_backend(qioqio_desktop::domain::SpeechBackendKind::LocalSherpa);
+        s.set_speech_custom_model_dir(Some(empty_models.path().display().to_string()));
+        s.set_ui_font_size(16.);
+        s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Hidden;
+        s.sidebar_open = true;
+        s.right_dock_open = false;
+    });
+    ui.focus_composer(cx);
+    ui.input(cx, "保留 draft");
+    ui.assert_visible(cx, "cmp-backend-btn");
+    ui.assert_absent(cx, "cmp-more-btn");
+
+    // Open the dock without resizing the window. The split now consumes part of the chat lane.
+    ui.store_update(cx, |s| s.right_dock_open = true);
+    ui.render(cx);
+    ui.assert_visible(cx, "cmp-more-btn");
+    ui.assert_absent(cx, "cmp-backend-btn");
+    ui.click(cx, "cmp-more-btn");
+    ui.assert_visible(cx, "cmp-more-backend");
+    ui.click(cx, "cmp-more-backend");
+    ui.assert_visible(cx, "cmp-manage-agents-btn");
+    ui.press(cx, "escape");
+    ui.assert_visible(cx, "cmp-more-list");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-more-list");
+    ui.input(cx, "!");
+    assert_eq!(ui.composer_text(cx), "保留 draft!");
+
+    // At larger zoom the context indicator also moves into More. Return via the same
+    // focus scope and ensure cleanup restores the composer's keyboard target.
+    ui.store_update(cx, |s| s.set_ui_font_size(20.0));
+    cx.simulate_window_resize(ui.handle.into(), size(px(1024.), px(680.)));
+    ui.render(cx);
+    ui.render(cx);
+    ui.assert_absent(cx, "cmp-ctx-ring-btn");
+    ui.store_update(cx, |s| s.context_popover_open = true);
+    ui.render(cx);
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "cmp-ctx-popover-body");
+    ui.click(cx, "cmp-more-btn");
+    ui.click(cx, "cmp-more-context");
+    ui.assert_visible(cx, "cmp-ctx-popover-body");
+    assert!(ui.store_read(cx, |s| s.context_popover_open));
+    ui.press(cx, "escape");
+    ui.assert_visible(cx, "cmp-more-list");
+    assert!(!ui.store_read(cx, |s| s.context_popover_open));
+    ui.click(cx, "cmp-more-speech");
+    ui.assert_visible(cx, "cmp-speech-setup-card");
+    ui.press(cx, "escape");
+    ui.press(cx, "escape");
+    assert!(!ui.store_read(cx, |s| s.speech_popover_open));
+
+    ui.store_update(cx, |s| {
+        s.set_ui_font_size(16.0);
+        s.right_dock_open = false;
+    });
+    cx.simulate_window_resize(ui.handle.into(), size(px(920.), px(720.)));
+    ui.render(cx);
+    ui.render(cx);
+    ui.click(cx, "cmp-more-btn");
+    ui.press(cx, "down");
+    ui.press(cx, "up");
+    ui.press(cx, "enter");
+    ui.assert_visible(cx, "cmp-manage-agents-btn");
+    ui.press(cx, "escape");
+    ui.click(cx, "cmp-more-effort");
+    ui.assert_visible(cx, "pop-eff-Max");
+    ui.click(cx, "pop-eff-Max");
+    ui.assert_absent(cx, "cmp-more-detail");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread().unwrap().reasoning_effort), ReasoningEffort::Max);
+
+    cx.simulate_window_resize(ui.handle.into(), size(px(1280.), px(900.)));
+    ui.render(cx);
+    ui.render(cx);
+    ui.assert_visible(cx, "cmp-backend-btn");
+    ui.assert_visible(cx, "cmp-effort-btn");
+    ui.assert_absent(cx, "cmp-more-btn");
+    assert_eq!(ui.composer_text(cx), "保留 draft!");
+}
+
 /// Verifies compact `1024×680` viewport at `20px` UI font size in both English and Chinese
-/// wraps/fits Composer toolbar buttons so `cmp-ctx-ring-btn` and `cmp-send-circle` never clip.
+/// keeps the compact toolbar within the card, including the context and send controls.
 #[gpui_kit::test]
 fn ui_compact_1024x680_20px_composer_bounds_en_and_zh(cx: &mut TestAppContext) {
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
@@ -2550,7 +2638,16 @@ fn ui_compact_1024x680_20px_composer_bounds_en_and_zh(cx: &mut TestAppContext) {
             s.set_ui_font_size(20.0);
             s.set_language(lang);
         });
+        ui.render(cx);
         let card = ui.bounds(cx, "cmp-card");
+        ui.assert_visible(cx, "cmp-more-btn");
+        ui.assert_absent(cx, "cmp-backend-btn");
+        for id in ["cmp-attach-btn", "cmp-mode-btn", "cmp-model-btn", "cmp-more-btn", "cmp-send-circle"] {
+            let bounds = ui.bounds(cx, id);
+            assert!(bounds.left() >= card.left() && bounds.right() <= card.right(),
+                "{lang:?}: {id} outside composer: {bounds:?}, {card:?}");
+            ui.assert_horizontally_aligned(cx, id, "cmp-send-circle", 4.);
+        }
         let ring = ui.bounds(cx, "cmp-ctx-ring-btn");
         let send = ui.bounds(cx, "cmp-send-circle");
 
@@ -6510,9 +6607,40 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
         f32::from(add_menu.top()) >= f32::from(add_trigger.bottom()) - 1.0,
         "sb-add-project-menu must open below sb-add-project-btn"
     );
+    ui.assert_visible(cx, "sb-add-standalone-chat");
     ui.assert_visible(cx, "sb-add-proj-folder");
     ui.assert_visible(cx, "sb-add-proj-new");
     ui.assert_visible(cx, "sb-add-proj-clone");
+
+    // 6. Clicking "New general chat" places the standalone session in the "Recent" section above Projects (never under Projects)
+    ui.click(cx, "sb-add-standalone-chat");
+    ui.assert_visible(cx, "sb-no-project-grp");
+    ui.assert_visible(cx, "sb-no-project-hdr");
+    let recent_hdr_bounds = ui.bounds(cx, "sb-no-project-hdr");
+    let projects_hdr_bounds = ui.bounds(cx, "sb-project-filter");
+    assert!(
+        f32::from(recent_hdr_bounds.bottom()) <= f32::from(projects_hdr_bounds.top()) + 1.0,
+        "Recent section (standalone chats) must render above Projects section: recent={recent_hdr_bounds:?}, projects={projects_hdr_bounds:?}"
+    );
+    let (standalone_tid, standalone_wd) = ui.store_read(cx, |s| {
+        assert!(s.is_active_thread_no_project());
+        assert!(s.active_project().is_none());
+        (
+            s.active_thread_id.clone().expect("active standalone thread"),
+            s.active_workdir().expect("clean scratch dir"),
+        )
+    });
+    let standalone_row_id = format!("wb-card-recent-{standalone_tid}");
+    let standalone_row_bounds = ui.bounds(cx, gpui_kit::ElementId::Name(standalone_row_id.into()));
+    assert!(
+        f32::from(standalone_row_bounds.bottom()) <= f32::from(projects_hdr_bounds.top()) + 1.0,
+        "standalone thread row must live inside Recent above Projects, never under Projects"
+    );
+    assert!(
+        standalone_wd.is_dir(),
+        "standalone session must create its clean workspace directory on disk"
+    );
+    ui.store_update(cx, |s| s.delete_thread(&standalone_tid));
 }
 
 #[gpui_kit::test]
@@ -8904,4 +9032,70 @@ fn ui_settings_search_clear_is_reachable_at_max_font_in_short_window(cx: &mut Te
     ui.assert_visible(cx, "set-about-version");
     ui.click(cx, "rail-mode-Workspace");
     assert_eq!(ui.composer_text(cx), draft);
+}
+
+#[gpui_kit::test]
+fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relayed_models(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::infra::http_client::GatewayProviderSummary;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.live_providers = vec![
+            GatewayProviderSummary {
+                id: "zcode-openrouter".to_owned(),
+                name: "OpenRouter (ZCode)".to_owned(),
+                base_url: "https://openrouter.ai/api/v1".to_owned(),
+                protocol: "openai-compat".to_owned(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "ok".to_owned(),
+                p50: None,
+                err_rate: None,
+                last_error: None,
+                discovered_models: Some(vec!["z-ai/glm-5.3".to_owned()]),
+                auth_type: Some("api_key".to_owned()),
+            },
+            GatewayProviderSummary {
+                id: "claude-code-settings".to_owned(),
+                name: "Claude Code (settings.json)".to_owned(),
+                base_url: "https://open.bigmodel.cn/api/anthropic".to_owned(),
+                protocol: "anthropic".to_owned(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "ok".to_owned(),
+                p50: None,
+                err_rate: None,
+                last_error: None,
+                discovered_models: Some(vec!["glm-5.3".to_owned()]),
+                auth_type: Some("api_key".to_owned()),
+            },
+        ];
+        s.set_active_model("z-ai/glm-5.3");
+    });
+    ui.render(cx);
+
+    // Relayed OpenRouter model surfaces its upstream channel badge right inside the Composer button
+    ui.assert_visible(cx, "cmp-model-channel-badge");
+
+    // Switching to direct BigModel `glm-5.3` omits the redundant channel pill on the button
+    ui.store_update(cx, |s| s.set_active_model("glm-5.3"));
+    ui.render(cx);
+    ui.assert_absent(cx, "cmp-model-channel-badge");
+
+    // Filtering the Model Picker by OpenRouter includes relayed `z-ai/glm-5.3` and excludes direct BigModel `glm-5.3`
+    ui.store_update(cx, |s| s.model_picker_provider = Some("openrouter".to_owned()));
+    let openrouter_rows =
+        ui.store_read(cx, qioqio_desktop::ui::composer::filtered_model_picker_rows);
+    assert!(
+        openrouter_rows.iter().any(|r| r.id == "z-ai/glm-5.3"),
+        "OpenRouter rail must include relayed z-ai/glm-5.3"
+    );
+    assert!(
+        !openrouter_rows.iter().any(|r| r.id == "glm-5.3"),
+        "OpenRouter rail must exclude direct BigModel glm-5.3"
+    );
 }

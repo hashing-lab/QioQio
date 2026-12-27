@@ -125,7 +125,7 @@ pub(super) fn render_orca_thread_row(
     let tid_more_trace = thread.id.clone();
     let tid_more_archive = thread.id.clone();
     let tid_more_del = thread.id.clone();
-    let (sidebar_rename_active, has_completed_turns, schedule_hint) = {
+    let (sidebar_rename_active, has_completed_turns, schedule_hint, pending_wait_status) = {
         let store = &app_state.read(cx).store;
         let renaming = store.thread_rename.as_ref().and_then(|r| {
             (r.thread_id == thread.id
@@ -167,8 +167,12 @@ pub(super) fn render_orca_thread_row(
                 Locale::EnUs => format!("\nSchedules: {} ({active_n} enabled)", bound.len()),
             }
         };
-        (renaming, has_turns, sched_hint)
+        let pending_wait = (thread.status != crate::domain::SessionStatus::Error)
+            .then(|| store.pending_interaction_status(&thread.id))
+            .flatten();
+        (renaming, has_turns, sched_hint, pending_wait)
     };
+    let effective_status = pending_wait_status.unwrap_or(thread.status);
     let session_mod_overrides = thread.module_overrides.len();
     let title_copy = thread.display_title(locale).to_owned();
     let is_pinned = thread.pinned;
@@ -183,7 +187,7 @@ pub(super) fn render_orca_thread_row(
     let st_more = app_state.clone();
 
     let agent_name = agent_backend.display_name();
-    let status_label = match thread.status {
+    let status_label = match effective_status {
         crate::domain::SessionStatus::PendingApproval => tr(locale, "Waiting for your approval", "正在等你审批"),
         crate::domain::SessionStatus::WaitingUserInput => tr(locale, "Waiting for your input", "正在等你输入"),
         crate::domain::SessionStatus::PlanReview => tr(locale, "Waiting for you to confirm the plan", "正在等你确认计划"),
@@ -226,7 +230,7 @@ pub(super) fn render_orca_thread_row(
     let row_scale = 1.0 + (palette.ui_scale - (16.0 / 14.0)).max(0.0) * 0.95;
     let row_h = (base_row_h * row_scale).round();
     let status_dot = crate::ui::brand_icons::render_sidebar_session_status_dot(
-        thread.status,
+        effective_status,
         format!("wb-status-{prefix}-{}", thread.id).into(),
         reduce_motion,
         if is_active {

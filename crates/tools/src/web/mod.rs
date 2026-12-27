@@ -63,6 +63,10 @@ pub struct WebToolsConfig {
     pub deepseek_base_url: Option<String>,
     pub enable_browser_extension: bool,
     pub enable_web_ai_assist: bool,
+    /// When `true`, `primary_provider = "auto"` may fall back to keyless public academic APIs
+    /// (arXiv / OpenAlex / Wikipedia / Crossref) if no general search provider is configured.
+    /// Explicit `provider = "arxiv" | "wikipedia" | "public_academic" | ...` always works.
+    pub allow_academic_fallback: bool,
     pub max_fetch_bytes: usize,
     pub fetch_timeout_secs: u64,
     pub max_redirects: usize,
@@ -78,6 +82,7 @@ impl Default for WebToolsConfig {
             deepseek_base_url: None,
             enable_browser_extension: true,
             enable_web_ai_assist: true,
+            allow_academic_fallback: false,
             max_fetch_bytes: DEFAULT_MAX_FETCH_BYTES,
             fetch_timeout_secs: DEFAULT_FETCH_TIMEOUT_SECS,
             max_redirects: DEFAULT_MAX_REDIRECTS,

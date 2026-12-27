@@ -430,6 +430,7 @@ fn per_member_approval_isolates_only_target_member_leaving_siblings_running() {
                 question: "Run git status?".into(),
                 target: Some("git status".into()),
                 options: vec!["1) Allow once".into(), "2) Allow session".into()],
+                multi_select: false,
                 default_choice: Some(0),
                 allow_once_choice: Some(0),
                 member_id: Some("member-coder".into()),
@@ -476,6 +477,7 @@ fn per_member_approval_isolates_only_target_member_leaving_siblings_running() {
         LocalSessionInput::Resolve {
             request_id: "appr-coder-1".into(),
             choice: Some(0),
+            answer: None,
         }
     );
     assert_eq!(

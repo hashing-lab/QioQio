@@ -575,10 +575,38 @@ fn build_salvage_request(
     req
 }
 
+/// Maximum UTF-8 byte budget captured verbatim for an aborted `PureReasoning` stream when a
+/// [`SalvageEventSink`] is attached.
+pub const MAX_SALVAGE_CAPTURE_BYTES: usize = 64 * 1024;
+
+/// Structured diagnostic snapshot emitted whenever [`ReasoningPhaseGuardProvider`] aborts a
+/// runaway `PureReasoning` stream and issues a low-effort salvage retry.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ReasoningSalvageEvent {
+    pub model: String,
+    pub tier: String,
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spin_signal: Option<String>,
+    pub spin_score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supervisor_pathology: Option<String>,
+    pub reasoning_chars: usize,
+    pub reasoning_secs: f64,
+    pub captured_truncated: bool,
+    pub aborted_reasoning: String,
+    pub salvage_excerpt: String,
+}
+
+/// Callback invoked right before initiating a salvage retry so callers (e.g. CLI trace sinks)
+/// can persist the redacted aborted reasoning stream out of band.
+pub type SalvageEventSink = Arc<dyn Fn(ReasoningSalvageEvent) + Send + Sync>;
+
 /// Dual-phase streaming watchdog wrapping any [`LlmProvider`].
 pub struct ReasoningPhaseGuardProvider {
     inner: Arc<dyn LlmProvider>,
     supervisor_provider: Option<Arc<dyn LlmProvider>>,
+    salvage_sink: Option<SalvageEventSink>,
     config: ReasoningPhaseGuardConfig,
     metrics: Arc<ReasoningPhaseGuardMetrics>,
 }
@@ -605,9 +633,17 @@ impl ReasoningPhaseGuardProvider {
         Self {
             inner,
             supervisor_provider: None,
+            salvage_sink: None,
             config,
             metrics: Arc::new(ReasoningPhaseGuardMetrics::default()),
         }
+    }
+
+    /// Attaches an out-of-band sink notified with the aborted `PureReasoning` text whenever a
+    /// salvage retry is triggered.
+    pub fn with_salvage_sink(mut self, sink: SalvageEventSink) -> Self {
+        self.salvage_sink = Some(sink);
+        self
     }
 
     /// Attaches a dedicated (or unwrapped) [`LlmProvider`] for asynchronous reasoning
@@ -689,6 +725,7 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::clone(&self.inner));
         let metrics = Arc::clone(&self.metrics);
+        let salvage_sink = self.salvage_sink.clone();
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
         let settle_delay_ms = eff_cfg.salvage_settle_delay_ms;
@@ -729,6 +766,8 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             };
             let mut phase = StreamOutputPhase::PureReasoning;
             let mut acc = HeadTailAccumulator::new(acc_head_limit, acc_tail_limit);
+            let mut captured_reasoning = String::new();
+            let mut captured_truncated = false;
             let mut counter = ReasoningDeltaCounter::default();
             let mut rep_detector = ReasoningRepetitionDetector::new(repetition_cfg);
             let mut reasoning_started_at: Option<Instant> = None;
@@ -871,6 +910,20 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         if phase == StreamOutputPhase::PureReasoning && !delta.is_empty() {
                             let started = *reasoning_started_at.get_or_insert_with(Instant::now);
                             acc.push(&delta);
+                            if salvage_sink.is_some() && !captured_truncated {
+                                let remaining =
+                                    MAX_SALVAGE_CAPTURE_BYTES.saturating_sub(captured_reasoning.len());
+                                if delta.len() <= remaining {
+                                    captured_reasoning.push_str(&delta);
+                                } else {
+                                    let mut cut = remaining;
+                                    while cut > 0 && !delta.is_char_boundary(cut) {
+                                        cut -= 1;
+                                    }
+                                    captured_reasoning.push_str(&delta[..cut]);
+                                    captured_truncated = true;
+                                }
+                            }
                             counter.push(&delta);
                             let repetitive = rep_detector.push(&delta, acc.total_chars());
                             let _ = spin_detector.push(&delta);
@@ -1199,6 +1252,23 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                     acc.render_excerpt_limited(head_limit, tail_limit)
                 }
             };
+            if let Some(sink) = &salvage_sink {
+                sink(ReasoningSalvageEvent {
+                    model: request.model.clone(),
+                    tier: tier.as_str().to_owned(),
+                    trigger: reason.as_str().to_owned(),
+                    spin_signal: spin_signal.map(|s| s.as_str().to_owned()),
+                    spin_score: f64::from(spin_obs.spin_score),
+                    supervisor_pathology: supervisor_pathology.map(|p| p.as_str().to_owned()),
+                    reasoning_chars: acc.total_chars(),
+                    reasoning_secs: reasoning_started_at
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0),
+                    captured_truncated,
+                    aborted_reasoning: captured_reasoning,
+                    salvage_excerpt: excerpt.clone(),
+                });
+            }
             let salvage_req = build_salvage_request(
                 &request,
                 tier,

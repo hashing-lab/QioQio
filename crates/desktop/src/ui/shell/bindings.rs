@@ -288,8 +288,8 @@ pub(super) fn with_shell_actions(
                 && this.settings_search_input.read(cx).focus_handle(cx).is_focused(window);
             let resume_composer = this.app_state.update(cx, |s, cx| {
                 if in_schedule_editor {
-                    // Follow the editor's visible Back button before leaving Schedules.
-                    s.store.open_schedules_page();
+                    // Follow the editor's visible Back button (either Workspace or Schedules list).
+                    s.store.close_schedule_editor();
                     cx.notify();
                 } else if s.store.navigate_page_back().is_some() {
                     cx.notify();
