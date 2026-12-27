@@ -781,34 +781,54 @@ impl AppState {
                             };
                             let schedule_updated =
                                 matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
+                            let live_view_updated =
+                                matches!(ev, LiveTurnEvent::LiveViewUpdated { .. });
                             let preview_probe_text: Option<String> = match &ev {
                                 LiveTurnEvent::ToolUpdate { entry, .. }
-                                    if entry.status == ToolStatus::Success =>
+                                    if matches!(
+                                        entry.status,
+                                        ToolStatus::Running | ToolStatus::Success
+                                    ) =>
                                 {
                                     let combined = format!("{}\n{}", entry.target, entry.detail_output);
-                                    (combined.contains("http://127.0.0.1:")
-                                        || combined.contains("http://localhost:")
-                                        || combined.contains("http://[::1]:"))
-                                    .then_some(combined)
+                                    crate::state::app_state::live_views::has_loopback_url_hint(&combined)
+                                        .then_some(combined)
                                 }
                                 LiveTurnEvent::MarkdownChunk { chunk, .. }
-                                    if chunk.contains("http://127.0.0.1:")
-                                        || chunk.contains("http://localhost:")
-                                        || chunk.contains("http://[::1]:") =>
+                                    if crate::state::app_state::live_views::has_loopback_url_hint(chunk) =>
                                 {
                                     Some(chunk.clone())
                                 }
                                 LiveTurnEvent::TurnComplete { final_text: Some(text), .. }
-                                    if text.contains("http://127.0.0.1:")
-                                        || text.contains("http://localhost:")
-                                        || text.contains("http://[::1]:") =>
+                                    if crate::state::app_state::live_views::has_loopback_url_hint(text) =>
                                 {
                                     Some(text.clone())
+                                }
+                                LiveTurnEvent::LocalOutput {
+                                    output: qioqio_daemon::local_session::LocalSessionOutput::LocalBackgroundJobs { jobs },
+                                    ..
+                                } => {
+                                    let combined = jobs
+                                        .iter()
+                                        .map(|j| format!("{}\n{}", j.command, j.last_line))
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    crate::state::app_state::live_views::has_loopback_url_hint(&combined)
+                                        .then_some(combined)
+                                }
+                                LiveTurnEvent::LocalOutput {
+                                    output: qioqio_daemon::local_session::LocalSessionOutput::LocalBackgroundJobOutput { output, .. },
+                                    ..
+                                } if crate::state::app_state::live_views::has_loopback_url_hint(output) => {
+                                    Some(output.clone())
                                 }
                                 _ => None,
                             };
                             let ok = weak.update(cx, |this, cx| {
                                 this.store.apply_live_turn_event(ev);
+                                if live_view_updated {
+                                    this.probe_active_thread_live_views(true, cx);
+                                }
                                 if let Some(ref probe_text) = preview_probe_text {
                                     this.maybe_auto_open_loopback_web_preview(
                                         &completed_tid,

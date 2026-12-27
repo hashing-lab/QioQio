@@ -1,6 +1,7 @@
 pub mod call_trace;
 pub mod call_trace_json_dialogue;
 pub mod call_trace_search;
+pub mod live_views;
 pub mod models;
 pub mod modules;
 pub mod modules_catalog;
@@ -14,6 +15,7 @@ pub mod web_viewer;
 pub use call_trace::*;
 pub use call_trace_json_dialogue::*;
 pub use call_trace_search::*;
+pub use live_views::*;
 pub use models::*;
 pub use modules::*;
 pub use modules_catalog::*;

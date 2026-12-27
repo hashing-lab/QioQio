@@ -404,6 +404,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         ))?;
     }
     if !m14_only && (is_hosted || !profile.scenario.id.starts_with("cyber")) {
+        reg.register_builtin(Arc::new(
+            qioqio_plugins::m04_state_blackboard::LiveViewTool::with_session_dir(
+                Arc::clone(&blackboard),
+                session_dir_owned.clone(),
+            ),
+        ))?;
         reg.register_builtin(Arc::new(ScreenshotTool::with_session_dir(
             session_dir_owned,
         )))?;

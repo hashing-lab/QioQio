@@ -240,8 +240,10 @@ impl DesktopStore {
             static_document: None,
             active_backend: None,
         };
+        let tab_url = tab.url.clone();
         let _ = self.db.upsert_web_tab(&tab);
         self.web_tabs.insert(id.clone(), tab);
+        self.ensure_live_view_for_loopback_web_tab(&thread_id, &tab_url, None);
         self.activate_web_tab(&id);
         Ok(id)
     }
@@ -357,13 +359,27 @@ impl DesktopStore {
             .filter(|t| t.thread_id == thread_id && !t.url.trim().is_empty())
             .map(|t| t.url.clone())
             .collect();
+        let existing_live_views: std::collections::HashSet<String> = self
+            .live_views
+            .values()
+            .filter(|v| v.thread_id == thread_id && !v.url.trim().is_empty())
+            .map(|v| v.url.clone())
+            .collect();
+        let dismissed_live_views: std::collections::HashSet<String> = self
+            .dismissed_live_view_urls
+            .get(thread_id)
+            .cloned()
+            .unwrap_or_default();
         let seen = self
             .auto_opened_web_urls
             .entry(thread_id.to_owned())
             .or_default();
         let mut fresh = Vec::new();
         for url in candidates {
-            if existing_urls.contains(&url) {
+            if existing_urls.contains(&url)
+                || existing_live_views.contains(&url)
+                || dismissed_live_views.contains(&url)
+            {
                 seen.insert(url);
                 continue;
             }
@@ -846,7 +862,7 @@ impl DesktopStore {
                     }
                     return;
                 }
-                if let Some(tab) = self.web_tabs.get_mut(&tab_id) {
+                let sync_info = if let Some(tab) = self.web_tabs.get_mut(&tab_id) {
                     tab.url = url.clone();
                     tab.address_bar_draft = url;
                     if !title.trim().is_empty() {
@@ -857,14 +873,27 @@ impl DesktopStore {
                     tab.is_loading = false;
                     tab.load_status = WebLoadStatus::Ready;
                     let _ = self.db.upsert_web_tab(tab);
+                    (!tab.title.trim().is_empty())
+                        .then(|| (tab.thread_id.clone(), tab.url.clone(), tab.title.clone()))
+                } else {
+                    None
+                };
+                if let Some((tid, nav_url, nav_title)) = sync_info {
+                    self.sync_live_view_title_from_web_tab(&tid, &nav_url, &nav_title);
                 }
             }
             WebBackendEvent::TitleChanged { tab_id, title } => {
-                if let Some(tab) = self.web_tabs.get_mut(&tab_id)
+                let sync_info = if let Some(tab) = self.web_tabs.get_mut(&tab_id)
                     && !title.trim().is_empty()
                 {
                     tab.title = title;
                     let _ = self.db.upsert_web_tab(tab);
+                    Some((tab.thread_id.clone(), tab.url.clone(), tab.title.clone()))
+                } else {
+                    None
+                };
+                if let Some((tid, nav_url, nav_title)) = sync_info {
+                    self.sync_live_view_title_from_web_tab(&tid, &nav_url, &nav_title);
                 }
             }
             WebBackendEvent::LoadingChanged { tab_id, is_loading } => {
@@ -947,7 +976,7 @@ impl DesktopStore {
                 }
             }
             WebBackendEvent::StaticDocumentReady { tab_id, doc } => {
-                if let Some(tab) = self.web_tabs.get_mut(&tab_id) {
+                let sync_info = if let Some(tab) = self.web_tabs.get_mut(&tab_id) {
                     tab.url = doc.url.clone();
                     tab.address_bar_draft = doc.url.clone();
                     if !doc.title.trim().is_empty() {
@@ -958,6 +987,13 @@ impl DesktopStore {
                     tab.load_status = WebLoadStatus::StaticFallback;
                     tab.active_backend = Some(WebBackendKind::StaticReader);
                     let _ = self.db.upsert_web_tab(tab);
+                    (!tab.title.trim().is_empty())
+                        .then(|| (tab.thread_id.clone(), tab.url.clone(), tab.title.clone()))
+                } else {
+                    None
+                };
+                if let Some((tid, nav_url, nav_title)) = sync_info {
+                    self.sync_live_view_title_from_web_tab(&tid, &nav_url, &nav_title);
                 }
             }
             WebBackendEvent::LoadFailed {
@@ -992,24 +1028,37 @@ impl DesktopStore {
     }
 }
 
-/// Extracts unique loopback HTTP UI URLs (`http://127.0.0.1:<port>...`, `http://localhost:<port>...`,
-/// `http://[::1]:<port>...`) from arbitrary assistant or tool text, excluding internal control-plane
-/// ports and raw JSON/API sub-endpoints.
+/// Extracts unique loopback HTTP/HTTPS UI URLs (including wildcard `0.0.0.0` and `[::]`
+/// normalized to `127.0.0.1`) from arbitrary assistant, tool, or background job text,
+/// excluding internal control-plane ports and raw JSON/API sub-endpoints.
 pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> Vec<String> {
-    const PREFIXES: [&str; 3] = ["http://127.0.0.1:", "http://localhost:", "http://[::1]:"];
+    const PREFIXES: [&str; 10] = [
+        "http://127.0.0.1:",
+        "https://127.0.0.1:",
+        "http://localhost:",
+        "https://localhost:",
+        "http://[::1]:",
+        "https://[::1]:",
+        "http://0.0.0.0:",
+        "https://0.0.0.0:",
+        "http://[::]:",
+        "https://[::]:",
+    ];
     let mut out = Vec::new();
     let bytes = text.as_bytes();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         let next = PREFIXES
             .iter()
-            .filter_map(|p| text[cursor..].find(p).map(|off| cursor + off))
-            .min();
-        let Some(start) = next else {
+            .filter_map(|p| text[cursor..].find(p).map(|off| (cursor + off, p.len())))
+            .min_by_key(|(pos, _)| *pos);
+        let Some((start, prefix_len)) = next else {
             break;
         };
-        let mut end = start;
-        for (off, ch) in text[start..].char_indices() {
+        // Start delimiter scanning after the matched prefix so IPv6 brackets (`[::1]`, `[::]`)
+        // are not treated as closing/stopping delimiters.
+        let mut end = start + prefix_len;
+        for (off, ch) in text[start + prefix_len..].char_indices() {
             if ch.is_whitespace()
                 || matches!(
                     ch,
@@ -1018,13 +1067,14 @@ pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> 
             {
                 break;
             }
-            end = start + off + ch.len_utf8();
+            end = start + prefix_len + off + ch.len_utf8();
         }
         let raw = text[start..end].trim_end_matches([
             '.', ',', ';', ':', '!', '?', '。', '，', '；', '）', '】',
         ]);
-        if let Ok(parsed) = url::Url::parse(raw)
-            && parsed.scheme() == "http"
+        if let Ok(normalized) = crate::domain::normalize_live_view_url(raw)
+            && let Ok(parsed) = url::Url::parse(&normalized)
+            && matches!(parsed.scheme(), "http" | "https")
             && let Some(port) = parsed.port()
             && !excluded_ports.contains(&port)
         {
@@ -1036,11 +1086,8 @@ pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> 
                 || path == "/metrics"
                 || path.ends_with(".json")
                 || path.ends_with(".jsonl");
-            if !is_raw_api {
-                let normalized = parsed.to_string();
-                if !out.contains(&normalized) {
-                    out.push(normalized);
-                }
+            if !is_raw_api && !out.contains(&normalized) {
+                out.push(normalized);
             }
         }
         cursor = end.max(start + 7);
@@ -1048,54 +1095,18 @@ pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> 
     out
 }
 
-async fn probe_loopback_html_url(url: &str) -> bool {
-    let Ok(client) = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(std::time::Duration::from_millis(600))
-        .build()
-    else {
-        return false;
-    };
-    let Ok(resp) = client.get(url).send().await else {
-        return false;
-    };
-    if !(resp.status().is_success() || resp.status().is_redirection()) {
-        return false;
-    }
-    let ct = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if ct.contains("text/html") || ct.contains("application/xhtml") {
-        return true;
-    }
-    if ct.is_empty()
-        && let Ok(body) = resp.text().await
-    {
-        let trimmed = body.trim_start();
-        return trimmed.starts_with("<!")
-            || trimmed.starts_with("<html")
-            || trimmed.starts_with("<HTML");
-    }
-    false
-}
-
 impl AppState {
-    /// Inspects live turn text/tool output for newly mentioned loopback HTTP UI URLs,
-    /// verifies reachability asynchronously (loopback-only, HTML response), and opens
-    /// the verified URL inside the thread's right-dock Web panel once per `(thread, url)`.
+    /// Inspects live turn text/tool/background-job output for newly mentioned loopback HTTP(S)
+    /// UI URLs, verifies reachability asynchronously (HTML response + optional `<title>`), and
+    /// registers the verified URL as a Live View (opening the right-dock Web panel only for the
+    /// thread's first Live View when the Web dock isn't already open).
     pub fn maybe_auto_open_loopback_web_preview(
         &mut self,
         thread_id: &str,
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        if !text.contains("http://127.0.0.1:")
-            && !text.contains("http://localhost:")
-            && !text.contains("http://[::1]:")
-        {
+        if !super::live_views::has_loopback_url_hint(text) {
             return;
         }
         let candidates = self.store.take_unprobed_loopback_preview_urls(thread_id, text);
@@ -1108,15 +1119,29 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             for url in candidates {
                 let probe_url = url.clone();
-                let reachable = rt
-                    .spawn(async move { probe_loopback_html_url(&probe_url).await })
+                let (reachable, page_title) = rt
+                    .spawn(async move {
+                        super::live_views::probe_live_view_endpoint(&probe_url, true).await
+                    })
                     .await
-                    .unwrap_or(false);
+                    .unwrap_or((false, None));
                 if !reachable {
                     continue;
                 }
                 let _ = weak.update(cx, |this, cx| {
-                    if this.store.open_or_register_web_url_for_thread(&tid, &url).is_ok() {
+                    if this
+                        .store
+                        .register_live_view_for_thread(
+                            &tid,
+                            &url,
+                            page_title.as_deref(),
+                            None,
+                            crate::domain::LiveViewSource::AutoDiscovered,
+                            crate::domain::LiveViewHealth::Online,
+                            None,
+                        )
+                        .is_ok()
+                    {
                         cx.notify();
                     }
                 });
@@ -1497,13 +1522,16 @@ mod tests {
     #[test]
     fn extract_loopback_http_urls_filters_control_ports_and_api_paths() {
         let sample = "Monitor ready at http://127.0.0.1:8788 (health: http://127.0.0.1:8788/api/health), \
-                      gateway http://127.0.0.1:18082/, dev http://localhost:3000/dashboard., external https://example.com.";
+                      gateway http://127.0.0.1:18082/, dev http://localhost:3000/dashboard., \
+                      wild http://0.0.0.0:9009/ui, ipv6 https://[::]:8443/live, external https://example.com.";
         let urls = extract_loopback_http_urls(sample, &[18082, 18086]);
         assert_eq!(
             urls,
             vec![
                 "http://127.0.0.1:8788/".to_owned(),
                 "http://localhost:3000/dashboard".to_owned(),
+                "http://127.0.0.1:9009/ui".to_owned(),
+                "https://127.0.0.1:8443/live".to_owned(),
             ]
         );
     }

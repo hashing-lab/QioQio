@@ -785,9 +785,23 @@ impl DesktopShell {
         }
         self.last_branch_create_mode = branch_create_now;
         if summary_qadd_now != self.last_summary_quick_add {
-            if summary_qadd_now.is_some() {
-                self.summary_quick_add_input
-                    .update(cx, |i, cx| i.set_value("", window, cx));
+            if let Some(target) = summary_qadd_now {
+                let locale = self.app_state.read(cx).store.active_locale();
+                let placeholder = match target {
+                    crate::state::SummaryQuickAddTarget::LiveView => tr(
+                        locale,
+                        "URL or Title | URL (e.g. http://127.0.0.1:8788)...",
+                        "输入地址或 名称 | 地址（如 http://127.0.0.1:8788）…",
+                    ),
+                    crate::state::SummaryQuickAddTarget::Task
+                    | crate::state::SummaryQuickAddTarget::Milestone => {
+                        tr(locale, "Add item and press Enter...", "输入内容并回车添加…")
+                    }
+                };
+                self.summary_quick_add_input.update(cx, |i, cx| {
+                    i.set_placeholder(placeholder, window, cx);
+                    i.set_value("", window, cx);
+                });
                 self.summary_quick_add_input
                     .read(cx)
                     .focus_handle(cx)

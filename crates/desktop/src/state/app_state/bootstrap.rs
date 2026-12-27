@@ -412,6 +412,11 @@ impl DesktopStore {
             research_ui: ResearchUiState::default(),
             web_expanded: false,
             web_tabs: HashMap::new(),
+            live_views: HashMap::new(),
+            dismissed_live_view_urls: HashMap::new(),
+            live_view_probe_in_flight: false,
+            last_live_view_probe_ms: 0,
+            session_live_views_mtime_ms: HashMap::new(),
             auto_opened_web_urls: HashMap::new(),
             web_lru_live_order: Vec::new(),
             web_live_frames: HashMap::new(),
@@ -645,6 +650,7 @@ impl DesktopStore {
             store.reconcile_all_persisted_threads_from_runtime();
         }
         store.restore_lazy_web_tabs_from_db();
+        store.restore_live_views_from_db();
         if let Ok(raw_proj) = std::env::var("QIOQIO_DESKTOP_OPEN_PROJECT")
             && let Some(dir) = resolve_existing_dir(&raw_proj)
         {

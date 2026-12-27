@@ -217,6 +217,7 @@ impl AppState {
 
         self.store.forget_thread_dock(thread_id);
         self.store.close_web_tabs_for_thread(thread_id);
+        self.store.delete_live_views_for_thread(thread_id);
         self.store.threads.retain(|t| t.id != thread_id);
         self.store.timelines.remove(thread_id);
         self.store.diffs.remove(thread_id);

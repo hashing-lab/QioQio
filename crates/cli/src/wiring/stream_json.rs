@@ -340,6 +340,15 @@ pub(crate) fn write_persisted_event(
                 }))?;
             }
             if !output.is_error
+                && tool_name == "live_view"
+                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+            {
+                write_line(&json!({
+                    "type": "live_view_update",
+                    "payload": raw_val,
+                }))?;
+            }
+            if !output.is_error
                 && tool_name == "schedule"
                 && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
             {

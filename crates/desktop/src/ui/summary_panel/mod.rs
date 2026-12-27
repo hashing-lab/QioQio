@@ -31,6 +31,7 @@ use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_
 use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
 use crate::ui::motion::{self, SessionDotKind};
 
+mod live_views;
 mod mission_queue;
 mod mission_queue_rows;
 mod overview;
@@ -39,6 +40,7 @@ mod overview_rows;
 mod scenario_row;
 mod sections;
 mod todo_section;
+use live_views::render_live_views_section;
 use scenario_row::{render_pill_scenario_chip, render_scenario_row};
 use sections::*;
 use todo_section::render_todos_section;
@@ -163,12 +165,14 @@ pub fn build_summary_context_menu(
     let st_mission = app_state.clone();
     let st_sub = app_state.clone();
     let st_bg = app_state.clone();
+    let st_live_views = app_state.clone();
     let st_art = app_state.clone();
     let st_sched = app_state.clone();
     let st_next = app_state.clone();
     let st_ms = app_state.clone();
     let st_add_task = app_state.clone();
     let st_add_ms = app_state.clone();
+    let st_add_live_view = app_state.clone();
     let st_manage = app_state.clone();
     let st_ref = app_state.clone();
 
@@ -246,6 +250,21 @@ pub fn build_summary_context_menu(
                     s.store.summary_expand.milestones_collapsed = false;
                     s.store.summary_expand.quick_add_target =
                         Some(SummaryQuickAddTarget::Milestone);
+                    cx.notify();
+                });
+            },
+        )
+        .item(
+            "sum-menu-add-live-view",
+            tr(locale, "Add Live View...", "新增实时视图…"),
+            Some(LucideIcon::Globe),
+            move |window, cx| {
+                st_add_live_view.update(cx, |s, cx| {
+                    s.store.config.summary_sections.live_views = true;
+                    reveal_summary_for_quick_add(&mut s.store, window);
+                    s.store.summary_expand.live_views_collapsed = false;
+                    s.store.summary_expand.quick_add_target =
+                        Some(SummaryQuickAddTarget::LiveView);
                     cx.notify();
                 });
             },
@@ -339,6 +358,22 @@ pub fn build_summary_context_menu(
                 st_bg.update(cx, |s, cx| {
                     s.store
                         .toggle_summary_section(SummarySectionKind::BackgroundTasks);
+                    cx.notify();
+                });
+            },
+        )
+        .item_full(
+            "sum-sec-toggle-live-views",
+            tr(locale, "Live Views", "实时视图"),
+            Some(LucideIcon::Globe),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.live_views,
+            move |_, cx| {
+                st_live_views.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::LiveViews);
                     cx.notify();
                 });
             },
@@ -818,6 +853,8 @@ fn render_summary_card(
     let adding_task = store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Task);
     let adding_ms =
         store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Milestone);
+    let adding_live_view =
+        store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::LiveView);
 
     // 仅渲染真正有数据（或正在内联新增）的分区，绝不显示无数据的空占位行
     let show_diff = sections.diff && overview::has_review(snap);
@@ -838,11 +875,9 @@ fn render_summary_card(
     let show_schedule = sections.schedule && !schedule_snap.schedules.is_empty();
     let show_subagents = sections.subagents && !overview.subagents.is_empty();
     let show_background = sections.background_tasks && !background_records.is_empty();
+    let show_live_views =
+        sections.live_views && (!store.active_thread_live_views().is_empty() || adding_live_view);
     let show_artifacts = sections.artifacts && !overview.artifacts.is_empty();
-    let show_web_views = store
-        .active_thread_web_tabs()
-        .iter()
-        .any(|t| !t.url.trim().is_empty());
     let hidden_active_task = !sections.current_task
         && snap
             .current_task
@@ -856,7 +891,7 @@ fn render_summary_card(
     let show_milestones = sections.milestones && (!snap.milestones.is_empty() || adding_ms);
 
     let active_list_sections = usize::from(show_mission_queue)
-        + usize::from(show_web_views)
+        + usize::from(show_live_views)
         + usize::from(show_schedule)
         + usize::from(show_next)
         + usize::from(show_milestones)
@@ -1115,6 +1150,14 @@ fn render_summary_card(
         ));
     }
 
+    if show_live_views
+        && let Some(live_sec) =
+            render_live_views_section(app_state, quick_add_input, budget, locale, palette, cx)
+    {
+        body = body.child(bubble_divider(palette));
+        body = body.child(live_sec);
+    }
+
     if show_artifacts {
         body = body.child(bubble_divider(palette));
         body = body.child(overview::render_records(
@@ -1127,13 +1170,6 @@ fn render_summary_card(
             locale,
             palette,
         ));
-    }
-
-    if show_web_views
-        && let Some(web_sec) = render_web_views_section(app_state, locale, palette, cx)
-    {
-        body = body.child(bubble_divider(palette));
-        body = body.child(web_sec);
     }
 
     if show_schedule {

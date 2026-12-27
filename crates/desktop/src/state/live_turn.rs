@@ -15,10 +15,20 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 
 use crate::domain::{
-    MilestoneSource, MilestoneStatus, TaskSource, TaskStepStatus, ThreadMilestone, ThreadTaskItem,
-    ToolKind, ToolStatus, WorkLogEntry,
+    LiveViewEntry, LiveViewHealth, LiveViewSource, MilestoneSource, MilestoneStatus, TaskSource,
+    TaskStepStatus, ThreadMilestone, ThreadTaskItem, ToolKind, ToolStatus, WorkLogEntry,
 };
 use crate::infra::service::{AgentBackend, find_tool_binary};
+
+/// Payload entry decoded from a `live_view_update` stream-json frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveViewEventItem {
+    pub id: Option<String>,
+    pub title: String,
+    pub subtitle: String,
+    pub url: String,
+    pub source: LiveViewSource,
+}
 
 /// Live streaming event emitted by a real `qioqio-harness` subprocess turn.
 #[derive(Clone, Debug)]
@@ -81,6 +91,14 @@ pub enum LiveTurnEvent {
         thread_id: String,
         turn_id: String,
         action: String,
+    },
+    LiveViewUpdated {
+        thread_id: String,
+        turn_id: String,
+        action: String,
+        entry: Option<LiveViewEventItem>,
+        items: Vec<LiveViewEventItem>,
+        open_hint: Option<bool>,
     },
     ScenarioUpdated {
         thread_id: String,

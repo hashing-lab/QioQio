@@ -243,6 +243,33 @@ pub fn parse_stream_json_value(
                 action,
             })
         }
+        "live_view_update" => {
+            let payload = val.get("payload")?;
+            let action = payload
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("register")
+                .to_owned();
+            let entry = payload.get("entry").and_then(parse_live_view_event_item);
+            let items = payload
+                .get("items")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(parse_live_view_event_item)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let open_hint = payload.get("open").and_then(Value::as_bool);
+            Some(LiveTurnEvent::LiveViewUpdated {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                action,
+                entry,
+                items,
+                open_hint,
+            })
+        }
         "scenario_update" => {
             let scenario_id = val
                 .get("scenario")
@@ -938,6 +965,135 @@ pub fn save_session_todos_tasks(session_dir: &Path, tasks: &[ThreadTaskItem]) {
     };
     let path = session_dir.join("todos.json");
     let tmp = session_dir.join(format!(".todos.json.{}.tmp", uuid::Uuid::new_v4()));
+    if std::fs::write(&tmp, format!("{body}\n")).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn parse_live_view_source(raw: Option<&str>) -> LiveViewSource {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("agent") => LiveViewSource::Agent,
+        Some("user") => LiveViewSource::User,
+        _ => LiveViewSource::AutoDiscovered,
+    }
+}
+
+fn parse_live_view_event_item(v: &Value) -> Option<LiveViewEventItem> {
+    let url = v.get("url").and_then(Value::as_str)?.trim();
+    if url.is_empty() {
+        return None;
+    }
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let title = v
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let subtitle = v
+        .get("subtitle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+    let source = parse_live_view_source(v.get("source").and_then(Value::as_str));
+    Some(LiveViewEventItem {
+        id,
+        title,
+        subtitle,
+        url: url.to_owned(),
+        source,
+    })
+}
+
+/// Returns the modification timestamp (ms since Unix epoch) of `<session_dir>/live_views.json`, if present.
+#[must_use]
+pub fn session_live_views_mtime_ms(session_dir: &Path) -> Option<i64> {
+    let meta = std::fs::metadata(session_dir.join("live_views.json")).ok()?;
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    i64::try_from(dur.as_millis()).ok()
+}
+
+/// Reads `<session_dir>/live_views.json` (shared with Agent `live_view` tool).
+#[must_use]
+pub fn load_session_live_views(thread_id: &str, session_dir: &Path) -> Vec<LiveViewEntry> {
+    let raw = match std::fs::read_to_string(session_dir.join("live_views.json")) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let val: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(_) => return Vec::new(),
+    };
+    let Some(items) = val.get("items").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let now_ms = session_live_views_mtime_ms(session_dir)
+        .unwrap_or_else(|| chrono::Utc::now().timestamp_millis());
+    items
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            let parsed = parse_live_view_event_item(item)?;
+            let normalized = crate::domain::normalize_live_view_url(&parsed.url).ok()?;
+            let updated_at_ms = item
+                .get("updated_at_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or(now_ms);
+            Some(LiveViewEntry {
+                id: parsed
+                    .id
+                    .unwrap_or_else(|| format!("lv-{thread_id}-{}", idx + 1)),
+                thread_id: thread_id.to_owned(),
+                title: parsed.title,
+                subtitle: parsed.subtitle,
+                url: normalized,
+                source: parsed.source,
+                position: idx,
+                created_at_ms: updated_at_ms,
+                updated_at_ms,
+                health: LiveViewHealth::Unknown,
+                last_checked_ms: 0,
+            })
+        })
+        .collect()
+}
+
+/// Atomically mirrors Desktop thread Live Views to `<session_dir>/live_views.json`.
+pub fn save_session_live_views(session_dir: &Path, entries: &[&LiveViewEntry]) {
+    if std::fs::create_dir_all(session_dir).is_err() {
+        return;
+    }
+    let items: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            let source = match e.source {
+                LiveViewSource::Agent => "agent",
+                LiveViewSource::User => "user",
+                LiveViewSource::AutoDiscovered => "auto_discovered",
+            };
+            serde_json::json!({
+                "id": e.id,
+                "title": e.title,
+                "subtitle": e.subtitle,
+                "url": e.url,
+                "source": source,
+                "updated_at_ms": e.updated_at_ms,
+            })
+        })
+        .collect();
+    let doc = serde_json::json!({ "items": items });
+    let Ok(body) = serde_json::to_string_pretty(&doc) else {
+        return;
+    };
+    let path = session_dir.join("live_views.json");
+    let tmp = session_dir.join(format!(".live_views.json.{}.tmp", uuid::Uuid::new_v4()));
     if std::fs::write(&tmp, format!("{body}\n")).is_ok() {
         let _ = std::fs::rename(&tmp, &path);
     }

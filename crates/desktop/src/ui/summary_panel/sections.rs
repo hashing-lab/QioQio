@@ -249,161 +249,6 @@ pub(super) fn render_current_task_section(
         .into_any_element()
 }
 
-pub(super) fn render_web_views_section(
-    app_state: &Entity<AppState>,
-    locale: Locale,
-    palette: &DesktopPalette,
-    cx: &App,
-) -> Option<AnyElement> {
-    let store = &app_state.read(cx).store;
-    let tabs: Vec<(String, String, String, bool)> = store
-        .active_thread_web_tabs()
-        .into_iter()
-        .filter(|t| !t.url.trim().is_empty())
-        .map(|t| {
-            let visible = store.right_dock_open
-                && store.right_dock_tab == crate::domain::RightDockTab::Web
-                && store.active_web_tab().map(|w| w.id.as_str()) == Some(t.id.as_str());
-            (
-                t.id.clone(),
-                t.display_title().to_owned(),
-                t.url.clone(),
-                visible,
-            )
-        })
-        .collect();
-    if tabs.is_empty() {
-        return None;
-    }
-    let collapsed = store.summary_expand.web_views_collapsed;
-    let count_badge = tabs.len().to_string();
-    let mut sec = v_flex()
-        .id("summary-sec-web-views")
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .child(collapsible_section_header_row(
-            "summary-sec-web-views-toggle",
-            SummarySectionKind::WebViews,
-            collapsed,
-            LucideIcon::Globe,
-            tr(locale, "Web monitor", "网页监控"),
-            Some(count_badge),
-            None,
-            app_state,
-            locale,
-            palette,
-        ));
-    if !collapsed {
-        let mut list = v_flex().w_full().min_w_0().gap_0p5();
-        for (tab_id, title, url, is_visible) in tabs {
-            let st_toggle = app_state.clone();
-            let tid_toggle = tab_id.clone();
-            let toggle_tip = if is_visible {
-                tr(locale, "Click to hide right-dock Web monitor", "点击隐藏右侧网页监控面板")
-            } else {
-                tr(locale, "Click to open in right-dock Web monitor", "点击在右侧网页监控面板中查看")
-            };
-            let action_label = if is_visible {
-                tr(locale, "Viewing", "查看中")
-            } else {
-                tr(locale, "View", "查看")
-            };
-            list = list.child(
-                h_flex()
-                    .id(ElementId::Name(format!("sum-web-toggle-{tab_id}").into()))
-                    .w_full()
-                    .min_w_0()
-                    .cursor_pointer()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_md()
-                    .when(is_visible, |row| row.bg(palette.accent_soft))
-                    .hover(|s| s.bg(palette.bg_row_hover))
-                    .tooltip(move |window, cx| Tooltip::new(toggle_tip).build(window, cx))
-                    .on_click(move |_, _, cx| {
-                        st_toggle.update(cx, |s, cx| {
-                            s.store.toggle_web_tab_visibility(&tid_toggle);
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .size(px(6.0))
-                            .rounded_full()
-                            .bg(if is_visible {
-                                palette.status_running
-                            } else {
-                                palette.text_muted
-                            }),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(palette.fonts.xs)
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(palette.mono_font_family)
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(url),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap_1()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(if is_visible {
-                                palette.bg_surface
-                            } else {
-                                palette.bg_row_hover
-                            })
-                            .text_size(palette.fonts.micro)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(if is_visible {
-                                palette.accent
-                            } else {
-                                palette.text_secondary
-                            })
-                            .child(
-                                Icon::new(if is_visible {
-                                    LucideIcon::Eye
-                                } else {
-                                    LucideIcon::EyeOff
-                                })
-                                .size(palette.icon(10.5))
-                                .text_color(if is_visible {
-                                    palette.accent
-                                } else {
-                                    palette.text_muted
-                                }),
-                            )
-                            .child(action_label),
-                    )
-                    .test_support(),
-            );
-        }
-        sec = sec.child(list);
-    }
-    Some(sec.test_support().into_any_element())
-}
-
 pub(super) fn render_schedule_section(
     app_state: &Entity<AppState>,
     snap: &ThreadSummarySnapshot,
@@ -1041,6 +886,7 @@ pub(super) fn render_inline_quick_add(
     let anim_name = match target {
         SummaryQuickAddTarget::Task => "anim-sum-qadd-task",
         SummaryQuickAddTarget::Milestone => "anim-sum-qadd-ms",
+        SummaryQuickAddTarget::LiveView => "anim-sum-qadd-live-view",
     };
 
     motion::animate_expand_reveal(
@@ -1074,19 +920,30 @@ pub(super) fn render_inline_quick_add(
                     .on_click(move |_, window, cx| {
                         let val = inp_ok.read(cx).value().to_string();
                         if !val.trim().is_empty() {
+                            let mut cleared = false;
                             st_ok.update(cx, |s, cx| {
-                                match target {
+                                let ok = match target {
                                     SummaryQuickAddTarget::Task => {
                                         s.store.add_user_task(&val);
+                                        true
                                     }
                                     SummaryQuickAddTarget::Milestone => {
                                         s.store.add_milestone(&val);
+                                        true
                                     }
+                                    SummaryQuickAddTarget::LiveView => {
+                                        s.add_user_live_view_and_probe(&val, cx)
+                                    }
+                                };
+                                if ok {
+                                    s.store.summary_expand.quick_add_target = None;
+                                    cleared = true;
                                 }
-                                s.store.summary_expand.quick_add_target = None;
                                 cx.notify();
                             });
-                            inp_ok.update(cx, |i, cx| i.set_value("", window, cx));
+                            if cleared {
+                                inp_ok.update(cx, |i, cx| i.set_value("", window, cx));
+                            }
                         }
                     })
                     .child(

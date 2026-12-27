@@ -997,16 +997,82 @@ fn web_single_fullscreen_button_focuses_only_active_tab_and_summary_panel_toggle
     assert!(!ui.store_read(cx, |s| s.web_expanded));
     ui.assert_visible(cx, "dock-add-tab");
 
-    // 3. Summary Panel lists the monitor URL and clicking toggles right-dock visibility off & on.
-    let row_id = format!("sum-web-toggle-{tab_id}");
-    ui.assert_visible(cx, "summary-sec-web-views");
-    ui.assert_visible(cx, gpui_kit::ElementId::Name(row_id.clone().into()));
-    ui.click(cx, gpui_kit::ElementId::Name(row_id.clone().into()));
-    assert!(!ui.store_read(cx, |s| s.right_dock_open));
-    assert_eq!(ui.store_read(cx, |s| s.active_thread_web_tabs().len()), 1);
+    // 3. Summary Panel lists Live Views (decoupled from browser tabs) and supports toggle,
+    //    tab-close persistence, multiple entries, remove, and section visibility toggle.
+    let (v1, v2) = ui.store_update(cx, |s| {
+        let (v1, _) = s
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:8788",
+                Some("Run Monitor"),
+                Some("Step timeline & score"),
+                qioqio_desktop::domain::LiveViewSource::Agent,
+                qioqio_desktop::domain::LiveViewHealth::Online,
+                Some(false),
+            )
+            .unwrap();
+        let (v2, _) = s
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:9000/metrics",
+                Some("Metrics Panel"),
+                Some("Throughput & latency"),
+                qioqio_desktop::domain::LiveViewSource::Agent,
+                qioqio_desktop::domain::LiveViewHealth::Offline,
+                Some(false),
+            )
+            .unwrap();
+        (v1, v2)
+    });
+    ui.render(cx);
 
-    // Clicking the Summary Panel monitor URL again reopens the right-dock Web panel.
-    ui.click(cx, gpui_kit::ElementId::Name(row_id.into()));
+    let row1_id = format!("sum-live-view-open-{}", v1.id);
+    let row2_id = format!("sum-live-view-open-{}", v2.id);
+    let rm2_id = format!("sum-live-view-remove-{}", v2.id);
+    ui.assert_visible(cx, "summary-sec-live-views");
+    ui.assert_visible(cx, gpui_kit::ElementId::Name(row1_id.clone().into()));
+    ui.assert_visible(cx, gpui_kit::ElementId::Name(row2_id.clone().into()));
+
+    // Clicking the currently viewed Live View collapses the right dock while keeping the entry.
+    ui.click(cx, gpui_kit::ElementId::Name(row1_id.clone().into()));
+    assert!(!ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_live_views().len()), 2);
+
+    // Clicking the Live View again reopens the right-dock Web panel.
+    ui.click(cx, gpui_kit::ElementId::Name(row1_id.clone().into()));
     assert!(ui.store_read(cx, |s| s.right_dock_open));
     assert_eq!(ui.store_read(cx, |s| s.right_dock_tab), RightDockTab::Web);
+
+    // Closing the Web tab keeps the Live View entry and clicking reopens it.
+    ui.store_update(cx, |s| s.close_web_tab(&tab_id));
+    ui.render(cx);
+    assert!(ui.store_read(cx, |s| s.active_thread_web_tabs().is_empty()));
+    ui.assert_visible(cx, gpui_kit::ElementId::Name(row1_id.clone().into()));
+    ui.click(cx, gpui_kit::ElementId::Name(row1_id.into()));
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_web_tabs().len()), 1);
+
+    // Switching to the second Live View opens it in the right dock.
+    ui.click(cx, gpui_kit::ElementId::Name(row2_id.clone().into()));
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_web_tab().map(|t| t.url.clone())),
+        Some("http://127.0.0.1:9000/metrics".to_owned())
+    );
+
+    // Removing the second Live View deletes it from Summary Panel.
+    ui.click(cx, gpui_kit::ElementId::Name(rm2_id.into()));
+    ui.render(cx);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_live_views().len()), 1);
+    ui.assert_absent(cx, gpui_kit::ElementId::Name(row2_id.into()));
+
+    // Visibility toggle hides and restores the section.
+    ui.store_update(cx, |s| {
+        s.toggle_summary_section(qioqio_desktop::state::SummarySectionKind::LiveViews);
+    });
+    ui.render(cx);
+    ui.assert_absent(cx, "summary-sec-live-views");
+    ui.store_update(cx, |s| {
+        s.toggle_summary_section(qioqio_desktop::state::SummarySectionKind::LiveViews);
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "summary-sec-live-views");
 }

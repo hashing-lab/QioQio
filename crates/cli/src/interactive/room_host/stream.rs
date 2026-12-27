@@ -181,6 +181,19 @@ pub(super) fn emit_observed_event_stream(
                     }),
                 });
             }
+            if !output.is_error
+                && tool_name == "live_view"
+                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+            {
+                let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                    member_id: member_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    payload: json!({
+                        "type": "live_view_update",
+                        "payload": raw_val,
+                    }),
+                });
+            }
             *last_state = RoomMemberState::Thinking;
             let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
                 member_id: member_id.to_owned(),

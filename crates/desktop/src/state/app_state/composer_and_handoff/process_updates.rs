@@ -497,6 +497,16 @@ impl DesktopStore {
                 );
             }
             LiveTurnEvent::ScheduleUpdated { .. } => {}
+            LiveTurnEvent::LiveViewUpdated {
+                thread_id,
+                action,
+                entry,
+                items,
+                open_hint,
+                ..
+            } => {
+                self.apply_live_view_update_event(&thread_id, &action, entry, items, open_hint);
+            }
             LiveTurnEvent::ScenarioUpdated {
                 thread_id,
                 scenario_id,

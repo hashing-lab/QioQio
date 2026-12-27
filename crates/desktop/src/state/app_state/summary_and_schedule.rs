@@ -10,16 +10,18 @@ use crate::i18n::tr;
 pub enum SummaryQuickAddTarget {
     Task,
     Milestone,
+    LiveView,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SummaryPanelExpandState {
     pub mission_queue_collapsed: bool,
-    pub web_views_collapsed: bool,
+    pub live_views_collapsed: bool,
     pub schedules_collapsed: bool,
     pub next_steps_collapsed: bool,
     pub milestones_collapsed: bool,
     pub mission_queue_expanded: bool,
+    pub live_views_expanded: bool,
     pub schedules_expanded: bool,
     /// Schedule item currently expanded inline inside the Summary Panel (click-to-preview).
     pub expanded_schedule_id: Option<String>,
@@ -45,8 +47,14 @@ impl SummaryPanelExpandState {
                     self.mission_steer_unit_id = None;
                 }
             }
-            SummarySectionKind::WebViews => {
-                self.web_views_collapsed = !self.web_views_collapsed;
+            SummarySectionKind::LiveViews => {
+                self.live_views_collapsed = !self.live_views_collapsed;
+                if self.live_views_collapsed {
+                    self.live_views_expanded = false;
+                    if self.quick_add_target == Some(SummaryQuickAddTarget::LiveView) {
+                        self.quick_add_target = None;
+                    }
+                }
             }
             SummarySectionKind::Schedule => {
                 self.schedules_collapsed = !self.schedules_collapsed;
@@ -90,6 +98,18 @@ impl SummaryPanelExpandState {
                 self.mission_queue_expanded = next;
                 if next {
                     self.mission_queue_collapsed = false;
+                    self.live_views_expanded = false;
+                    self.schedules_expanded = false;
+                    self.next_steps_expanded = false;
+                    self.milestones_expanded = false;
+                }
+            }
+            SummarySectionKind::LiveViews => {
+                let next = !self.live_views_expanded;
+                self.live_views_expanded = next;
+                if next {
+                    self.live_views_collapsed = false;
+                    self.mission_queue_expanded = false;
                     self.schedules_expanded = false;
                     self.next_steps_expanded = false;
                     self.milestones_expanded = false;
@@ -101,6 +121,7 @@ impl SummaryPanelExpandState {
                 if next {
                     self.schedules_collapsed = false;
                     self.mission_queue_expanded = false;
+                    self.live_views_expanded = false;
                     self.next_steps_expanded = false;
                     self.milestones_expanded = false;
                 }
@@ -111,6 +132,7 @@ impl SummaryPanelExpandState {
                 if next {
                     self.next_steps_collapsed = false;
                     self.mission_queue_expanded = false;
+                    self.live_views_expanded = false;
                     self.schedules_expanded = false;
                     self.milestones_expanded = false;
                 }
@@ -121,6 +143,7 @@ impl SummaryPanelExpandState {
                 if next {
                     self.milestones_collapsed = false;
                     self.mission_queue_expanded = false;
+                    self.live_views_expanded = false;
                     self.schedules_expanded = false;
                     self.next_steps_expanded = false;
                 }
@@ -129,8 +152,7 @@ impl SummaryPanelExpandState {
             | SummarySectionKind::CurrentTask
             | SummarySectionKind::Subagents
             | SummarySectionKind::BackgroundTasks
-            | SummarySectionKind::Artifacts
-            | SummarySectionKind::WebViews => {}
+            | SummarySectionKind::Artifacts => {}
         }
     }
 }
@@ -143,8 +165,8 @@ pub enum SummarySectionKind {
     MissionQueue,
     Subagents,
     BackgroundTasks,
+    LiveViews,
     Artifacts,
-    WebViews,
     Schedule,
     NextSteps,
     Milestones,
@@ -349,8 +371,8 @@ impl DesktopStore {
             SummarySectionKind::MissionQueue => s.mission_queue = !s.mission_queue,
             SummarySectionKind::Subagents => s.subagents = !s.subagents,
             SummarySectionKind::BackgroundTasks => s.background_tasks = !s.background_tasks,
+            SummarySectionKind::LiveViews => s.live_views = !s.live_views,
             SummarySectionKind::Artifacts => s.artifacts = !s.artifacts,
-            SummarySectionKind::WebViews => {}
             SummarySectionKind::Schedule => s.schedule = !s.schedule,
             SummarySectionKind::NextSteps => s.next_steps = !s.next_steps,
             SummarySectionKind::Milestones => s.milestones = !s.milestones,
@@ -1701,6 +1723,10 @@ impl AppState {
     /// - `qioqiod` 离线：运行本地 SQLite 到期检查并安全派发。
     pub fn tick_schedules_live(&mut self, cx: &mut Context<Self>) {
         self.check_readme_notices_live(cx);
+        if let Some(active_tid) = self.store.active_thread_id.clone() {
+            self.store.sync_session_live_views_if_changed(&active_tid);
+        }
+        self.probe_active_thread_live_views(false, cx);
         if let Some(gateway) = self.store.http_client.gateway_config() {
             if self.store.schedule_claim_in_flight {
                 return;

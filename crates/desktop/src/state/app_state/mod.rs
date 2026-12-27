@@ -659,6 +659,11 @@ pub struct DesktopStore {
     pub research_ui: ResearchUiState,
     pub web_expanded: bool,
     pub web_tabs: HashMap<WebTabId, WebTabState>,
+    pub live_views: HashMap<LiveViewId, LiveViewEntry>,
+    pub(crate) dismissed_live_view_urls: HashMap<ThreadId, std::collections::HashSet<String>>,
+    pub(crate) live_view_probe_in_flight: bool,
+    pub(crate) last_live_view_probe_ms: i64,
+    pub(crate) session_live_views_mtime_ms: HashMap<ThreadId, i64>,
     /// Tracks loopback preview/monitor URLs already auto-opened per thread so manually
     /// closing or hiding a preview tab does not re-open it on subsequent updates.
     pub(crate) auto_opened_web_urls: HashMap<ThreadId, std::collections::HashSet<String>>,
@@ -970,6 +975,7 @@ mod fact_cloud;
 mod feedback;
 mod gateway_control;
 mod git_and_files;
+pub mod live_views;
 mod mission_queue;
 mod modules;
 pub(crate) mod child_threads;

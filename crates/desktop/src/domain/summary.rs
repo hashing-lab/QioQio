@@ -68,6 +68,8 @@ pub struct SummarySectionVisibility {
     #[serde(default = "default_true")]
     pub background_tasks: bool,
     #[serde(default = "default_true")]
+    pub live_views: bool,
+    #[serde(default = "default_true")]
     pub artifacts: bool,
     #[serde(default = "default_true")]
     pub schedule: bool,
@@ -86,6 +88,7 @@ impl Default for SummarySectionVisibility {
             current_task: true,
             subagents: true,
             background_tasks: true,
+            live_views: true,
             artifacts: true,
             schedule: true,
             next_steps: true,

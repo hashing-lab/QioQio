@@ -16,6 +16,7 @@ pub mod store_jsonl;
 pub mod store_sqlite;
 pub mod tools;
 pub mod tools_ledger;
+pub mod tools_live_view;
 pub mod tools_plan;
 pub mod tools_schedule;
 pub mod tools_todo;
@@ -61,6 +62,10 @@ pub use store_jsonl::{
 };
 pub use store_sqlite::SqliteWalStore;
 pub use tools::rank_entries_for_query;
+pub use tools_live_view::{
+    LIVE_VIEWS_BLACKBOARD_KEY, LIVE_VIEWS_FILE_NAME, LiveViewTool, SessionLiveViewItem,
+    SessionLiveViewList, read_session_live_views_file, save_session_live_views_file,
+};
 pub use tools_plan::{TASK_PLAN_BLACKBOARD_KEY, UpdatePlanTool};
 pub use tools_schedule::ScheduleTool;
 pub use tools_todo::{

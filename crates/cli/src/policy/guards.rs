@@ -20,6 +20,7 @@ pub const MINIMAL_DEFAULT_WORKER_VISIBLE_TOOLS: &[&str] = &[
     "schedule",
     "todo",
     "update_plan",
+    "live_view",
     "screenshot",
 ];
 
@@ -84,6 +85,7 @@ pub fn effective_role_visible_tools(
                         "bb_list",
                         "todo",
                         "update_plan",
+                        "live_view",
                         "schedule",
                     ] {
                         set.insert(tool.to_owned());

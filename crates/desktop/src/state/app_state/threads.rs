@@ -50,6 +50,7 @@ impl DesktopStore {
             if !self.config.use_in_memory_db {
                 self.reconcile_thread_projection_from_runtime(thread_id);
                 self.sync_cli_todos_if_empty(thread_id);
+                self.sync_session_live_views_if_changed(thread_id);
             }
             self.summary_expand.quick_add_target = None;
             self.close_workspace_shelf_popovers();
@@ -818,6 +819,7 @@ impl DesktopStore {
         self.children.forget(thread_id);
         self.forget_thread_dock(thread_id);
         self.close_web_tabs_for_thread(thread_id);
+        self.delete_live_views_for_thread(thread_id);
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
         self.local_blackboard.remove(thread_id);

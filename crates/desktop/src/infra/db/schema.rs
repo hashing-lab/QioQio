@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 21;
+const SCHEMA_VERSION: i32 = 22;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -346,14 +346,45 @@ impl DesktopDb {
                 );
                 CREATE INDEX IF NOT EXISTS idx_web_tabs_thread_pos
                     ON web_tabs(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS live_views (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    thread_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    subtitle TEXT NOT NULL DEFAULT '',
+                    url TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'auto_discovered',
+                    created_at_ms INTEGER NOT NULL DEFAULT 0,
+                    updated_at_ms INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_live_views_thread_pos
+                    ON live_views(thread_id, position);
                 "#,
             )
-            .context("failed applying v11..v21 tables migration")?;
+            .context("failed applying v11..v22 tables migration")?;
+            if version < 22 {
+                conn.execute_batch(
+                    r#"
+                    INSERT OR IGNORE INTO live_views (id, thread_id, position, title, subtitle, url, source, created_at_ms, updated_at_ms)
+                    SELECT 'lv-' || id, thread_id, position, title, '', url, 'auto_discovered', last_active_ms, updated_at_ms
+                    FROM web_tabs
+                    WHERE url LIKE 'http://127.0.0.1:%'
+                       OR url LIKE 'https://127.0.0.1:%'
+                       OR url LIKE 'http://localhost:%'
+                       OR url LIKE 'https://localhost:%'
+                       OR url LIKE 'http://[::1]:%'
+                       OR url LIKE 'https://[::1]:%';
+                    "#,
+                )
+                .context("failed backfilling live_views from web_tabs")?;
+            }
             conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v21 (web_tabs persistence)",
+                "Migrated schema to v22 (live_views persistence)",
             );
         }
         Ok(())

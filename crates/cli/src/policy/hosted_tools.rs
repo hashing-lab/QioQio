@@ -118,7 +118,12 @@ impl HostedTools {
                 && !spec.read_only
                 && !matches!(
                     spec.name.as_str(),
-                    "schedule" | "todo" | "update_plan" | "spawn_subagent" | "steer_subagent"
+                    "schedule"
+                        | "todo"
+                        | "update_plan"
+                        | "live_view"
+                        | "spawn_subagent"
+                        | "steer_subagent"
                 )
             {
                 return false;
@@ -204,6 +209,7 @@ impl HostedTools {
                         | "ask_user"
                         | "todo"
                         | "update_plan"
+                        | "live_view"
                         | "bb_read"
                         | "bb_list"
                         | "bb_write"

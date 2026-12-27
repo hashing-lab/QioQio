@@ -33,6 +33,7 @@ impl DesktopDb {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
         let surviving_web_tabs = super::web_tabs::read_all_web_tab_rows(&tx)?;
+        let surviving_live_views = super::live_views::read_all_live_view_rows(&tx)?;
 
         tx.execute("DELETE FROM diff_files", [])?;
         tx.execute("DELETE FROM timeline_items", [])?;
@@ -147,6 +148,11 @@ impl DesktopDb {
         for row in surviving_web_tabs {
             if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
                 super::web_tabs::insert_web_tab_row(&tx, &row)?;
+            }
+        }
+        for row in surviving_live_views {
+            if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
+                super::live_views::insert_live_view_row(&tx, &row)?;
             }
         }
         tx.commit()?;

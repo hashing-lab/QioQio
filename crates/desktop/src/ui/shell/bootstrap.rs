@@ -726,20 +726,31 @@ impl DesktopShell {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     let text = input.read(cx).value().to_string();
                     if !text.trim().is_empty() {
+                        let mut cleared = false;
                         st_sum_add.update(cx, |s, cx| {
-                            match s.store.summary_expand.quick_add_target {
+                            let ok = match s.store.summary_expand.quick_add_target {
                                 Some(SummaryQuickAddTarget::Task) => {
                                     s.store.add_user_task(&text);
+                                    true
                                 }
                                 Some(SummaryQuickAddTarget::Milestone) => {
                                     s.store.add_milestone(&text);
+                                    true
                                 }
-                                None => {}
+                                Some(SummaryQuickAddTarget::LiveView) => {
+                                    s.add_user_live_view_and_probe(&text, cx)
+                                }
+                                None => false,
+                            };
+                            if ok {
+                                s.store.summary_expand.quick_add_target = None;
+                                cleared = true;
                             }
-                            s.store.summary_expand.quick_add_target = None;
                             cx.notify();
                         });
-                        input.update(cx, |i, cx| i.set_value("", window, cx));
+                        if cleared {
+                            input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
                     }
                 }
             },
