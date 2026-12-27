@@ -24,7 +24,8 @@ pub use recommender::{
 };
 pub use schema::{
     AcpMcpInjectionMode, AcpPermissionPolicyConfig, AcpTemplate, BlackboardBackend,
-    BudgetProfileConfig, CURRENT_SCHEMA_VERSION, DriverKind, EffortPolicyOverride, FailoverConfig,
+    BudgetProfileConfig, CURRENT_SCHEMA_VERSION, DriverKind, EffortDownshiftOverrideSpec,
+    EffortPolicyOverride, FailoverConfig,
     FinalSynthesisMode, GatewayThinkingMode, KNOWN_PLUGIN_IDS, M01ExactSearchConfig,
     M02ProgressiveSkillsConfig, M03DeferredToolsConfig, M04StateBlackboardConfig,
     M05ContextHygieneConfig, M06SandboxIsolationConfig, M07DeterministicVerifierConfig,

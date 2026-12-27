@@ -606,9 +606,15 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
                     .as_ref()
                     .and_then(|g| g.supervisor.as_ref())
                     .and_then(|s| s.enabled)
-                    == Some(false)
+                    == Some(true)
+                && ov
+                    .reasoning_guard
+                    .as_ref()
+                    .and_then(|g| g.effort_downshift.as_ref())
+                    .and_then(|d| d.watermark_chars)
+                    == Some(12_000)
         }),
-        "cyber-radix must keep reasoning_guard.supervisor.enabled = false"
+        "cyber-radix must enable async reasoning supervisor and adaptive effort downshift"
     );
 
     let specs = assembled.tool_registry.read().unwrap().all_specs();
@@ -617,22 +623,18 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         "audited_rg",
         "bash_pty",
         "edit",
-        "fact_feedback",
         "fact_get",
         "fact_graph",
-        "fact_record",
-        "fact_revise",
         "fact_search",
         "glob",
         "ls",
         "mux_session",
+        "python_repl",
         "read",
         "skill_load",
         "spawn_subagent",
         "steer_subagent",
         "wait_subagent",
-        "web_fetch",
-        "web_search",
         "write",
     ] {
         assert!(names.contains(required), "cyber-radix must expose {required}");

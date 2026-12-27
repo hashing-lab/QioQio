@@ -32,6 +32,10 @@ pub const DEFAULT_SPIN_CONSECUTIVE_WINDOWS: usize = 2;
 pub const DEFAULT_SPIN_SYMBOLIC_DENSITY_MIN: f32 = 0.35;
 /// Default S4 minimum 4-gram novelty ratio (`[0.0, 1.0]`); values at or below indicate saturation.
 pub const DEFAULT_SPIN_NOVELTY_RATIO_MIN: f32 = 0.35;
+/// Default S5 backtracking / mental-simulation churn threshold (discourse reversals + trace
+/// arrows per 1,000 Unicode chars). Healthy long analysis typically stays around 1.5–3.0/kchars,
+/// while prose mental-simulation loops reach 9–40/kchars.
+pub const DEFAULT_SPIN_BACKTRACK_PER_KCHARS_MIN: f32 = 8.0;
 /// Default S1 maximum context echo ratio (`[0.0, 1.0]`); values at or above indicate restatement.
 pub const DEFAULT_SPIN_CONTEXT_ECHO_MAX: f32 = 0.55;
 /// Default minimum effective pure-reasoning cap (chars) in [`SpinDetectorMode::Enforce`].
@@ -73,6 +77,8 @@ pub enum SpinSignalKind {
     SymbolicDensity,
     /// Reasoning 4-gram novelty has saturated without new content (S4).
     NoveltySaturation,
+    /// Reasoning is churning in high-frequency backtracking / prose mental-simulation loops (S5).
+    BacktrackChurn,
 }
 
 impl SpinSignalKind {
@@ -81,6 +87,7 @@ impl SpinSignalKind {
             Self::ContextEcho => "context_echo",
             Self::SymbolicDensity => "symbolic_density",
             Self::NoveltySaturation => "novelty_saturation",
+            Self::BacktrackChurn => "backtrack_churn",
         }
     }
 }
@@ -106,6 +113,22 @@ pub struct SpinDetectorConfig {
     /// trips in `Enforce` mode (tighter than the generic `cap_shrink_factor` curve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbolic_density_max_cap_chars: Option<usize>,
+    /// Minimum S5 backtracking/simulation churn density (events per 1,000 chars) to breach a
+    /// window (`0.0` disables S5).
+    #[serde(default = "default_backtrack_per_kchars_min")]
+    pub backtrack_per_kchars_min: f32,
+    /// Optional independent operating mode for S5 (`BacktrackChurn`). When `None`, inherits
+    /// [`Self::mode`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_churn_mode: Option<SpinDetectorMode>,
+    /// Optional explicit pure-reasoning character ceiling enforced when S5 (`BacktrackChurn`)
+    /// trips in `Enforce` mode (used when async supervision is disabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_churn_max_cap_chars: Option<usize>,
+}
+
+fn default_backtrack_per_kchars_min() -> f32 {
+    DEFAULT_SPIN_BACKTRACK_PER_KCHARS_MIN
 }
 
 impl Default for SpinDetectorConfig {
@@ -122,6 +145,9 @@ impl Default for SpinDetectorConfig {
             cap_shrink_factor: DEFAULT_SPIN_CAP_SHRINK_FACTOR,
             symbolic_density_mode: None,
             symbolic_density_max_cap_chars: None,
+            backtrack_per_kchars_min: DEFAULT_SPIN_BACKTRACK_PER_KCHARS_MIN,
+            backtrack_churn_mode: None,
+            backtrack_churn_max_cap_chars: None,
         }
     }
 }
@@ -130,6 +156,7 @@ impl SpinDetectorConfig {
     pub fn effective_mode_for(self, kind: SpinSignalKind) -> SpinDetectorMode {
         match kind {
             SpinSignalKind::SymbolicDensity => self.symbolic_density_mode.unwrap_or(self.mode),
+            SpinSignalKind::BacktrackChurn => self.backtrack_churn_mode.unwrap_or(self.mode),
             SpinSignalKind::ContextEcho | SpinSignalKind::NoveltySaturation => self.mode,
         }
     }
@@ -138,6 +165,9 @@ impl SpinDetectorConfig {
         let any_mode_on = self.mode != SpinDetectorMode::Off
             || self
                 .symbolic_density_mode
+                .is_some_and(|m| m != SpinDetectorMode::Off)
+            || self
+                .backtrack_churn_mode
                 .is_some_and(|m| m != SpinDetectorMode::Off);
         any_mode_on && self.window_chars > 0
     }
@@ -190,6 +220,12 @@ pub struct SpinDetectorOverride {
     pub symbolic_density_mode: Option<SpinDetectorMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbolic_density_max_cap_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_per_kchars_min: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_churn_mode: Option<SpinDetectorMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_churn_max_cap_chars: Option<usize>,
 }
 
 impl SpinDetectorOverride {
@@ -226,6 +262,15 @@ impl SpinDetectorOverride {
         }
         if let Some(v) = self.symbolic_density_max_cap_chars {
             cfg.symbolic_density_max_cap_chars = Some(v);
+        }
+        if let Some(v) = self.backtrack_per_kchars_min {
+            cfg.backtrack_per_kchars_min = v.max(0.0);
+        }
+        if let Some(v) = self.backtrack_churn_mode {
+            cfg.backtrack_churn_mode = Some(v);
+        }
+        if let Some(v) = self.backtrack_churn_max_cap_chars {
+            cfg.backtrack_churn_max_cap_chars = Some(v);
         }
     }
 }
@@ -294,6 +339,7 @@ struct SpinDetectorState {
     s1_streak: usize,
     s2_streak: usize,
     s4_streak: usize,
+    s5_streak: usize,
     obs: SpinObservation,
     tripped: Option<SpinSignalKind>,
     enforced_tripped: Option<SpinSignalKind>,
@@ -313,6 +359,7 @@ impl SpinDetectorState {
             s1_streak: 0,
             s2_streak: 0,
             s4_streak: 0,
+            s5_streak: 0,
             obs: SpinObservation::default(),
             tripped: None,
             enforced_tripped: None,
@@ -363,15 +410,18 @@ impl SpinDetectorState {
         } else {
             1.0
         };
+        let w_s5 = compute_backtrack_per_kchars(&self.window_buf);
 
         if self.completed_windows == 0 {
             self.obs.s1_echo = w_s1;
             self.obs.s2_density = w_s2;
             self.obs.s4_novelty = w_s4;
+            self.obs.s5_backtrack = w_s5;
         } else {
             self.obs.s1_echo = self.obs.s1_echo.max(w_s1);
             self.obs.s2_density = self.obs.s2_density.max(w_s2);
             self.obs.s4_novelty = self.obs.s4_novelty.min(w_s4);
+            self.obs.s5_backtrack = self.obs.s5_backtrack.max(w_s5);
         }
         self.completed_windows += 1;
 
@@ -384,10 +434,13 @@ impl SpinDetectorState {
         let s4_breach = has_enough_shingles
             && self.config.novelty_ratio_min > 0.0
             && w_s4 <= self.config.novelty_ratio_min;
+        let s5_breach = self.config.backtrack_per_kchars_min > 0.0
+            && w_s5 >= self.config.backtrack_per_kchars_min;
 
         self.s1_streak = if s1_breach { self.s1_streak + 1 } else { 0 };
         self.s2_streak = if s2_breach { self.s2_streak + 1 } else { 0 };
         self.s4_streak = if s4_breach { self.s4_streak + 1 } else { 0 };
+        self.s5_streak = if s5_breach { self.s5_streak + 1 } else { 0 };
 
         if self.processed_chars < self.config.warmup_chars {
             return;
@@ -401,13 +454,23 @@ impl SpinDetectorState {
             upper_severity(w_s2, self.config.symbolic_density_min) * streak_scale(self.s2_streak);
         let s4_score =
             lower_severity(w_s4, self.config.novelty_ratio_min) * streak_scale(self.s4_streak);
-        let window_score = s1_score.max(s2_score).max(s4_score).clamp(0.0, 1.0);
+        let s5_score =
+            rate_upper_severity(w_s5, self.config.backtrack_per_kchars_min) * streak_scale(self.s5_streak);
+        let window_score = s1_score.max(s2_score).max(s4_score).max(s5_score).clamp(0.0, 1.0);
         self.obs.spin_score = self.obs.spin_score.max(window_score);
 
         // Priority order when multiple signals trip simultaneously:
-        // ContextEcho (drop echoed excerpt) > SymbolicDensity (keep tail) > NoveltySaturation (head+tail).
+        // ContextEcho > BacktrackChurn / SymbolicDensity > NoveltySaturation.
         let merge_trip = |prev: Option<SpinSignalKind>, kind: SpinSignalKind| match prev {
             Some(SpinSignalKind::ContextEcho) => Some(SpinSignalKind::ContextEcho),
+            Some(SpinSignalKind::BacktrackChurn)
+                if matches!(
+                    kind,
+                    SpinSignalKind::SymbolicDensity | SpinSignalKind::NoveltySaturation
+                ) =>
+            {
+                Some(SpinSignalKind::BacktrackChurn)
+            }
             Some(SpinSignalKind::SymbolicDensity) if kind == SpinSignalKind::NoveltySaturation => {
                 Some(SpinSignalKind::SymbolicDensity)
             }
@@ -415,6 +478,7 @@ impl SpinDetectorState {
         };
         for (breached, kind) in [
             (self.s1_streak >= required, SpinSignalKind::ContextEcho),
+            (self.s5_streak >= required, SpinSignalKind::BacktrackChurn),
             (self.s2_streak >= required, SpinSignalKind::SymbolicDensity),
             (
                 self.s4_streak >= required,
@@ -498,6 +562,15 @@ impl ReasoningSpinDetector {
                 s2_cap
             };
         }
+        if enforced_kind == SpinSignalKind::BacktrackChurn
+            && let Some(s5_cap) = st.config.backtrack_churn_max_cap_chars.filter(|&c| c > 0)
+        {
+            cap = if hard_cap_chars > 0 {
+                cap.min(s5_cap).min(hard_cap_chars)
+            } else {
+                s5_cap
+            };
+        }
         Some(cap)
     }
 
@@ -526,6 +599,14 @@ fn lower_severity(value: f32, threshold: f32) -> f32 {
     }
     let deficit = ((threshold - value) / threshold.max(0.05)).clamp(0.0, 1.0);
     (0.5 + 0.5 * deficit).clamp(0.0, 1.0)
+}
+
+fn rate_upper_severity(value: f32, threshold: f32) -> f32 {
+    if threshold <= 0.0 || value < threshold {
+        return 0.0;
+    }
+    let excess = ((value - threshold) / threshold.max(1.0)).clamp(0.0, 1.0);
+    (0.5 + 0.5 * excess).clamp(0.0, 1.0)
 }
 
 fn tail_utf8_slice(text: &str, max_bytes: usize) -> &str {
@@ -725,6 +806,80 @@ pub(crate) fn compute_symbolic_density(window: &str) -> f32 {
         0.0
     } else {
         (symbolic_chars as f32 / non_ws_chars as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// Computes S5 backtracking & mental-simulation churn rate (domain-agnostic discourse self-reversals
+/// plus excessive inline step-arrow chains per 1,000 Unicode chars) in a single O(N) pass.
+pub(crate) fn compute_backtrack_per_kchars(window: &str) -> f32 {
+    let mut total_chars = 0usize;
+    let mut arrow_count = 0usize;
+    let mut score = 0.0f32;
+    let mut prev_word = String::with_capacity(24);
+    let mut cur_word = String::with_capacity(24);
+    let mut prev_ch: Option<char> = None;
+
+    let score_word = |word: &str, prev: &str, trailing_ch: Option<char>, score: &mut f32| {
+        if word.is_empty() {
+            return;
+        }
+        let is_single_reversal = matches!(
+            word,
+            "wait" | "actually" | "hmm" | "hmmm" | "oops" | "argh" | "ugh" | "nope" | "nevermind"
+        );
+        let is_punctuated_no = word == "no"
+            && matches!(trailing_ch, Some(',' | '!' | '.' | '-' | '\u{2014}' | '\u{2013}' | ':'));
+        let is_bigram_reversal = matches!(
+            (prev, word),
+            ("hold", "on")
+                | ("what", "if")
+                | ("scratch", "that")
+                | ("oh", "wait")
+                | ("try", "again")
+                | ("me", "trace")
+                | ("lets", "trace")
+                | ("let's", "trace")
+                | ("me", "recheck")
+                | ("double", "check")
+        );
+        if is_single_reversal || is_punctuated_no || is_bigram_reversal {
+            *score += 1.0;
+        }
+    };
+
+    for ch in window.chars() {
+        total_chars += 1;
+        if ch == '\u{2192}' || (ch == '>' && matches!(prev_ch, Some('-' | '='))) {
+            arrow_count += 1;
+        }
+        if ch.is_ascii_alphabetic() || ch == '\'' {
+            cur_word.push(ch.to_ascii_lowercase());
+        } else {
+            if !cur_word.is_empty() {
+                score_word(&cur_word, &prev_word, Some(ch), &mut score);
+                prev_word.clear();
+                prev_word.push_str(&cur_word);
+                cur_word.clear();
+            } else if matches!(ch, '\n' | '.' | '!' | '?') {
+                prev_word.clear();
+            }
+        }
+        prev_ch = Some(ch);
+    }
+    if !cur_word.is_empty() {
+        score_word(&cur_word, &prev_word, None, &mut score);
+    }
+
+    // Normal technical prose may contain 1-2 arrows per 512-char window; sustained step-by-step
+    // mental execution chains (`a -> b -> c -> d -> e`) produce dense arrow runs.
+    if arrow_count > 2 {
+        score += ((arrow_count - 2) as f32) * 0.5;
+    }
+
+    if total_chars == 0 {
+        0.0
+    } else {
+        (score * 1000.0) / (total_chars as f32)
     }
 }
 

@@ -175,6 +175,15 @@ pub struct SandboxConfig {
     /// (NEVER exempts sensitive files, `docker.sock`, `denied_paths`, or writes).
     #[serde(default)]
     pub allow_external_reads: bool,
+    /// Opt-in persistent stateful Python 3 REPL tool (`python_repl`) when running outside
+    /// `StrictUntrusted` sandbox boundaries.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enable_python_repl: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_sandbox_mode() -> String {
@@ -215,6 +224,7 @@ impl Default for SandboxConfig {
             background_job_max_wall_secs: default_background_job_max_wall_secs(),
             allow_shell: None,
             allow_external_reads: false,
+            enable_python_repl: false,
         }
     }
 }

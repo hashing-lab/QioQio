@@ -4,16 +4,18 @@
 
 use qioqio_core::ReasoningEffort;
 use qioqio_llm::{
-    AnthropicEffortRelayMode, MinEffortFloorScope as LlmMinEffortFloorScope, ModelWireOverride,
-    ReasoningGuardModelOverride, ReasoningPhaseGuardConfig, ReasoningPhaseLimits,
-    ReasoningSupervisorOverride, RoleBudgetTokens, SpinDetectorMode, SpinDetectorOverride,
+    AnthropicEffortRelayMode, EffortDownshiftOverride,
+    MinEffortFloorScope as LlmMinEffortFloorScope, ModelWireOverride, ReasoningGuardModelOverride,
+    ReasoningPhaseGuardConfig, ReasoningPhaseLimits, ReasoningSupervisorOverride,
+    RoleBudgetTokens, SpinDetectorMode, SpinDetectorOverride,
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     EffortPolicyConfig, FrontierInferenceProfiles, ReasoningPacingConfig, RoleEffortPolicy,
     WatermarkUnit as PacingWatermarkUnit,
 };
 use qioqio_profiles::{
-    GatewayThinkingMode, MinEffortFloorScope as ProfileMinEffortFloorScope, ProfileConfig,
+    EffortDownshiftOverrideSpec, GatewayThinkingMode,
+    MinEffortFloorScope as ProfileMinEffortFloorScope, ProfileConfig,
     ReasoningSupervisorOverrideSpec, RoleBudgetTokensOverride, SpinDetectorOverrideSpec, SpinMode,
     WatermarkUnit as ProfileWatermarkUnit, resolve_merged_model_override,
 };
@@ -68,6 +70,18 @@ fn map_spin_override(spec: &SpinDetectorOverrideSpec) -> SpinDetectorOverride {
         cap_shrink_factor: None,
         symbolic_density_mode: spec.symbolic_density_mode.map(map_spin_mode),
         symbolic_density_max_cap_chars: spec.symbolic_density_max_cap_chars,
+        backtrack_per_kchars_min: spec.backtrack_per_kchars_min.map(f32::from),
+        backtrack_churn_mode: spec.backtrack_churn_mode.map(map_spin_mode),
+        backtrack_churn_max_cap_chars: spec.backtrack_churn_max_cap_chars,
+    }
+}
+
+fn map_effort_downshift_override(spec: &EffortDownshiftOverrideSpec) -> EffortDownshiftOverride {
+    EffortDownshiftOverride {
+        watermark_chars: spec.watermark_chars,
+        watermark_turns: spec.watermark_turns,
+        salvage_turns: spec.salvage_turns,
+        clear_below_pct: spec.clear_below_pct,
     }
 }
 
@@ -392,6 +406,10 @@ pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitio
                 repetition_warmup_chars: guard.repetition_warmup_chars,
                 spin: guard.spin.as_ref().map(map_spin_override),
                 supervisor: guard.supervisor.as_ref().map(map_supervisor_override),
+                effort_downshift: guard
+                    .effort_downshift
+                    .as_ref()
+                    .map(map_effort_downshift_override),
             })
         })
         .collect();
@@ -543,6 +561,7 @@ mod tests {
                         min_cap_chars: Some(4_200),
                         symbolic_density_mode: None,
                         symbolic_density_max_cap_chars: None,
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),
@@ -774,5 +793,40 @@ mod tests {
         let bare = ProfileConfig::default();
         assert_eq!(resolve_effort_policy(&bare, "claude-sonnet-4-5").focus_escalate_after_distinct_steps, 0);
         assert!(!resolve_reasoning_pacing_config(&bare, "claude-sonnet-4-5").enabled);
+    }
+
+    #[test]
+    fn cyber_radix_profile_enables_effort_downshift_s5_backtrack_supervisor_and_python_repl() {
+        let profiles_dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+        let profile = qioqio_profiles::ProfileLoader::from_profiles_dir(
+            &profiles_dir,
+            None,
+            Some("cyber-radix"),
+            None,
+        )
+        .expect("cyber-radix.toml must pass deny_unknown_fields and validation");
+
+        assert!(profile.sandbox.enable_python_repl);
+
+        let wire_cfg = GenaiProviderConfig::new("anthropic")
+            .with_model_wire_overrides(build_model_wire_overrides(&profile));
+        let glm_wire = wire_cfg.resolve_wire_settings("glm-5.3");
+        assert_eq!(glm_wire.min_reasoning_effort, Some(ReasoningEffort::Low));
+        assert_eq!(glm_wire.max_reasoning_effort, Some(ReasoningEffort::High));
+
+        let guard_cfg = effective_reasoning_phase_guard_config_for_profile(&profile);
+        let glm_guard = guard_cfg.effective_for_model("glm-5.3");
+        assert!(glm_guard.supervisor.enabled);
+        assert_eq!(glm_guard.effort_downshift.watermark_chars, 12_000);
+        assert_eq!(glm_guard.effort_downshift.watermark_turns, 2);
+        assert_eq!(glm_guard.effort_downshift.salvage_turns, 3);
+        assert_eq!(glm_guard.effort_downshift.clear_below_pct, 50);
+        assert_eq!(glm_guard.spin.backtrack_per_kchars_min, 8.0);
+        assert_eq!(
+            glm_guard.spin.backtrack_churn_mode,
+            Some(SpinDetectorMode::Enforce)
+        );
+        assert_eq!(glm_guard.spin.backtrack_churn_max_cap_chars, Some(18_000));
     }
 }

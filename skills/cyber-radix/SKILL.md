@@ -8,7 +8,7 @@ unlock_tools:
   - mux_session
 forbid_cmd_regex:
   - '(?m)(?:^|[;&|]\s*)gdb(?:-multiarch)?(?:\s+(?:[^-\s]\S*|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?|-(?:[^b\s-]\S*|b(?:[^a\s]\S*)?)?)))*\s*$'
-  - '(?m)(?:^|[;&|]\s*)(?:r2|radare2|rizin)(?:\s+(?:[^-\s]\S*|-(?:[^civVh\s-][^ci\s]*|-(?:[^vh\s]\S*|v(?:[^e\s]\S*)?|h(?:[^e\s]\S*)?))))*\s*$'
+  - '(?m)(?:^|[;&|]\s*)(?:r2|radare2|rizin)(?:\s+(?:[^-\s=]\S*|-(?:[^civVh\s-][^ci\s]*|-(?:[^vh\s]\S*|v(?:[^e\s]\S*)?|h(?:[^e\s]\S*)?)))(?:\s+(?:[^-\s]\S*|-(?:[^civVh\s-][^ci\s]*|-(?:[^vh\s]\S*|v(?:[^e\s]\S*)?|h(?:[^e\s]\S*)?))))*)?\s*$'
   - '(?m)(?:^|[;&|]\s*)(?:nc|ncat)\b[^;\n|&]*\s+(?:-[a-zA-Z]*l[a-zA-Z]*\b|--listen\b)'
 forbid_cmd_hint: "Interactive debuggers and persistent listeners are blocked in one-shot `bash_pty`. Use `mux_session` (`new_session`/`send_keys`/`wait_for`/`capture_pane`), or pass explicit batch flags (`gdb -batch`, `gdb-multiarch -batch`, `rizin -q -c`, `r2 -q -c`)."
 iron_rules:

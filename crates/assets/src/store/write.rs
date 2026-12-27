@@ -291,11 +291,20 @@ pub(crate) fn upsert_link(conn: &mut Connection, input: LinkAssetInput) -> Asset
     let new_id = Uuid::new_v4().to_string();
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    ensure_asset_exists(&tx, &src_id)?;
-    ensure_asset_exists(&tx, &dst_id)?;
-    if let Some(ref ev_id) = evidence_id {
-        ensure_asset_exists(&tx, ev_id)?;
-    }
+    let src_id = load_asset_by_id(&tx, &src_id)?
+        .ok_or_else(|| AssetError::NotFound(src_id.clone()))?
+        .id;
+    let dst_id = load_asset_by_id(&tx, &dst_id)?
+        .ok_or_else(|| AssetError::NotFound(dst_id.clone()))?
+        .id;
+    let evidence_id = match evidence_id {
+        Some(ev_id) => Some(
+            load_asset_by_id(&tx, &ev_id)?
+                .ok_or_else(|| AssetError::NotFound(ev_id.clone()))?
+                .id,
+        ),
+        None => None,
+    };
 
     tx.execute(
         "INSERT INTO asset_links(id, src_id, rel, dst_id, state, evidence_asset_id, note, updated_at)
@@ -453,18 +462,6 @@ pub(crate) fn export_for_fact_cloud(
         created_at: asset.created_at,
         updated_at: asset.updated_at,
     })
-}
-
-fn ensure_asset_exists(conn: &Connection, asset_id: &str) -> AssetResult<()> {
-    let exists: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM assets WHERE id = ?1)",
-        params![asset_id],
-        |r| r.get(0),
-    )?;
-    if !exists {
-        return Err(AssetError::NotFound(asset_id.to_owned()));
-    }
-    Ok(())
 }
 
 fn normalize_tags(tags: Vec<String>) -> Vec<String> {

@@ -15,7 +15,9 @@
 //!   candidates returns the refusal completion as-is instead of crashing the conversation.
 
 use std::collections::HashSet;
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use qioqio_core::{
     CoreError, CoreResult, LlmProvider, LlmRequest, LlmResponse, LlmStream, LlmStreamChunk,
@@ -159,6 +161,10 @@ struct StreamRecoveryContext {
     config: FailoverConfig,
     breaker_threshold: u32,
     fail_over_on_tier_rejection: bool,
+    rate_limit_max_retries: u32,
+    rate_limit_initial_backoff: Duration,
+    rate_limit_max_backoff: Duration,
+    backoff_seq: AtomicU64,
 }
 
 impl StreamRecoveryContext {
@@ -727,6 +733,10 @@ impl FailoverProviderPool {
                             config: self.config,
                             breaker_threshold: self.breaker_threshold,
                             fail_over_on_tier_rejection: self.fail_over_on_tier_rejection,
+                            rate_limit_max_retries: self.rate_limit_max_retries,
+                            rate_limit_initial_backoff: self.rate_limit_initial_backoff,
+                            rate_limit_max_backoff: self.rate_limit_max_backoff,
+                            backoff_seq: AtomicU64::new(0),
                         };
                         let (tx, out_rx) = mpsc::channel(64);
                         tokio::spawn(run_stream_refusal_coordinator(
@@ -739,6 +749,7 @@ impl FailoverProviderPool {
                             transport_failed_slots,
                             has_degraded,
                             same_model_retries_used,
+                            retry_attempt,
                             tx,
                         ));
                         return Ok(out_rx);
@@ -911,6 +922,7 @@ async fn run_stream_refusal_coordinator(
     mut transport_failed_slots: HashSet<(bool, usize)>,
     mut has_degraded: bool,
     mut same_model_retries_used: u32,
+    mut transient_retries_used: u32,
     tx: mpsc::Sender<CoreResult<LlmStreamChunk>>,
 ) {
     let mut pending_item: Option<CoreResult<LlmStreamChunk>> = Some(Ok(first_chunk));
@@ -926,14 +938,9 @@ async fn run_stream_refusal_coordinator(
                 _ = tx.closed() => return,
                 next = inner_rx.recv() => match next {
                     Some(next) => next,
-                    None => {
-                        let _ = tx
-                            .send(Err(CoreError::Model(
-                                "[transient:network] model stream closed before Done".to_owned(),
-                            )))
-                            .await;
-                        return;
-                    }
+                    None => Err(CoreError::Model(
+                        "[transient:network] model stream closed before Done".to_owned(),
+                    )),
                 },
             },
         };
@@ -1154,10 +1161,91 @@ async fn run_stream_refusal_coordinator(
                 }
             }
             Err(err) => {
-                if is_rate_limit_error(&err) {
+                let is_rl = is_rate_limit_error(&err);
+                if is_rl {
                     ctx.rate_limit_tracker.observe_429();
                 }
-                // Preserve strict invariant: never stitch partial streams on transport mid-stream errors.
+                if is_transient_error(&err) && transient_retries_used < ctx.rate_limit_max_retries {
+                    let mut current_err = err;
+                    let mut current_is_rl = is_rl;
+                    let mut recovered: Option<(LlmStream, LlmStreamChunk)> = None;
+                    while transient_retries_used < ctx.rate_limit_max_retries {
+                        let retry_after = crate::error::parse_retry_after_hint(&current_err);
+                        let delay = crate::failover_stream_retry::compute_transient_backoff_delay(
+                            &ctx.rate_limit_tracker,
+                            &ctx.backoff_seq,
+                            ctx.rate_limit_initial_backoff,
+                            ctx.rate_limit_max_backoff,
+                            transient_retries_used,
+                            retry_after,
+                            current_is_rl,
+                        );
+                        transient_retries_used += 1;
+                        tracing::warn!(
+                            pool = %ctx.pool_id,
+                            retry = transient_retries_used,
+                            max_retries = ctx.rate_limit_max_retries,
+                            delay_ms = delay.as_millis() as u64,
+                            error = %current_err,
+                            "mid_stream_transient_retry(refusal): resetting interrupted stream and retrying"
+                        );
+                        if !crate::failover_stream_retry::sleep_cancelable(delay, &tx).await {
+                            return;
+                        }
+                        if emitted_any_preview {
+                            emitted_any_preview = false;
+                            last_refusal_emitted_as_current = false;
+                            let reset_reason = format!(
+                                "Mid-stream transient error (retry {transient_retries_used}/{}); restarting stream cleanly",
+                                ctx.rate_limit_max_retries
+                            );
+                            if tx
+                                .send(Ok(LlmStreamChunk::Reset {
+                                    reason: reset_reason,
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        let active_target =
+                            target_for(&ctx.targets, &ctx.refusal_extras, active_slot);
+                        let retry_req =
+                            FailoverProviderPool::prepare_request(&request, active_target);
+                        let reopen = tokio::select! {
+                            biased;
+                            _ = tx.closed() => return,
+                            res = open_stream_first_chunk(&active_target.provider, retry_req) => res,
+                        };
+                        match reopen {
+                            Ok((next_rx, next_first)) => {
+                                ctx.record_pool_success(active_slot);
+                                ctx.rate_limit_tracker.observe_success();
+                                recovered = Some((next_rx, next_first));
+                                break;
+                            }
+                            Err(next_err) => {
+                                current_is_rl = is_rate_limit_error(&next_err);
+                                if current_is_rl {
+                                    ctx.rate_limit_tracker.observe_429();
+                                }
+                                let still_transient = is_transient_error(&next_err);
+                                current_err = next_err;
+                                if !still_transient {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some((next_rx, next_first)) = recovered {
+                        inner_rx = next_rx;
+                        pending_item = Some(Ok(next_first));
+                        continue;
+                    }
+                    let _ = tx.send(Err(current_err)).await;
+                    return;
+                }
                 let _ = tx.send(Err(err)).await;
                 return;
             }

@@ -388,6 +388,34 @@ pub(super) fn is_tool_choice_none_unsupported_error(err: &genai::Error) -> bool 
         || lower.contains("thinking")
 }
 
+pub(super) fn is_tool_choice_required_unsupported_error(err: &genai::Error) -> bool {
+    let raw = err.to_string();
+    let lower = raw.to_ascii_lowercase();
+    let mentions_field = lower.contains("tool_choice")
+        || lower.contains("toolchoice")
+        || (lower.contains("tools") && (lower.contains("required") || lower.contains("any")));
+    if !mentions_field {
+        return false;
+    }
+    let is_client_4xx = lower.contains("400")
+        || lower.contains("422")
+        || lower.contains("invalid_request")
+        || lower.contains("bad request");
+    if !is_client_4xx {
+        return false;
+    }
+    lower.contains("thinking")
+        || lower.contains("not supported")
+        || lower.contains("unsupported")
+        || lower.contains("not allowed")
+        || lower.contains("not enabled")
+        || lower.contains("may not be")
+        || lower.contains("cannot be")
+        || lower.contains("invalid")
+        || lower.contains("incompatible")
+        || raw.contains("不支持")
+}
+
 pub(super) fn map_messages_for_openai(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
     let mut out = Vec::with_capacity(messages.len());
     let mut pending_tool: Option<ToolResponse> = None;
@@ -656,12 +684,14 @@ pub(super) struct BuiltChatOptions {
     pub options: ChatOptions,
     pub sent_budget_tokens: bool,
     pub sent_tool_choice_none: bool,
+    pub sent_tool_choice_required: bool,
     pub sent_medium_effort: bool,
     pub wire_effort_label: Option<String>,
 }
 
 /// `max_tokens` is the output ceiling decided by the caller ([`crate::output_ceiling`]):
 /// `None` omits the field so the server applies the model's own maximum.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn to_genai_options(
     req: &LlmRequest,
     config: &GenaiProviderConfig,
@@ -669,6 +699,7 @@ pub(super) fn to_genai_options(
     max_tokens: Option<u32>,
     budget_tokens_allowed: bool,
     preserve_wrapup_tools: bool,
+    force_tool_choice_allowed: bool,
     medium_effort_allowed: bool,
 ) -> BuiltChatOptions {
     let mut opts = ChatOptions::default()
@@ -703,20 +734,21 @@ pub(super) fn to_genai_options(
         MinEffortFloorScope::All => wire.min_reasoning_effort,
         MinEffortFloorScope::ToolTurns => has_tools.then_some(wire.min_reasoning_effort).flatten(),
     };
-    let requested_budget_tokens = if matches!(
-        req.reasoning_effort,
-        Some(ReasoningEffort::Zero | ReasoningEffort::Minimal)
-    ) {
-        None
-    } else {
-        current_thinking_budget_tokens()
+    let requested_budget_tokens = match req.reasoning_effort {
+        Some(ReasoningEffort::Zero) => None,
+        Some(ReasoningEffort::Minimal) => wire
+            .thinking_budget_tokens
+            .and_then(|b| b.wrapup)
+            .filter(|&tokens| tokens > 0)
+            .filter(|&tokens| max_tokens.is_none_or(|m| m > tokens)),
+        _ => current_thinking_budget_tokens()
             .or_else(|| {
                 let tier = current_reasoning_guard_tier()
                     .unwrap_or_else(|| classify_request_tier(req));
                 wire.thinking_budget_tokens.and_then(|b| b.for_tier(tier))
             })
             .filter(|&tokens| tokens > 0)
-            .filter(|&tokens| max_tokens.is_none_or(|m| m > tokens))
+            .filter(|&tokens| max_tokens.is_none_or(|m| m > tokens)),
     };
     let active_budget_tokens = if budget_tokens_allowed {
         requested_budget_tokens
@@ -729,6 +761,7 @@ pub(super) fn to_genai_options(
         && config.uses_anthropic_adapter(&req.model);
     let mut sent_budget_tokens = false;
     let mut sent_tool_choice_none = false;
+    let mut sent_tool_choice_required = false;
     let mut sent_medium_effort = false;
     let mut wire_effort_label: Option<String> = None;
     let mut extra_body_map = serde_json::Map::new();
@@ -807,6 +840,24 @@ pub(super) fn to_genai_options(
             json!("none")
         };
         extra_body_map.insert("tool_choice".to_owned(), choice_val);
+    } else if force_tool_choice_allowed
+        && has_tools
+        && crate::reasoning_guard_obs::is_force_tool_use_active()
+    {
+        let is_anthropic = config.uses_anthropic_adapter(&req.model);
+        // Anthropic Messages API forbids combining forced `tool_choice` with active thinking;
+        // emit forced tool selection on OpenAI-compatible gateways and non-thinking Anthropic calls,
+        // with automatic HTTP 400 fallback latching in `GenaiLlmProvider`.
+        let anthropic_thinking_active = is_anthropic && (sent_budget_tokens || relay_anthropic_effort);
+        if !anthropic_thinking_active {
+            sent_tool_choice_required = true;
+            let choice_val = if is_anthropic {
+                json!({ "type": "any" })
+            } else {
+                json!("required")
+            };
+            extra_body_map.insert("tool_choice".to_owned(), choice_val);
+        }
     }
 
     if !extra_body_map.is_empty() {
@@ -826,6 +877,7 @@ pub(super) fn to_genai_options(
         options: opts,
         sent_budget_tokens,
         sent_tool_choice_none,
+        sent_tool_choice_required,
         sent_medium_effort,
         wire_effort_label,
     }

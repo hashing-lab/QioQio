@@ -42,8 +42,8 @@ use qioqio_profiles::{NetworkPolicy, ProfileConfig};
 use qioqio_tools::{
     AstGrepWrapperTool, AutoDetachConfig, BashPtyTool, CloudWorkerToolsConfig, CodeModeConfig,
     DeferredToolMask, EditTool, GlobTool, LsTool, MuxConfig, MuxSessionManager, MuxSessionTool,
-    ReadTool, ScreenshotTool, ToolSearchTool, WebEgressPolicy, WebToolsConfig, WriteTool,
-    register_cloud_worker_tools, register_mission_tools, register_web_research_tools,
+    PythonReplTool, ReadTool, ScreenshotTool, ToolSearchTool, WebEgressPolicy, WebToolsConfig,
+    WriteTool, register_cloud_worker_tools, register_mission_tools, register_web_research_tools,
 };
 
 use crate::interactive::hosted_state::HostedSessionState;
@@ -385,6 +385,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             .with_mux_detach(Arc::clone(&mux_manager), auto_detach_cfg),
     ))?;
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
+    if profile.sandbox.enable_python_repl && local_bg_detach {
+        reg.register_builtin(Arc::new(
+            PythonReplTool::new().with_allow_local_process(true),
+        ))?;
+    }
     let session_dir_owned = session_dir.map(Path::to_path_buf);
     let m04_enabled = enabled_ids.iter().any(|id| id == "m04_state_blackboard");
     let m14_enabled = enabled_ids.iter().any(|id| id == "m14_frontier_ledger");

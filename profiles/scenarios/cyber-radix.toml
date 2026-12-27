@@ -24,6 +24,7 @@ env_allowlist = ["PATH", "HOME", "TERM", "LANG", "TMPDIR", "PYTHONDONTWRITEBYTEC
 bash_sync_detach_ms = 25000
 max_background_jobs = 4
 background_job_max_wall_secs = 300
+enable_python_repl = true
 
 [safety]
 fail_closed = false
@@ -230,7 +231,24 @@ max_reasoning_chars = 120000
 max_reasoning_secs = 0
 
 [model.model_overrides.reasoning_guard.supervisor]
-enabled = false
+enabled = true
+probe_check_chars = 16000
+focus_check_chars = 24000
+synthesizer_check_chars = 24000
+wrapup_check_chars = 8000
+recheck_interval_chars = 16000
+early_spin_check_chars = 6000
+max_checks = 6
+snapshot_head_chars = 1500
+snapshot_tail_chars = 4500
+timeout_secs = 25
+max_tokens = 2048
+
+[model.model_overrides.reasoning_guard.effort_downshift]
+watermark_chars = 12000
+watermark_turns = 2
+salvage_turns = 3
+clear_below_pct = 50
 
 [model.model_overrides.reasoning_guard.soft_pacing]
 probe_chars = 8000
@@ -249,11 +267,14 @@ mode = "shadow"
 warmup_chars = 2500
 window_chars = 512
 consecutive_windows = 2
+backtrack_per_kchars_min = 8
+backtrack_churn_mode = "enforce"
+backtrack_churn_max_cap_chars = 18000
 
 [[model.model_overrides]]
 model_pattern = "glm-5*"
 gateway_thinking_mode = "anthropic_output_config_effort"
-min_effort_floor = "medium"
+min_effort_floor = "low"
 max_effort_ceiling = "high"
 min_effort_floor_scope = "tool_turns"
 

@@ -606,6 +606,13 @@ impl AssetWriteTool {
             .map(ToOwned::to_owned);
         let copy_blob = args.get("copy_blob").and_then(Value::as_bool);
 
+        let attrs_json = match opt_attrs_map(args, "attrs") {
+            Ok(Some(m)) => m,
+            Ok(None) => BTreeMap::new(),
+            Err(e) => return Ok(ToolOutput::err(e)),
+        };
+        let raw_summary = opt_str(args, "summary").unwrap_or_default();
+
         let storage_mode = match opt_str(args, "storage_mode") {
             Some(raw) => match StorageMode::parse_strict(&raw) {
                 Ok(m) => m,
@@ -624,11 +631,14 @@ impl AssetWriteTool {
                     } else {
                         StorageMode::ExternalRef
                     }
-                } else if content_raw.is_some() {
+                } else if content_raw.is_some()
+                    || !raw_summary.trim().is_empty()
+                    || !attrs_json.is_empty()
+                {
                     StorageMode::Inline
                 } else {
                     return Ok(ToolOutput::err(
-                        "put could not infer storage_mode: provide source_path, external_path, or content",
+                        "put could not infer storage_mode: provide source_path, external_path, content, summary, or attrs",
                     ));
                 }
             }
@@ -639,13 +649,6 @@ impl AssetWriteTool {
             Err(e) => return Ok(ToolOutput::err(e)),
         };
 
-        let attrs_json = match opt_attrs_map(args, "attrs") {
-            Ok(Some(m)) => m,
-            Ok(None) => BTreeMap::new(),
-            Err(e) => return Ok(ToolOutput::err(e)),
-        };
-
-        let raw_summary = opt_str(args, "summary").unwrap_or_default();
         let raw_tags = opt_str_vec(args, "tags");
         let (title, summary, tags, attrs_json, content_redacted) =
             if sensitivity == Sensitivity::Secret {
@@ -693,8 +696,16 @@ impl AssetWriteTool {
                 )
             }
             StorageMode::Inline => {
-                let Some(txt) = content_redacted else {
-                    return Ok(ToolOutput::err("inline storage_mode requires 'content'"));
+                let txt = if let Some(txt) = content_redacted {
+                    txt
+                } else if !summary.trim().is_empty() {
+                    summary.clone()
+                } else if !attrs_json.is_empty() {
+                    serde_json::to_string(&attrs_json).unwrap_or_default()
+                } else {
+                    return Ok(ToolOutput::err(
+                        "inline storage_mode requires 'content', 'summary', or non-empty 'attrs'",
+                    ));
                 };
                 (None, None, None, Some(txt))
             }

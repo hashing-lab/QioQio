@@ -955,3 +955,49 @@ fn s2_independent_enforce_caps_symbolic_spin_while_s1_remains_shadow() {
     assert!(!det_s2.enforce_exceeded(20_000, 4_499));
     assert!(det_s2.enforce_exceeded(20_000, 4_500));
 }
+
+#[test]
+fn s5_backtrack_churn_separates_linear_analysis_from_mental_simulation() {
+    let linear_prose = "First inspect the contract constructor and storage layout. \
+        The vault tracks user shares against underlying assets using a standard accounting accumulator. \
+        Next verify how deposits mint shares and whether fee rounding favors the protocol. \
+        Finally write a small Foundry test script to validate the boundary condition directly. "
+        .repeat(10);
+    let linear_rate = compute_backtrack_per_kchars(&linear_prose);
+    assert!(
+        linear_rate < 3.0,
+        "healthy linear analysis should stay well below S5 threshold, got {linear_rate}"
+    );
+
+    let churn_prose = "Wait, no, actually if stack pops item A -> frame B -> dict C -> TypeError, \
+        hmm hold on, what if we swap attr -> push -> pop -> build? No! Wait, let me trace again: \
+        actually nope, oops that fails -> argh, try again, wait what if we chain X -> Y -> Z? "
+        .repeat(12);
+    let churn_rate = compute_backtrack_per_kchars(&churn_prose);
+    assert!(
+        churn_rate >= 10.0,
+        "high-backtracking prose simulation should exceed S5 threshold, got {churn_rate}"
+    );
+
+    let cfg = SpinDetectorConfig {
+        mode: SpinDetectorMode::Shadow,
+        warmup_chars: 512,
+        window_chars: 256,
+        consecutive_windows: 2,
+        backtrack_per_kchars_min: 8.0,
+        backtrack_churn_mode: Some(SpinDetectorMode::Enforce),
+        backtrack_churn_max_cap_chars: Some(12_000),
+        ..SpinDetectorConfig::default()
+    };
+
+    let mut det_linear = ReasoningSpinDetector::new(cfg, &[ChatMessage::user("audit")]);
+    det_linear.push(&linear_prose);
+    assert_eq!(det_linear.enforced_tripped(), None);
+
+    let mut det_churn = ReasoningSpinDetector::new(cfg, &[ChatMessage::user("audit")]);
+    det_churn.push(&churn_prose);
+    assert_eq!(det_churn.tripped(), Some(SpinSignalKind::BacktrackChurn));
+    assert_eq!(det_churn.enforced_tripped(), Some(SpinSignalKind::BacktrackChurn));
+    assert_eq!(det_churn.effective_cap_chars(100_000), Some(12_000));
+    assert!(det_churn.observation().s5_backtrack >= 10.0);
+}

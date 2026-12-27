@@ -195,6 +195,12 @@ pub struct SpinDetectorOverrideSpec {
     pub min_cap_chars: Option<usize>,
     pub symbolic_density_mode: Option<SpinMode>,
     pub symbolic_density_max_cap_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_per_kchars_min: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_churn_mode: Option<SpinMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backtrack_churn_max_cap_chars: Option<usize>,
 }
 
 impl SpinDetectorOverrideSpec {
@@ -228,6 +234,42 @@ impl SpinDetectorOverrideSpec {
         }
         if higher.symbolic_density_max_cap_chars.is_some() {
             self.symbolic_density_max_cap_chars = higher.symbolic_density_max_cap_chars;
+        }
+        if higher.backtrack_per_kchars_min.is_some() {
+            self.backtrack_per_kchars_min = higher.backtrack_per_kchars_min;
+        }
+        if higher.backtrack_churn_mode.is_some() {
+            self.backtrack_churn_mode = higher.backtrack_churn_mode;
+        }
+        if higher.backtrack_churn_max_cap_chars.is_some() {
+            self.backtrack_churn_max_cap_chars = higher.backtrack_churn_max_cap_chars;
+        }
+    }
+}
+
+/// Optional adaptive wire-effort downshift cooldown overrides scoped to a matched model family.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EffortDownshiftOverrideSpec {
+    pub watermark_chars: Option<usize>,
+    pub watermark_turns: Option<u32>,
+    pub salvage_turns: Option<u32>,
+    pub clear_below_pct: Option<u8>,
+}
+
+impl EffortDownshiftOverrideSpec {
+    pub fn merge_from(&mut self, higher: &Self) {
+        if higher.watermark_chars.is_some() {
+            self.watermark_chars = higher.watermark_chars;
+        }
+        if higher.watermark_turns.is_some() {
+            self.watermark_turns = higher.watermark_turns;
+        }
+        if higher.salvage_turns.is_some() {
+            self.salvage_turns = higher.salvage_turns;
+        }
+        if higher.clear_below_pct.is_some() {
+            self.clear_below_pct = higher.clear_below_pct;
         }
     }
 }
@@ -330,6 +372,8 @@ pub struct ReasoningGuardOverride {
     pub soft_pacing: Option<SoftPacingOverrideSpec>,
     pub spin: Option<SpinDetectorOverrideSpec>,
     pub supervisor: Option<ReasoningSupervisorOverrideSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_downshift: Option<EffortDownshiftOverrideSpec>,
 }
 
 impl ReasoningGuardOverride {
@@ -376,6 +420,12 @@ impl ReasoningGuardOverride {
             match &mut self.supervisor {
                 Some(base) => base.merge_from(higher_sup),
                 None => self.supervisor = Some(higher_sup.clone()),
+            }
+        }
+        if let Some(higher_ds) = &higher.effort_downshift {
+            match &mut self.effort_downshift {
+                Some(base) => base.merge_from(higher_ds),
+                None => self.effort_downshift = Some(*higher_ds),
             }
         }
     }

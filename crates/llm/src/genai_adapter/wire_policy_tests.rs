@@ -169,14 +169,14 @@ fn clamp_min_effort_and_options_respect_tool_turns_scope_and_minimal_bypass() {
         }]);
     let mut masked_wrapup = make_request("custom-v1", ReasoningEffort::Low, true);
     masked_wrapup.visible_tool_mask = Some(BTreeSet::new());
-    let built = to_genai_options(&masked_wrapup, &cfg, false, None, true, false, true);
+    let built = to_genai_options(&masked_wrapup, &cfg, false, None, true, false, true, true);
     assert_eq!(built.wire_effort_label.as_deref(), Some("low"));
     assert!(!built.sent_budget_tokens);
     assert!(!built.sent_tool_choice_none);
 
     // Even when `preserve_wrapup_tools = true` keeps `tools` on the wire for KV-cache preservation,
     // `has_tools` for `MinEffortFloorScope::ToolTurns` still sees empty effective tools -> stays low.
-    let built_preserved = to_genai_options(&masked_wrapup, &cfg, false, None, true, true, true);
+    let built_preserved = to_genai_options(&masked_wrapup, &cfg, false, None, true, true, true, true);
     assert_eq!(built_preserved.wire_effort_label.as_deref(), Some("low"));
     assert!(built_preserved.sent_tool_choice_none);
 }
@@ -1052,4 +1052,81 @@ async fn web_search_wire_alias_prevents_genai_builtin_hijack_and_round_trips_cle
         .clone();
     assert_eq!(hist_tool_use["type"], "tool_use");
     assert_eq!(hist_tool_use["name"], "web_search_query");
+}
+
+#[tokio::test]
+async fn minimal_salvage_uses_wrapup_thinking_budget_when_configured() {
+    let ok_body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"glm-5.3","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}"#;
+    let (base_url, server) =
+        spawn_recording_http_server(vec![("200 OK", "application/json", ok_body)]).await;
+
+    let provider = GenaiLlmProvider::new(
+        GenaiProviderConfig::new("glm-salvage")
+            .with_endpoint(
+                EndpointOverride::new()
+                    .with_base_url(base_url)
+                    .with_adapter_kind("anthropic")
+                    .with_api_key("test-key"),
+            )
+            .with_model_wire_overrides(vec![ModelWireOverride {
+                model_pattern: "glm-5*".to_owned(),
+                min_reasoning_effort: Some(ReasoningEffort::Medium),
+                max_reasoning_effort: Some(ReasoningEffort::High),
+                min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
+                anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
+                thinking_budget_tokens: Some(RoleBudgetTokens {
+                    probe: Some(10_240),
+                    focus: Some(16_384),
+                    wrapup: Some(1_024),
+                    synthesizer: Some(2_048),
+                }),
+            }]),
+    )
+    .unwrap();
+
+    // Even inside a Focus thinking-budget scope (16384), Minimal salvage MUST use wrapup (1024)
+    // instead of inheriting 16384 or omitting thinking.budget_tokens completely.
+    let mut req = make_request("glm-5.3", ReasoningEffort::Minimal, true);
+    req.max_tokens = Some(8192);
+    scope_thinking_budget_tokens(16_384, provider.complete(req))
+        .await
+        .expect("salvage complete ok");
+
+    let bodies = server.await.unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["output_config"]["effort"], "low");
+    assert_eq!(bodies[0]["thinking"]["budget_tokens"], 1024);
+}
+
+#[tokio::test]
+async fn wire_salvage_force_tool_use_emits_required_and_skips_when_anthropic_thinking_active() {
+    // 1. OpenAI-compatible endpoint receives `tool_choice: "required"` during forced salvage.
+    let oai_cfg = GenaiProviderConfig::new("openai");
+    let oai_req = make_request("gpt-5", ReasoningEffort::Minimal, true);
+    let built_oai = crate::reasoning_guard_obs::scope_force_tool_use(true, async {
+        to_genai_options(&oai_req, &oai_cfg, true, None, true, false, true, true)
+    })
+    .await;
+    assert!(built_oai.sent_tool_choice_required);
+
+    // 2. Anthropic endpoint with active thinking skips forced `tool_choice` to avoid API 400.
+    let anth_cfg = GenaiProviderConfig::new("anthropic")
+        .with_anthropic_effort_relay(AnthropicEffortRelayMode::OutputConfigEffort)
+        .with_model_wire_overrides(vec![ModelWireOverride {
+            model_pattern: "glm-5*".to_owned(),
+            min_reasoning_effort: Some(ReasoningEffort::Low),
+            max_reasoning_effort: Some(ReasoningEffort::High),
+            min_effort_floor_scope: Some(MinEffortFloorScope::ToolTurns),
+            anthropic_effort_relay: Some(AnthropicEffortRelayMode::OutputConfigEffort),
+            thinking_budget_tokens: Some(RoleBudgetTokens {
+                wrapup: Some(1024),
+                ..RoleBudgetTokens::default()
+            }),
+        }]);
+    let anth_req = make_request("glm-5.3", ReasoningEffort::Minimal, true);
+    let built_anth = crate::reasoning_guard_obs::scope_force_tool_use(true, async {
+        to_genai_options(&anth_req, &anth_cfg, true, Some(4096), true, false, true, true)
+    })
+    .await;
+    assert!(!built_anth.sent_tool_choice_required);
 }

@@ -1324,32 +1324,50 @@ impl LlmProvider for FailoverProviderPool {
                             self.record_success(idx);
                             self.rate_limit_tracker.observe_success();
                             let (tx, rx) = tokio::sync::mpsc::channel(64);
-                            // Once a chunk is forwarded, this attempt owns the
-                            // stream. Later errors are forwarded without failover.
-                            let tracker = Arc::clone(&self.rate_limit_tracker);
-                            tokio::spawn(async move {
-                                let mut item = Ok(first_chunk);
-                                loop {
-                                    if let Err(err) = &item
-                                        && is_rate_limit_error(err)
-                                    {
-                                        tracker.observe_429();
+                            if self.rate_limit_max_retries > 0 {
+                                let retry_ctx =
+                                    crate::failover_stream_retry::MidStreamRetryContext::from_pool(
+                                        self,
+                                    );
+                                tokio::spawn(
+                                    crate::failover_stream_retry::forward_stream_with_mid_stream_retry(
+                                        retry_ctx,
+                                        request,
+                                        inner_rx,
+                                        first_chunk,
+                                        retry_attempt,
+                                        tx,
+                                    ),
+                                );
+                            } else {
+                                // Zero-retry pools forward mid-stream errors directly without failover.
+                                let tracker = Arc::clone(&self.rate_limit_tracker);
+                                tokio::spawn(async move {
+                                    let mut item = Ok(first_chunk);
+                                    loop {
+                                        if let Err(err) = &item
+                                            && is_rate_limit_error(err)
+                                        {
+                                            tracker.observe_429();
+                                        }
+                                        let terminal = matches!(
+                                            &item,
+                                            Ok(qioqio_core::LlmStreamChunk::Done(_))
+                                        );
+                                        if tx.send(item).await.is_err() || terminal {
+                                            break;
+                                        }
+                                        item = tokio::select! {
+                                            biased;
+                                            _ = tx.closed() => break,
+                                            next = inner_rx.recv() => match next {
+                                                Some(next) => next,
+                                                None => break,
+                                            },
+                                        };
                                     }
-                                    let terminal =
-                                        matches!(&item, Ok(qioqio_core::LlmStreamChunk::Done(_)));
-                                    if tx.send(item).await.is_err() || terminal {
-                                        break;
-                                    }
-                                    item = tokio::select! {
-                                        biased;
-                                        _ = tx.closed() => break,
-                                        next = inner_rx.recv() => match next {
-                                            Some(next) => next,
-                                            None => break,
-                                        },
-                                    };
-                                }
-                            });
+                                });
+                            }
                             return Ok(rx);
                         }
                         Some(Err(err)) => {

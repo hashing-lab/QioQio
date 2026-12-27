@@ -718,3 +718,149 @@ async fn salvage_event_sink_captures_full_aborted_reasoning_stream() {
     assert!(!events[0].captured_truncated);
     assert_eq!(events[0].reasoning_chars, payload_a.chars().count());
 }
+
+#[tokio::test]
+async fn runaway_salvage_stream_is_capped_into_recoverable_length_turn() {
+    let primary_runaway = vec![
+        LlmStreamChunk::ReasoningDelta("A".repeat(120)),
+        LlmStreamChunk::ReasoningDelta("B".repeat(120)),
+        LlmStreamChunk::Done(text_response("never", "test-model")),
+    ];
+    let salvage_runaway = vec![
+        LlmStreamChunk::ReasoningDelta("C".repeat(60)),
+        LlmStreamChunk::ReasoningDelta("D".repeat(60)),
+        LlmStreamChunk::ReasoningDelta("E".repeat(60)),
+        LlmStreamChunk::Done(text_response("never-reached", "test-model")),
+    ];
+    let inner = Arc::new(ScriptedStreamProvider::new(
+        vec![primary_runaway, salvage_runaway],
+        Duration::ZERO,
+    ));
+    let guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>,
+        ReasoningPhaseGuardConfig {
+            enabled: true,
+            probe: ReasoningPhaseLimits {
+                max_reasoning_chars: 100,
+                max_reasoning_secs: 0,
+            },
+            wrapup: ReasoningPhaseLimits {
+                max_reasoning_chars: 100,
+                max_reasoning_secs: 0,
+            },
+            salvage_settle_delay_ms: 0,
+            repetition: RepetitionDetectorConfig::disabled(),
+            ..ReasoningPhaseGuardConfig::default()
+        },
+    );
+
+    let mut stream = scope_reasoning_guard_tier(
+        ReasoningGuardTier::Probe,
+        guard.stream(sample_request(ReasoningEffort::High)),
+    )
+    .await
+    .unwrap();
+
+    let mut saw_reset = false;
+    let mut final_resp = None;
+    while let Some(item) = stream.recv().await {
+        match item.unwrap() {
+            LlmStreamChunk::Reset { .. } => saw_reset = true,
+            LlmStreamChunk::Done(resp) => final_resp = Some(resp),
+            _ => {}
+        }
+    }
+    let resp = final_resp.expect("capped salvage must still yield recoverable Done response");
+    assert!(saw_reset, "must emit Reset before returning capped salvage turn");
+    assert_eq!(resp.finish_reason, FinishReason::Length);
+    assert!(resp.content.contains("[reasoning_guard_salvage_capped]"));
+    assert_eq!(
+        resp.tool_calls.len(),
+        1,
+        "tool-bearing capped salvage must emit a truncated placeholder call so HarnessEngine continues instead of terminating"
+    );
+    assert_eq!(inner.recorded_calls().len(), 2);
+}
+
+#[tokio::test]
+async fn effort_downshift_arms_on_long_turn_downshifts_next_and_clears_on_concise_turn() {
+    let long_reasoning = "r".repeat(600);
+    let short_reasoning = "ok".to_owned();
+    let mk_done = |txt: &str| LlmResponse {
+        model: "test-model".to_owned(),
+        content: txt.to_owned(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        finish_reason: FinishReason::Stop,
+        usage: TokenUsage::default(),
+        opaque_state: None,
+    };
+    let inner = Arc::new(ScriptedStreamProvider::new(
+        vec![
+            // Turn 1: exceeds watermark (500 chars) -> arms 2 downshift turns.
+            vec![
+                LlmStreamChunk::ReasoningDelta(long_reasoning),
+                LlmStreamChunk::TextDelta("step 1".to_owned()),
+                LlmStreamChunk::Done(mk_done("step 1")),
+            ],
+            // Turn 2: should be downshifted to Low; concise output (< 50% watermark) clears cooldown early.
+            vec![
+                LlmStreamChunk::ReasoningDelta(short_reasoning),
+                LlmStreamChunk::TextDelta("step 2".to_owned()),
+                LlmStreamChunk::Done(mk_done("step 2")),
+            ],
+            // Turn 3: cooldown cleared early -> stays at requested High.
+            vec![
+                LlmStreamChunk::TextDelta("step 3".to_owned()),
+                LlmStreamChunk::Done(mk_done("step 3")),
+            ],
+        ],
+        Duration::ZERO,
+    ));
+    let guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner) as Arc<dyn LlmProvider>,
+        ReasoningPhaseGuardConfig {
+            probe: ReasoningPhaseLimits {
+                max_reasoning_chars: 10_000,
+                max_reasoning_secs: 0,
+            },
+            focus: ReasoningPhaseLimits {
+                max_reasoning_chars: 10_000,
+                max_reasoning_secs: 0,
+            },
+            effort_downshift: EffortDownshiftConfig {
+                watermark_chars: 500,
+                watermark_turns: 2,
+                salvage_turns: 3,
+                clear_below_pct: 50,
+            },
+            repetition: RepetitionDetectorConfig::disabled(),
+            ..ReasoningPhaseGuardConfig::default()
+        },
+    );
+
+    for _ in 0..3 {
+        let mut s = scope_reasoning_guard_tier(
+            ReasoningGuardTier::Focus,
+            guard.stream(sample_request(ReasoningEffort::High)),
+        )
+        .await
+        .unwrap();
+        while s.recv().await.is_some() {}
+    }
+
+    let calls = inner.recorded_calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[0].reasoning_effort, Some(ReasoningEffort::High));
+    assert_eq!(
+        calls[1].reasoning_effort,
+        Some(ReasoningEffort::Low),
+        "turn after watermark breach must hard-downshift effort to Low"
+    );
+    assert_eq!(
+        calls[2].reasoning_effort,
+        Some(ReasoningEffort::High),
+        "concise turn below clear_below_pct must restore requested effort"
+    );
+    assert_eq!(guard.metrics().effort_downshifted_count(), 1);
+}

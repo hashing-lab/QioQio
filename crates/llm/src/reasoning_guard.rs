@@ -16,7 +16,7 @@
 //!   `ReasoningEffort::Minimal`, and dynamic tail prohibitions (skill-supplied or generic default).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,7 +38,7 @@ pub use crate::reasoning_guard_obs::{
 pub(crate) use crate::reasoning_guard_obs::{effort_label, record_active_wire_effort};
 use crate::reasoning_guard_obs::{
     ReasoningDeltaCounter, current_call_hook, emit_reasoning_observation, resolve_wire_effort,
-    scope_wire_effort_slot,
+    scope_force_tool_use, scope_wire_effort_slot,
 };
 use crate::reasoning_repetition::{ReasoningRepetitionDetector, RepetitionDetectorConfig};
 use crate::reasoning_spin::{
@@ -86,6 +86,63 @@ impl ReasoningPhaseLimits {
     }
 }
 
+/// Adaptive wire-effort downshift policy: when a tool-bearing `Probe`/`Focus` turn exceeds
+/// `watermark_chars` of pure reasoning (or triggers a salvage), subsequent tool-bearing turns are
+/// temporarily downshifted to `ReasoningEffort::Low` so mandatory-thinking gateways naturally
+/// emit shorter, tool-driven steps rather than continuing runaway deliberation.
+///
+/// Default is disabled (`watermark_turns == 0 && salvage_turns == 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffortDownshiftConfig {
+    /// Pure-reasoning char threshold that arms `watermark_turns` of `Low` effort (`0` disables).
+    pub watermark_chars: usize,
+    /// Number of subsequent tool-bearing turns to downshift after a watermark breach (`0` disables).
+    pub watermark_turns: u32,
+    /// Number of subsequent tool-bearing turns to downshift after any salvage (`0` disables).
+    pub salvage_turns: u32,
+    /// Percentage of `watermark_chars` below which a clean turn clears remaining cooldown early
+    /// (`0` disables early clear).
+    pub clear_below_pct: u8,
+}
+
+impl EffortDownshiftConfig {
+    pub fn is_active(self) -> bool {
+        (self.watermark_chars > 0 && self.watermark_turns > 0) || self.salvage_turns > 0
+    }
+}
+
+/// Optional per-model override fields merged onto [`EffortDownshiftConfig`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffortDownshiftOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvage_turns: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_below_pct: Option<u8>,
+}
+
+impl EffortDownshiftOverride {
+    pub fn apply_to(self, cfg: &mut EffortDownshiftConfig) {
+        if let Some(v) = self.watermark_chars {
+            cfg.watermark_chars = v;
+        }
+        if let Some(v) = self.watermark_turns {
+            cfg.watermark_turns = v;
+        }
+        if let Some(v) = self.salvage_turns {
+            cfg.salvage_turns = v;
+        }
+        if let Some(v) = self.clear_below_pct {
+            cfg.clear_below_pct = v.min(100);
+        }
+    }
+}
+
 /// Optional per-model override rule applied inside [`ReasoningPhaseGuardProvider`].
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ReasoningGuardModelOverride {
@@ -118,6 +175,8 @@ pub struct ReasoningGuardModelOverride {
     pub spin: Option<SpinDetectorOverride>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supervisor: Option<ReasoningSupervisorOverride>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_downshift: Option<EffortDownshiftOverride>,
 }
 
 /// Typed configuration for [`ReasoningPhaseGuardProvider`].
@@ -143,6 +202,8 @@ pub struct ReasoningPhaseGuardConfig {
     pub spin: SpinDetectorConfig,
     #[serde(default)]
     pub supervisor: ReasoningSupervisorConfig,
+    #[serde(default)]
+    pub effort_downshift: EffortDownshiftConfig,
     /// Optional domain prohibitions sourced from active `SKILL.md` frontmatter
     /// (`prohibitions.on_reasoning_guard`); falls back to [`DEFAULT_REASONING_PROHIBITION`].
     #[serde(default)]
@@ -174,6 +235,7 @@ impl Default for ReasoningPhaseGuardConfig {
             repetition: RepetitionDetectorConfig::default(),
             spin: SpinDetectorConfig::default(),
             supervisor: ReasoningSupervisorConfig::default(),
+            effort_downshift: EffortDownshiftConfig::default(),
             prohibitions: Vec::new(),
             model_overrides: Vec::new(),
         }
@@ -272,6 +334,9 @@ impl ReasoningPhaseGuardConfig {
             if let Some(ref supervisor_override) = rule.supervisor {
                 supervisor_override.apply_to(&mut eff.supervisor);
             }
+            if let Some(downshift_override) = rule.effort_downshift {
+                downshift_override.apply_to(&mut eff.effort_downshift);
+            }
         }
         eff
     }
@@ -302,6 +367,7 @@ pub struct ReasoningPhaseGuardMetrics {
     supervisor_continues: AtomicU64,
     supervisor_aborts: AtomicU64,
     supervisor_errors: AtomicU64,
+    effort_downshifted: AtomicU64,
 }
 
 impl ReasoningPhaseGuardMetrics {
@@ -331,6 +397,14 @@ impl ReasoningPhaseGuardMetrics {
 
     pub fn supervisor_errors_count(&self) -> u64 {
         self.supervisor_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn effort_downshifted_count(&self) -> u64 {
+        self.effort_downshifted.load(Ordering::Relaxed)
+    }
+
+    fn record_effort_downshift(&self) {
+        self.effort_downshifted.fetch_add(1, Ordering::Relaxed);
     }
 
     fn record_supervisor_check(&self) {
@@ -525,6 +599,7 @@ fn build_salvage_request(
     original: &LlmRequest,
     tier: ReasoningGuardTier,
     reason: SalvageTrigger,
+    spin_signal: Option<SpinSignalKind>,
     excerpt: &str,
     prohibitions: &[String],
     supervisor_guidance: Option<&str>,
@@ -537,17 +612,20 @@ fn build_salvage_request(
     } else {
         "Stop deliberating immediately and emit your next concrete tool/script call (or final structured JSON verdict if ready) right now. Keep internal reasoning ultra-brief (<= 3 lines)."
     };
-    let reason_summary = match reason {
-        SalvageTrigger::RepetitiveSimulation => {
+    let reason_summary = match (reason, spin_signal) {
+        (SalvageTrigger::RepetitiveSimulation, _) => {
             "Your prior internal reasoning entered a repetitive manual calculation/simulation loop and was aborted early."
         }
-        SalvageTrigger::SpinDetected => {
+        (SalvageTrigger::SpinDetected, Some(SpinSignalKind::BacktrackChurn)) => {
+            "Your prior internal reasoning entered a high-backtracking mental-simulation loop and was aborted early. Stop tracing in prose and execute a small script or tool probe to observe real behavior directly."
+        }
+        (SalvageTrigger::SpinDetected, _) => {
             "Your prior internal reasoning stalled without forward progress and was aborted early."
         }
-        SalvageTrigger::SupervisorAborted => {
+        (SalvageTrigger::SupervisorAborted, _) => {
             "A reasoning supervisor detected that your prior internal deliberation became unproductive and aborted it early."
         }
-        SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded => {
+        (SalvageTrigger::CharsExceeded | SalvageTrigger::SecsExceeded, _) => {
             "Your prior internal deliberation exceeded the single-turn reasoning cap and was cut short."
         }
     };
@@ -609,6 +687,7 @@ pub struct ReasoningPhaseGuardProvider {
     salvage_sink: Option<SalvageEventSink>,
     config: ReasoningPhaseGuardConfig,
     metrics: Arc<ReasoningPhaseGuardMetrics>,
+    effort_downshift_remaining: Arc<AtomicU32>,
 }
 
 impl std::fmt::Debug for ReasoningPhaseGuardProvider {
@@ -636,6 +715,7 @@ impl ReasoningPhaseGuardProvider {
             salvage_sink: None,
             config,
             metrics: Arc::new(ReasoningPhaseGuardMetrics::default()),
+            effort_downshift_remaining: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -664,6 +744,48 @@ impl ReasoningPhaseGuardProvider {
     pub fn salvaged_count(&self) -> u64 {
         self.metrics.salvaged_count()
     }
+
+    pub fn effort_downshift_remaining_turns(&self) -> u32 {
+        self.effort_downshift_remaining.load(Ordering::Relaxed)
+    }
+}
+
+fn update_effort_downshift_state(
+    remaining: &AtomicU32,
+    cfg: EffortDownshiftConfig,
+    tier: ReasoningGuardTier,
+    has_tools: bool,
+    obs_chars: usize,
+    ended_by: ReasoningEndedBy,
+) {
+    if !cfg.is_active()
+        || !has_tools
+        || !matches!(tier, ReasoningGuardTier::Probe | ReasoningGuardTier::Focus)
+    {
+        return;
+    }
+    match ended_by {
+        ReasoningEndedBy::Salvaged(_) => {
+            if cfg.salvage_turns > 0 {
+                remaining.fetch_max(cfg.salvage_turns, Ordering::Relaxed);
+            }
+        }
+        ReasoningEndedBy::Substantive | ReasoningEndedBy::StreamEnd => {
+            if cfg.watermark_chars > 0 && obs_chars >= cfg.watermark_chars && cfg.watermark_turns > 0
+            {
+                remaining.fetch_max(cfg.watermark_turns, Ordering::Relaxed);
+            } else if cfg.watermark_chars > 0
+                && cfg.clear_below_pct > 0
+                && obs_chars.saturating_mul(100)
+                    <= cfg
+                        .watermark_chars
+                        .saturating_mul(usize::from(cfg.clear_below_pct))
+            {
+                remaining.store(0, Ordering::Relaxed);
+            }
+        }
+        ReasoningEndedBy::Error => {}
+    }
 }
 
 #[async_trait]
@@ -676,7 +798,7 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         self.inner.complete(request).await
     }
 
-    async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
+    async fn stream(&self, mut request: LlmRequest) -> CoreResult<LlmStream> {
         let eff_cfg = self.config.effective_for_model(&request.model);
         if !eff_cfg.enabled || is_reasoning_salvage_suppressed() {
             return self.inner.stream(request).await;
@@ -686,13 +808,42 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             current_reasoning_phase_limits().unwrap_or_else(|| eff_cfg.limits_for(tier));
         let call_hook = current_call_hook();
         let supervisor_active = eff_cfg.supervisor.is_active(tier);
+        let downshift_cfg = eff_cfg.effort_downshift;
         if limits.is_unbounded()
             && !eff_cfg.repetition.is_enabled()
             && !eff_cfg.spin.is_active()
             && !supervisor_active
+            && !downshift_cfg.is_active()
             && call_hook.is_none()
         {
             return self.inner.stream(request).await;
+        }
+
+        let has_tools = !request.effective_tools().is_empty();
+        if downshift_cfg.is_active()
+            && has_tools
+            && matches!(tier, ReasoningGuardTier::Probe | ReasoningGuardTier::Focus)
+            && matches!(
+                request.reasoning_effort,
+                None | Some(
+                    ReasoningEffort::Medium | ReasoningEffort::High | ReasoningEffort::Max
+                )
+            )
+            && let Ok(prev) = self.effort_downshift_remaining.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |cur| cur.checked_sub(1),
+            )
+        {
+            request.reasoning_effort = Some(ReasoningEffort::Low);
+            self.metrics.record_effort_downshift();
+            tracing::info!(
+                target: "reasoning_guard",
+                model = %request.model,
+                tier = tier.as_str(),
+                remaining_after = prev - 1,
+                "reasoning_effort_downshifted_to_low"
+            );
         }
 
         let wire_effort_slot: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -725,9 +876,11 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::clone(&self.inner));
         let metrics = Arc::clone(&self.metrics);
+        let downshift_remaining = Arc::clone(&self.effort_downshift_remaining);
         let salvage_sink = self.salvage_sink.clone();
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
+        let salvage_max_chars = eff_cfg.wrapup.max_reasoning_chars;
         let settle_delay_ms = eff_cfg.salvage_settle_delay_ms;
         let repetition_cfg = eff_cfg.repetition;
         let supervisor_cfg = eff_cfg.supervisor;
@@ -738,7 +891,6 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         } else {
             String::new()
         };
-        let has_tools = !request.effective_tools().is_empty();
         let supervisor_model = supervisor_cfg
             .model
             .clone()
@@ -1150,6 +1302,14 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                 cache_read,
                             ),
                         };
+                        update_effort_downshift_state(
+                            &downshift_remaining,
+                            downshift_cfg,
+                            tier,
+                            has_tools,
+                            obs.chars,
+                            obs.ended_by,
+                        );
                         emit_reasoning_observation(call_hook.as_deref(), obs);
                         let _ = tx.send(Ok(LlmStreamChunk::Done(resp))).await;
                         return;
@@ -1190,6 +1350,14 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                         None,
                     )
                 });
+                update_effort_downshift_state(
+                    &downshift_remaining,
+                    downshift_cfg,
+                    tier,
+                    has_tools,
+                    obs.chars,
+                    obs.ended_by,
+                );
                 emit_reasoning_observation(call_hook.as_deref(), obs);
                 return;
             };
@@ -1223,6 +1391,14 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             if let Some(hook) = &call_hook {
                 hook.record(reason);
             }
+            update_effort_downshift_state(
+                &downshift_remaining,
+                downshift_cfg,
+                tier,
+                has_tools,
+                salvage_obs.chars,
+                salvage_obs.ended_by,
+            );
             emit_reasoning_observation(call_hook.as_deref(), salvage_obs);
             tracing::warn!(
                 tier = ?tier,
@@ -1236,7 +1412,8 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
 
             let excerpt = match (reason, supervisor_pathology, spin_signal) {
                 (SalvageTrigger::SupervisorAborted, Some(SupervisorPathology::ManualSimulation), _)
-                | (SalvageTrigger::RepetitiveSimulation, _, _) => {
+                | (SalvageTrigger::RepetitiveSimulation, _, _)
+                | (SalvageTrigger::SpinDetected, _, Some(SpinSignalKind::BacktrackChurn)) => {
                     acc.render_head_only_limited(head_limit)
                 }
                 (SalvageTrigger::SupervisorAborted, Some(SupervisorPathology::ContextEcho), _)
@@ -1273,13 +1450,91 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                 &request,
                 tier,
                 reason,
+                spin_signal,
                 &excerpt,
                 &prohibitions,
                 supervisor_guidance.as_deref(),
             );
-            match inner.stream(salvage_req).await {
+            let force_tool_use = has_tools && tier != ReasoningGuardTier::WrapUp;
+            match scope_force_tool_use(force_tool_use, inner.stream(salvage_req)).await {
                 Ok(mut salvage_stream) => {
+                    let mut salvage_reasoning_chars: usize = 0;
+                    let mut salvage_saw_substantive = false;
+                    let mut salvage_emitted_preview = false;
                     while let Some(chunk) = salvage_stream.recv().await {
+                        match &chunk {
+                            Ok(LlmStreamChunk::ReasoningDelta(delta))
+                                if !salvage_saw_substantive =>
+                            {
+                                salvage_reasoning_chars =
+                                    salvage_reasoning_chars.saturating_add(delta.chars().count());
+                                if salvage_max_chars > 0
+                                    && salvage_reasoning_chars > salvage_max_chars
+                                {
+                                    tracing::warn!(
+                                        tier = ?tier,
+                                        salvage_reasoning_chars,
+                                        salvage_max_chars,
+                                        "reasoning_phase_salvage_capped: aborting runaway salvage stream and returning recoverable Length turn"
+                                    );
+                                    drop(salvage_stream);
+                                    if salvage_emitted_preview
+                                        && tx
+                                            .send(Ok(LlmStreamChunk::Reset {
+                                                reason: "Salvage stream exceeded pure-reasoning cap; yielding recoverable turn".to_owned(),
+                                            }))
+                                            .await
+                                            .is_err()
+                                    {
+                                        break;
+                                    }
+                                    let placeholder_tools = request
+                                        .effective_tools()
+                                        .first()
+                                        .map(|spec| {
+                                            vec![qioqio_core::ToolCallSpec {
+                                                call_id: qioqio_core::ToolCallId::from(
+                                                    "salvage-capped-0",
+                                                ),
+                                                name: spec.name.clone(),
+                                                arguments: serde_json::json!({
+                                                    "__qioqio_salvage_capped": true
+                                                }),
+                                                opaque_state: None,
+                                            }]
+                                        })
+                                        .unwrap_or_default();
+                                    let _ = tx
+                                        .send(Ok(LlmStreamChunk::Done(LlmResponse {
+                                            model: request.model.clone(),
+                                            content: "[reasoning_guard_salvage_capped] Salvage retry exceeded the pure-reasoning budget without emitting a tool call or answer. Emit ONE concrete tool call or final answer immediately.".to_owned(),
+                                            reasoning_content: (!excerpt.is_empty())
+                                                .then_some(excerpt.clone()),
+                                            tool_calls: placeholder_tools,
+                                            finish_reason: qioqio_core::FinishReason::Length,
+                                            usage: qioqio_core::TokenUsage::default(),
+                                            opaque_state: None,
+                                        })))
+                                        .await;
+                                    break;
+                                }
+                                salvage_emitted_preview = true;
+                            }
+                            Ok(LlmStreamChunk::TextDelta(t)) if !t.trim().is_empty() => {
+                                salvage_saw_substantive = true;
+                                salvage_emitted_preview = true;
+                            }
+                            Ok(LlmStreamChunk::ToolCallDelta { .. }) => {
+                                salvage_saw_substantive = true;
+                                salvage_emitted_preview = true;
+                            }
+                            Ok(LlmStreamChunk::Reset { .. }) => {
+                                salvage_reasoning_chars = 0;
+                                salvage_saw_substantive = false;
+                                salvage_emitted_preview = false;
+                            }
+                            _ => {}
+                        }
                         if tx.send(chunk).await.is_err() {
                             break;
                         }

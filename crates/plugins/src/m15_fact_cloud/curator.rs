@@ -18,6 +18,7 @@ use crate::m08_clean_critic::{CitationRef, CitationVerifier};
 use crate::m10_safety_guard::Redactor;
 
 const MAX_HARVESTED_FACTS_PER_SESSION: usize = 12;
+const MAX_RUNTIME_HARVEST_FACTS: usize = 4;
 const MAX_HARVEST_TITLE_CHARS: usize = 120;
 const MAX_HARVEST_CLAIM_CHARS: usize = 480;
 const MAX_EVIDENCE_PER_FACT: usize = 4;
@@ -35,6 +36,10 @@ pub struct SessionHarvestInput {
     pub final_output: String,
     pub earlier_responses: Vec<String>,
     pub blackboard_findings: Vec<(String, String, Vec<String>)>,
+    /// Verified runtime tool-result event locators (`(locator, summary)`) captured from the
+    /// session's append-only `EventLog`. Enables domain-agnostic fallback harvesting of
+    /// structured session deliverables when a run has no local workspace `path:line` files.
+    pub runtime_evidence: Vec<(String, String)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -552,6 +557,102 @@ fn collect_candidates_from_text(
     }
 }
 
+fn extract_backtick_identifier(text: &str) -> Option<String> {
+    let mut rest = text;
+    while let Some(start) = rest.find('`') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('`') else {
+            break;
+        };
+        let token = after[..end].trim();
+        let valid = token.len() >= 3
+            && token.len() <= 48
+            && !token.chars().any(char::is_whitespace)
+            && !token.contains('{')
+            && !token.contains('}')
+            && token.chars().any(|c| c.is_ascii_alphanumeric());
+        if valid {
+            return Some(token.to_owned());
+        }
+        rest = &after[end + 1..];
+    }
+    None
+}
+
+fn collect_runtime_deliverable_candidates(
+    final_output: &str,
+    subject: &str,
+    runtime_evidence: &[(String, String)],
+    out: &mut Vec<HarvestedCandidate>,
+    seen_keys: &mut BTreeSet<(String, String)>,
+) {
+    let evidence: Vec<NewEvidenceInput> = runtime_evidence
+        .iter()
+        .take(2)
+        .filter(|(loc, _)| !loc.trim().is_empty())
+        .map(|(loc, summary)| NewEvidenceInput {
+            relation: Default::default(),
+            evidence_kind: EvidenceKind::RuntimeTrace,
+            locator: loc.clone(),
+            content_sha256: None,
+            summary: if summary.trim().is_empty() {
+                "verified runtime tool execution trace from session".to_owned()
+            } else {
+                clip_clean_text(summary, 160)
+            },
+            upstream_lineage_key: None,
+            ext: BTreeMap::new(),
+        })
+        .collect();
+    if evidence.is_empty() {
+        return;
+    }
+
+    let fallback_subject = subject.trim();
+    for (heading, body) in split_markdown_sections(final_output) {
+        if out.len() >= MAX_RUNTIME_HARVEST_FACTS {
+            break;
+        }
+        let combined = format!("{heading}\n{body}");
+        // Anti-hallucination invariant: if a section cites file paths that failed disk
+        // verification in Pass 1-3, never bypass citation verification via runtime fallback.
+        if !CitationVerifier::extract_citations(&combined).is_empty() {
+            continue;
+        }
+        let body_plain = clip_clean_text(&strip_fenced_code_blocks(&body), MAX_HARVEST_CLAIM_CHARS);
+        let title = clip_clean_text(&heading, MAX_HARVEST_TITLE_CHARS);
+        if title.len() < 4 || body_plain.len() < 40 {
+            continue;
+        }
+        let raw_anchor = extract_backtick_identifier(&heading)
+            .or_else(|| extract_backtick_identifier(&body_plain))
+            .unwrap_or_else(|| {
+                if !fallback_subject.is_empty() {
+                    fallback_subject.to_owned()
+                } else {
+                    "runtime".to_owned()
+                }
+            });
+        let surface = format!("runtime://{raw_anchor}");
+        let component = raw_anchor
+            .split([':', '/', '.', '#'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(&raw_anchor)
+            .to_owned();
+        let key = (surface.to_ascii_lowercase(), title.to_ascii_lowercase());
+        if !seen_keys.insert(key) {
+            continue;
+        }
+        out.push(HarvestedCandidate {
+            title,
+            claim: body_plain,
+            surface,
+            component,
+            evidence: evidence.clone(),
+        });
+    }
+}
+
 /// Deterministically harvests grounded, disk-verified `Staged` fact candidates from a completed
 /// session's deliverables (final output, referenced workspace `.md` reports, earlier substantive
 /// lineage responses when the final turn is a close-out stub, and structured blackboard findings).
@@ -650,6 +751,16 @@ pub fn harvest_session_candidates(
             component: citation_component(primary),
             evidence,
         });
+    }
+
+    if candidates.is_empty() && !input.runtime_evidence.is_empty() && !final_trimmed.is_empty() {
+        collect_runtime_deliverable_candidates(
+            final_trimmed,
+            &input.subject,
+            &input.runtime_evidence,
+            &mut candidates,
+            &mut seen_keys,
+        );
     }
 
     if candidates.is_empty() {

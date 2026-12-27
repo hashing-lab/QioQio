@@ -827,3 +827,98 @@ fn m15_passive_recall_disambiguates_ambiguous_umbrella_cues_without_hurting_unam
         "exact match must not leak sibling sub-components: {passive_exact}"
     );
 }
+
+#[tokio::test]
+async fn inline_curator_harvests_runtime_deliverable_with_trace_and_rejects_unverified_paths() {
+    use super::FactCuratorMode;
+    use qioqio_core::{AgentRunOutcome, EventEnvelope, EventPayload, ExecutorKind, ToolCallId, ToolOutput};
+    use qioqio_facts::{EvidenceKind, FactQuery, FactStore};
+    use tempfile::TempDir;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("empty_ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let facts_dir = tmp.path().join("facts_runtime");
+
+    let cfg = FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/runtime-test".to_owned()],
+        write_vault: "engagement/runtime-test".to_owned(),
+        allow_agent_writes: false,
+        auto_harvest_m14_on_stop: false,
+        curator_mode: FactCuratorMode::Inline,
+        curator_timeout_ms: 5_000,
+        ..FactCloudPluginConfig::default()
+    };
+    let plugin = FactCloudPlugin::new(cfg);
+
+    // Record a real successful ToolResult event in the session EventLog.
+    let pctx = test_plugin_ctx(&ws);
+    let ev = EventEnvelope::new(
+        None,
+        pctx.agent_id.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from("call_rt_1"),
+            tool_name: "bash_pty".to_owned(),
+            output: ToolOutput::ok("HTTP/1.1 200 OK"),
+            duration_ms: 12,
+        },
+    );
+    let head = ev.id.clone();
+    pctx.event_log.append(ev).await.unwrap();
+
+    let mut outcome = AgentRunOutcome {
+        task_id: qioqio_core::TaskId::new(),
+        agent_id: pctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        termination: qioqio_core::RunTermination::Completed,
+        steps: 4,
+        final_output: "## Protocol Framing Difference on `proxy_edge:8080`\n\nThe upstream `proxy_edge:8080` service forwards chunked bodies while preserving duplicate headers; observed api_key=sk-test-secret-12345678901234567890 in debug echo.\n\n## Hallucinated File Claim\n\nSee src/nonexistent_module.rs:42 for the fabricated handler.\n".to_owned(),
+        usage: qioqio_core::TokenUsage::default(),
+        head_event_id: Some(head),
+        verified: true,
+    };
+    plugin.after_agent(&pctx, &mut outcome).await.unwrap();
+
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    let hits = store
+        .search(&FactQuery {
+            query: "proxy_edge framing".to_owned(),
+            vaults: vec!["engagement/runtime-test".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        hits.verified_and_active.len(),
+        1,
+        "expected 1 active runtime-harvested fact, got: {hits:?}"
+    );
+    let fact = &hits.verified_and_active[0].fact;
+    assert_eq!(fact.surface, "runtime://proxy_edge:8080");
+    assert!(
+        !fact.claim.contains("sk-test-secret-12345678901234567890"),
+        "secret literal must be redacted: {}",
+        fact.claim
+    );
+    let detail = store.get_detail(&fact.id, true, true).unwrap();
+    assert!(
+        detail
+            .evidence
+            .iter()
+            .any(|e| e.evidence_kind == EvidenceKind::RuntimeTrace && e.locator.contains("#event:")),
+        "expected RuntimeTrace evidence_ref: {:?}",
+        detail.evidence
+    );
+
+    // Section with unverified file citation must still be rejected.
+    let fake = store
+        .search(&FactQuery {
+            query: "nonexistent_module".to_owned(),
+            vaults: vec!["engagement/runtime-test".to_owned()],
+            include_staged: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fake.total_matched, 0);
+}

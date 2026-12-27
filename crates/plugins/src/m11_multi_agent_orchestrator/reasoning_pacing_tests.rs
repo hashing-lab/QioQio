@@ -312,6 +312,7 @@ fn soft_secs_shadow_spin_and_est_tokens_unit_all_trigger_l1_without_reporting_se
         s1_echo: 0.55,
         s2_density: 0.1,
         s4_novelty: 0.2,
+        s5_backtrack: 0.0,
         spin_score: 0.6,
     };
     focus.hook().record_observation(spin_obs);

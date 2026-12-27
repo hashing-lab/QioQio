@@ -277,6 +277,7 @@ impl FactCloudPlugin {
         // Gather recent substantive assistant responses from the active lineage so that a short
         // post-retry close-out turn can still harvest grounded citations from the full report.
         let mut earlier_responses = Vec::new();
+        let mut runtime_evidence: Vec<(String, String)> = Vec::new();
         let events = match outcome.head_event_id.as_ref() {
             Some(head) => ctx.event_log.lineage(head).await.unwrap_or_default(),
             None => match ctx.event_log.head().await.ok().flatten() {
@@ -285,15 +286,28 @@ impl FactCloudPlugin {
             },
         };
         for ev in events {
-            if let EventPayload::ModelResponse { content, .. } = ev.payload {
-                let trimmed = content.trim();
-                if trimmed.len() >= 40 && trimmed != outcome.final_output.trim() {
-                    earlier_responses.push(trimmed.to_owned());
+            match ev.payload {
+                EventPayload::ModelResponse { content, .. } => {
+                    let trimmed = content.trim();
+                    if trimmed.len() >= 40 && trimmed != outcome.final_output.trim() {
+                        earlier_responses.push(trimmed.to_owned());
+                    }
                 }
+                EventPayload::ToolResult {
+                    tool_name, output, ..
+                } if !output.is_error => {
+                    let loc = format!("session:{}#event:{}", ctx.session_id, ev.id);
+                    let summary = format!("tool '{tool_name}' completed without error");
+                    runtime_evidence.push((loc, summary));
+                }
+                _ => {}
             }
         }
         if earlier_responses.len() > 8 {
             earlier_responses = earlier_responses.split_off(earlier_responses.len() - 8);
+        }
+        if runtime_evidence.len() > 4 {
+            runtime_evidence = runtime_evidence.split_off(runtime_evidence.len() - 4);
         }
 
         let mut blackboard_findings = Vec::new();
@@ -355,6 +369,7 @@ impl FactCloudPlugin {
             final_output: outcome.final_output.clone(),
             earlier_responses,
             blackboard_findings,
+            runtime_evidence,
         }
     }
 

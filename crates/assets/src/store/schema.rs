@@ -239,9 +239,38 @@ pub(crate) fn map_link_row(row: &Row<'_>) -> rusqlite::Result<AssetLink> {
 }
 
 pub(crate) fn load_asset_by_id(conn: &Connection, id: &str) -> AssetResult<Option<AssetRecord>> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
     let sql = format!("SELECT {ASSET_SELECT_COLS} FROM assets WHERE id = ?1");
-    let rec = conn.query_row(&sql, params![id], map_asset_row).optional()?;
-    Ok(rec)
+    if let Some(rec) = conn.query_row(&sql, params![trimmed], map_asset_row).optional()? {
+        return Ok(Some(rec));
+    }
+    // Accept unambiguous short UUID prefixes (e.g. 8-char IDs rendered in M16 summaries).
+    if trimmed.len() >= 6
+        && trimmed.len() < 36
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        let prefix_sql = format!(
+            "SELECT {ASSET_SELECT_COLS} FROM assets WHERE id LIKE ?1 || '%' LIMIT 2"
+        );
+        let mut stmt = conn.prepare(&prefix_sql)?;
+        let mut rows = stmt
+            .query_map(params![trimmed], map_asset_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.len() == 1 {
+            return Ok(rows.pop());
+        }
+        if rows.len() > 1 {
+            return Err(AssetError::Validation(format!(
+                "ambiguous asset_id prefix '{trimmed}': matches multiple assets; pass a longer prefix or full UUID"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn load_all_assets(conn: &Connection) -> AssetResult<Vec<AssetRecord>> {

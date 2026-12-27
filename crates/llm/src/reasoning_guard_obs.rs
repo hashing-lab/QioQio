@@ -215,6 +215,8 @@ pub struct SpinObservation {
     pub s1_echo: f32,
     pub s2_density: f32,
     pub s4_novelty: f32,
+    #[serde(default)]
+    pub s5_backtrack: f32,
     pub spin_score: f32,
 }
 
@@ -402,6 +404,7 @@ pub(crate) fn emit_reasoning_observation(
         spin_s1 = obs.spin.s1_echo,
         spin_s2 = obs.spin.s2_density,
         spin_s4 = obs.spin.s4_novelty,
+        spin_s5 = obs.spin.s5_backtrack,
         spin_score = obs.spin.spin_score,
         effort_wire = obs.effort_wire.as_deref().unwrap_or("none"),
         cache_read_tokens = obs.cache_read_tokens,
@@ -414,6 +417,7 @@ pub(crate) fn emit_reasoning_observation(
 
 tokio::task_local! {
     static ACTIVE_SUPPRESS_SALVAGE: bool;
+    static ACTIVE_FORCE_TOOL_USE: bool;
 }
 
 /// Scopes `ACTIVE_SUPPRESS_SALVAGE` around an async LLM invocation so post-salvage malformed-tool
@@ -428,4 +432,19 @@ where
 /// Returns `true` when the active task has suppressed `ReasoningPhaseGuard` salvage (§2.4).
 pub fn is_reasoning_salvage_suppressed() -> bool {
     ACTIVE_SUPPRESS_SALVAGE.try_with(|v| *v).unwrap_or(false)
+}
+
+/// Scopes `ACTIVE_FORCE_TOOL_USE` around a salvage retry so compatible wire adapters emit
+/// mandatory tool selection (`tool_choice: "required"` / `{"type": "any"}`) without altering
+/// `LlmRequest` in `crates/core/`.
+pub(crate) async fn scope_force_tool_use<F, T>(force: bool, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    ACTIVE_FORCE_TOOL_USE.scope(force, fut).await
+}
+
+/// Returns `true` when the active salvage call requested mandatory tool selection.
+pub(crate) fn is_force_tool_use_active() -> bool {
+    ACTIVE_FORCE_TOOL_USE.try_with(|v| *v).unwrap_or(false)
 }

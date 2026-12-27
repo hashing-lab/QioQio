@@ -114,7 +114,7 @@ pub struct WebResearchToolsConfig {
     /// Allow `web_search` in `auto` mode to fall back to keyless academic/reference APIs
     /// (arXiv / OpenAlex / Wikipedia / Crossref) when no general search provider is configured.
     /// Defaults to `false` so engineering/general queries fail fast instead of returning papers.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     pub allow_academic_fallback: bool,
     #[serde(default = "default_web_research_max_fetch_bytes")]
     pub max_fetch_bytes: usize,
@@ -144,6 +144,11 @@ impl Default for WebResearchToolsConfig {
             blocked_domains: Vec::new(),
         }
     }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

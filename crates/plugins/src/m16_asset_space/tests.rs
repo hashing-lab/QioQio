@@ -1249,3 +1249,69 @@ async fn m16_turn1_catalog_compaction_anchor_per_session_isolation_and_custom_fa
     plugin.after_agent(&pctx_a, &mut dummy_out).await.unwrap();
     assert!(plugin.render_digest_anchor(&pctx_a).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn asset_write_put_infers_inline_from_attrs_or_summary_without_content() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess = tmp.path().join("sess");
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        global_dir: Some(tmp.path().join("glob")),
+        project_dir: None,
+        session_dir: Some(sess),
+        ..AssetSpaceConfig::default()
+    });
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let ctx = tool_ctx(&ws, &[]);
+
+    let attrs_only = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Structured attrs-only record",
+                "attrs": {"endpoint": "http://example.local:8080", "status": "open"}
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!attrs_only.is_error, "attrs-only put should infer inline: {}", attrs_only.content);
+    let parsed_attrs: Value = serde_json::from_str(&attrs_only.content).unwrap();
+    assert_eq!(parsed_attrs["storage_mode"], "inline");
+
+    let summary_only = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "entity",
+                "title": "Summary-only record",
+                "summary": "Backend service on port 9000"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(!summary_only.is_error, "summary-only put should infer inline: {}", summary_only.content);
+    let parsed_sum: Value = serde_json::from_str(&summary_only.content).unwrap();
+    assert_eq!(parsed_sum["storage_mode"], "inline");
+
+    let empty_put = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "No body at all"
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+    assert!(empty_put.is_error, "put without content/summary/attrs/path must still error");
+}

@@ -940,3 +940,217 @@ async fn anthropic_sse_overloaded_error_event_classifies_as_transient_and_retrie
     assert_eq!(final_text, "after-overloaded");
     server.await.unwrap();
 }
+
+struct MidStreamScriptProvider {
+    id: String,
+    scripts: std::sync::Mutex<
+        std::collections::VecDeque<Vec<qioqio_core::CoreResult<LlmStreamChunk>>>,
+    >,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+fn mid_ok_response(model: &str, text: &str) -> qioqio_core::LlmResponse {
+    qioqio_core::LlmResponse {
+        model: model.to_owned(),
+        content: text.to_owned(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        finish_reason: qioqio_core::FinishReason::Stop,
+        usage: qioqio_core::TokenUsage::default(),
+        opaque_state: None,
+    }
+}
+
+impl MidStreamScriptProvider {
+    fn new(id: &str, scripts: Vec<Vec<qioqio_core::CoreResult<LlmStreamChunk>>>) -> Self {
+        Self {
+            id: id.to_owned(),
+            scripts: std::sync::Mutex::new(scripts.into()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for MidStreamScriptProvider {
+    fn provider_id(&self) -> &str {
+        &self.id
+    }
+
+    async fn complete(
+        &self,
+        request: LlmRequest,
+    ) -> qioqio_core::CoreResult<qioqio_core::LlmResponse> {
+        Ok(mid_ok_response(&request.model, "unused"))
+    }
+
+    async fn stream(&self, _request: LlmRequest) -> qioqio_core::CoreResult<qioqio_core::LlmStream> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let chunks = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        tokio::spawn(async move {
+            for item in chunks {
+                if tx.send(item).await.is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(rx)
+    }
+}
+
+#[tokio::test]
+async fn mid_stream_transient_network_error_resets_and_recovers() {
+    let provider = Arc::new(MidStreamScriptProvider::new(
+        "mid-net",
+        vec![
+            vec![
+                Ok(LlmStreamChunk::ReasoningDelta("thinking...".to_owned())),
+                Err(CoreError::Model(
+                    "[transient:network] Web stream error for model 'glm-5.3'. Cause: error decoding response body"
+                        .to_owned(),
+                )),
+            ],
+            vec![
+                Ok(LlmStreamChunk::TextDelta("clean-answer".to_owned())),
+                Ok(LlmStreamChunk::Done(mid_ok_response("glm-5.3", "clean-answer"))),
+            ],
+        ],
+    ));
+    let pool = FailoverProviderPool::from_providers(
+        "mid-stream-pool",
+        vec![provider.clone()],
+        FailoverConfig::default(),
+    )
+    .unwrap()
+    .with_rate_limit_backoff(3, Duration::from_millis(5), Duration::from_millis(50));
+
+    let mut rx = pool.stream(base_request("glm-5.3")).await.unwrap();
+    let mut saw_reset = false;
+    let mut final_text = String::new();
+    while let Some(item) = rx.recv().await {
+        match item.expect("mid-stream transient drop must recover cleanly") {
+            LlmStreamChunk::Reset { .. } => saw_reset = true,
+            LlmStreamChunk::Done(resp) => final_text = resp.content,
+            _ => {}
+        }
+    }
+    assert!(saw_reset, "must emit Reset before retrying after partial chunks");
+    assert_eq!(final_text, "clean-answer");
+    assert_eq!(provider.calls(), 2);
+}
+
+#[tokio::test]
+async fn mid_stream_premature_eof_resets_and_recovers() {
+    let provider = Arc::new(MidStreamScriptProvider::new(
+        "mid-eof",
+        vec![
+            vec![Ok(LlmStreamChunk::TextDelta("partial-before-drop".to_owned()))],
+            vec![
+                Ok(LlmStreamChunk::TextDelta("full-answer".to_owned())),
+                Ok(LlmStreamChunk::Done(mid_ok_response("glm-5.3", "full-answer"))),
+            ],
+        ],
+    ));
+    let pool = FailoverProviderPool::from_providers(
+        "mid-eof-pool",
+        vec![provider.clone()],
+        FailoverConfig::default(),
+    )
+    .unwrap()
+    .with_rate_limit_backoff(2, Duration::from_millis(5), Duration::from_millis(50));
+
+    let mut rx = pool.stream(base_request("glm-5.3")).await.unwrap();
+    let mut saw_reset = false;
+    let mut final_text = String::new();
+    while let Some(item) = rx.recv().await {
+        match item.expect("premature EOF must recover cleanly") {
+            LlmStreamChunk::Reset { .. } => saw_reset = true,
+            LlmStreamChunk::Done(resp) => final_text = resp.content,
+            _ => {}
+        }
+    }
+    assert!(saw_reset);
+    assert_eq!(final_text, "full-answer");
+    assert_eq!(provider.calls(), 2);
+}
+
+#[tokio::test]
+async fn mid_stream_transient_error_in_refusal_coordinator_resets_and_recovers() {
+    let provider = Arc::new(MidStreamScriptProvider::new(
+        "mid-refusal",
+        vec![
+            vec![
+                Ok(LlmStreamChunk::ReasoningDelta("step1".to_owned())),
+                Err(CoreError::Model(
+                    "[transient:network] Web stream error. Cause: error decoding response body"
+                        .to_owned(),
+                )),
+            ],
+            vec![
+                Ok(LlmStreamChunk::TextDelta("ok-after-reset".to_owned())),
+                Ok(LlmStreamChunk::Done(mid_ok_response("glm-5.3", "ok-after-reset"))),
+            ],
+        ],
+    ));
+    let refusal_policy = qioqio_llm::RefusalPolicyConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    let pool = FailoverProviderPool::from_providers(
+        "mid-refusal-pool",
+        vec![provider.clone()],
+        FailoverConfig::default(),
+    )
+    .unwrap()
+    .with_rate_limit_backoff(3, Duration::from_millis(5), Duration::from_millis(50))
+    .with_refusal_policy(refusal_policy);
+
+    let mut rx = pool.stream(base_request("glm-5.3")).await.unwrap();
+    let mut saw_reset = false;
+    let mut final_text = String::new();
+    while let Some(item) = rx.recv().await {
+        match item.expect("refusal coordinator must recover mid-stream transient drop") {
+            LlmStreamChunk::Reset { .. } => saw_reset = true,
+            LlmStreamChunk::Done(resp) => final_text = resp.content,
+            _ => {}
+        }
+    }
+    assert!(saw_reset);
+    assert_eq!(final_text, "ok-after-reset");
+    assert_eq!(provider.calls(), 2);
+}
+
+#[tokio::test]
+async fn mid_stream_permanent_error_does_not_retry() {
+    let provider = Arc::new(MidStreamScriptProvider::new(
+        "mid-perm",
+        vec![vec![
+            Ok(LlmStreamChunk::TextDelta("partial".to_owned())),
+            Err(CoreError::Model("[permanent:400] invalid schema".to_owned())),
+        ]],
+    ));
+    let pool = FailoverProviderPool::from_providers(
+        "mid-perm-pool",
+        vec![provider.clone()],
+        FailoverConfig::default(),
+    )
+    .unwrap()
+    .with_rate_limit_backoff(3, Duration::from_millis(5), Duration::from_millis(50));
+
+    let mut rx = pool.stream(base_request("glm-5.3")).await.unwrap();
+    let mut saw_err = false;
+    while let Some(item) = rx.recv().await {
+        if let Err(err) = item {
+            assert!(err.to_string().contains("[permanent:400]"));
+            saw_err = true;
+        }
+    }
+    assert!(saw_err);
+    assert_eq!(provider.calls(), 1, "permanent mid-stream error must not retry");
+}

@@ -29,8 +29,9 @@ pub(crate) use config::model_glob_matches;
 use config::{apply_endpoint_override, longest_prefix_override};
 use request_map::{
     is_budget_tokens_unsupported_error, is_medium_effort_unsupported_error,
-    is_tool_choice_none_unsupported_error, resolved_anthropic_cache_control,
-    should_preserve_wrapup_tools, to_genai_options, to_genai_request,
+    is_tool_choice_none_unsupported_error, is_tool_choice_required_unsupported_error,
+    resolved_anthropic_cache_control, should_preserve_wrapup_tools, to_genai_options,
+    to_genai_request,
 };
 use response_map::from_genai_response;
 use stream_exec::{hint_stream, sanitize_malformed_tool_calls};
@@ -45,6 +46,7 @@ enum AttemptError {
         err: genai::Error,
         sent_budget_tokens: bool,
         sent_tool_choice_none: bool,
+        sent_tool_choice_required: bool,
         sent_medium_effort: bool,
     },
     Timeout(String),
@@ -66,6 +68,7 @@ pub struct GenaiLlmProvider {
     client: Client,
     budget_tokens_supported: AtomicBool,
     wrapup_tool_choice_none_supported: AtomicBool,
+    salvage_tool_choice_required_supported: AtomicBool,
     medium_effort_supported: AtomicBool,
 }
 
@@ -121,6 +124,7 @@ impl GenaiLlmProvider {
             client,
             budget_tokens_supported: AtomicBool::new(true),
             wrapup_tool_choice_none_supported: AtomicBool::new(true),
+            salvage_tool_choice_required_supported: AtomicBool::new(true),
             medium_effort_supported: AtomicBool::new(true),
         })
     }
@@ -142,6 +146,13 @@ impl GenaiLlmProvider {
     /// rejected by the upstream gateway.
     pub fn wrapup_tool_choice_none_supported(&self) -> bool {
         self.wrapup_tool_choice_none_supported
+            .load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` while forced tool selection (`tool_choice: required`/`any`) on salvage turns
+    /// has not been rejected by the upstream gateway.
+    pub fn salvage_tool_choice_required_supported(&self) -> bool {
+        self.salvage_tool_choice_required_supported
             .load(Ordering::Relaxed)
     }
 
@@ -256,6 +267,9 @@ impl GenaiLlmProvider {
             anthropic_cc,
         );
         let allow_budget = self.budget_tokens_supported.load(Ordering::Relaxed);
+        let allow_force_tc = self
+            .salvage_tool_choice_required_supported
+            .load(Ordering::Relaxed);
         let allow_medium = self.medium_effort_supported.load(Ordering::Relaxed);
         let built = to_genai_options(
             request,
@@ -264,10 +278,12 @@ impl GenaiLlmProvider {
             attempt.max_tokens,
             allow_budget,
             preserve_wrapup_tools,
+            allow_force_tc,
             allow_medium,
         );
         let sent_budget_tokens = built.sent_budget_tokens;
         let sent_tool_choice_none = built.sent_tool_choice_none;
+        let sent_tool_choice_required = built.sent_tool_choice_required;
         let sent_medium_effort = built.sent_medium_effort;
         if let Some(label) = &built.wire_effort_label {
             crate::reasoning_guard::record_active_wire_effort(label);
@@ -291,6 +307,7 @@ impl GenaiLlmProvider {
             err,
             sent_budget_tokens,
             sent_tool_choice_none,
+            sent_tool_choice_required,
             sent_medium_effort,
         })?;
 
@@ -310,6 +327,7 @@ impl LlmProvider for GenaiLlmProvider {
         let mut budget = self.probe_budget();
         let mut retried_budget_fallback = false;
         let mut retried_tool_choice_fallback = false;
+        let mut retried_force_tool_choice_fallback = false;
         let mut retried_medium_effort_fallback = false;
         loop {
             match self.exec_complete(&request, &attempt, deadline, timeout_ms).await {
@@ -324,6 +342,7 @@ impl LlmProvider for GenaiLlmProvider {
                     err,
                     sent_budget_tokens,
                     sent_tool_choice_none,
+                    sent_tool_choice_required,
                     sent_medium_effort,
                 }) => {
                     if sent_medium_effort
@@ -350,6 +369,20 @@ impl LlmProvider for GenaiLlmProvider {
                             provider = %self.config.provider_id,
                             model = %request.model,
                             "gateway rejected wrapup tool_choice=none; latching off and retrying without tools"
+                        );
+                        continue;
+                    }
+                    if sent_tool_choice_required
+                        && !retried_force_tool_choice_fallback
+                        && is_tool_choice_required_unsupported_error(&err)
+                    {
+                        self.salvage_tool_choice_required_supported
+                            .store(false, Ordering::Relaxed);
+                        retried_force_tool_choice_fallback = true;
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            model = %request.model,
+                            "gateway rejected forced salvage tool_choice; latching off and retrying"
                         );
                         continue;
                     }
@@ -391,6 +424,7 @@ impl LlmProvider for GenaiLlmProvider {
         let mut budget = self.probe_budget();
         let mut retried_budget_fallback = false;
         let mut retried_tool_choice_fallback = false;
+        let mut retried_force_tool_choice_fallback = false;
         let mut retried_medium_effort_fallback = false;
         let handshake = loop {
             match self
@@ -402,6 +436,7 @@ impl LlmProvider for GenaiLlmProvider {
                     err,
                     sent_budget_tokens,
                     sent_tool_choice_none,
+                    sent_tool_choice_required,
                     sent_medium_effort,
                 }) => {
                     if sent_medium_effort
@@ -428,6 +463,20 @@ impl LlmProvider for GenaiLlmProvider {
                             provider = %self.config.provider_id,
                             model = %request.model,
                             "gateway rejected wrapup tool_choice=none during stream handshake; latching off and retrying without tools"
+                        );
+                        continue;
+                    }
+                    if sent_tool_choice_required
+                        && !retried_force_tool_choice_fallback
+                        && is_tool_choice_required_unsupported_error(&err)
+                    {
+                        self.salvage_tool_choice_required_supported
+                            .store(false, Ordering::Relaxed);
+                        retried_force_tool_choice_fallback = true;
+                        tracing::warn!(
+                            provider = %self.config.provider_id,
+                            model = %request.model,
+                            "gateway rejected forced salvage tool_choice during stream handshake; latching off and retrying"
                         );
                         continue;
                     }

@@ -978,3 +978,33 @@ fn concurrent_cold_open_delete_link_tag_sql_and_graph_edge_cases() {
         Err(AssetError::NotFound(_))
     ));
 }
+
+#[test]
+fn short_uuid_prefix_resolves_get_detail_and_link() {
+    let tmp = TempDir::new().unwrap();
+    let store = AssetStore::open(tmp.path().join("assets"), AssetScope::Session).unwrap();
+    let a = store
+        .put(NewAssetInput::inline(AssetKind::Note, "Node A", "body a"))
+        .unwrap();
+    let b = store
+        .put(NewAssetInput::inline(AssetKind::Note, "Node B", "body b"))
+        .unwrap();
+    let prefix_a = &a.id[..8];
+    let prefix_b = &b.id[..8];
+
+    assert_eq!(store.get(prefix_a).unwrap().id, a.id);
+    assert_eq!(store.get_detail(prefix_a).unwrap().asset.id, a.id);
+    let link = store
+        .link(LinkAssetInput {
+            src_id: prefix_a.to_owned(),
+            rel: "routes_to".to_owned(),
+            dst_id: prefix_b.to_owned(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: String::new(),
+        })
+        .unwrap();
+    assert_eq!(link.src_id, a.id);
+    assert_eq!(link.dst_id, b.id);
+    assert_eq!(store.links(prefix_a).unwrap().len(), 1);
+}

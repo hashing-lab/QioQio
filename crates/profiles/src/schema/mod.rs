@@ -11,11 +11,12 @@ pub mod validate;
 
 pub use evolution::{CurateMode, EvolutionConfig, MIN_CURATE_COOLDOWN_HOURS};
 pub use inference_override::{
-    EffortPolicyOverride, GatewayThinkingMode, MinEffortFloorScope, ModelInferenceOverride,
-    ReasoningGuardOverride, ReasoningGuardOverrideSpec, ReasoningGuardTierOverride,
-    ReasoningSupervisorOverrideSpec, RoleBudgetTokensOverride, RoleEffortOverrides,
-    RoleEffortsOverride, SoftPacingOverrideSpec, SpinDetectorOverrideSpec, SpinMode,
-    WatermarkUnit, model_pattern_matches, resolve_merged_model_override, select_model_override,
+    EffortDownshiftOverrideSpec, EffortPolicyOverride, GatewayThinkingMode, MinEffortFloorScope,
+    ModelInferenceOverride, ReasoningGuardOverride, ReasoningGuardOverrideSpec,
+    ReasoningGuardTierOverride, ReasoningSupervisorOverrideSpec, RoleBudgetTokensOverride,
+    RoleEffortOverrides, RoleEffortsOverride, SoftPacingOverrideSpec, SpinDetectorOverrideSpec,
+    SpinMode, WatermarkUnit, model_pattern_matches, resolve_merged_model_override,
+    select_model_override,
 };
 pub use model_roles::{
     AcpTemplate, DriverKind, FailoverConfig, ModelDefaultsConfig, ReasoningSandwichConfig,

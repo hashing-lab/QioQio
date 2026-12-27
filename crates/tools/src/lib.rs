@@ -11,6 +11,7 @@ pub mod explicit_read_grants;
 pub mod fs_tools;
 pub mod mission;
 pub mod mux_session;
+pub mod python_repl;
 pub mod rule_globs;
 pub mod scheduler;
 pub mod screenshot;
@@ -47,6 +48,7 @@ pub use mux_session::{
     MuxSessionManager, MuxSessionTool, WaitForOutcome, describe_active_backend, detect_rmux,
     detect_tmux, resolve_backend_kind, rmux_host_available, validate_session_id,
 };
+pub use python_repl::PythonReplTool;
 pub use qioqio_core::{Tool, ToolRegistry};
 pub use rule_globs::{
     RuleDoc, load_workspace_rules, match_rules_for_path, normalize_workspace_rel_path,
