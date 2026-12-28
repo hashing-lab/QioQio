@@ -711,6 +711,7 @@ pub struct DesktopStore {
     pub settings_search_query: String,
     pub skills_search_query: String,
     pub mcp_search_query: String,
+    pub capabilities_ui: CapabilitiesUiState,
     pub modules_scope: ModuleScope,
     pub modules_selected_project_id: Option<ProjectId>,
     pub modules_selected_thread_id: Option<ThreadId>,
@@ -993,6 +994,7 @@ mod auto_title;
 mod blackboard;
 mod bootstrap;
 mod call_trace;
+pub mod capabilities_ops;
 mod composer_and_handoff;
 mod fact_cloud;
 mod feedback;
@@ -1033,6 +1035,10 @@ pub use assets::{
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
+pub use capabilities_ops::{
+    ACP_TARGET_AGENT_OPTIONS, CapabilitiesUiState, CapabilityScopeFilter, McpAddModalState,
+    McpAddTab, McpProbeState, SkillAddModalState, SkillAddTab,
+};
 pub use thread_search::{
     ThreadSearchMatch, ThreadSearchResults, ThreadSearchState, ThreadSearchTarget,
     compute_thread_search_results, find_match_byte_ranges, markdown_visible_text,

@@ -609,6 +609,20 @@ impl DaemonSessionHost {
                     })),
                 }
             }
+            ClientFrame::ReloadMcp => {
+                let _guard = self.write_lock.lock().await;
+                match self.backend.reload_mcp().await {
+                    Ok(summary) => CommandOutcome::Reply(Box::new(ServerFrame::ActionableAlert {
+                        kind: "mcp_reloaded".to_owned(),
+                        message: summary,
+                        options: Vec::new(),
+                    })),
+                    Err(err) => CommandOutcome::Reply(Box::new(ServerFrame::Error {
+                        code: "reload_mcp_failed".to_owned(),
+                        message: err.to_string(),
+                    })),
+                }
+            }
             ClientFrame::ShutdownDaemon => {
                 let _guard = self.write_lock.lock().await;
                 let _ = self.backend.shutdown().await;

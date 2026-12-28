@@ -275,6 +275,8 @@ struct SessionImprintState {
     fallback_step: usize,
 }
 
+pub type DisabledSkillsLoader = Arc<dyn Fn(&Path) -> BTreeSet<String> + Send + Sync>;
+
 pub struct ProgressiveSkillsPlugin {
     meta: PluginMetadata,
     config: ProgressiveSkillsConfig,
@@ -295,6 +297,7 @@ pub struct ProgressiveSkillsPlugin {
     /// is never frozen.
     frozen_skills: Arc<RwLock<Option<BTreeMap<String, SkillEntry>>>>,
     hitl_escalation: Option<Arc<dyn crate::m10_safety_guard::HitlApprover>>,
+    disabled_skills_loader: Option<DisabledSkillsLoader>,
 }
 
 /// Static epoch-0 bundle of profile-level `force_enable` skills baked once before launching
@@ -340,7 +343,15 @@ impl ProgressiveSkillsPlugin {
             imprints: StdRwLock::new(BTreeMap::new()),
             frozen_skills: Arc::new(RwLock::new(None)),
             hitl_escalation: None,
+            disabled_skills_loader: None,
         }
+    }
+
+    /// Registers a live loader returning disabled skill names/slugs for the current workspace
+    /// so user enable/disable toggles take effect automatically on the next turn.
+    pub fn with_disabled_skills_loader(mut self, loader: DisabledSkillsLoader) -> Self {
+        self.disabled_skills_loader = Some(loader);
+        self
     }
 
     /// Enables interactive HITL escalation instead of silently blocking when a skill's
@@ -653,6 +664,19 @@ impl ProgressiveSkillsPlugin {
             quarantine,
             &builtin_roots,
         );
+        if let Some(loader) = &self.disabled_skills_loader {
+            let disabled = loader(workspace_root);
+            if !disabled.is_empty() {
+                discovered.skills.retain(|name, entry| {
+                    let slug = entry
+                        .skill_dir
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    !disabled.contains(name) && !disabled.contains(&slug)
+                });
+            }
+        }
         if let Some(frozen) = self.frozen_skills.read().await.as_ref() {
             discovered.skills = frozen.clone();
         }

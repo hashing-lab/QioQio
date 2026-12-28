@@ -785,11 +785,14 @@ pub(super) async fn exec_run_inner(
     }
     let plugins = assembled.plugins;
     let tool_registry = assembled.tool_registry;
+    let include_managed_global =
+        mock_script.is_none() || std::env::var_os("QIOQIO_HOME").is_some();
     let mcp_manager = super::mcp_loader::connect_mcp_servers_for_run(
         &workspace_root,
         &args.mcp_configs,
         assembled.progressive_skills.as_deref(),
         args.untrusted_repo || crate::interactive::mode_switch::is_untrusted_env(),
+        include_managed_global,
         &tool_registry,
     )
     .await?;

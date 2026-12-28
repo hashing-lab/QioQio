@@ -24,6 +24,8 @@ const SUBCOMMANDS: &[(&str, &str)] = &[
     ("daemon", "Start a persistent background session daemon"),
     ("attach", "Attach to a running daemon session"),
     ("curate", "Scan .agents/skills/ and reversibly archive stale skills"),
+    ("skill", "Manage local, imported, and remote SKILL.md playbooks"),
+    ("mcp", "Manage Global and Project MCP servers, secrets, trust, and probes"),
 ];
 
 const COMMON_FLAGS: &[&str] = &[
@@ -91,6 +93,14 @@ _qioqio_harness_completions() {{
             ;;
         sessions)
             COMPREPLY=( $(compgen -W "list rename archive unarchive delete" -- "$cur") )
+            return 0
+            ;;
+        skill)
+            COMPREPLY=( $(compgen -W "list add new copy show enable disable remove check-updates update" -- "$cur") )
+            return 0
+            ;;
+        mcp)
+            COMPREPLY=( $(compgen -W "list add import copy enable disable remove secret test trust" -- "$cur") )
             return 0
             ;;
         completion)

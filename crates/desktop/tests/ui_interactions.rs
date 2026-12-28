@@ -9158,6 +9158,7 @@ fn ui_settings_split_skill_and_mcp_standalone_pages_with_search_and_uncapped_lis
                     command_or_url: "npx @upstash/context7-mcp".into(),
                     connection_status: "connected".into(),
                     config_enabled: true,
+                    ..Default::default()
                 },
                 GatewayMcpSummary {
                     id: "mcp-github".into(),
@@ -9167,6 +9168,7 @@ fn ui_settings_split_skill_and_mcp_standalone_pages_with_search_and_uncapped_lis
                     command_or_url: "https://api.githubcopilot.com/mcp/".into(),
                     connection_status: "disconnected".into(),
                     config_enabled: false,
+                    ..Default::default()
                 },
             ],
         });
@@ -9512,3 +9514,92 @@ fn timeline_folds_consecutive_process_clusters_and_full_completed_turns(cx: &mut
     ui.assert_absent(cx, "proc-cluster-t-fold-1-0");
 }
 
+#[gpui_kit::test]
+fn settings_skills_and_mcp_add_import_and_inspector_flows(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+    let tmp_ws = tempfile::tempdir().expect("temp workspace");
+    let ws_path = tmp_ws.path().to_path_buf();
+    let import_src = tmp_ws.path().join("incoming-skill");
+    std::fs::create_dir_all(import_src.join("references")).expect("mkdir skill src");
+    std::fs::write(
+        import_src.join("SKILL.md"),
+        "---\nname: ui-imported-skill\ndescription: Imported via Desktop UI test\n---\n# Body\n",
+    )
+    .expect("write SKILL.md");
+    std::fs::write(import_src.join("references/ref.md"), "ref").expect("write ref");
+
+    // Pre-populate an untrusted cloned `.mcp.json` in workspace
+    std::fs::write(
+        ws_path.join(".mcp.json"),
+        r#"{"mcpServers":{"cloned-srv":{"command":"echo","args":["hi"]}}}"#,
+    )
+    .expect("write .mcp.json");
+
+    ui.store_update(cx, |s| {
+        if let Some(pid) = s.active_project().map(|p| p.id.clone())
+            && let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid)
+        {
+            proj.root_path = ws_path.display().to_string();
+        }
+        s.primary_mode = PrimaryMode::Settings;
+        s.settings_tab = SettingsTab::Skills;
+        s.refresh_local_skills();
+    });
+    ui.render(cx);
+
+    // 1. Skills Master-Detail + Add Skill Modal (Local folder preview -> Project install -> Inspector)
+    ui.assert_visible(cx, "set-skills-add");
+    ui.click(cx, "set-skills-add");
+    ui.assert_visible(cx, "skill-add-modal");
+    ui.click(cx, "skill-add-scope-project");
+    ui.store_update(cx, |s| {
+        s.preview_skill_local_or_zip_path(import_src.clone(), false);
+    });
+    ui.render(cx);
+    ui.click(cx, "skill-add-confirm");
+    ui.assert_absent(cx, "skill-add-modal");
+    ui.assert_visible(cx, "set-skill-row-ui-imported-skill");
+    ui.assert_visible(cx, "skill-edit-btn");
+    ui.assert_visible(cx, "skill-delete-btn");
+    assert!(
+        ws_path
+            .join(".qioqio/skills/ui-imported-skill/references/ref.md")
+            .is_file(),
+        "companion references/ must be preserved on import"
+    );
+
+    // Delete owned skill with inline confirmation
+    ui.click(cx, "skill-delete-btn");
+    ui.assert_visible(cx, "skill-delete-confirm");
+    ui.click(cx, "skill-delete-confirm");
+    assert!(!ws_path.join(".qioqio/skills/ui-imported-skill").exists());
+
+    // 2. MCP Master-Detail + Untrusted Project Banner + JSON Import Modal -> Inspector
+    ui.store_update(cx, |s| {
+        s.settings_tab = SettingsTab::Mcp;
+        s.refresh_capabilities_catalog();
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "set-mcp-add");
+    ui.assert_visible(cx, "set-mcp-import-json");
+    ui.assert_visible(cx, "set-mcp-trust-project");
+
+    ui.click(cx, "set-mcp-import-json");
+    ui.assert_visible(cx, "mcp-add-modal");
+    ui.click(cx, "mcp-add-scope-project");
+    ui.store_update(cx, |s| {
+        s.preview_mcp_json_text(
+            r#"{"mcpServers":{"demo-http":{"type":"streamable_http","url":"https://mcp.example.com/v1"}}}"#,
+        );
+    });
+    ui.render(cx);
+    ui.click(cx, "mcp-add-confirm");
+    ui.assert_absent(cx, "mcp-add-modal");
+    ui.assert_visible(cx, "set-mcp-local-row-demo-http");
+    ui.assert_visible(cx, "set-mcp-test-conn");
+    ui.assert_visible(cx, "set-mcp-edit-btn");
+
+    // Clean up trust ledger entry for temp workspace so no residue remains in user home.
+    let qhome = qioqio_profiles::capabilities::resolve_qioqio_home();
+    let _ = qioqio_profiles::capabilities::revoke_project_mcp_trust(&qhome, &ws_path);
+}

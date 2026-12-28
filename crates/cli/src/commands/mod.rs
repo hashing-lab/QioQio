@@ -1,9 +1,11 @@
 mod asset;
+mod capabilities;
 mod extra;
 mod fact;
 mod mission;
 mod worker;
 pub use asset::*;
+pub use capabilities::*;
 pub use extra::*;
 pub use fact::*;
 pub use mission::*;
@@ -97,6 +99,10 @@ pub enum Commands {
     Mission(Box<MissionArgs>),
     /// Manage pull-based Cloud Web Workers, async tasks, artifacts, sync, and standalone broker
     Worker(Box<WorkerArgs>),
+    /// Manage local, imported, and remote Skills (list, add, new, copy, show, enable, disable, remove, update)
+    Skill(Box<SkillArgs>),
+    /// Manage Global and Project MCP servers, 0600 secrets, trust ledger, and live connection probes
+    Mcp(Box<McpArgs>),
     /// Print deterministic build identity (source fingerprint, profile, binary hash) for version-consistency checks
     #[command(name = "build-info")]
     BuildInfo(BuildInfoArgs),

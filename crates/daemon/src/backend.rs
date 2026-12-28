@@ -126,6 +126,13 @@ pub trait DaemonSessionBackend: Send + Sync {
     /// Gracefully shuts down the underlying session backend.
     async fn shutdown(&self) -> DaemonResult<()>;
 
+    /// Manually reloads managed MCP server connections between turns.
+    async fn reload_mcp(&self) -> DaemonResult<String> {
+        Err(DaemonError::Unsupported(
+            "MCP reload is not supported by this session backend".to_owned(),
+        ))
+    }
+
     /// Optional persisted `events.jsonl` path for cold catch-up when memory ring buffer overflows.
     fn event_log_path(&self) -> Option<PathBuf> {
         None

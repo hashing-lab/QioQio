@@ -732,6 +732,45 @@ async fn handle_actor_msg(
             state.handle_resolve_repair(accept).await;
             false
         }
+        ActorMessage::ReloadMcp { reply } => {
+            if active_turn.is_some() {
+                let _ = reply.send(Err(anyhow!(
+                    "cannot reload MCP servers while a turn is active; wait for completion or cancel first"
+                )));
+                return false;
+            }
+            if let Some(old_mgr) = state.managed_mcp_manager.take() {
+                let _ = old_mgr.shutdown_all().await;
+            }
+            if let Ok(mut reg) = state.tool_registry.write() {
+                for name in state.managed_mcp_tools.drain(..) {
+                    reg.unregister(&name);
+                }
+            }
+            let conn = crate::wiring::mcp_loader::connect_managed_mcp_servers(
+                &state.qioqio_home,
+                &state.workdir,
+                state.untrusted_repo,
+                &state.tool_registry,
+            )
+            .await;
+            let servers_n = conn.connected_servers.len();
+            let tools_n = conn.registered_tools.len();
+            let warns_n = conn.warnings.len();
+            for w in &conn.warnings {
+                state.emit(ControllerEvent::SystemNotice(format!("Warning: {w}")));
+            }
+            state.managed_mcp_manager = Some(conn.manager);
+            state.managed_mcp_tools = conn.registered_tools;
+            let summary = if warns_n > 0 {
+                format!("Reloaded {servers_n} MCP server(s) ({tools_n} tools), {warns_n} warning(s)")
+            } else {
+                format!("Reloaded {servers_n} MCP server(s) ({tools_n} tools)")
+            };
+            state.emit(ControllerEvent::SystemNotice(summary.clone()));
+            let _ = reply.send(Ok(summary));
+            false
+        }
         ActorMessage::Command(ControllerCommand::CycleMode) => {
             let next = state.interaction_mode.cycle_next();
             if let Err(err) = state
@@ -765,6 +804,9 @@ async fn handle_actor_msg(
         }
         ActorMessage::Command(ControllerCommand::Shutdown) => {
             cancel_and_drain(active_turn, state, obs_rx).await;
+            if let Some(mgr) = state.managed_mcp_manager.take() {
+                let _ = mgr.shutdown_all().await;
+            }
             true
         }
         ActorMessage::Command(ControllerCommand::ResumeContinue) => {

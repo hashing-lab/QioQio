@@ -447,6 +447,7 @@ impl DesktopStore {
             settings_search_query: String::new(),
             skills_search_query: String::new(),
             mcp_search_query: String::new(),
+            capabilities_ui: CapabilitiesUiState::default(),
             modules_scope: ModuleScope::Global,
             modules_selected_project_id: None,
             modules_selected_thread_id: None,

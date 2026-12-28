@@ -352,6 +352,12 @@ impl HarnessSessionBridge {
             .map_err(|_| anyhow!("harness bridge channel closed"))
     }
 
+    pub fn reload_mcp(&self) -> Result<()> {
+        self.cmd_tx
+            .send(ClientFrame::ReloadMcp)
+            .map_err(|_| anyhow!("harness bridge channel closed"))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn send_mission_control(
         &self,

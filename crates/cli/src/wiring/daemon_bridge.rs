@@ -341,6 +341,13 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
             .map_err(|e| DaemonError::Backend(e.to_string()))
     }
 
+    async fn reload_mcp(&self) -> DaemonResult<String> {
+        self.ctrl
+            .reload_mcp()
+            .await
+            .map_err(|e| DaemonError::Backend(e.to_string()))
+    }
+
     async fn compaction_capability(&self) -> SessionCapability {
         if self.ctrl.supports_local_compaction() {
             SessionCapability::Supported

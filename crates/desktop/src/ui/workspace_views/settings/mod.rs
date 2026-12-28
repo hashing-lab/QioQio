@@ -7,6 +7,7 @@ mod environment_and_models;
 mod fact_cloud_inspector;
 mod font_picker;
 mod mcp;
+pub use mcp::render_mcp_add_modal;
 pub(crate) mod modules;
 mod modules_inspector;
 mod modules_pickers;
@@ -16,6 +17,7 @@ pub use remote_hub_panel::render_remote_access_modal;
 mod remote_hub_sections;
 mod scenario_capabilities;
 mod skills;
+pub use skills::render_skill_add_modal;
 mod speech;
 mod typography_panel;
 mod web_viewer;
@@ -43,7 +45,7 @@ pub fn render_settings_view(
     palette: &DesktopPalette,
     system_is_dark: bool,
     window: &mut Window,
-    cx: &App,
+    cx: &mut App,
 ) -> AnyElement {
     let remote_url_in = inputs.remote_ws_url;
     let remote_tok_in = inputs.remote_ws_token;
@@ -54,7 +56,8 @@ pub fn render_settings_view(
     };
 
     // Delegate full-height Master-Detail `Models` (`Resources`), `Extensions` (`Integrations`),
-    // and `Modules` directly so their own scroll panes and pinned right-hand inspectors stay full-height.
+    // `Skills`, `MCP`, and `Modules` directly so their own scroll panes and pinned right-hand
+    // inspectors stay full-height.
     match active_tab {
         SettingsTab::ModelProviders => {
             return render_resources_view(app_state, inputs, palette, window, cx).into_any_element();
@@ -62,6 +65,18 @@ pub fn render_settings_view(
         SettingsTab::Extensions => {
             return render_integrations_view_with_inputs(app_state, Some(&inputs), palette, cx)
                 .into_any_element();
+        }
+        SettingsTab::Skills => {
+            return render_settings_skills_tab(
+                app_state,
+                inputs.skills_search,
+                palette,
+                window,
+                cx,
+            );
+        }
+        SettingsTab::Mcp => {
+            return render_settings_mcp_tab(app_state, inputs.mcp_search, palette, window, cx);
         }
         SettingsTab::Modules => {
             return render_settings_modules_tab(app_state, inputs.modules_search, palette, cx);
@@ -103,13 +118,9 @@ pub fn render_settings_view(
                     }
                     SettingsTab::ModelProviders
                     | SettingsTab::Extensions
+                    | SettingsTab::Skills
+                    | SettingsTab::Mcp
                     | SettingsTab::Modules => unreachable!(),
-                    SettingsTab::Skills => {
-                        render_settings_skills_tab(app_state, inputs.skills_search, palette, cx)
-                    }
-                    SettingsTab::Mcp => {
-                        render_settings_mcp_tab(app_state, inputs.mcp_search, palette, cx)
-                    }
                     SettingsTab::Environment => {
                         render_settings_environment_tab(app_state, palette, cx)
                     }

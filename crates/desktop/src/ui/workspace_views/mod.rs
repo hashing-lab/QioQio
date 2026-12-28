@@ -217,7 +217,8 @@ pub use integrations::{render_integrations_view, render_integrations_view_with_i
 pub use resources::render_resources_view;
 pub use fact_cloud::render_fact_cloud_explorer_view;
 pub use settings::{
-    render_remote_access_modal, render_remote_access_view, render_settings_view,
+    render_mcp_add_modal, render_remote_access_modal, render_remote_access_view,
+    render_settings_view, render_skill_add_modal,
 };
 pub(crate) use settings::modules_row::render_module_row;
 

@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::v1::schema::{
-    EnvVariable, McpServer, McpServerStdio, PromptResponse, StopReason,
+    EnvVariable, HttpHeader, McpServer, McpServerHttp, McpServerSse, McpServerStdio,
+    PromptResponse, StopReason,
 };
 use qioqio_core::{
     AgentCapabilities, CoreError, CoreResult, EventPayload, ExecutionContext, ExecutorKind, TaskId,
@@ -15,7 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::persistent::PersistentAcpHandle;
-use super::types::{AcpAgentAdapterConfig, AcpMcpServerSpec, AcpSupervisorAction};
+use super::types::{AcpAgentAdapterConfig, AcpMcpServerSpec, AcpMcpTransport, AcpSupervisorAction};
 
 pub(super) struct AcpCancelGuard {
     pub(super) task_id: TaskId,
@@ -666,14 +667,40 @@ impl Drop for ZcodeIsolatedHomeDir {
 }
 
 pub(super) fn spec_to_acp_mcp(spec: &AcpMcpServerSpec) -> McpServer {
-    let env_vars: Vec<EnvVariable> = spec
-        .env
-        .iter()
-        .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
-        .collect();
-    McpServer::Stdio(
-        McpServerStdio::new(spec.name.clone(), spec.command.clone())
-            .args(spec.args.clone())
-            .env(env_vars),
-    )
+    match spec.transport {
+        AcpMcpTransport::Stdio => {
+            let env_vars: Vec<EnvVariable> = spec
+                .env
+                .iter()
+                .map(|(k, v)| EnvVariable::new(k.clone(), v.clone()))
+                .collect();
+            McpServer::Stdio(
+                McpServerStdio::new(spec.name.clone(), spec.command.clone())
+                    .args(spec.args.clone())
+                    .env(env_vars),
+            )
+        }
+        AcpMcpTransport::Http => {
+            let hdrs: Vec<HttpHeader> = spec
+                .headers
+                .iter()
+                .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                .collect();
+            McpServer::Http(
+                McpServerHttp::new(spec.name.clone(), spec.url.clone().unwrap_or_default())
+                    .headers(hdrs),
+            )
+        }
+        AcpMcpTransport::Sse => {
+            let hdrs: Vec<HttpHeader> = spec
+                .headers
+                .iter()
+                .map(|(k, v)| HttpHeader::new(k.clone(), v.clone()))
+                .collect();
+            McpServer::Sse(
+                McpServerSse::new(spec.name.clone(), spec.url.clone().unwrap_or_default())
+                    .headers(hdrs),
+            )
+        }
+    }
 }

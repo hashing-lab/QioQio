@@ -23,14 +23,43 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{AdapterError, AdapterResult};
+use crate::mcp_http::{
+    HttpMcpSession, HttpMcpToolAdapter, McpProbeResult, McpProbedItem, McpProbedTool,
+};
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    #[default]
+    Stdio,
+    StreamableHttp,
+    Sse,
+}
+
+impl McpTransport {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stdio => "stdio",
+            Self::StreamableHttp => "streamable_http",
+            Self::Sse => "sse",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     pub name: String,
+    #[serde(default)]
+    pub transport: McpTransport,
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     pub tool_prefix: Option<String>,
     pub deferred_tools: bool,
     pub tags: Vec<String>,
@@ -40,14 +69,65 @@ impl McpServerConfig {
     pub fn new(name: impl Into<String>, command: impl Into<PathBuf>) -> Self {
         Self {
             name: name.into(),
+            transport: McpTransport::Stdio,
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
             cwd: None,
+            url: None,
+            headers: BTreeMap::new(),
             tool_prefix: None,
             deferred_tools: false,
             tags: Vec::new(),
         }
+    }
+
+    pub fn new_http(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpTransport::StreamableHttp,
+            command: PathBuf::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+            tool_prefix: None,
+            deferred_tools: false,
+            tags: Vec::new(),
+        }
+    }
+
+    pub fn new_sse(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: McpTransport::Sse,
+            command: PathBuf::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: None,
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+            tool_prefix: None,
+            deferred_tools: false,
+            tags: Vec::new(),
+        }
+    }
+
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_headers<I, K, V>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.headers
+            .extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
     }
 
     pub fn with_args<I, S>(mut self, args: I) -> Self
@@ -249,11 +329,20 @@ impl Tool for McpToolAdapter {
     }
 }
 
+enum ConnectedMcpTransport {
+    Rmcp {
+        running: RunningService<RoleClient, ()>,
+        cancel: CancellationToken,
+        stderr_task: Option<JoinHandle<()>>,
+    },
+    Http {
+        session: Arc<HttpMcpSession>,
+    },
+}
+
 struct ConnectedMcpServer {
-    running: RunningService<RoleClient, ()>,
-    cancel: CancellationToken,
+    transport: ConnectedMcpTransport,
     tool_names: Vec<String>,
-    stderr_task: Option<JoinHandle<()>>,
 }
 
 #[derive(Default)]
@@ -264,6 +353,190 @@ pub struct McpClientManager {
 impl McpClientManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Connects an MCP server over whichever transport (`stdio`, `streamable_http`, or `sse`)
+    /// is configured in `config` and returns its adapted [`Tool`]s.
+    pub async fn connect(&self, config: McpServerConfig) -> AdapterResult<Vec<Arc<dyn Tool>>> {
+        match config.transport {
+            McpTransport::Stdio => self.connect_stdio(config).await,
+            McpTransport::StreamableHttp | McpTransport::Sse => self.connect_http(config).await,
+        }
+    }
+
+    /// Connects a remote `streamable_http` or legacy `sse` MCP server and adapts its tools.
+    pub async fn connect_http(&self, config: McpServerConfig) -> AdapterResult<Vec<Arc<dyn Tool>>> {
+        self.ensure_not_connected(&config.name).await?;
+        let url = config.url.clone().ok_or_else(|| {
+            AdapterError::InvalidConfig(format!(
+                "MCP server '{}' missing URL for {} transport",
+                config.name,
+                config.transport.as_str()
+            ))
+        })?;
+        let (session, _init) =
+            HttpMcpSession::connect(config.transport, url, config.headers.clone()).await?;
+        let remote_tools = match session.list_tools().await {
+            Ok(tools) => tools,
+            Err(err) => {
+                session.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let mut adapted: Vec<Arc<dyn Tool>> = Vec::with_capacity(remote_tools.len());
+        let mut tool_names = Vec::with_capacity(remote_tools.len());
+        for raw_tool in &remote_tools {
+            if let Some(adapter) = HttpMcpToolAdapter::from_json_tool(
+                &config.name,
+                raw_tool,
+                config.tool_prefix.as_deref(),
+                config.deferred_tools,
+                &config.tags,
+                Arc::clone(&session),
+            ) {
+                tool_names.push(adapter.spec().name);
+                adapted.push(Arc::new(adapter));
+            }
+        }
+
+        let mut guard = self.servers.lock().await;
+        if guard.contains_key(&config.name) {
+            session.shutdown().await;
+            return Err(AdapterError::InvalidConfig(format!(
+                "MCP server '{}' was connected concurrently",
+                config.name
+            )));
+        }
+        guard.insert(
+            config.name,
+            ConnectedMcpServer {
+                transport: ConnectedMcpTransport::Http { session },
+                tool_names,
+            },
+        );
+        Ok(adapted)
+    }
+
+    pub(crate) async fn probe_stdio(&self, config: McpServerConfig) -> AdapterResult<McpProbeResult> {
+        let mut cmd = Command::new(&config.command);
+        cmd.args(&config.args).envs(&config.env);
+        if let Some(cwd) = &config.cwd {
+            cmd.current_dir(cwd);
+        }
+        let (transport, stderr_opt) = TokioChildProcess::builder(cmd)
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                AdapterError::Mcp(format!(
+                    "failed to spawn MCP server '{}' ({}): {err}",
+                    config.name,
+                    config.command.display()
+                ))
+            })?;
+        let stderr_task = stderr_opt.map(|stderr| {
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(_)) = lines.next_line().await {}
+            })
+        });
+        let cancel = CancellationToken::new();
+        let running = match tokio::time::timeout(
+            Duration::from_secs(20),
+            ().serve_with_ct(transport, cancel.clone()),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                if let Some(h) = stderr_task {
+                    h.abort();
+                }
+                return Err(AdapterError::Mcp(format!(
+                    "MCP handshake failed for server '{}': {err}",
+                    config.name
+                )));
+            }
+            Err(_) => {
+                cancel.cancel();
+                if let Some(h) = stderr_task {
+                    h.abort();
+                }
+                return Err(AdapterError::Mcp(format!(
+                    "MCP handshake timed out for server '{}'",
+                    config.name
+                )));
+            }
+        };
+
+        let server_info = running.peer_info();
+        let server_name = server_info
+            .as_deref()
+            .and_then(|i| i.server_info.as_ref())
+            .map(|s| s.name.clone())
+            .unwrap_or_else(|| config.name.clone());
+        let server_version = server_info
+            .as_deref()
+            .and_then(|i| i.server_info.as_ref())
+            .map(|s| s.version.clone())
+            .unwrap_or_default();
+        let protocol_version = server_info
+            .as_deref()
+            .map(|i| i.protocol_version.to_string())
+            .unwrap_or_default();
+
+        let tools_res = running.list_all_tools().await;
+        let resources_res = running.list_all_resources().await;
+        let prompts_res = running.list_all_prompts().await;
+
+        cancel.cancel();
+        let _ = running.cancel().await;
+        if let Some(h) = stderr_task {
+            h.abort();
+        }
+
+        let tools = tools_res
+            .map_err(|e| AdapterError::Mcp(format!("tools/list failed: {e}")))?
+            .into_iter()
+            .map(|t| McpProbedTool {
+                name: t.name.to_string(),
+                description: t.description.as_deref().unwrap_or("").to_owned(),
+                read_only: t
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.read_only_hint)
+                    .unwrap_or(false),
+            })
+            .collect();
+        let resources = resources_res
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| McpProbedItem {
+                name: r.name.clone(),
+                description: r.description.clone().unwrap_or_default(),
+                uri: Some(r.uri.clone()),
+            })
+            .collect();
+        let prompts = prompts_res
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| McpProbedItem {
+                name: p.name,
+                description: p.description.unwrap_or_default(),
+                uri: None,
+            })
+            .collect();
+
+        Ok(McpProbeResult {
+            server_name,
+            server_version,
+            protocol_version,
+            transport: "stdio".into(),
+            latency_ms: 0,
+            tools,
+            resources,
+            prompts,
+        })
     }
 
     pub async fn connect_stdio(&self, config: McpServerConfig) -> AdapterResult<Vec<Arc<dyn Tool>>> {
@@ -433,10 +706,12 @@ impl McpClientManager {
         guard.insert(
             server_name,
             ConnectedMcpServer {
-                running,
-                cancel,
+                transport: ConnectedMcpTransport::Rmcp {
+                    running,
+                    cancel,
+                    stderr_task,
+                },
                 tool_names,
-                stderr_task,
             },
         );
 
@@ -481,7 +756,7 @@ impl McpClientManager {
         registry: &mut ToolRegistry,
     ) -> AdapterResult<Vec<String>> {
         let server_name = config.name.clone();
-        let tools = self.connect_stdio(config).await?;
+        let tools = self.connect(config).await?;
         self.register_tools_atomically(&server_name, tools, registry)
             .await
     }
@@ -527,21 +802,30 @@ impl McpClientManager {
             let mut guard = self.servers.lock().await;
             guard.remove(server_name)
         };
-        if let Some(mut conn) = removed {
-            conn.cancel.cancel();
-            let close_res = conn.running.close().await.map_err(|err| {
-                AdapterError::Mcp(format!("failed to close MCP server '{server_name}': {err}"))
-            });
-            if let Some(handle) = conn.stderr_task {
-                let mut handle = handle;
-                if tokio::time::timeout(Duration::from_millis(100), &mut handle)
-                    .await
-                    .is_err()
-                {
-                    handle.abort();
+        if let Some(conn) = removed {
+            match conn.transport {
+                ConnectedMcpTransport::Rmcp {
+                    mut running,
+                    cancel,
+                    stderr_task,
+                } => {
+                    cancel.cancel();
+                    let close_res = running.close().await.map_err(|err| {
+                        AdapterError::Mcp(format!("failed to close MCP server '{server_name}': {err}"))
+                    });
+                    if let Some(mut handle) = stderr_task
+                        && tokio::time::timeout(Duration::from_millis(100), &mut handle)
+                            .await
+                            .is_err()
+                    {
+                        handle.abort();
+                    }
+                    close_res?;
+                }
+                ConnectedMcpTransport::Http { session } => {
+                    session.shutdown().await;
                 }
             }
-            close_res?;
             Ok(true)
         } else {
             Ok(false)
@@ -554,22 +838,31 @@ impl McpClientManager {
             guard.drain().collect()
         };
         let mut first_err: Option<AdapterError> = None;
-        for (name, mut conn) in drained {
-            conn.cancel.cancel();
-            if let Err(err) = conn.running.close().await
-                && first_err.is_none()
-            {
-                first_err = Some(AdapterError::Mcp(format!(
-                    "failed to close MCP server '{name}': {err}"
-                )));
-            }
-            if let Some(handle) = conn.stderr_task {
-                let mut handle = handle;
-                if tokio::time::timeout(Duration::from_millis(100), &mut handle)
-                    .await
-                    .is_err()
-                {
-                    handle.abort();
+        for (name, conn) in drained {
+            match conn.transport {
+                ConnectedMcpTransport::Rmcp {
+                    mut running,
+                    cancel,
+                    stderr_task,
+                } => {
+                    cancel.cancel();
+                    if let Err(err) = running.close().await
+                        && first_err.is_none()
+                    {
+                        first_err = Some(AdapterError::Mcp(format!(
+                            "failed to close MCP server '{name}': {err}"
+                        )));
+                    }
+                    if let Some(mut handle) = stderr_task
+                        && tokio::time::timeout(Duration::from_millis(100), &mut handle)
+                            .await
+                            .is_err()
+                    {
+                        handle.abort();
+                    }
+                }
+                ConnectedMcpTransport::Http { session } => {
+                    session.shutdown().await;
                 }
             }
         }

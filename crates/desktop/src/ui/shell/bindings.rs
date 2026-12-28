@@ -378,6 +378,23 @@ pub(super) fn with_shell_actions(
                 });
                 return;
             }
+            {
+                let (sk_modal, mcp_modal) = {
+                    let s = &this.app_state.read(cx).store;
+                    (
+                        s.capabilities_ui.skill_add_modal.is_some(),
+                        s.capabilities_ui.mcp_add_modal.is_some(),
+                    )
+                };
+                if sk_modal || mcp_modal {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.capabilities_ui.skill_add_modal = None;
+                        s.store.capabilities_ui.mcp_add_modal = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
             let (was_ctx_open, composer_attachment_open, had_overlay) = {
                 let store = &this.app_state.read(cx).store;
                 let had = store.command_palette_open

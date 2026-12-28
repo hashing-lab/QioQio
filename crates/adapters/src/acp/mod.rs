@@ -27,7 +27,7 @@ pub mod test_support {
 
 pub use types::{
     AcpAgentAdapterConfig, AcpAsyncPermissionCallback, AcpEventObserver, AcpEventObserverHandle,
-    AcpMcpInjectionMode, AcpMcpServerSpec, AcpObservedEvent, AcpPermissionCallback,
+    AcpMcpInjectionMode, AcpMcpServerSpec, AcpMcpTransport, AcpObservedEvent, AcpPermissionCallback,
     AcpPermissionDecision, AcpPermissionOption, AcpPermissionOptionKind, AcpPermissionPolicy,
     AcpPermissionRequest, AcpSupervisorAction, AcpWorkspacePolicyConfig,
 };

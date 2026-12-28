@@ -93,6 +93,16 @@ pub struct GatewaySkillSummary {
     pub read_only: bool,
 }
 
+/// Lightweight decoded MCP declared tool/resource/prompt item from `GET /api/capabilities/snapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayMcpDeclaredItem {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// Lightweight decoded MCP server summary from `GET /api/capabilities/snapshot`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -103,13 +113,25 @@ pub struct GatewayMcpSummary {
     #[serde(default)]
     pub source_label: String,
     #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
     pub transport: String,
     #[serde(default)]
     pub command_or_url: String,
     #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default)]
     pub connection_status: String,
     #[serde(default)]
     pub config_enabled: bool,
+    #[serde(default)]
+    pub authorized: bool,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub declared_tools: Vec<GatewayMcpDeclaredItem>,
 }
 
 /// Decoded snapshot summary from `GET /api/capabilities/snapshot` & `POST /api/capabilities/scan`.

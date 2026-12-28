@@ -251,6 +251,7 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         additional_wall_secs: Option<u64>,
     },
+    ReloadMcp,
     Detach,
     ShutdownDaemon,
     Ping {

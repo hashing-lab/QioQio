@@ -550,6 +550,19 @@ async fn spawn_controller_with_role_llms(
         Some(session_dir.clone()),
         session_id.clone(),
     )?;
+    let (managed_mcp_manager, managed_mcp_tools, mcp_startup_warnings) =
+        if mock_script.is_none() || explicit_home {
+            let conn = crate::wiring::mcp_loader::connect_managed_mcp_servers(
+                &qioqio_home,
+                &workspace_root,
+                untrusted_repo,
+                &tool_registry,
+            )
+            .await;
+            (Some(conn.manager), conn.registered_tools, conn.warnings)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
     let acp_runtime = crate::wiring::AcpLiveRuntime {
         runtime_policy: runtime_policy.clone(),
         harness_mcp: harness_mcp_bridge.clone(),
@@ -641,7 +654,7 @@ async fn spawn_controller_with_role_llms(
         sandbox: sandbox_provider,
         sandbox_handle: None,
         plugin_manager: Some(plugins),
-        tool_registry: Some(tool_registry),
+        tool_registry: Some(Arc::clone(&tool_registry)),
         blackboard_path: Some(bb_path.clone()),
         env: base_env,
         cancel_rx: None,
@@ -749,6 +762,9 @@ async fn spawn_controller_with_role_llms(
         scenario_switch,
         scenario_tx,
         harness_mcp_bridge,
+        tool_registry: Arc::clone(&tool_registry),
+        managed_mcp_manager,
+        managed_mcp_tools,
         proxy_source,
         proxy_reg_tx,
         active_proxy: None,
@@ -804,6 +820,9 @@ async fn spawn_controller_with_role_llms(
     let initial_todos = crate::interactive::todos::TodoList::load(&actor_state.session_dir).progress();
     if initial_todos.is_some() {
         actor_state.emit(ControllerEvent::TodoProgressUpdated(initial_todos));
+    }
+    for warn in mcp_startup_warnings {
+        actor_state.emit(ControllerEvent::SystemNotice(format!("Warning: {warn}")));
     }
 
     let shared_redactor = actor_state.secret_redactor.clone();

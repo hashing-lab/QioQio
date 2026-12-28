@@ -12,22 +12,75 @@ use serde_json::Value;
 
 use super::safety::is_safe_permission_request;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AcpMcpTransport {
+    #[default]
+    Stdio,
+    Http,
+    Sse,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpMcpServerSpec {
     pub name: String,
+    #[serde(default)]
+    pub transport: AcpMcpTransport,
     pub command: PathBuf,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
 }
 
 impl AcpMcpServerSpec {
     pub fn new(name: impl Into<String>, command: impl Into<PathBuf>) -> Self {
         Self {
             name: name.into(),
+            transport: AcpMcpTransport::Stdio,
             command: command.into(),
             args: Vec::new(),
             env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
         }
+    }
+
+    pub fn new_http(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: AcpMcpTransport::Http,
+            command: PathBuf::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    pub fn new_sse(name: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            transport: AcpMcpTransport::Sse,
+            command: PathBuf::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url.into()),
+            headers: BTreeMap::new(),
+        }
+    }
+
+    pub fn with_headers<I, K, V>(mut self, headers: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.headers
+            .extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
     }
 
     pub fn with_args<I, S>(mut self, args: I) -> Self

@@ -735,6 +735,24 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
             let val = wiring::exec_worker(*args).await?;
             println!("{}", serde_json::to_string_pretty(&val)?);
         }
+        Some(Commands::Skill(args)) => {
+            let as_json = args.json;
+            let val = wiring::exec_skill_cli(*args).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("{}", wiring::format_capabilities_cli_text(&val));
+            }
+        }
+        Some(Commands::Mcp(args)) => {
+            let as_json = args.json;
+            let val = wiring::exec_mcp_cli(*args).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("{}", wiring::format_capabilities_cli_text(&val));
+            }
+        }
         Some(Commands::BuildInfo(args)) => {
             print_cli_build_info(args.json)?;
         }

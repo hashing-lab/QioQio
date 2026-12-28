@@ -227,6 +227,47 @@ impl ScopingAcpExecutor {
             }
         }
 
+        // Opt-in passthrough of QioQio-managed MCP servers matching this ACP agent (`targetAgents`).
+        // Strictly passed via ACP `session/new` — never modifies external agent config files.
+        if supports_mcp_injection {
+            let qhome = qioqio_profiles::capabilities::resolve_qioqio_home();
+            let untrusted = crate::interactive::mode_switch::is_untrusted_env();
+            let resolved_mcps = qioqio_profiles::capabilities::resolve_runtime_mcp_configs(
+                &qhome,
+                Some(&self.workspace_root),
+                untrusted,
+                Some(&self.adapter_name),
+            );
+            for srv in resolved_mcps {
+                match srv.record.transport {
+                    qioqio_profiles::capabilities::McpTransportKind::Stdio => {
+                        if let Some(cmd) = srv.record.command.filter(|s| !s.trim().is_empty()) {
+                            let spec = qioqio_adapters::AcpMcpServerSpec::new(srv.record.name, cmd)
+                                .with_args(srv.record.args)
+                                .with_envs(srv.env);
+                            cfg = cfg.with_mcp_server(spec);
+                        }
+                    }
+                    qioqio_profiles::capabilities::McpTransportKind::StreamableHttp => {
+                        if let Some(url) = srv.record.url.filter(|s| !s.trim().is_empty()) {
+                            let spec =
+                                qioqio_adapters::AcpMcpServerSpec::new_http(srv.record.name, url)
+                                    .with_headers(srv.headers);
+                            cfg = cfg.with_mcp_server(spec);
+                        }
+                    }
+                    qioqio_profiles::capabilities::McpTransportKind::Sse => {
+                        if let Some(url) = srv.record.url.filter(|s| !s.trim().is_empty()) {
+                            let spec =
+                                qioqio_adapters::AcpMcpServerSpec::new_sse(srv.record.name, url)
+                                    .with_headers(srv.headers);
+                            cfg = cfg.with_mcp_server(spec);
+                        }
+                    }
+                }
+            }
+        }
+
         AcpAgentAdapter::new(cfg)
     }
     fn supports_mcp_injection(&self) -> bool {

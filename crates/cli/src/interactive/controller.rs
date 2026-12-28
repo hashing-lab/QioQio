@@ -200,6 +200,9 @@ pub(super) enum ActorMessage {
         choice: InterceptionChoice,
         reply: oneshot::Sender<Result<String>>,
     },
+    ReloadMcp {
+        reply: oneshot::Sender<Result<String>>,
+    },
 }
 
 /// Shared UI-agnostic controller handle driving multi-turn interactive `chat` sessions.
@@ -321,6 +324,16 @@ impl InteractiveSessionController {
     /// Answers a [`ControllerEvent::RepairConfirmRequested`] prompt.
     pub fn resolve_repair(&self, accept: bool) -> Result<()> {
         self.send(ControllerCommand::ResolveRepair { accept })
+    }
+
+    /// Manually reloads managed Global + trusted Project MCP servers between turns.
+    pub async fn reload_mcp(&self) -> Result<String> {
+        let (tx, rx) = oneshot::channel();
+        self.actor_tx
+            .send(ActorMessage::ReloadMcp { reply: tx })
+            .map_err(|_| anyhow!("interactive controller actor has exited"))?;
+        rx.await
+            .map_err(|_| anyhow!("controller dropped reload_mcp reply"))?
     }
 
     pub fn session_id(&self) -> &SessionId { &self.session_id }
@@ -464,6 +477,9 @@ pub(super) struct ActorState {
     pub(super) scenario_switch: Arc<ScenarioSwitchController>,
     pub(super) scenario_tx: mpsc::UnboundedSender<crate::policy::ScenarioSwitchEvent>,
     pub(super) harness_mcp_bridge: Option<Arc<crate::wiring::harness_mcp::HarnessMcpBridge>>,
+    pub(super) tool_registry: Arc<StdRwLock<qioqio_core::ToolRegistry>>,
+    pub(super) managed_mcp_manager: Option<qioqio_adapters::McpClientManager>,
+    pub(super) managed_mcp_tools: Vec<String>,
     pub(super) proxy_source: SandboxProxySource,
     pub(super) proxy_reg_tx: ProxyObserverTx,
     pub(super) active_proxy: Option<Arc<ScopedNetProxy>>,

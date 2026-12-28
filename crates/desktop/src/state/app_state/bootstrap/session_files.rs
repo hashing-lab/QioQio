@@ -41,10 +41,10 @@ impl DesktopStore {
         load_workspace_blackboard_entries(wd.as_deref(), sd.as_deref())
     }
 
-    /// Re-scans local `SKILL.md` files under the active workspace and `$QIOQIO_HOME/skills`.
+    /// Re-scans local-first Skill & MCP catalogs and syncs enabled skills to `$skill` completion.
     pub fn refresh_local_skills(&mut self) {
+        self.refresh_capabilities_catalog();
         let wd = self.active_workdir();
-        self.local_skills = discover_local_skills(wd.as_deref());
         self.recent_git_commits = wd
             .as_deref()
             .map(|d| git_recent_commits(d, 10))

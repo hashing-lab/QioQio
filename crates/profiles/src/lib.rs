@@ -1,6 +1,7 @@
 //! 4-layer declarative TOML profile loader (`$unset` merge) and 4-D task recommender.
 
 pub mod adaptive;
+pub mod capabilities;
 pub mod error;
 pub mod loader;
 pub mod recommender;

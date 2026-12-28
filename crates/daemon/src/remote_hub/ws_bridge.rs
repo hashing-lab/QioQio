@@ -376,6 +376,7 @@ fn enforce_client_frame_rbac(frame: &ClientFrame, role: DeviceRole) -> Result<()
         | ClientFrame::Compact { .. }
         | ClientFrame::Pause { .. }
         | ClientFrame::Resume
+        | ClientFrame::ReloadMcp
         | ClientFrame::MissionControl { .. } => {
             if role.can_interact() {
                 Ok(())

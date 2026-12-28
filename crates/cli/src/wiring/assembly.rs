@@ -650,6 +650,20 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let m02 = &profile.plugins.config.m02_progressive_skills;
                 let mut skill_roots: Vec<PathBuf> =
                     m02.skills_dirs.iter().map(PathBuf::from).collect();
+                if !m02.quarantine_workspace_skills {
+                    let project_qioqio_skills = PathBuf::from(".qioqio/skills");
+                    if !skill_roots.contains(&project_qioqio_skills) {
+                        skill_roots.insert(0, project_qioqio_skills);
+                    }
+                    let user_global_skills =
+                        qioqio_profiles::capabilities::resolve_qioqio_home().join("skills");
+                    if (mock_script.is_none() || std::env::var_os("QIOQIO_HOME").is_some())
+                        && user_global_skills.is_dir()
+                        && !skill_roots.contains(&user_global_skills)
+                    {
+                        skill_roots.push(user_global_skills);
+                    }
+                }
                 let builtin_root_opt = resolve_builtin_skills_dir();
                 let mut builtin_skills: Vec<PathBuf> = builtin_root_opt
                     .as_ref()
@@ -727,6 +741,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         super::plugin_configs::resolve_sandbox_mode(profile),
                         qioqio_sandbox::SandboxMode::StrictUntrusted
                     );
+                let disabled_home = qioqio_profiles::capabilities::resolve_qioqio_home();
                 let mut m02_plugin = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
                     skill_roots,
                     overlay_roots,
@@ -735,7 +750,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     max_agents_md_bytes: m02.max_inline_skill_bytes,
                     max_index_skills: 64,
                 })
-                .with_policy_options(policy_opts);
+                .with_policy_options(policy_opts)
+                .with_disabled_skills_loader(Arc::new(move |ws: &Path| {
+                    qioqio_profiles::capabilities::disabled_skill_names_for_context(
+                        &disabled_home,
+                        Some(ws),
+                    )
+                }));
                 if interactive_hitl_escalation {
                     m02_plugin = m02_plugin.with_hitl_escalation(Arc::clone(&hitl));
                 }

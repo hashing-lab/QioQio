@@ -154,6 +154,162 @@ impl AgentHttpClient {
             .context("decode GatewayCapabilitiesSummary from scan")
     }
 
+    /// Creates or updates a QioQio-owned Skill in `qioqiod` (`POST /api/capabilities/skills/qioqio`).
+    pub async fn upsert_qioqio_skill(
+        &self,
+        slug: &str,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/capabilities/skills/qioqio";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client.post(&url).json(&serde_json::json!({
+                    "slug": slug,
+                    "name": name,
+                    "description": description,
+                    "version": "1.0.0",
+                    "body": body,
+                    "references": {},
+                })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        self.push_trace("POST", endpoint, status, started.elapsed().as_millis() as u64, slug);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Deletes a QioQio-owned Skill from `qioqiod` (`DELETE /api/capabilities/skills/qioqio/{slug}`).
+    pub async fn delete_qioqio_skill(&self, slug: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/capabilities/skills/qioqio/{slug}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.delete(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = resp.status().as_u16();
+        self.push_trace("DELETE", &endpoint, status, started.elapsed().as_millis() as u64, slug);
+        if !resp.status().is_success() && status != 404 {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("DELETE {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Upserts a QioQio-managed External MCP server record in `qioqiod` (`POST /api/plugins/external-mcp`).
+    pub async fn upsert_external_mcp(&self, payload: Value) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = "/api/plugins/external-mcp";
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(&payload), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        self.push_trace("POST", endpoint, status, started.elapsed().as_millis() as u64, "upsert-mcp");
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Deletes an External MCP server record in `qioqiod` (`DELETE /api/plugins/external-mcp/{id}`).
+    pub async fn delete_external_mcp(&self, id: &str) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/plugins/external-mcp/{id}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.delete(&url), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("DELETE {url} failed"))?;
+        let status = resp.status().as_u16();
+        self.push_trace("DELETE", &endpoint, status, started.elapsed().as_millis() as u64, id);
+        if !resp.status().is_success() && status != 404 {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("DELETE {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
+    /// Authorizes, connects, disconnects, or refreshes a Gateway-managed MCP server.
+    pub async fn gateway_mcp_action(
+        &self,
+        server_id: &str,
+        action: &str,
+        body: Value,
+    ) -> Result<GatewayCapabilitiesSummary> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/capabilities/mcp/{server_id}/{action}");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(self.client.post(&url).json(&body), &cfg)
+            .send()
+            .await
+            .with_context(|| format!("POST {url} failed"))?;
+        let status = resp.status().as_u16();
+        self.push_trace("POST", &endpoint, status, started.elapsed().as_millis() as u64, action);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("POST {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        let body_val: Value = resp.json().await.context("decode mcp action response")?;
+        if let Some(snap_val) = body_val.get("snapshot").cloned() {
+            return serde_json::from_value(snap_val).context("decode snapshot from mcp action");
+        }
+        self.fetch_capabilities_snapshot().await
+    }
+
+    /// Stores `0600` private MCP env/header secrets in `qioqiod` (`PUT /api/capabilities/mcp/{id}/secrets`).
+    pub async fn put_gateway_mcp_secrets(
+        &self,
+        server_id: &str,
+        env: &std::collections::BTreeMap<String, String>,
+        headers: &std::collections::BTreeMap<String, String>,
+    ) -> Result<()> {
+        let cfg = self.require_gateway()?;
+        let started = Instant::now();
+        let endpoint = format!("/api/capabilities/mcp/{server_id}/secrets");
+        let url = format!("{}{endpoint}", cfg.base_url.trim_end_matches('/'));
+        let resp = self
+            .auth_request(
+                self.client.put(&url).json(&serde_json::json!({
+                    "env": env,
+                    "headers": headers,
+                })),
+                &cfg,
+            )
+            .send()
+            .await
+            .with_context(|| format!("PUT {url} failed"))?;
+        let status = resp.status().as_u16();
+        self.push_trace("PUT", &endpoint, status, started.elapsed().as_millis() as u64, server_id);
+        if !resp.status().is_success() {
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(anyhow!("PUT {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        Ok(())
+    }
+
     /// Lists pending Browser Extension pairing requests (`GET /api/extension/pair/pending`).
     pub async fn list_extension_pair_pending(&self) -> Result<Vec<ExtensionPairSession>> {
         let cfg = self.require_gateway()?;

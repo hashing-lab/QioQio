@@ -14,7 +14,9 @@ qioqio-facts = { workspace = true }
 qioqio-sandbox = { workspace = true }
 agent-client-protocol = { workspace = true }
 globset = { workspace = true }
+futures-util = { workspace = true }
 regex = { workspace = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream"] }
 rmcp = { workspace = true }
 schemars = { workspace = true }
 async-trait = { workspace = true }
@@ -24,6 +26,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+url = "2.5"
 
 [dev-dependencies]
 tempfile = { workspace = true }

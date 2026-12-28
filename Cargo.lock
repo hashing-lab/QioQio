@@ -7869,11 +7869,13 @@ version = "0.8.0"
 dependencies = [
  "agent-client-protocol",
  "async-trait",
+ "futures-util",
  "globset",
  "qioqio-core",
  "qioqio-facts",
  "qioqio-sandbox",
  "regex",
+ "reqwest",
  "rmcp",
  "schemars 1.2.3",
  "serde",
@@ -7883,6 +7885,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "url",
 ]
 
 [[package]]
@@ -8062,6 +8065,7 @@ dependencies = [
  "image",
  "open",
  "pulldown-cmark",
+ "qioqio-adapters",
  "qioqio-assets",
  "qioqio-contract",
  "qioqio-core",
@@ -8296,13 +8300,19 @@ name = "qioqio-profiles"
 version = "0.8.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "qioqio-core",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
+ "url",
+ "zip",
 ]
 
 [[package]]
