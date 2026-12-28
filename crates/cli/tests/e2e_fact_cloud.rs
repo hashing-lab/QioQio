@@ -467,7 +467,7 @@ fn scenario_profiles_enable_m15_only_in_appropriate_long_horizon_scenarios() {
         ("code-audit", true, true),
         ("deep-research", true, true),
         ("cyber", false, true),
-        ("cyber-radix", true, false),
+        ("cyber-radix", false, false),
         ("cyber-session", true, false),
         ("cyber-commander", true, false),
         ("cyber-container", true, true),

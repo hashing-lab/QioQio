@@ -248,11 +248,11 @@ pub async fn handle_before_model(
     }
 
     let now_ms = shared.now_ms();
-    let fatigue_thresh = config.max_compactions_before_yield.max(1);
+    let fatigue_thresh = config.max_compactions_before_yield;
     let compaction_count = compaction_counter
         .map(CompactionFatigueCounter::count)
         .unwrap_or(0);
-    let fatigue_triggered = compaction_count >= fatigue_thresh;
+    let fatigue_triggered = fatigue_thresh > 0 && compaction_count >= fatigue_thresh;
 
     let (entered_stage2, stage2_active_stalled, state_changed, fatigue_newly_triggered, traces) =
         shared.write_state(|state| {
@@ -582,7 +582,7 @@ pub async fn handle_before_model(
             {
                 shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
                 let msg = format!(
-                    "[FactCloud M15 Recall] Matched observed cues [{}]:\n{hits}\n(Treat as scope-bounded clues; call `fact_get` / `fact_search` for full evidence.)",
+                    "[FactCloud M15 Recall] (prior-session reference notes, NOT verified on current target) Matched observed cues [{}]:\n{hits}\n(Prior-session clues only; verify directly in the active target/workspace before treating as confirmed. Call `fact_get` / `fact_search` for full evidence.)",
                     new_cues.join(", ")
                 );
                 let clipped = clip_chars(&msg, config.max_nudge_chars);
@@ -632,7 +632,10 @@ async fn append_fact_guidance(
                 .await
         {
             shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
-            let _ = write!(out, "\n[FactCloud M15 Recall]\n{hits}");
+            let _ = write!(
+                out,
+                "\n[FactCloud M15 Recall] (prior-session reference notes, NOT verified on current target)\n{hits}"
+            );
             return;
         }
     }

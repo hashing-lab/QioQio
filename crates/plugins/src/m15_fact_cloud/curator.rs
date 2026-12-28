@@ -618,6 +618,11 @@ fn is_low_signal_epilogue_heading(raw_title: &str) -> bool {
         "timeline",
         "metrics",
         "stats",
+        "persisted state",
+        "epoch status",
+        "epoch cleanup",
+        "handoff",
+        "epoch handoff",
     ];
     if EXACT.contains(&norm.as_str()) {
         return true;
@@ -934,13 +939,45 @@ struct SieveDistilledResponse {
 
 const SIEVE_CURATOR_SYSTEM_PROMPT: &str = "\
 You are a strict cross-session knowledge distiller (`SemanticSieve`). \
-Given a completed session's tool trace evidence locators and final notes, extract ONLY 0 to 3 \
-genuinely reusable, generalizable technical facts (root causes, tool/runtime caveats, protocol \
-mechanics, or failure-to-recovery lessons) that would help future independent tasks. \
-NEVER output one-off run summaries, final balances, status tallies, or ephemeral tokens. \
+Given a completed session's tool trace evidence locators and notes, extract ONLY 0 to 3 \
+genuinely reusable, generalizable technical mechanisms (root causes, library/protocol mechanics, \
+runtime/tooling caveats, or failure-to-recovery lessons) that would help future independent tasks.\n\
+HARD EXCLUSIONS:\n\
+- NEVER extract facts about the agent harness's own internal tools, memory scopes, asset linking, \
+handoff files, or compaction lifecycle (e.g. `asset_write`, `asset_search`, `fact_*`, `HANDOFF.md`, \
+clean-epoch handoff, or compaction fatigue).\n\
+- NEVER output one-off run summaries, final balances, status tallies, ephemeral tokens, or \
+target-specific findings tied only to one repository's private filenames/addresses unless distilled \
+into a reusable general mechanism.\n\
+- If the session produced only unfinished exploration or housekeeping with no verified reusable \
+technical lesson, return {\"facts\":[]}.\n\
 Every extracted fact MUST cite one exact `evidence_locator` verbatim from the provided list. \
 Output valid JSON ONLY matching:\n\
 {\"facts\":[{\"title\":\"\",\"claim\":\"\",\"component\":\"\",\"surface_hint\":\"\",\"evidence_locator\":\"\"}]}";
+
+fn is_harness_meta_fact(title: &str, claim: &str) -> bool {
+    let combined = format!(
+        "{} {}",
+        title.to_ascii_lowercase(),
+        claim.to_ascii_lowercase()
+    );
+    const META_MARKERS: &[&str] = &[
+        "asset_write",
+        "asset_search",
+        "fact_record",
+        "fact_search",
+        "fact_revise",
+        "fact_get",
+        "fact_graph",
+        "handoff.md",
+        "compaction fatigue",
+        "clean-epoch",
+        "project asset scope",
+        "m16 asset space",
+        "m15 fact cloud",
+    ];
+    META_MARKERS.iter().any(|m| combined.contains(m))
+}
 
 /// Auxiliary-LLM (`SemanticSieve`) session fact distiller: extracts 0–3 context-independent,
 /// generalizable technical facts grounded strictly in verified `session:<id>#event:<id>` locators
@@ -952,8 +989,23 @@ pub async fn distill_session_facts_with_sieve(
     redactor: &Redactor,
     sieve: &SemanticSieveHandle,
 ) -> Result<usize, String> {
+    Ok(distill_session_facts_with_sieve_checked(store, input, redactor, sieve)
+        .await?
+        .unwrap_or(0))
+}
+
+/// Returns `Ok(Some(staged_count))` when `SemanticSieve` returned a valid JSON decision (even
+/// `Some(0)` when it deliberately judged that no reusable facts should be distilled), or
+/// `Ok(None)` when `SemanticSieve` could not run / failed open so callers may fall back to
+/// deterministic harvesting.
+pub(crate) async fn distill_session_facts_with_sieve_checked(
+    store: &FactStore,
+    input: &SessionHarvestInput,
+    redactor: &Redactor,
+    sieve: &SemanticSieveHandle,
+) -> Result<Option<usize>, String> {
     if input.vault.trim().is_empty() || input.runtime_evidence.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
 
     let valid_locators: BTreeMap<String, String> = input
@@ -963,7 +1015,7 @@ pub async fn distill_session_facts_with_sieve(
         .map(|(loc, sum)| (loc.clone(), sum.clone()))
         .collect();
     if valid_locators.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
 
     let mut prompt = String::new();
@@ -974,10 +1026,17 @@ pub async fn distill_session_facts_with_sieve(
     }
     if !input.earlier_responses.is_empty() {
         prompt.push_str("\nIntermediate findings:\n");
-        for resp in input.earlier_responses.iter().rev().take(2) {
+        let n = input.earlier_responses.len();
+        let take_indices: Vec<usize> = if n <= 4 {
+            (0..n).collect()
+        } else {
+            (0..4).map(|i| i * (n - 1) / 3).collect()
+        };
+        for idx in take_indices {
+            let resp = &input.earlier_responses[idx];
             let clipped = redactor.redact_str_sync(&clip_clean_text(
                 &strip_fenced_code_blocks(resp),
-                700,
+                500,
             ));
             if !clipped.is_empty() {
                 prompt.push_str(&format!("- {clipped}\n"));
@@ -997,7 +1056,7 @@ pub async fn distill_session_facts_with_sieve(
         .complete_json::<SieveDistilledResponse>(SIEVE_CURATOR_SYSTEM_PROMPT, &prompt, 768)
         .await
     else {
-        return Ok(0);
+        return Ok(None);
     };
 
     let origin = OriginRef {
@@ -1025,7 +1084,7 @@ pub async fn distill_session_facts_with_sieve(
             &strip_fenced_code_blocks(&item.claim),
             MAX_HARVEST_CLAIM_CHARS,
         ));
-        if raw_claim.len() < 32 {
+        if raw_claim.len() < 32 || is_harness_meta_fact(&raw_title, &raw_claim) {
             continue;
         }
         if !seen_titles.insert(raw_title.to_ascii_lowercase()) {
@@ -1100,5 +1159,5 @@ pub async fn distill_session_facts_with_sieve(
         }
     }
 
-    Ok(staged_count)
+    Ok(Some(staged_count))
 }

@@ -17,6 +17,7 @@ pub use curator::{
     FactCurationReport, FactCuratorMode, SessionHarvestInput, curate_facts_dir,
     curate_session_facts, distill_session_facts_with_sieve, harvest_session_candidates,
 };
+use curator::distill_session_facts_with_sieve_checked;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -97,6 +98,8 @@ pub struct FactCloudPlugin {
     sieve_fact_select: bool,
     curator_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     curated_sessions: Arc<StdMutex<BTreeSet<String>>>,
+    injected_fact_ids: Arc<StdMutex<HashMap<SessionId, BTreeSet<String>>>>,
+    evaluated_cue_tokens: Arc<StdMutex<HashMap<SessionId, BTreeSet<String>>>>,
 }
 
 impl FactCloudPlugin {
@@ -118,6 +121,8 @@ impl FactCloudPlugin {
             sieve_fact_select: false,
             curator_tasks: Arc::new(StdMutex::new(Vec::new())),
             curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
+            injected_fact_ids: Arc::new(StdMutex::new(HashMap::new())),
+            evaluated_cue_tokens: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -141,6 +146,8 @@ impl FactCloudPlugin {
             sieve_fact_select: false,
             curator_tasks: Arc::new(StdMutex::new(Vec::new())),
             curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
+            injected_fact_ids: Arc::new(StdMutex::new(HashMap::new())),
+            evaluated_cue_tokens: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -246,6 +253,63 @@ impl FactCloudPlugin {
         }
     }
 
+    fn snapshot_injected_fact_ids(&self, session_id: &SessionId) -> BTreeSet<String> {
+        self.injected_fact_ids
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id).cloned())
+            .unwrap_or_default()
+    }
+
+    fn record_injected_facts(&self, session_id: &SessionId, hits: &[(FactSearchHit, &str)]) {
+        if hits.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.injected_fact_ids.lock() {
+            let entry = guard.entry(session_id.clone()).or_default();
+            for (hit, _) in hits {
+                entry.insert(hit.fact.id.clone());
+            }
+        }
+    }
+
+    /// Returns `true` when `cues` introduce at least one normalized token (>= 3 chars) not yet
+    /// evaluated by `SemanticSieve` in this session, preventing redundant aux-LLM calls on
+    /// rephrased identical-vocabulary cues.
+    fn record_novel_cue_tokens(&self, session_id: &SessionId, cues: &[String]) -> bool {
+        let mut tokens = BTreeSet::new();
+        for cue in cues {
+            for tok in normalize_ident_tokens(cue) {
+                if tok.len() >= 3 {
+                    tokens.insert(tok);
+                }
+            }
+        }
+        if tokens.is_empty() {
+            return false;
+        }
+        let Ok(mut guard) = self.evaluated_cue_tokens.lock() else {
+            return true;
+        };
+        let seen = guard.entry(session_id.clone()).or_default();
+        let mut any_new = false;
+        for tok in tokens {
+            if seen.insert(tok) {
+                any_new = true;
+            }
+        }
+        any_new
+    }
+
+    fn clear_session_recall_state(&self, session_id: &SessionId) {
+        if let Ok(mut guard) = self.injected_fact_ids.lock() {
+            guard.remove(session_id);
+        }
+        if let Ok(mut guard) = self.evaluated_cue_tokens.lock() {
+            guard.remove(session_id);
+        }
+    }
+
     pub fn config(&self) -> &FactCloudPluginConfig {
         &self.config
     }
@@ -313,13 +377,19 @@ impl FactCloudPlugin {
             match ev.payload {
                 EventPayload::ModelResponse { content, .. } => {
                     let trimmed = content.trim();
-                    if trimmed.len() >= 40 && trimmed != outcome.final_output.trim() {
+                    if trimmed.len() >= 40
+                        && trimmed != outcome.final_output.trim()
+                        && !is_epoch_housekeeping_response(trimmed)
+                    {
                         earlier_responses.push(trimmed.to_owned());
                     }
                 }
                 EventPayload::ToolResult {
                     tool_name, output, ..
                 } => {
+                    if is_harness_housekeeping_tool(&tool_name, &output.content) {
+                        continue;
+                    }
                     let loc = format!("session:{}#event:{}", ctx.session_id, ev.id);
                     let snippet = clip_text_chars(&output.content, 160);
                     let status_tag = if output.is_error { "error" } else { "ok" };
@@ -328,19 +398,13 @@ impl FactCloudPlugin {
                     } else {
                         format!("tool '{tool_name}' ({status_tag}): {snippet}")
                     };
-                    if !output.is_error || runtime_evidence.len() < 12 {
-                        runtime_evidence.push((loc, summary));
-                    }
+                    runtime_evidence.push((loc, summary));
                 }
                 _ => {}
             }
         }
-        if earlier_responses.len() > 8 {
-            earlier_responses = earlier_responses.split_off(earlier_responses.len() - 8);
-        }
-        if runtime_evidence.len() > 10 {
-            runtime_evidence = runtime_evidence.split_off(runtime_evidence.len() - 10);
-        }
+        earlier_responses = stratify_sample(earlier_responses, 8);
+        runtime_evidence = stratify_sample(runtime_evidence, 12);
 
         let mut blackboard_findings = Vec::new();
         if let Ok(entries) = ctx
@@ -582,7 +646,10 @@ impl HarnessPlugin for FactCloudPlugin {
                         .select_facts_for_context(ctx, task_text, &[], 3, remaining)
                         .await
                 {
-                    let _ = write!(msg, "\n[SemanticSieve M15 Selected]\n{selected}");
+                    let _ = write!(
+                        msg,
+                        "\n[SemanticSieve M15 Selected] (prior-session reference notes, NOT verified on current target; verify before acting)\n{selected}"
+                    );
                 }
             }
         }
@@ -613,6 +680,7 @@ impl HarnessPlugin for FactCloudPlugin {
         {
             return Ok(());
         }
+        self.clear_session_recall_state(&ctx.session_id);
         if self.config.auto_harvest_m14_on_stop {
             let explicit_bb = ctx
                 .metadata
@@ -671,18 +739,31 @@ impl HarnessPlugin for FactCloudPlugin {
                     let timeout =
                         std::time::Duration::from_millis(self.config.curator_timeout_ms.max(100));
                     let fut = async move {
-                        if let Some(sieve) = sieve_opt {
-                            let _ = distill_session_facts_with_sieve(
-                                &store_cloned,
-                                &harvest_input,
-                                &redactor,
-                                &sieve,
+                        let sieve_completed = if let Some(sieve) = sieve_opt {
+                            matches!(
+                                distill_session_facts_with_sieve_checked(
+                                    &store_cloned,
+                                    &harvest_input,
+                                    &redactor,
+                                    &sieve,
+                                )
+                                .await,
+                                Ok(Some(_))
                             )
-                            .await;
-                        }
+                        } else {
+                            false
+                        };
                         tokio::task::spawn_blocking(move || {
-                            let _ =
-                                harvest_session_candidates(&store_cloned, &harvest_input, &redactor);
+                            // Mutual exclusion: when SemanticSieve returned a valid distillation
+                            // verdict (including `{"facts":[]}`), skip legacy regex harvesting so
+                            // raw heading dumps never pollute the curated output.
+                            if !sieve_completed {
+                                let _ = harvest_session_candidates(
+                                    &store_cloned,
+                                    &harvest_input,
+                                    &redactor,
+                                );
+                            }
                             curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
                         })
                         .await
@@ -705,26 +786,33 @@ impl HarnessPlugin for FactCloudPlugin {
                         std::time::Duration::from_millis(self.config.curator_timeout_ms.max(100));
                     let handle = tokio::spawn(async move {
                         let fut = async move {
-                            let sieve_staged = if let Some(sieve) = sieve_opt {
-                                distill_session_facts_with_sieve(
+                            let (sieve_completed, sieve_staged) = if let Some(sieve) = sieve_opt {
+                                match distill_session_facts_with_sieve_checked(
                                     &store_cloned,
                                     &harvest_input,
                                     &redactor,
                                     &sieve,
                                 )
                                 .await
-                                .unwrap_or(0)
+                                {
+                                    Ok(Some(n)) => (true, n),
+                                    _ => (false, 0),
+                                }
                             } else {
-                                0
+                                (false, 0)
                             };
                             tokio::task::spawn_blocking(move || {
-                                let harvested = harvest_session_candidates(
-                                    &store_cloned,
-                                    &harvest_input,
-                                    &redactor,
-                                )
-                                .unwrap_or(0)
-                                    + sieve_staged;
+                                let deterministic = if sieve_completed {
+                                    0
+                                } else {
+                                    harvest_session_candidates(
+                                        &store_cloned,
+                                        &harvest_input,
+                                        &redactor,
+                                    )
+                                    .unwrap_or(0)
+                                };
+                                let harvested = deterministic + sieve_staged;
                                 curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
                                     .map(|rep| (harvested, rep))
                             })
@@ -934,10 +1022,64 @@ struct SieveSelectedFacts {
 
 const SIEVE_FACT_SELECT_SYSTEM_PROMPT: &str = "\
 You are a strict semantic fact selector (`SemanticSieve`). \
-Given the current task context/cues and a list of stored local facts, select ONLY the 0 to N \
-fact IDs that are genuinely useful for the current task. Return an empty list if none are \
-clearly applicable. Never invent or modify IDs. Output valid JSON ONLY:\n\
+Given the current task context/cues and a list of stored prior-session local facts, select ONLY \
+the 0 to N fact IDs that are genuinely applicable to the CURRENT target.\n\
+RULES:\n\
+- Select ONLY generalizable mechanisms, tool/runtime caveats, or facts whose component/scope \
+explicitly matches the current target.\n\
+- REJECT target-specific audit/incident reports, repo-specific file findings, or vulnerability \
+lists belonging to a DIFFERENT application or codebase, even if they share the same broad domain.\n\
+- Return {\"selected_ids\":[]} whenever in doubt. Never invent or modify IDs.\n\
+Output valid JSON ONLY:\n\
 {\"selected_ids\":[]}";
+
+fn is_harness_housekeeping_tool(tool_name: &str, output_content: &str) -> bool {
+    if matches!(
+        tool_name,
+        "asset_write"
+            | "asset_search"
+            | "fact_record"
+            | "fact_revise"
+            | "fact_search"
+            | "fact_get"
+            | "fact_graph"
+            | "fact_feedback"
+    ) {
+        return true;
+    }
+    matches!(tool_name, "write" | "edit")
+        && output_content.to_ascii_lowercase().contains("handoff")
+}
+
+fn is_epoch_housekeeping_response(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("epoch cleanup complete")
+        || lower.contains("compaction fatigue reached")
+        || lower.contains("concluding cleanly for a fresh-context resume")
+}
+
+fn stratify_sample<T>(mut items: Vec<T>, max_items: usize) -> Vec<T> {
+    let len = items.len();
+    if max_items == 0 {
+        return Vec::new();
+    }
+    if len <= max_items {
+        return items;
+    }
+    if max_items == 1 {
+        return items.pop().into_iter().collect();
+    }
+    let mut keep_indices = BTreeSet::new();
+    for i in 0..max_items {
+        let idx = i * (len - 1) / (max_items - 1);
+        keep_indices.insert(idx);
+    }
+    items
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, item)| keep_indices.contains(&idx).then_some(item))
+        .collect()
+}
 
 fn format_fact_hits_compact(
     ranked: &[(FactSearchHit, &str)],
@@ -1038,6 +1180,7 @@ impl FactRecallProvider for FactCloudPlugin {
             return None;
         }
 
+        let already_injected = self.snapshot_injected_fact_ids(&ctx.session_id);
         let mut best_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
         let candidate_limit = limit.clamp(1, 5).max(8);
 
@@ -1059,6 +1202,9 @@ impl FactRecallProvider for FactCloudPlugin {
                 ("bounded_neg", resp.bounded_negative_findings),
             ] {
                 for hit in hits {
+                    if already_injected.contains(&hit.fact.id) {
+                        continue;
+                    }
                     cue_hits.push((hit, bucket_label));
                 }
             }
@@ -1093,7 +1239,9 @@ impl FactRecallProvider for FactCloudPlugin {
         });
         ranked.truncate(limit.clamp(1, 5));
 
-        format_fact_hits_compact(&ranked, max_chars, self.config.max_hint_chars)
+        let formatted = format_fact_hits_compact(&ranked, max_chars, self.config.max_hint_chars)?;
+        self.record_injected_facts(&ctx.session_id, &ranked);
+        Some(formatted)
     }
 
     async fn select_facts_for_context(
@@ -1114,12 +1262,21 @@ impl FactRecallProvider for FactCloudPlugin {
         {
             return None;
         }
+        // For mid-session cue-triggered recalls (`!cues.is_empty()`), skip redundant aux-LLM calls
+        // when the cue batch carries no novel tokens beyond those already evaluated in this session.
+        if !cues.is_empty() && !self.record_novel_cue_tokens(&ctx.session_id, cues) {
+            return None;
+        }
+
         let store = self
             .open_store_checked(&ctx.workspace_root, &ctx.work_dir)
             .ok()?;
 
+        let already_injected = self.snapshot_injected_fact_ids(&ctx.session_id);
+
         // Coarse stage: merge FTS5 cue searches (when cues exist) with active catalog entries
-        // across authorized read_vaults so non-banner tasks still surface semantic candidates.
+        // across authorized read_vaults so non-banner tasks still surface semantic candidates,
+        // excluding any fact already injected earlier in this session.
         let mut candidates_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
         let collect_resp =
             |resp: qioqio_facts::FactSearchResponse,
@@ -1130,6 +1287,9 @@ impl FactRecallProvider for FactCloudPlugin {
                     ("bounded_neg", resp.bounded_negative_findings),
                 ] {
                     for hit in hits {
+                        if already_injected.contains(&hit.fact.id) {
+                            continue;
+                        }
                         let score = hit.score_breakdown.final_score;
                         map.entry(hit.fact.id.clone())
                             .and_modify(|cur| {
@@ -1229,6 +1389,8 @@ impl FactRecallProvider for FactCloudPlugin {
                 }
             }
         }
-        format_fact_hits_compact(&chosen, max_chars, self.config.max_hint_chars)
+        let formatted = format_fact_hits_compact(&chosen, max_chars, self.config.max_hint_chars)?;
+        self.record_injected_facts(&ctx.session_id, &chosen);
+        Some(formatted)
     }
 }

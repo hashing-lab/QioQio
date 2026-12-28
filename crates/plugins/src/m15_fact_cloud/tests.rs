@@ -1228,3 +1228,236 @@ async fn semantic_sieve_fact_selection_and_distillation_enforce_evidence_and_tog
         .unwrap();
     assert_eq!(fake.total_matched, 0, "hallucinated evidence locator must be rejected");
 }
+
+#[tokio::test]
+async fn semantic_sieve_dedups_session_injections_skips_pass4_and_rejects_harness_meta_facts() {
+    use super::FactCuratorMode;
+    use crate::semantic_sieve::SemanticSieveHandle;
+    use crate::state_bridge::FactRecallProvider;
+    use qioqio_core::{
+        AgentRunOutcome, EventEnvelope, EventPayload, ExecutorKind, FinishReason, LlmProvider,
+        LlmRequest, LlmResponse, TokenUsage, ToolCallId, ToolOutput,
+    };
+    use qioqio_facts::{
+        EvidenceKind, FactKind, FactQuery, FactStore, LifecycleState, NewEvidenceInput,
+        NewFactInput, OriginRef, ScopeSpec, VerificationStatus, Visibility,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingSieveLlm {
+        reply: String,
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for CountingSieveLlm {
+        fn provider_id(&self) -> &str {
+            "counting-sieve"
+        }
+        async fn complete(&self, req: LlmRequest) -> qioqio_core::CoreResult<LlmResponse> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(LlmResponse {
+                model: req.model,
+                content: self.reply.clone(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let facts_dir = dir.path().join("facts");
+    let work_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    let seeded = store
+        .record_fact(NewFactInput {
+            vault: "engagement/dedup-test".to_owned(),
+            visibility: Visibility::Private,
+            kind: FactKind::Mechanism,
+            title: "Retry idempotency token check".to_owned(),
+            claim: "Always pass an idempotency key when retrying non-GET requests after gateway timeout.".to_owned(),
+            excerpt: None,
+            surface: "runtime://http_retry".to_owned(),
+            dimension: Default::default(),
+            sub_anchors: Vec::new(),
+            scope: ScopeSpec {
+                subject: "http".to_owned(),
+                component: "gateway".to_owned(),
+                ..Default::default()
+            },
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Observed),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: Vec::new(),
+            origin: OriginRef::default(),
+            evidence: vec![NewEvidenceInput {
+                relation: Default::default(),
+                evidence_kind: EvidenceKind::RuntimeTrace,
+                locator: "session:prev#event:7".to_owned(),
+                content_sha256: None,
+                summary: "observed retry behavior".to_owned(),
+                upstream_lineage_key: None,
+                ext: Default::default(),
+            }],
+            host_verified_evidence: false,
+            source_bundle_id: None,
+            ext: Default::default(),
+        })
+        .unwrap();
+
+    let short_id: String = seeded.0.id.chars().take(8).collect();
+    let select_llm = Arc::new(CountingSieveLlm {
+        reply: format!(r#"{{"selected_ids":["{short_id}"]}}"#),
+        calls: AtomicUsize::new(0),
+    });
+    let pctx = test_plugin_ctx(&work_dir);
+    let plugin_select = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/dedup-test".to_owned()],
+        write_vault: "engagement/dedup-test".to_owned(),
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    })
+    .with_semantic_sieve(
+        SemanticSieveHandle::new(select_llm.clone(), "flash-sieve", 5_000),
+        false,
+        true,
+    );
+
+    // First selection injects the fact once.
+    let first = plugin_select
+        .select_facts_for_context(
+            &pctx,
+            "investigating gateway timeout",
+            &["gateway-timeout".to_owned()],
+            3,
+            900,
+        )
+        .await;
+    assert!(first.as_deref().unwrap_or("").contains("Retry idempotency"));
+    assert_eq!(select_llm.calls.load(Ordering::Acquire), 1);
+
+    // Rephrased identical-vocabulary cue must skip the aux LLM completely.
+    let rephrased = plugin_select
+        .select_facts_for_context(
+            &pctx,
+            "investigating gateway timeout",
+            &["timeout-gateway".to_owned()],
+            3,
+            900,
+        )
+        .await;
+    assert!(rephrased.is_none());
+    assert_eq!(select_llm.calls.load(Ordering::Acquire), 1);
+
+    // Novel cue with no remaining un-injected candidates must also skip the aux LLM & never re-inject.
+    let repeat_new_cue = plugin_select
+        .select_facts_for_context(
+            &pctx,
+            "investigating proxy circuit",
+            &["proxy-circuit".to_owned()],
+            3,
+            900,
+        )
+        .await;
+    assert!(repeat_new_cue.is_none());
+    assert_eq!(select_llm.calls.load(Ordering::Acquire), 1);
+
+    // Write-side: append a technical bash_pty event + a housekeeping asset_write event.
+    let tech_ev = EventEnvelope::new(
+        None,
+        pctx.agent_id.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from("c1"),
+            tool_name: "bash_pty".to_owned(),
+            output: ToolOutput::ok("rpc returned empty revert data on staticcall"),
+            duration_ms: 12,
+        },
+    );
+    let tech_loc = format!("session:{}#event:{}", pctx.session_id, tech_ev.id);
+    let tech_id = tech_ev.id.clone();
+    pctx.event_log.append(tech_ev).await.unwrap();
+
+    let meta_ev = EventEnvelope::new(
+        Some(tech_id),
+        pctx.agent_id.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from("c2"),
+            tool_name: "asset_write".to_owned(),
+            output: ToolOutput::ok("stored note in global scope"),
+            duration_ms: 5,
+        },
+    );
+    let meta_head = meta_ev.id.clone();
+    pctx.event_log.append(meta_ev).await.unwrap();
+
+    // Sieve returns ONLY a harness-meta fact (about asset_write/HANDOFF.md), which must be
+    // rejected; meanwhile Sieve DID return valid JSON, so legacy Pass 4 MUST NOT harvest the
+    // `## Persisted state` or `## Custom heading` markdown sections from final_output!
+    let curate_llm = Arc::new(CountingSieveLlm {
+        reply: format!(
+            r#"{{"facts":[{{"title":"Use global scope for asset_write","claim":"When project asset scope is unconfigured, call asset_write with global scope and write HANDOFF.md.","component":"harness","surface_hint":"m16","evidence_locator":"{tech_loc}"}}]}}"#
+        ),
+        calls: AtomicUsize::new(0),
+    });
+    let plugin_curate = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/dedup-test".to_owned()],
+        write_vault: "engagement/dedup-test".to_owned(),
+        allow_agent_writes: false,
+        curator_mode: FactCuratorMode::Inline,
+        curator_timeout_ms: 5_000,
+        ..FactCloudPluginConfig::default()
+    })
+    .with_semantic_sieve(
+        SemanticSieveHandle::new(curate_llm.clone(), "flash-sieve", 5_000),
+        true,
+        false,
+    );
+
+    let mut outcome = AgentRunOutcome {
+        task_id: qioqio_core::TaskId::new(),
+        agent_id: pctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        termination: qioqio_core::RunTermination::Completed,
+        steps: 4,
+        final_output: "## Persisted state\nSaved deployment map into M16 global scope for next epoch.\n\n## Custom raw heading\nLong enough descriptive paragraph that legacy Pass 4 would otherwise dump verbatim into the store.".to_owned(),
+        usage: TokenUsage::default(),
+        head_event_id: Some(meta_head),
+        verified: false,
+    };
+    plugin_curate.after_agent(&pctx, &mut outcome).await.unwrap();
+    assert_eq!(curate_llm.calls.load(Ordering::Acquire), 1);
+
+    // Neither the rejected harness-meta fact nor legacy Pass 4 sections may be persisted.
+    let all_facts = store
+        .search(&FactQuery {
+            query: String::new(),
+            vaults: vec!["engagement/dedup-test".to_owned()],
+            include_staged: true,
+            limit: 20,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(
+        all_facts.total_matched, 1,
+        "only the original seeded fact should exist; got: {:?}",
+        all_facts
+            .verified_and_active
+            .iter()
+            .map(|h| &h.fact.title)
+            .collect::<Vec<_>>()
+    );
+}

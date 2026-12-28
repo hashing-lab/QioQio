@@ -176,15 +176,17 @@ pub fn maybe_spawn_mapper(
 
 const MAPPER_SYSTEM_PROMPT: &str = "\
 You are a strictly structured state-mapping sidecar. Extract ONLY factual newly discovered \
-surfaces, identity scopes/credentials, pivot hosts, and surfaces that merit reopening from the \
-provided evidence slices. Output valid JSON ONLY matching:\n\
+surfaces (concise file paths, URLs, or host:port tokens ONLY — never parenthetical prose \
+descriptions), identity scopes/credentials, pivot hosts, and surfaces that merit reopening from \
+the provided evidence slices. Output valid JSON ONLY matching:\n\
 {\"surfaces\":[],\"identities\":[{\"id\":\"\",\"label\":\"\",\"kind\":\"\"}],\
 \"pivot_hosts\":[],\"reopen_surfaces\":[],\"raw_evidence_refs\":[]}\n\
 Never output prose explanations or negative impossibility claims.";
 
 const MAPPER_SYSTEM_PROMPT_WITH_SIEVE: &str = "\
 You are a strictly structured state-mapping sidecar (`SemanticSieve`). Extract ONLY factual newly \
-discovered surfaces, identity scopes/credentials, pivot hosts, surfaces to reopen, 0 to 4 concise \
+discovered surfaces (concise file paths, URLs, or host:port tokens ONLY — never parenthetical \
+prose descriptions), identity scopes/credentials, pivot hosts, surfaces to reopen, 0 to 4 concise \
 technical component/mechanism cues (`semantic_cues`, e.g. \"library-name\" or \"protocol-mechanism\") \
 for local fact lookup, and the current `work_phase` (one of \"exploring\", \"inspecting_code\", \
 \"authoring_test\", \"debugging_execution\", \"verified\"). Output valid JSON ONLY matching:\n\
@@ -234,6 +236,17 @@ fn parse_mapper_delta(raw: &str) -> Option<MapperDelta> {
     serde_json::from_str::<MapperDelta>(cleaned).ok()
 }
 
+fn sanitize_mapper_surface(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some((head, _)) = trimmed.split_once(" (") {
+        let h = head.trim();
+        if !h.is_empty() {
+            return h.to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
 fn should_validate_mapper_code_surface(surface: &str, objective_mode: ObjectiveMode) -> bool {
     let trimmed = surface.trim();
     if trimmed.is_empty() {
@@ -280,7 +293,7 @@ fn apply_mapper_delta(
         }
 
         for surf in delta.surfaces {
-            let (surface, condition, priority) = match surf {
+            let (raw_surface, condition, priority) = match surf {
                 SurfaceDeltaItem::Plain(s) => (s, "semantic".to_owned(), 80),
                 SurfaceDeltaItem::Structured {
                     surface,
@@ -288,6 +301,10 @@ fn apply_mapper_delta(
                     priority,
                 } => (surface, condition, priority),
             };
+            let surface = sanitize_mapper_surface(&raw_surface);
+            if surface.is_empty() {
+                continue;
+            }
             if should_validate_mapper_code_surface(&surface, objective_mode) {
                 if let Some(wd) = work_dir
                     && wd.is_dir()

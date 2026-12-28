@@ -185,6 +185,7 @@ advisor_cooldown_secs = 240
 max_advisor_calls_per_stage = 2
 max_stop_retries = 3
 max_nudge_chars = 1500
+max_compactions_before_yield = 0
 
 [plugins.config.web_research]
 enabled = false
@@ -280,6 +281,23 @@ min_effort_floor_scope = "tool_turns"
 
 [model.model_overrides.effort_policy]
 thinking_budget_tokens = { probe = 10240, focus = 16384, wrapup = 1024, synthesizer = 2048, synthesizer_deep = 5120 }
+
+[model.model_overrides.reasoning_guard.probe]
+max_reasoning_chars = 32000
+max_reasoning_secs = 120
+
+[model.model_overrides.reasoning_guard.focus]
+max_reasoning_chars = 48000
+max_reasoning_secs = 150
+
+[model.model_overrides.reasoning_guard.wrapup]
+max_reasoning_chars = 12000
+max_reasoning_secs = 60
+
+[model.model_overrides.reasoning_guard.supervisor]
+probe_check_chars = 12000
+focus_check_chars = 16000
+recheck_interval_chars = 10000
 
 [model.model_overrides.reasoning_guard.spin]
 symbolic_density_mode = "enforce"

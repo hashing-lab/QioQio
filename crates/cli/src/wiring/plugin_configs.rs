@@ -1037,7 +1037,8 @@ pub(crate) fn build_m17_plugin_with(
         max_advisor_calls_per_stage: m17_ref.max_advisor_calls_per_stage,
         max_stop_retries: m17_ref.max_stop_retries,
         max_nudge_chars: m17_ref.max_nudge_chars.max(256),
-        max_compactions_before_yield: m17_ref.max_compactions_before_yield.max(1),
+        max_compactions_before_yield: parse_usize_env("QIOQIO_RADIX_MAX_COMPACTIONS_BEFORE_YIELD")
+            .unwrap_or(m17_ref.max_compactions_before_yield),
         trace_enabled: m17_ref.trace_enabled,
         semantic_sieve_cues_enabled: false,
         untrusted_repo,

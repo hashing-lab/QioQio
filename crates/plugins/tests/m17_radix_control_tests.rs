@@ -2664,3 +2664,115 @@ async fn semantic_sieve_mapper_emits_recall_cues_and_work_phase_dampens_nudges()
         }
     }
 }
+
+#[tokio::test]
+async fn zero_compactions_before_yield_disables_clean_epoch_yield_and_mapper_strips_prose_surfaces() {
+    use qioqio_plugins::m05_context_hygiene::{ContextHygieneConfig, ContextHygienePlugin};
+    use qioqio_plugins::m17_radix_control::RadixStage;
+    use qioqio_plugins::{CompactionFatigueCounter, SemanticSieveHandle};
+    use qioqio_core::CompactContext;
+
+    let dir = tempfile::tempdir().unwrap();
+    let counter = CompactionFatigueCounter::new();
+    let m05 = ContextHygienePlugin::new(ContextHygieneConfig::default())
+        .with_compaction_counter(counter.clone());
+
+    let mapper_resp = r#"{
+        "surfaces": ["src/Signer.sol (ECDSA verification helper for payloads)"],
+        "identities": [],
+        "pivot_hosts": [],
+        "reopen_surfaces": [],
+        "raw_evidence_refs": [],
+        "semantic_cues": [],
+        "work_phase": "inspecting_code"
+    }"#;
+    let mock_llm = Arc::new(DelayedMockLlm::new("sieve-mapper", Duration::ZERO, mapper_resp));
+
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        mapper_enabled: true,
+        mapper_min_elapsed_secs: 0,
+        mapper_min_steps: 1,
+        mapper_interval_steps: 1,
+        max_compactions_before_yield: 0,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    })
+    .with_compaction_counter(counter.clone())
+    .with_semantic_sieve(SemanticSieveHandle::new(mock_llm, "flash-sieve", 5_000), true);
+
+    let ctx = make_plugin_ctx(dir.path());
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    // Trigger 5 compactions: Clean-Epoch Yield MUST stay disabled when threshold == 0.
+    for i in 0..5 {
+        let mut cctx = CompactContext {
+            pinned_constraints: Vec::new(),
+            messages: vec![ChatMessage::user(format!("turn {i}"))],
+            target_token_budget: 2000,
+            compacted_summary: None,
+            pruned_up_to: None,
+        };
+        m05.pre_compact(&ctx, &mut cctx).await.unwrap();
+    }
+    assert_eq!(counter.count(), 5);
+
+    let mut msgs = vec![ChatMessage::user("Continue execution")];
+    let mut mask = None;
+    let mut mctx = ModelHookContext {
+        step: 10,
+        static_system_prefix: "SYS",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "planner",
+    };
+    plugin.before_model(&ctx, &mut mctx).await.unwrap();
+    assert!(
+        !msgs.iter().any(|m| m.content.contains("[Radix Clean-Epoch Yield]")),
+        "max_compactions_before_yield=0 must never inject Clean-Epoch Yield: {msgs:?}"
+    );
+    plugin.shared_state().read_state(|s| {
+        assert_ne!(s.telemetry.stage, RadixStage::YieldSuggested);
+        assert!(!s.telemetry.yield_requested);
+    });
+
+    // Verify mapper strips parenthetical prose annotations from surfaces.
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/Signer.sol"), "contract Signer {}").unwrap();
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "read",
+        json!({"path": "src/Signer.sol"}),
+        "contract Signer {}",
+        false,
+    )
+    .await;
+    for _ in 0..40 {
+        let has_clean = plugin.shared_state().read_state(|s| {
+            s.frontier
+                .iter()
+                .any(|e| e.surface == "src/Signer.sol")
+        });
+        if has_clean {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let surfaces: Vec<String> = plugin
+        .shared_state()
+        .read_state(|s| s.frontier.iter().map(|e| e.surface.clone()).collect());
+    assert!(
+        surfaces.iter().any(|s| s == "src/Signer.sol"),
+        "mapper should strip parenthetical prose from surfaces; got: {surfaces:?}"
+    );
+    assert!(
+        !surfaces.iter().any(|s| s.contains("ECDSA verification")),
+        "prose suffix must be stripped; got: {surfaces:?}"
+    );
+}
