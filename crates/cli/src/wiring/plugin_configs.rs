@@ -1167,7 +1167,7 @@ pub(crate) fn build_semantic_sieve_handle_with(
     if mock_script.is_none()
         && let Some(spec) = super::llm_chain::resolve_semantic_sieve_env_llm_chain_with(&get_env)
     {
-        match super::llm_chain::build_env_llm_pool(profile, &spec, rate_limit_tracker) {
+        match super::llm_chain::build_env_llm_pool(profile, &spec, rate_limit_tracker.clone()) {
             Ok((provider, guard)) => {
                 let unguarded = guard
                     .as_ref()
@@ -1194,7 +1194,28 @@ pub(crate) fn build_semantic_sieve_handle_with(
         }
     }
 
-    let llm = fallback_llm?;
+    // Build a dedicated unguarded provider (unwrapping PrefixStabilityGuard) so stateless
+    // single-turn SemanticSieve prompts across M15 selector, M15 curator, M16 asset selector,
+    // and M17 SemanticMapper never collide on prefix hashes or double-log under "reviewer".
+    let dedicated_unguarded = if mock_script.is_none() && !cfg!(test) {
+        super::llm::build_llm_for_role_with_guard_and_tracker(
+            profile,
+            "semantic-sieve",
+            None,
+            rate_limit_tracker,
+        )
+        .ok()
+        .map(|(provider, guard)| {
+            guard
+                .as_ref()
+                .map(|g| Arc::clone(g.inner()))
+                .unwrap_or(provider)
+        })
+    } else {
+        None
+    };
+
+    let llm = dedicated_unguarded.or(fallback_llm)?;
     let default_model = explicit_model
         .or_else(|| {
             profile
