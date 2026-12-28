@@ -763,6 +763,41 @@ async fn anthropic_wire_preserves_paired_thinking_and_strips_orphaned_legacy_sig
     );
 }
 
+#[test]
+fn anthropic_post_compaction_leading_assistant_prepends_user_anchor() {
+    use qioqio_core::{ToolCallId, ToolCallSpec};
+    use serde_json::json;
+
+    let msgs = vec![
+        ChatMessage::system("Compaction summary:\n<authoritative_state>...</authoritative_state>"),
+        ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCallSpec::new(
+                ToolCallId::from_string("call_1"),
+                "bash_pty",
+                json!({"command": "ls"}),
+            )],
+        ),
+        ChatMessage::tool_result(ToolCallId::from_string("call_1"), "bash_pty", "ok"),
+    ];
+    let mapped = super::request_map::map_messages_for_anthropic(&msgs);
+    assert_eq!(mapped.len(), 4, "must prepend synthetic user anchor before leading assistant");
+    assert_eq!(mapped[0].role, genai::chat::ChatRole::System);
+    assert_eq!(mapped[1].role, genai::chat::ChatRole::User);
+    assert_eq!(mapped[2].role, genai::chat::ChatRole::Assistant);
+    assert_eq!(mapped[3].role, genai::chat::ChatRole::Tool);
+
+    // Normal conversation already starting with User must remain untouched (0 extra messages).
+    let normal = vec![
+        ChatMessage::system("sys"),
+        ChatMessage::user("hello"),
+        ChatMessage::assistant("hi"),
+    ];
+    let mapped_normal = super::request_map::map_messages_for_anthropic(&normal);
+    assert_eq!(mapped_normal.len(), 3);
+    assert_eq!(mapped_normal[1].role, genai::chat::ChatRole::User);
+}
+
 #[tokio::test]
 async fn wire_max_effort_ceiling_caps_max_to_high_and_combines_native_thinking_budget() {
     let (base_url, server) = spawn_recording_http_server(vec![

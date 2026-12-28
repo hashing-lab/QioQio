@@ -309,8 +309,9 @@ impl PendingAnthropicUserTurn {
 }
 
 pub(super) fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
-    let mut out = Vec::with_capacity(messages.len());
+    let mut out = Vec::with_capacity(messages.len() + 1);
     let mut pending = PendingAnthropicUserTurn::new();
+    let mut seen_non_system = false;
     for msg in messages {
         match msg.role {
             Role::System => {
@@ -320,14 +321,27 @@ pub(super) fn map_messages_for_anthropic(messages: &[ChatMessage]) -> Vec<GenaiM
             }
             Role::Assistant => {
                 pending.flush(&mut out);
+                if !seen_non_system {
+                    // Anthropic Messages API (and Anthropic-compatible gateways such as GLM-5.3)
+                    // strictly require `messages[0].role == "user"`. After M05 compaction, when
+                    // the kept recent tail starts directly with an Assistant tool-call turn (no
+                    // preceding User/plugin_context message), prepend a deterministic User anchor
+                    // so the wire request is never rejected with HTTP 400 (code 1214).
+                    out.push(GenaiMessage::user(
+                        "[Continued from compacted session summary above.]",
+                    ));
+                    seen_non_system = true;
+                }
                 out.push(to_genai_message_for_anthropic(msg));
             }
             Role::Tool => {
+                seen_non_system = true;
                 pending
                     .tool_responses
                     .push(ContentPart::ToolResponse(to_genai_tool_response(msg)));
             }
             Role::User => {
+                seen_non_system = true;
                 pending.text_parts.push(msg.content.clone());
             }
         }
