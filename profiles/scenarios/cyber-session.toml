@@ -97,7 +97,7 @@ compaction_message_threshold = 1000
 compaction_keep_recent = 16
 compaction_target_tokens = 8000
 compaction_trigger_pct = 50
-compaction_max_tokens = 80000
+compaction_max_tokens = 512000
 compaction_safety_reserve_tokens = 8192
 
 [plugins.config.m07_deterministic_verifier]

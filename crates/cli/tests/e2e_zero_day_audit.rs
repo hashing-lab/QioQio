@@ -174,7 +174,7 @@ async fn zero_day_audit_profile_agents_cli_and_skill_availability() {
     assert_eq!(profile.sandbox.mode, "guard");
     assert_eq!(
         profile.plugins.config.m05_context_hygiene.compaction_max_tokens,
-        Some(80_000)
+        Some(512_000)
     );
     assert_eq!(
         profile.plugins.config.m05_context_hygiene.compaction_trigger_pct,

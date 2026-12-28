@@ -110,10 +110,12 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
     "cyber-radix",
     "cyber-session",
     "deep-research",
+    "grill-me",
     "openfact-curator",
     "qioqio-desktop-ui",
     "response-header-injection",
     "smart-contract-audit",
+    "task-monitor-web",
     "zero-day-audit",
 ];
 
@@ -183,10 +185,13 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 // - Added canonical `"zero-day-audit"` scenario + `skills/zero-day-audit/SKILL.md`: updates
 //   `EXPECTED_CYBER_CATALOG_SKILLS` and `cyber-container` `tool_specs_sha256` (`switch_scenario`
 //   enumerates `CANONICAL_SCENARIOS`; `cyber-{commander,session,tsecbench}` remain 100% unchanged).
+// - Raised `compaction_max_tokens` from `80000` to `512000` (512K) across `cyber-{radix,commander,session}`
+//   and `zero-day-audit.toml` so 1M-window models (GLM/DeepSeek) can use up to 512K context before
+//   autocompact, and updated `fact_get.fact_id` schema description for >=6-char short-ID prefix support.
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "a8e5174b071e86a508a7ba0d503c6d805a413fe6866e615fe3925237602a7138",
+        profile_sha256: "9bc467197c659bb797e9abc234fb00304fb29255bc8adf108b20f086f30ce9a5",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -210,7 +215,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "6b985a084c83d04d7bde6e16d9f086dae2bef5a3c984faeb06a98dd182f920e5",
+        tool_specs_sha256: "d1203e65fb7a9aedb5b823ce25f2d4246161ebc6bb4717fbf4b08ad848b42cc6",
         static_prefix_sha256: "f607813737a32902c188c9774c40b53a641e66c8880889df10698242f1a70f82",
         worker_prefix_sha256: Some(
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
@@ -222,7 +227,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "d49bfd0749fc22e4b725736d26d68a9cb970ef9205499a0ca0129e5a2998c667",
+        profile_sha256: "9582a06b6647785dfa939fe98f2ee2335595bccf22d06ca3ecc39612b6fa7ec6",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -246,7 +251,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "web_search",
             "write",
         ],
-        tool_specs_sha256: "93a9a35e56263d154f5a7e8a2cbd13b833567f2af1afd979ce9add4c1a6326f4",
+        tool_specs_sha256: "5446c891b4419e8ae38d56d4c4b75b4f423546deb9e2eab84f5901f59c97898c",
         static_prefix_sha256: "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
         worker_prefix_sha256: Some(
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
@@ -258,7 +263,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-tsecbench",
-        profile_sha256: "458a420cedb3ccd7b8d83f9ec6831720791da2b754f2a49d747e288dc0fd642f",
+        profile_sha256: "55867512b74a5691fc59678f37bd3c5005891d619140cb51d89fddc8fe29fbcb",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -284,7 +289,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "5396c529cfe778c2ae570e083d6bb6911f629150ed8fe936a46942c25ab5fcdc",
+        tool_specs_sha256: "b06bda71be74ecb7cedd1ab52d53082fbb46d7c31faa885b17b6e8e95aab07e0",
         static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
         worker_prefix_sha256: Some(
             "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
@@ -296,7 +301,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-container",
-        profile_sha256: "d99710d83751f31ae39cd22ec23cfec88d35379ee898b671df9906fcea1696cf",
+        profile_sha256: "280ab42281b22a87fa7d4c6ecf0cf478087ab89b105e8fb6c07140e42fc15c94",
         tool_names: &[
             "ast_grep_wrapper",
             "audited_rg",
@@ -331,7 +336,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "wait_subagent",
             "write",
         ],
-        tool_specs_sha256: "6fcc1cbc59fe15e256cd21d8dc0c3b3bd3d5b36c87ad89b9f6a80a236961e91b",
+        tool_specs_sha256: "31dfc31deed1e82db86720a2ed9f0524b994595644cd01a48a6cfdda19e8fcde",
         static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
         worker_prefix_sha256: Some(
             "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
@@ -350,6 +355,7 @@ async fn cyber_benchmark_profiles_remain_byte_identical_under_general_upgrades()
         .map(|s| (*s).to_owned())
         .collect();
 
+    let mut hash_diffs = Vec::new();
     for expected in CYBER_GOLDEN_SNAPSHOTS {
         let scenario = expected.scenario;
         let tmp = InvarianceTempDir::new(scenario);
@@ -357,10 +363,9 @@ async fn cyber_benchmark_profiles_remain_byte_identical_under_general_upgrades()
 
         let profile_json = serde_json::to_string(&profile).expect("serialize ProfileConfig");
         let profile_sha256 = sha256_hex(profile_json.as_bytes());
-        assert_eq!(
-            profile_sha256, expected.profile_sha256,
-            "{scenario}: merged ProfileConfig drifted from cyber benchmark baseline"
-        );
+        if profile_sha256 != expected.profile_sha256 {
+            hash_diffs.push(format!("{scenario}: profile_sha256 got={profile_sha256} expected={}", expected.profile_sha256));
+        }
 
         let mut specs = assembled.tool_registry.read().unwrap().all_specs();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -373,10 +378,9 @@ async fn cyber_benchmark_profiles_remain_byte_identical_under_general_upgrades()
         );
         let specs_json = serde_json::to_string(&specs).expect("serialize tool specs");
         let tool_specs_sha256 = sha256_hex(specs_json.as_bytes());
-        assert_eq!(
-            tool_specs_sha256, expected.tool_specs_sha256,
-            "{scenario}: registered tool JSON schemas drifted from cyber benchmark baseline"
-        );
+        if tool_specs_sha256 != expected.tool_specs_sha256 {
+            hash_diffs.push(format!("{scenario}: tool_specs_sha256 got={tool_specs_sha256} expected={}", expected.tool_specs_sha256));
+        }
 
         let m02 = assembled
             .progressive_skills
@@ -434,6 +438,11 @@ async fn cyber_benchmark_profiles_remain_byte_identical_under_general_upgrades()
             "{scenario}: forced_skill_reasoning_prohibitions drifted from cyber benchmark baseline"
         );
     }
+    assert!(
+        hash_diffs.is_empty(),
+        "cyber benchmark golden hashes drifted:\n{}",
+        hash_diffs.join("\n")
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -582,8 +591,8 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
     );
     assert_eq!(
         profile.plugins.config.m05_context_hygiene.compaction_max_tokens,
-        Some(80_000),
-        "cyber-radix must cap M05 autocompact threshold at 80k tokens"
+        Some(512_000),
+        "cyber-radix must cap M05 autocompact threshold at 512k tokens"
     );
     assert_eq!(
         profile.plugins.config.m13_output_compressor.min_spill_bytes,
@@ -594,8 +603,8 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         crate::policy::telemetry::effective_engine_config_for_profile(&profile, Some("deepseek-flash"));
     assert_eq!(
         eng_cfg.compaction_token_threshold,
-        Some(80_000),
-        "cyber-radix effective compaction threshold must clamp to compaction_max_tokens=80000"
+        Some(512_000),
+        "cyber-radix effective compaction threshold must clamp to compaction_max_tokens=512000"
     );
 
     assert!(
