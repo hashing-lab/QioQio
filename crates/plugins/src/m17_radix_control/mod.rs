@@ -45,7 +45,7 @@ pub use state::{
     AdvisorHypothesis, ConditionDim, FrontierEntry, FrontierStatus, IdentityScope, ObjectiveMode,
     OutcomeClass, ProgressTelemetry, RADIX_STATE_SCHEMA_VERSION, RadixHudSnapshot,
     RadixSharedState, RadixStage, RadixState, ReopenTrigger, ScopedObservation, SurfaceKey,
-    YieldReason, compensate_paused_duration, normalize_vantage,
+    WorkPhase, YieldReason, compensate_paused_duration, normalize_vantage,
 };
 pub use trace::{RADIX_TRACE_FILENAME, RadixTraceEvent, RadixTraceSink};
 
@@ -87,6 +87,10 @@ pub struct RadixControlConfig {
     pub max_compactions_before_yield: usize,
     #[serde(default = "default_true")]
     pub trace_enabled: bool,
+    /// When enabled (via `[plugins.semantic_sieve]`), extends Layer-2 SemanticMapper to emit
+    /// mechanism `semantic_cues` (feeding M15) and `work_phase` (dampening read/edit false nudges).
+    #[serde(default)]
+    pub semantic_sieve_cues_enabled: bool,
     #[serde(default)]
     pub untrusted_repo: bool,
     pub is_subagent: bool,
@@ -118,6 +122,7 @@ impl Default for RadixControlConfig {
             max_nudge_chars: 1_500,
             max_compactions_before_yield: default_max_compactions_before_yield(),
             trace_enabled: true,
+            semantic_sieve_cues_enabled: false,
             untrusted_repo: false,
             is_subagent: false,
         }
@@ -217,6 +222,22 @@ impl RadixControlPlugin {
     ) -> Self {
         self.advisor_llm = Some(provider);
         self.advisor_model = Some(model.into());
+        self
+    }
+
+    /// Attaches an optional `SemanticSieve` handle: enables extended `semantic_cues` +
+    /// `work_phase` mapping in Layer-2 `SemanticMapper` and uses the sieve LLM as fallback
+    /// `mapper_llm` if no dedicated mapper provider was configured.
+    pub fn with_semantic_sieve(
+        mut self,
+        handle: crate::semantic_sieve::SemanticSieveHandle,
+        enable_mapper_cues: bool,
+    ) -> Self {
+        self.config.semantic_sieve_cues_enabled = enable_mapper_cues;
+        if enable_mapper_cues && self.mapper_llm.is_none() {
+            self.mapper_llm = Some(handle.llm);
+            self.mapper_model = Some(handle.model);
+        }
         self
     }
 
@@ -603,9 +624,7 @@ impl HarnessPlugin for RadixControlPlugin {
         self.shared
             .fatigue_directive_emitted
             .store(false, std::sync::atomic::Ordering::Release);
-        self.shared
-            .last_nudged_stagnation_step
-            .store(0, std::sync::atomic::Ordering::Release);
+        self.shared.reset_nudge_backoff();
 
         if let Some(provider) = &self.asset_sync {
             match provider.pull_startup_context(ctx, 32).await {

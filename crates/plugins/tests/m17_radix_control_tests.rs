@@ -717,14 +717,14 @@ async fn tsec_submit_and_frontier_sink_monotonic_goals_plus_profile_smoke() {
     run_tool_step(&plugin, &ctx, &tctx, "g4", "bash_pty", json!({"command": "echo done"}), "ok").await;
     assert_eq!(plugin.hud_snapshot().verified_goals, 3);
 
-    // Verify cyber-radix.toml is present on disk with expected M17 & supervisor=false configuration.
+    // Verify cyber-radix.toml is present on disk with expected M17 & async supervisor configuration.
     let profile_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../profiles/scenarios/cyber-radix.toml");
     let raw_toml = std::fs::read_to_string(&profile_path).expect("cyber-radix.toml readable");
     assert!(raw_toml.contains("profile_name = \"cyber-radix\""));
     assert!(raw_toml.contains("\"m17_radix_control\""));
     assert!(raw_toml.contains("extractor_mode = \"cyber\""));
-    assert!(raw_toml.contains("[model.model_overrides.reasoning_guard.supervisor]\nenabled = false"));
+    assert!(raw_toml.contains("[model.model_overrides.reasoning_guard.supervisor]\nenabled = true"));
 }
 
 #[tokio::test]
@@ -2466,4 +2466,201 @@ async fn self_detects_lineage_rollback_and_archives_custom_state_path() {
         );
         assert_eq!(s.last_head_event_id, None);
     });
+}
+
+#[tokio::test]
+async fn cyber_extractor_ignores_external_vcs_and_error_echo_urls_and_nudge_backs_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 5,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    // 1. Tool error echoing default localhost:8545 + repo README mentioning github.com must NOT
+    // populate frontier or trigger Stop Gate.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "cast block-number"}),
+        "Error: error sending request for url (http://localhost:8545/)\nContext: Connection refused",
+        true,
+    )
+    .await;
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "cat README.md"}),
+        "Audit repo: https://github.com/org/audit-findings.git and https://binaries.soliditylang.org/list.json",
+        false,
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        assert!(
+            s.frontier.is_empty(),
+            "error-echo localhost and github/toolchain URLs must not enter frontier: {:?}",
+            s.frontier
+        );
+    });
+
+    // 2. Repeated stagnation steps with unchanged frontier must exponentially back off nudges
+    // (fire at 5 and 15, NOT at 10) and include the execution pivot cue on repeat.
+    let mut nudges_at: Vec<(usize, String)> = Vec::new();
+    for step in 3..=20 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "read",
+            json!({"path": format!("src/File{step}.sol")}),
+            "contract Sample {}",
+            false,
+        )
+        .await;
+        let mut msgs = vec![ChatMessage::user("audit")];
+        let mut mask = None;
+        let mut mctx = ModelHookContext {
+            step,
+            static_system_prefix: "SYS",
+            messages: &mut msgs,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            pinned_constraints: &[],
+            role: "planner",
+        };
+        plugin.before_model(&ctx, &mut mctx).await.unwrap();
+        if let Some(last) = mctx.messages.last()
+            && last.content.contains("[Radix Nudge]")
+        {
+            let stag = plugin
+                .shared_state()
+                .read_state(|s| s.telemetry.stagnation_steps);
+            nudges_at.push((stag, last.content.clone()));
+        }
+    }
+    let nudge_steps: Vec<usize> = nudges_at.iter().map(|(s, _)| *s).collect();
+    assert_eq!(
+        nudge_steps,
+        vec![5, 15],
+        "expected exponential backoff nudges at [5, 15], got {nudge_steps:?}"
+    );
+    assert!(
+        nudges_at[1].1.contains("concrete script/test"),
+        "repeated nudge should encourage executable verification: {}",
+        nudges_at[1].1
+    );
+}
+
+#[tokio::test]
+async fn semantic_sieve_mapper_emits_recall_cues_and_work_phase_dampens_nudges() {
+    use qioqio_plugins::m17_radix_control::WorkPhase;
+    use qioqio_plugins::SemanticSieveHandle;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mapper_resp = r#"{
+        "surfaces": [],
+        "identities": [],
+        "pivot_hosts": [],
+        "reopen_surfaces": [],
+        "raw_evidence_refs": [],
+        "semantic_cues": ["safe-fallback-handler", "seaport-order-matching"],
+        "work_phase": "authoring_test"
+    }"#;
+    let mock_llm = Arc::new(DelayedMockLlm::new("sieve-mapper", Duration::ZERO, mapper_resp));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        mapper_enabled: true,
+        mapper_min_elapsed_secs: 0,
+        mapper_min_steps: 2,
+        mapper_interval_steps: 2,
+        stagnation_steps_nudge: 5,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    })
+    .with_semantic_sieve(SemanticSieveHandle::new(mock_llm, "flash-sieve", 5_000), true);
+
+    let ctx = make_plugin_ctx(dir.path());
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    // Trigger mapper after 2 tool steps.
+    for i in 0..2 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "write",
+            json!({"path": format!("test/Check{i}.t.sol"), "content": "contract C {}"}),
+            "wrote test",
+            false,
+        )
+        .await;
+    }
+    // Wait briefly for async mapper task to apply delta.
+    for _ in 0..40 {
+        if plugin
+            .shared_state()
+            .read_state(|s| s.telemetry.work_phase == Some(WorkPhase::AuthoringTest))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        plugin.shared_state().read_state(|s| s.telemetry.work_phase),
+        Some(WorkPhase::AuthoringTest),
+        "SemanticMapper should record work_phase=AuthoringTest"
+    );
+    let pending_cues = plugin.shared_state().take_pending_recall_cues();
+    assert!(
+        pending_cues.contains(&"safe-fallback-handler".to_owned())
+            && pending_cues.contains(&"seaport-order-matching".to_owned()),
+        "SemanticMapper should enqueue semantic_cues for M15 recall: {pending_cues:?}"
+    );
+
+    // While in AuthoringTest phase, stagnation threshold doubles from 5 to 10 (no nudge at step 5).
+    for step in 3..=7 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "edit",
+            json!({"path": "test/Check0.t.sol"}),
+            "edited",
+            false,
+        )
+        .await;
+        let mut msgs = vec![ChatMessage::user("verify")];
+        let mut mask = None;
+        let mut mctx = ModelHookContext {
+            step,
+            static_system_prefix: "SYS",
+            messages: &mut msgs,
+            tools: &[],
+            visible_tool_mask: &mut mask,
+            pinned_constraints: &[],
+            role: "planner",
+        };
+        plugin.before_model(&ctx, &mut mctx).await.unwrap();
+        let stag = plugin
+            .shared_state()
+            .read_state(|s| s.telemetry.stagnation_steps);
+        if stag < 10 {
+            assert!(
+                !mctx.messages.iter().any(|m| m.content.contains("[Radix Nudge]")),
+                "AuthoringTest phase should dampen exploration nudge at stag={stag}"
+            );
+        }
+    }
 }

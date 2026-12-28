@@ -394,7 +394,7 @@ pub fn observe_tool_call(
                 state.telemetry.stagnation_steps = state.telemetry.stagnation_steps.saturating_add(1);
             }
         } else {
-            shared.last_nudged_stagnation_step.store(0, std::sync::atomic::Ordering::Release);
+            shared.reset_nudge_backoff();
         }
         state.telemetry.stagnation_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
         (current_step, traces)

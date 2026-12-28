@@ -956,3 +956,75 @@ async fn m05_compaction_digest_retains_early_observed_endpoints_across_tail_wind
         "early host:port handle must survive compaction:\n{summary}"
     );
 }
+
+#[tokio::test]
+async fn compaction_digest_tracks_workspace_modified_files_and_preserves_tail_under_budget() {
+    let dir = TempDir::new().unwrap();
+    let plugin = ContextHygienePlugin::new(ContextHygieneConfig {
+        max_summary_chars: 1_200,
+        ..ContextHygieneConfig::default()
+    });
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = make_plugin_ctx(dir.path(), session);
+
+    let mut msgs = vec![
+        ChatMessage::user("Verify contract settlement and broadcast transactions"),
+        ChatMessage::assistant_tool_calls(
+            "Writing verification harness",
+            vec![ToolCallSpec::new(
+                ToolCallId::from_string("w1"),
+                "write",
+                json!({ "path": "smart-contracts/test/integration/VerifyFork.t.sol", "content": "contract T {}" }),
+            )],
+        ),
+        ChatMessage::tool_result(
+            ToolCallId::from_string("w1"),
+            "write",
+            "wrote smart-contracts/test/integration/VerifyFork.t.sol",
+        ),
+    ];
+    for i in 0..25 {
+        let cid = ToolCallId::from_string(format!("b{i}"));
+        msgs.push(ChatMessage::assistant_tool_calls(
+            format!("Step {i} details {}", "x".repeat(120)),
+            vec![ToolCallSpec::new(
+                cid.clone(),
+                "bash_pty",
+                json!({ "command": format!("echo step_{i} && ls -la /very/long/path/segment_{i}") }),
+            )],
+        ));
+        msgs.push(ChatMessage::tool_result(
+            cid,
+            "bash_pty",
+            format!("output_marker_{i}: {}", "y".repeat(120)),
+        ));
+    }
+    msgs.push(ChatMessage::assistant(
+        "FINAL_TAIL_MARKER: fork test passed and script ready to broadcast",
+    ));
+
+    let mut compact_ctx = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: msgs,
+        target_token_budget: 2_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+    };
+    plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("summary");
+    assert!(
+        summary.contains("[Workspace Modified Files]")
+            && summary.contains("smart-contracts/test/integration/VerifyFork.t.sol"),
+        "written files must survive compaction:\n{summary}"
+    );
+    assert!(
+        summary.contains("FINAL_TAIL_MARKER"),
+        "latest assistant findings at tail must survive tight budget clipping:\n{summary}"
+    );
+}

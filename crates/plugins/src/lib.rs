@@ -18,6 +18,7 @@ pub mod m14_frontier_ledger;
 pub mod m15_fact_cloud;
 pub mod m16_asset_space;
 pub mod m17_radix_control;
+pub mod semantic_sieve;
 pub mod state_bridge;
 pub mod storage_quota;
 
@@ -88,6 +89,7 @@ pub use m12_temporary_scaffolds::{
     SCAFFOLD_EXPIRES_AT, SCAFFOLD_INTRODUCED_AT, TemporaryScaffoldsConfig,
     TemporaryScaffoldsPlugin,
 };
+pub use semantic_sieve::{DEFAULT_SIEVE_TIMEOUT_MS, SemanticSieveHandle};
 pub use m13_output_compressor::{
     CommandKind, FingerprintTracker, HostRtkBridge, OutputCompressorConfig,
     OutputCompressorPlugin, RtkBridge, RtkRewriteRequest, SlotClockConfig,

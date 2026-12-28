@@ -1024,6 +1024,33 @@ pub fn resolve_radix_mapper_env_llm_chain() -> Option<EnvLlmChainSpec> {
     resolve_radix_mapper_env_llm_chain_with(|k| std::env::var(k).ok())
 }
 
+/// Resolves an optional dedicated auxiliary LLM chain for `SemanticSieve` from
+/// `QIOQIO_SEMANTIC_SIEVE_LLM_*`, shorthand `QIOQIO_SEMANTIC_SIEVE_*`, or
+/// `QIOQIO_TIER_FAST_LLM_*`. Returns `None` when none are explicitly configured so
+/// callers fall back cleanly to the session's primary/reviewer `LlmProvider`.
+pub fn resolve_semantic_sieve_env_llm_chain_with(
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<EnvLlmChainSpec> {
+    let base_chain = resolve_env_llm_chain_with(&get_env);
+    resolve_named_tier_chain_for_prefix(
+        &get_env,
+        "semantic-sieve",
+        "QIOQIO_SEMANTIC_SIEVE_LLM",
+        "QIOQIO_SEMANTIC_SIEVE_LLM",
+        base_chain.as_ref(),
+    )
+    .or_else(|| {
+        resolve_named_tier_chain_for_prefix(
+            &get_env,
+            "semantic-sieve",
+            "QIOQIO_SEMANTIC_SIEVE",
+            "QIOQIO_SEMANTIC_SIEVE",
+            base_chain.as_ref(),
+        )
+    })
+    .or_else(|| resolve_named_tier_env_llm_chain_with("fast", &get_env))
+}
+
 pub fn collect_env_llm_chain_secrets_with(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Vec<String> {
@@ -1044,6 +1071,7 @@ pub fn collect_env_llm_chain_secrets_with(
         resolve_named_tier_env_llm_chain_with("frontier", &get_env),
         resolve_radix_advisor_env_llm_chain_with(&get_env),
         resolve_radix_mapper_env_llm_chain_with(&get_env),
+        resolve_semantic_sieve_env_llm_chain_with(&get_env),
     ]
     .into_iter()
     .flatten()
@@ -1066,6 +1094,8 @@ pub fn collect_env_llm_chain_secrets_with(
         "QIOQIO_RADIX_ADVISOR",
         "QIOQIO_RADIX_MAPPER_LLM",
         "QIOQIO_RADIX_MAPPER",
+        "QIOQIO_SEMANTIC_SIEVE_LLM",
+        "QIOQIO_SEMANTIC_SIEVE",
         "QIOQIO_REFUSAL_JUDGE_LLM",
         "QIOQIO_LLM_REFUSAL_FALLBACK",
         "TSEC_ELITE_LLM",

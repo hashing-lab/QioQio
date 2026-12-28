@@ -16,8 +16,8 @@ use serde::Deserialize;
 use super::RadixControlConfig;
 use super::observer::clip_chars;
 use super::state::{
-    IdentityScope, ObjectiveMode, RadixSharedState, is_code_surface_ref, is_ephemeral_identity,
-    validate_code_surface_in_workdir,
+    IdentityScope, ObjectiveMode, RadixSharedState, WorkPhase, is_code_surface_ref,
+    is_ephemeral_identity, validate_code_surface_in_workdir,
 };
 
 struct InFlightResetGuard {
@@ -76,6 +76,10 @@ struct MapperDelta {
     reopen_surfaces: Vec<String>,
     #[serde(default)]
     raw_evidence_refs: Vec<String>,
+    #[serde(default)]
+    semantic_cues: Vec<String>,
+    #[serde(default)]
+    work_phase: Option<WorkPhase>,
 }
 
 pub fn should_trigger_mapper(config: &RadixControlConfig, shared: &RadixSharedState) -> bool {
@@ -127,6 +131,7 @@ pub fn maybe_spawn_mapper(
 
     let prompt = build_mapper_prompt(shared, config.mapper_max_input_chars);
     let objective_mode = config.objective_mode;
+    let sieve_cues_enabled = config.semantic_sieve_cues_enabled;
     let work_dir = shared.plugin_context().map(|c| c.work_dir);
     let shared_cloned = Arc::clone(shared);
     let llm_cloned = Arc::clone(llm);
@@ -135,9 +140,14 @@ pub fn maybe_spawn_mapper(
         let _guard = InFlightResetGuard {
             flag: Arc::clone(&shared_cloned),
         };
+        let sys_prompt = if sieve_cues_enabled {
+            MAPPER_SYSTEM_PROMPT_WITH_SIEVE
+        } else {
+            MAPPER_SYSTEM_PROMPT
+        };
         let req = LlmRequest {
             model,
-            static_system_prefix: MAPPER_SYSTEM_PROMPT.to_owned(),
+            static_system_prefix: sys_prompt.to_owned(),
             messages: vec![ChatMessage::user(prompt)],
             tools: Vec::new(),
             visible_tool_mask: None,
@@ -170,6 +180,17 @@ surfaces, identity scopes/credentials, pivot hosts, and surfaces that merit reop
 provided evidence slices. Output valid JSON ONLY matching:\n\
 {\"surfaces\":[],\"identities\":[{\"id\":\"\",\"label\":\"\",\"kind\":\"\"}],\
 \"pivot_hosts\":[],\"reopen_surfaces\":[],\"raw_evidence_refs\":[]}\n\
+Never output prose explanations or negative impossibility claims.";
+
+const MAPPER_SYSTEM_PROMPT_WITH_SIEVE: &str = "\
+You are a strictly structured state-mapping sidecar (`SemanticSieve`). Extract ONLY factual newly \
+discovered surfaces, identity scopes/credentials, pivot hosts, surfaces to reopen, 0 to 4 concise \
+technical component/mechanism cues (`semantic_cues`, e.g. \"library-name\" or \"protocol-mechanism\") \
+for local fact lookup, and the current `work_phase` (one of \"exploring\", \"inspecting_code\", \
+\"authoring_test\", \"debugging_execution\", \"verified\"). Output valid JSON ONLY matching:\n\
+{\"surfaces\":[],\"identities\":[{\"id\":\"\",\"label\":\"\",\"kind\":\"\"}],\
+\"pivot_hosts\":[],\"reopen_surfaces\":[],\"raw_evidence_refs\":[],\
+\"semantic_cues\":[],\"work_phase\":\"exploring\"}\n\
 Never output prose explanations or negative impossibility claims.";
 
 fn build_mapper_prompt(shared: &RadixSharedState, max_chars: usize) -> String {
@@ -302,8 +323,25 @@ fn apply_mapper_delta(
                 any |= state.record_verified_asset(trimmed, now_ms);
             }
         }
+        if let Some(phase) = delta.work_phase
+            && state.telemetry.work_phase != Some(phase)
+        {
+            state.telemetry.work_phase = Some(phase);
+            any = true;
+        }
         any
     });
+
+    if !delta.semantic_cues.is_empty() {
+        let bounded: Vec<String> = delta
+            .semantic_cues
+            .into_iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| c.len() >= 3 && c.len() <= 64)
+            .take(4)
+            .collect();
+        shared.record_recall_cues(&bounded);
+    }
 
     if changed {
         shared.persist();

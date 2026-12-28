@@ -172,6 +172,16 @@ impl RadixStage {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkPhase {
+    Exploring,
+    InspectingCode,
+    AuthoringTest,
+    DebuggingExecution,
+    Verified,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum YieldReason {
@@ -222,6 +232,8 @@ pub struct ProgressTelemetry {
     pub consecutive_transient_errors: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_env_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_phase: Option<WorkPhase>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

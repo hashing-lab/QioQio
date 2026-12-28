@@ -172,6 +172,24 @@ fn tail_chars_safe(s: &str, count: usize) -> String {
     s.chars().skip(total - count).collect()
 }
 
+fn clip_digest_preserving_tail(s: &str, max_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= max_chars {
+        return s.to_owned();
+    }
+    const SEP: &str = "\n...[middle digest elided]...\n";
+    let sep_len = SEP.chars().count();
+    if max_chars <= sep_len + 64 {
+        return head_chars_safe(s, max_chars);
+    }
+    let usable = max_chars - sep_len;
+    let head_budget = (usable * 55) / 100;
+    let tail_budget = usable - head_budget;
+    let head = head_chars_safe(s, head_budget);
+    let tail = tail_chars_safe(s, tail_budget);
+    format!("{head}{SEP}{tail}")
+}
+
 fn build_spill_preview(
     content: &str,
     spill_path: &Path,
@@ -457,10 +475,13 @@ impl HarnessPlugin for ContextHygienePlugin {
             .min(compact_ctx.target_token_budget.saturating_mul(4))
             .max(128);
         // Sticky header + deterministic <authoritative_state> anchor are exempt from body truncation.
+        // When the body exceeds `body_budget`, preserve BOTH the head (primary task, endpoints,
+        // workspace modified files) and the tail (most recent tool calls, spill index, latest
+        // assistant findings) rather than blindly chopping off recent progress.
         let body_budget = budget_chars
             .saturating_sub(pinned_prefix.chars().count())
             .max(128);
-        let bounded = head_chars_safe(&raw_summary, body_budget);
+        let bounded = clip_digest_preserving_tail(&raw_summary, body_budget);
         compact_ctx.compacted_summary = Some(format!("{pinned_prefix}\n{bounded}"));
         if let Some(counter) = &self.compaction_counter {
             counter.record_compaction();

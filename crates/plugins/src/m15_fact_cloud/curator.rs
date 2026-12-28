@@ -6,16 +6,19 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use qioqio_core::{CoreError, CoreResult};
 use qioqio_facts::{
     EvidenceKind, FactKind, FactQuery, FactStore, LifecycleState, NewEvidenceInput, NewFactInput,
     OriginRef, ReviseAction, ReviseFactRequest, ScopeSpec, VerificationStatus, Visibility,
 };
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::m08_clean_critic::{CitationRef, CitationVerifier};
 use crate::m10_safety_guard::Redactor;
+use crate::semantic_sieve::SemanticSieveHandle;
 
 const MAX_HARVESTED_FACTS_PER_SESSION: usize = 12;
 const MAX_RUNTIME_HARVEST_FACTS: usize = 4;
@@ -565,8 +568,12 @@ fn extract_backtick_identifier(text: &str) -> Option<String> {
             break;
         };
         let token = after[..end].trim();
+        let is_hex_literal = token.len() >= 10
+            && (token.starts_with("0x") || token.starts_with("0X"))
+            && token[2..].bytes().all(|b| b.is_ascii_hexdigit());
         let valid = token.len() >= 3
             && token.len() <= 48
+            && !is_hex_literal
             && !token.chars().any(char::is_whitespace)
             && !token.contains('{')
             && !token.contains('}')
@@ -577,6 +584,77 @@ fn extract_backtick_identifier(text: &str) -> Option<String> {
         rest = &after[end + 1..];
     }
     None
+}
+
+fn is_low_signal_epilogue_heading(raw_title: &str) -> bool {
+    let cleaned: String = raw_title
+        .chars()
+        .skip_while(|c| !c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let norm = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if norm.is_empty() {
+        return true;
+    }
+    const EXACT: &[&str] = &[
+        "summary",
+        "final state",
+        "final status",
+        "status",
+        "outcome",
+        "outcomes",
+        "conclusion",
+        "next steps",
+        "cleanup",
+        "overview",
+        "deliverable",
+        "final deliverable",
+        "results",
+        "final results",
+        "verification",
+        "reproduction",
+        "reproduction & records",
+        "records",
+        "timeline",
+        "metrics",
+        "stats",
+    ];
+    if EXACT.contains(&norm.as_str()) {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "summary —",
+        "summary -",
+        "summary:",
+        "frontier closure",
+        "final state",
+        "final status",
+        "reproduction &",
+        "status:",
+    ];
+    PREFIXES.iter().any(|p| norm.starts_with(p))
+}
+
+fn is_table_only_body(body: &str) -> bool {
+    let non_empty: Vec<&str> = body
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return true;
+    }
+    let table_lines = non_empty.iter().filter(|l| l.starts_with('|')).count();
+    table_lines * 2 >= non_empty.len()
+}
+
+fn scrub_ephemeral_braced_tokens(text: &str) -> String {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z0-9_-]{2,20}\{[^\s\{\}]{14,}\}").expect("valid braced token regex")
+    });
+    re.replace_all(text, "[ephemeral-token-redacted]")
+        .into_owned()
 }
 
 fn collect_runtime_deliverable_candidates(
@@ -619,9 +697,19 @@ fn collect_runtime_deliverable_candidates(
         if !CitationVerifier::extract_citations(&combined).is_empty() {
             continue;
         }
-        let body_plain = clip_clean_text(&strip_fenced_code_blocks(&body), MAX_HARVEST_CLAIM_CHARS);
         let title = clip_clean_text(&heading, MAX_HARVEST_TITLE_CHARS);
-        if title.len() < 4 || body_plain.len() < 40 {
+        if title.len() < 4 || is_low_signal_epilogue_heading(&title) {
+            continue;
+        }
+        let unfenced_body = strip_fenced_code_blocks(&body);
+        if is_table_only_body(&unfenced_body) {
+            continue;
+        }
+        let body_plain = scrub_ephemeral_braced_tokens(&clip_clean_text(
+            &unfenced_body,
+            MAX_HARVEST_CLAIM_CHARS,
+        ));
+        if body_plain.len() < 40 {
             continue;
         }
         let raw_anchor = extract_backtick_identifier(&heading)
@@ -812,6 +900,197 @@ pub fn harvest_session_candidates(
             tags: Vec::new(),
             origin: origin.clone(),
             evidence: cand.evidence,
+            host_verified_evidence: false,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        });
+        if record_res.is_ok() {
+            staged_count += 1;
+        }
+    }
+
+    Ok(staged_count)
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SieveDistilledFactItem {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    claim: String,
+    #[serde(default)]
+    component: String,
+    #[serde(default)]
+    surface_hint: String,
+    #[serde(default)]
+    evidence_locator: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SieveDistilledResponse {
+    #[serde(default)]
+    facts: Vec<SieveDistilledFactItem>,
+}
+
+const SIEVE_CURATOR_SYSTEM_PROMPT: &str = "\
+You are a strict cross-session knowledge distiller (`SemanticSieve`). \
+Given a completed session's tool trace evidence locators and final notes, extract ONLY 0 to 3 \
+genuinely reusable, generalizable technical facts (root causes, tool/runtime caveats, protocol \
+mechanics, or failure-to-recovery lessons) that would help future independent tasks. \
+NEVER output one-off run summaries, final balances, status tallies, or ephemeral tokens. \
+Every extracted fact MUST cite one exact `evidence_locator` verbatim from the provided list. \
+Output valid JSON ONLY matching:\n\
+{\"facts\":[{\"title\":\"\",\"claim\":\"\",\"component\":\"\",\"surface_hint\":\"\",\"evidence_locator\":\"\"}]}";
+
+/// Auxiliary-LLM (`SemanticSieve`) session fact distiller: extracts 0–3 context-independent,
+/// generalizable technical facts grounded strictly in verified `session:<id>#event:<id>` locators
+/// from `input.runtime_evidence`, redacted through `M10::Redactor`, and staged for immediate
+/// deduplication/promotion by [`curate_session_facts`].
+pub async fn distill_session_facts_with_sieve(
+    store: &FactStore,
+    input: &SessionHarvestInput,
+    redactor: &Redactor,
+    sieve: &SemanticSieveHandle,
+) -> Result<usize, String> {
+    if input.vault.trim().is_empty() || input.runtime_evidence.is_empty() {
+        return Ok(0);
+    }
+
+    let valid_locators: BTreeMap<String, String> = input
+        .runtime_evidence
+        .iter()
+        .filter(|(loc, _)| !loc.trim().is_empty())
+        .map(|(loc, sum)| (loc.clone(), sum.clone()))
+        .collect();
+    if valid_locators.is_empty() {
+        return Ok(0);
+    }
+
+    let mut prompt = String::new();
+    prompt.push_str("Verified runtime evidence locators (cite verbatim):\n");
+    for (loc, sum) in input.runtime_evidence.iter().take(12) {
+        let clean_sum = redactor.redact_str_sync(&clip_clean_text(sum, 180));
+        prompt.push_str(&format!("- {loc}: {clean_sum}\n"));
+    }
+    if !input.earlier_responses.is_empty() {
+        prompt.push_str("\nIntermediate findings:\n");
+        for resp in input.earlier_responses.iter().rev().take(2) {
+            let clipped = redactor.redact_str_sync(&clip_clean_text(
+                &strip_fenced_code_blocks(resp),
+                700,
+            ));
+            if !clipped.is_empty() {
+                prompt.push_str(&format!("- {clipped}\n"));
+            }
+        }
+    }
+    let final_clean = redactor.redact_str_sync(&clip_clean_text(
+        &strip_fenced_code_blocks(&input.final_output),
+        1_800,
+    ));
+    if !final_clean.is_empty() {
+        prompt.push_str("\nFinal deliverable excerpt:\n");
+        prompt.push_str(&final_clean);
+    }
+
+    let Some(parsed) = sieve
+        .complete_json::<SieveDistilledResponse>(SIEVE_CURATOR_SYSTEM_PROMPT, &prompt, 768)
+        .await
+    else {
+        return Ok(0);
+    };
+
+    let origin = OriginRef {
+        origin_key: format!("{}@semantic_sieve", input.agent_id),
+        model: input.agent_id.clone(),
+        role: "semantic_sieve".to_owned(),
+        session_id: input.session_id.clone(),
+        agent_id: "m15_semantic_sieve".to_owned(),
+        is_human: false,
+    };
+
+    let mut staged_count = 0usize;
+    let mut seen_titles = BTreeSet::new();
+    for item in parsed.facts.into_iter().take(3) {
+        let locator = item.evidence_locator.trim();
+        let Some(ev_summary) = valid_locators.get(locator) else {
+            // Hard anti-hallucination gate: reject any fact citing a non-existent event locator.
+            continue;
+        };
+        let raw_title = clip_clean_text(&strip_markdown_decorations(&item.title), MAX_HARVEST_TITLE_CHARS);
+        if raw_title.len() < 6 || is_low_signal_epilogue_heading(&raw_title) {
+            continue;
+        }
+        let raw_claim = scrub_ephemeral_braced_tokens(&clip_clean_text(
+            &strip_fenced_code_blocks(&item.claim),
+            MAX_HARVEST_CLAIM_CHARS,
+        ));
+        if raw_claim.len() < 32 {
+            continue;
+        }
+        if !seen_titles.insert(raw_title.to_ascii_lowercase()) {
+            continue;
+        }
+        let clean_title = redactor.redact_str_sync(&raw_title);
+        let clean_claim = redactor.redact_str_sync(&raw_claim);
+        let clean_component = clip_clean_text(item.component.trim(), 48);
+        let surface_anchor = {
+            let hint = clip_clean_text(item.surface_hint.trim(), 48)
+                .replace(' ', "_");
+            if !hint.is_empty() {
+                hint
+            } else if !clean_component.is_empty() {
+                clean_component.replace(' ', "_")
+            } else if !input.subject.trim().is_empty() {
+                input.subject.trim().to_owned()
+            } else {
+                "runtime".to_owned()
+            }
+        };
+        let surface = if surface_anchor.contains("://") {
+            surface_anchor
+        } else {
+            format!("runtime://{surface_anchor}")
+        };
+
+        let record_res = store.record_fact(NewFactInput {
+            vault: input.vault.clone(),
+            visibility: Visibility::Private,
+            kind: FactKind::Mechanism,
+            title: clean_title,
+            claim: clean_claim,
+            excerpt: None,
+            surface,
+            dimension: Default::default(),
+            sub_anchors: Vec::new(),
+            scope: ScopeSpec {
+                subject: input.subject.clone(),
+                component: clean_component,
+                version_range: String::new(),
+                environment: String::new(),
+                preconditions: Vec::new(),
+                attributes: BTreeMap::new(),
+            },
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Observed),
+            lifecycle: Some(LifecycleState::Staged),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: vec!["semantic-sieve".to_owned()],
+            origin: origin.clone(),
+            evidence: vec![NewEvidenceInput {
+                relation: Default::default(),
+                evidence_kind: EvidenceKind::RuntimeTrace,
+                locator: locator.to_owned(),
+                content_sha256: None,
+                summary: clip_clean_text(ev_summary, 160),
+                upstream_lineage_key: None,
+                ext: BTreeMap::new(),
+            }],
             host_verified_evidence: false,
             source_bundle_id: None,
             ext: BTreeMap::new(),

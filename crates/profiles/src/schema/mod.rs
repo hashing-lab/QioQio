@@ -29,7 +29,7 @@ pub use plugins::{
     M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
     M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
     M13OutputCompressorConfig, M14FrontierLedgerConfig, M15FactCloudConfig, M16AssetSpaceConfig,
-    M17RadixControlConfig, PluginConfigs, PluginsConfig, RadixExtractorMode,
+    M17RadixControlConfig, PluginConfigs, PluginsConfig, RadixExtractorMode, SemanticSieveConfig,
     SurfaceCanonicalizationMode, WebResearchToolsConfig,
 };
 pub use safety_sandbox::{BudgetProfileConfig, SafetyConfig, SandboxConfig};

@@ -38,7 +38,7 @@ pub use schema::{
     ReasoningSupervisorOverrideSpec, RefusalDetectorModeConfig, RefusalExhaustedActionConfig,
     RefusalFailoverConfig, RoleBinding,
     RoleBudgetTokensOverride, RoleEffortOverrides, RoleEffortsOverride, SCAFFOLD_PLUGIN_IDS,
-    SafetyConfig, SandboxConfig, ScenarioMetaConfig, SoftPacingOverrideSpec,
+    SafetyConfig, SandboxConfig, ScenarioMetaConfig, SemanticSieveConfig, SoftPacingOverrideSpec,
     SpinDetectorOverrideSpec, SpinMode, SurfaceCanonicalizationMode, TopologyKind, UserAuxConfig,
     WatermarkUnit, WebResearchToolsConfig, model_pattern_matches, resolve_merged_model_override,
     select_model_override,

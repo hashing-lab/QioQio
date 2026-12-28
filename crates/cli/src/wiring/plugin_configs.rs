@@ -1039,6 +1039,7 @@ pub(crate) fn build_m17_plugin_with(
         max_nudge_chars: m17_ref.max_nudge_chars.max(256),
         max_compactions_before_yield: m17_ref.max_compactions_before_yield.max(1),
         trace_enabled: m17_ref.trace_enabled,
+        semantic_sieve_cues_enabled: false,
         untrusted_repo,
         is_subagent: false,
     };
@@ -1112,6 +1113,109 @@ fn parse_bool_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Optio
         "0" | "false" | "no" | "off" => Some(false),
         _ => None,
     })
+}
+
+/// Builds the optional shared [`qioqio_plugins::SemanticSieveHandle`] when `SemanticSieve`
+/// is enabled via `[plugins.semantic_sieve].enabled = true` or `QIOQIO_SEMANTIC_SIEVE=1`.
+pub(crate) fn build_semantic_sieve_handle(
+    profile: &ProfileConfig,
+    fallback_llm: Option<Arc<dyn qioqio_core::LlmProvider>>,
+    mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+) -> Option<qioqio_plugins::SemanticSieveHandle> {
+    build_semantic_sieve_handle_with(
+        profile,
+        fallback_llm,
+        mock_script,
+        rate_limit_tracker,
+        llm_trace,
+        |k| {
+            if cfg!(test) {
+                None
+            } else {
+                std::env::var(k).ok()
+            }
+        },
+    )
+}
+
+pub(crate) fn build_semantic_sieve_handle_with(
+    profile: &ProfileConfig,
+    fallback_llm: Option<Arc<dyn qioqio_core::LlmProvider>>,
+    mock_script: Option<&Arc<crate::mock_script::ScriptedMockLlm>>,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Option<qioqio_plugins::SemanticSieveHandle> {
+    let sieve_cfg = &profile.plugins.semantic_sieve;
+    let enabled = parse_bool_env(&get_env, "QIOQIO_SEMANTIC_SIEVE").unwrap_or(sieve_cfg.enabled);
+    if !enabled {
+        return None;
+    }
+    let is_offline = parse_bool_env(&get_env, "QIOQIO_OFFLINE").unwrap_or(false)
+        || (!cfg!(test) && super::profile::is_offline_env());
+    if is_offline {
+        return None;
+    }
+
+    let explicit_model = get_env("QIOQIO_SEMANTIC_SIEVE_MODEL")
+        .or_else(|| sieve_cfg.model.clone())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    if mock_script.is_none()
+        && let Some(spec) = super::llm_chain::resolve_semantic_sieve_env_llm_chain_with(&get_env)
+    {
+        match super::llm_chain::build_env_llm_pool(profile, &spec, rate_limit_tracker) {
+            Ok((provider, guard)) => {
+                let unguarded = guard
+                    .as_ref()
+                    .map(|g| Arc::clone(g.inner()))
+                    .unwrap_or(provider);
+                let traced = crate::policy::TracingLlmProvider::wrap_optional(
+                    unguarded,
+                    "semantic-sieve",
+                    llm_trace,
+                );
+                let model = explicit_model.unwrap_or_else(|| spec.primary().model.clone());
+                return Some(qioqio_plugins::SemanticSieveHandle::new(
+                    traced,
+                    model,
+                    sieve_cfg.timeout_ms,
+                ));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to build dedicated semantic_sieve LLM provider; trying fallback provider"
+                );
+            }
+        }
+    }
+
+    let llm = fallback_llm?;
+    let default_model = explicit_model
+        .or_else(|| {
+            profile
+                .model
+                .classifier_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| profile.model.default_model.clone());
+    if default_model.trim().is_empty() {
+        return None;
+    }
+    let traced =
+        crate::policy::TracingLlmProvider::wrap_optional(llm, "semantic-sieve", llm_trace);
+    Some(qioqio_plugins::SemanticSieveHandle::new(
+        traced,
+        default_model,
+        sieve_cfg.timeout_ms,
+    ))
 }
 
 pub(crate) fn resolve_m11_max_frontier_slots_with(
@@ -1856,5 +1960,72 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn semantic_sieve_toggle_defaults_off_and_activates_via_profile_or_env() {
+        let mut profile = ProfileConfig::default();
+        assert!(
+            !profile.plugins.semantic_sieve.enabled,
+            "SemanticSieve must default to disabled"
+        );
+        assert!(
+            profile.plugins.semantic_sieve.is_default(),
+            "default SemanticSieveConfig must skip serialization"
+        );
+        let fallback_llm: Arc<dyn qioqio_core::LlmProvider> =
+            Arc::new(qioqio_llm::MockLlmProvider::new("mock-sieve"));
+        profile.model.default_model = "glm-5.3".to_owned();
+
+        // 1. Disabled by default -> None.
+        let off = build_semantic_sieve_handle_with(
+            &profile,
+            Some(Arc::clone(&fallback_llm)),
+            None,
+            None,
+            None,
+            |_| None,
+        );
+        assert!(off.is_none(), "handle must be None when disabled");
+
+        // 2. Enabled via QIOQIO_SEMANTIC_SIEVE=1 with model override -> resolves cleanly.
+        let via_env = build_semantic_sieve_handle_with(
+            &profile,
+            Some(Arc::clone(&fallback_llm)),
+            None,
+            None,
+            None,
+            |k| match k {
+                "QIOQIO_SEMANTIC_SIEVE" => Some("1".to_owned()),
+                "QIOQIO_SEMANTIC_SIEVE_MODEL" => Some("glm-5.3-flash".to_owned()),
+                _ => None,
+            },
+        )
+        .expect("env toggle should construct SemanticSieveHandle");
+        assert_eq!(via_env.model, "glm-5.3-flash");
+
+        // 3. Enabled via profile config, disabled via QIOQIO_SEMANTIC_SIEVE=0 -> env wins.
+        profile.plugins.semantic_sieve.enabled = true;
+        profile.plugins.semantic_sieve.model = Some("qwen3-8b".to_owned());
+        let via_profile = build_semantic_sieve_handle_with(
+            &profile,
+            Some(Arc::clone(&fallback_llm)),
+            None,
+            None,
+            None,
+            |_| None,
+        )
+        .expect("profile toggle should construct SemanticSieveHandle");
+        assert_eq!(via_profile.model, "qwen3-8b");
+
+        let env_disabled = build_semantic_sieve_handle_with(
+            &profile,
+            Some(fallback_llm),
+            None,
+            None,
+            None,
+            |k| (k == "QIOQIO_SEMANTIC_SIEVE").then(|| "0".to_owned()),
+        );
+        assert!(env_disabled.is_none(), "explicit QIOQIO_SEMANTIC_SIEVE=0 must override profile");
     }
 }

@@ -15,7 +15,7 @@ mod tests;
 
 pub use curator::{
     FactCurationReport, FactCuratorMode, SessionHarvestInput, curate_facts_dir,
-    curate_session_facts, harvest_session_candidates,
+    curate_session_facts, distill_session_facts_with_sieve, harvest_session_candidates,
 };
 
 use std::collections::{BTreeSet, HashMap};
@@ -36,6 +36,7 @@ use qioqio_facts::{
 use serde::{Deserialize, Serialize};
 
 use crate::m10_safety_guard::Redactor;
+use crate::semantic_sieve::{SemanticSieveHandle, clip_text_chars};
 use crate::state_bridge::{
     DigestAnchorProvider, FactRecallProvider, MAX_DIGEST_ANCHOR_CHARS, MAX_FACT_RECALL_CHARS,
     clip_digest_anchor,
@@ -91,6 +92,9 @@ pub struct FactCloudPlugin {
     store: Arc<OnceLock<Result<FactStore, String>>>,
     catalog_pending: Arc<StdMutex<BTreeSet<SessionId>>>,
     redactor: Arc<Redactor>,
+    sieve: Option<SemanticSieveHandle>,
+    sieve_fact_curate: bool,
+    sieve_fact_select: bool,
     curator_tasks: Arc<StdMutex<Vec<tokio::task::JoinHandle<()>>>>,
     curated_sessions: Arc<StdMutex<BTreeSet<String>>>,
 }
@@ -109,6 +113,9 @@ impl FactCloudPlugin {
             store: Arc::new(OnceLock::new()),
             catalog_pending: Arc::new(StdMutex::new(BTreeSet::new())),
             redactor: Arc::new(Redactor::new(&[])),
+            sieve: None,
+            sieve_fact_curate: false,
+            sieve_fact_select: false,
             curator_tasks: Arc::new(StdMutex::new(Vec::new())),
             curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
         }
@@ -129,6 +136,9 @@ impl FactCloudPlugin {
             store: Arc::new(cell),
             catalog_pending: Arc::new(StdMutex::new(BTreeSet::new())),
             redactor: Arc::new(Redactor::new(&[])),
+            sieve: None,
+            sieve_fact_curate: false,
+            sieve_fact_select: false,
             curator_tasks: Arc::new(StdMutex::new(Vec::new())),
             curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
         }
@@ -141,6 +151,20 @@ impl FactCloudPlugin {
 
     pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
         self.redactor = redactor;
+        self
+    }
+
+    /// Attaches an optional auxiliary-LLM `SemanticSieve` handle for fact distillation
+    /// (`fact_curate`) and context-aware fact selection/reranking (`fact_select`).
+    pub fn with_semantic_sieve(
+        mut self,
+        handle: SemanticSieveHandle,
+        fact_curate: bool,
+        fact_select: bool,
+    ) -> Self {
+        self.sieve = Some(handle);
+        self.sieve_fact_curate = fact_curate;
+        self.sieve_fact_select = fact_select;
         self
     }
 
@@ -295,10 +319,18 @@ impl FactCloudPlugin {
                 }
                 EventPayload::ToolResult {
                     tool_name, output, ..
-                } if !output.is_error => {
+                } => {
                     let loc = format!("session:{}#event:{}", ctx.session_id, ev.id);
-                    let summary = format!("tool '{tool_name}' completed without error");
-                    runtime_evidence.push((loc, summary));
+                    let snippet = clip_text_chars(&output.content, 160);
+                    let status_tag = if output.is_error { "error" } else { "ok" };
+                    let summary = if snippet.is_empty() {
+                        format!("tool '{tool_name}' ({status_tag})")
+                    } else {
+                        format!("tool '{tool_name}' ({status_tag}): {snippet}")
+                    };
+                    if !output.is_error || runtime_evidence.len() < 12 {
+                        runtime_evidence.push((loc, summary));
+                    }
                 }
                 _ => {}
             }
@@ -306,8 +338,8 @@ impl FactCloudPlugin {
         if earlier_responses.len() > 8 {
             earlier_responses = earlier_responses.split_off(earlier_responses.len() - 8);
         }
-        if runtime_evidence.len() > 4 {
-            runtime_evidence = runtime_evidence.split_off(runtime_evidence.len() - 4);
+        if runtime_evidence.len() > 10 {
+            runtime_evidence = runtime_evidence.split_off(runtime_evidence.len() - 10);
         }
 
         let mut blackboard_findings = Vec::new();
@@ -468,58 +500,92 @@ impl HarnessPlugin for FactCloudPlugin {
             return Ok(HookDecision::Continue);
         }
 
-        let summary_msg = match self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
-            Ok(store) => match store
-                .catalog_summary(&self.config.read_vaults, self.config.subject_hint.as_deref())
-            {
-                Ok(sum) => {
-                    let vaults_disp = if sum.vaults.is_empty() {
-                        self.config.read_vaults.join(", ")
-                    } else {
-                        sum.vaults.join(", ")
-                    };
-                    let verified_total = sum.verified_invariants
-                        + sum.verified_mechanisms
-                        + sum.verified_observations
-                        + sum.verified_constraints;
-                    let subjects = if sum.top_subjects.is_empty() {
-                        String::new()
-                    } else {
-                        format!("; subjects=[{}]", sum.top_subjects.join(", "))
-                    };
-                    let scope_label = if self.config.allow_agent_writes {
-                        format!(
-                            "read_vaults=[{vaults_disp}], write_vault='{}'",
-                            self.config.write_vault
+        let (mut summary_msg, has_active_facts) =
+            match self.open_store_checked(&ctx.workspace_root, &ctx.work_dir) {
+                Ok(store) => match store
+                    .catalog_summary(&self.config.read_vaults, self.config.subject_hint.as_deref())
+                {
+                    Ok(sum) => {
+                        let vaults_disp = if sum.vaults.is_empty() {
+                            self.config.read_vaults.join(", ")
+                        } else {
+                            sum.vaults.join(", ")
+                        };
+                        let verified_total = sum.verified_invariants
+                            + sum.verified_mechanisms
+                            + sum.verified_observations
+                            + sum.verified_constraints;
+                        let subjects = if sum.top_subjects.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; subjects=[{}]", sum.top_subjects.join(", "))
+                        };
+                        let scope_label = if self.config.allow_agent_writes {
+                            format!(
+                                "read_vaults=[{vaults_disp}], write_vault='{}'",
+                                self.config.write_vault
+                            )
+                        } else {
+                            format!("read_vaults=[{vaults_disp}] (read-only)")
+                        };
+                        let msg = format!(
+                            "[FactCloud M15 Catalog] {scope_label}: {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}).",
+                            sum.total_active,
+                            verified_total,
+                            sum.verified_invariants,
+                            sum.verified_mechanisms,
+                            sum.verified_observations,
+                            sum.verified_constraints,
+                            sum.hypotheses,
+                            sum.bounded_negative_findings,
+                            sum.contested,
+                        );
+                        (Some(msg), sum.total_active > 0)
+                    }
+                    Err(err) => {
+                        let status = QueryStatus::Unavailable {
+                            error: err.to_string(),
+                        };
+                        (
+                            Some(format!(
+                                "[FactCloud M15 Catalog] status={:?} — local fact store temporarily unavailable.",
+                                status
+                            )),
+                            false,
                         )
-                    } else {
-                        format!("read_vaults=[{vaults_disp}] (read-only)")
-                    };
-                    Some(format!(
-                        "[FactCloud M15 Catalog] {scope_label}: {} active ({} verified: {} invariants, {} mechanisms, {} observations, {} constraints; {} hypotheses; {} bounded negative findings; {} contested{subjects}).",
-                        sum.total_active,
-                        verified_total,
-                        sum.verified_invariants,
-                        sum.verified_mechanisms,
-                        sum.verified_observations,
-                        sum.verified_constraints,
-                        sum.hypotheses,
-                        sum.bounded_negative_findings,
-                        sum.contested,
-                    ))
+                    }
+                },
+                Err(_) => (None, false),
+            };
+
+        // Optional Turn-1 SemanticSieve fact selection: attaches 0–3 context-relevant facts to
+        // the single Turn-1 catalog message (zero extra turns, zero later KV-prefix churn).
+        if has_active_facts
+            && self.sieve.is_some()
+            && self.sieve_fact_select
+            && let Some(ref mut msg) = summary_msg
+        {
+            let task_text = model_ctx
+                .messages
+                .iter()
+                .find(|m| m.role == qioqio_core::Role::User)
+                .map(|m| m.content.as_str())
+                .unwrap_or("");
+            if !task_text.trim().is_empty() {
+                let remaining = self
+                    .config
+                    .max_hint_chars
+                    .saturating_sub(msg.chars().count())
+                    .saturating_sub(36);
+                if remaining >= 120
+                    && let Some(selected) = self
+                        .select_facts_for_context(ctx, task_text, &[], 3, remaining)
+                        .await
+                {
+                    let _ = write!(msg, "\n[SemanticSieve M15 Selected]\n{selected}");
                 }
-                Err(err) => {
-                    let status = QueryStatus::Unavailable {
-                        error: err.to_string(),
-                    };
-                    Some(format!(
-                        "[FactCloud M15 Catalog] status={:?} — local fact store temporarily unavailable.",
-                        status
-                    ))
-                }
-            },
-            Err(_) => None,
-        };
+            }
+        }
 
         if let Some(msg) = summary_msg {
             let clipped: String = msg.chars().take(self.config.max_hint_chars).collect();
@@ -601,12 +667,26 @@ impl HarnessPlugin for FactCloudPlugin {
                     let store_cloned = store.clone();
                     let redactor = Arc::clone(&self.redactor);
                     let harvest_input = self.collect_session_harvest_input(ctx, outcome).await;
+                    let sieve_opt = self.sieve_fact_curate.then(|| self.sieve.clone()).flatten();
                     let timeout =
                         std::time::Duration::from_millis(self.config.curator_timeout_ms.max(100));
-                    let fut = tokio::task::spawn_blocking(move || {
-                        let _ = harvest_session_candidates(&store_cloned, &harvest_input, &redactor);
-                        curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
-                    });
+                    let fut = async move {
+                        if let Some(sieve) = sieve_opt {
+                            let _ = distill_session_facts_with_sieve(
+                                &store_cloned,
+                                &harvest_input,
+                                &redactor,
+                                &sieve,
+                            )
+                            .await;
+                        }
+                        tokio::task::spawn_blocking(move || {
+                            let _ =
+                                harvest_session_candidates(&store_cloned, &harvest_input, &redactor);
+                            curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
+                        })
+                        .await
+                    };
                     if let Err(err) = tokio::time::timeout(timeout, fut).await {
                         tracing::warn!(error = %err, "M15 inline fact curation timed out");
                     }
@@ -620,19 +700,36 @@ impl HarnessPlugin for FactCloudPlugin {
                     let store_cloned = store.clone();
                     let redactor = Arc::clone(&self.redactor);
                     let harvest_input = self.collect_session_harvest_input(ctx, outcome).await;
+                    let sieve_opt = self.sieve_fact_curate.then(|| self.sieve.clone()).flatten();
                     let timeout =
                         std::time::Duration::from_millis(self.config.curator_timeout_ms.max(100));
                     let handle = tokio::spawn(async move {
-                        let fut = tokio::task::spawn_blocking(move || {
-                            let harvested = harvest_session_candidates(
-                                &store_cloned,
-                                &harvest_input,
-                                &redactor,
-                            )
-                            .unwrap_or(0);
-                            curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
-                                .map(|rep| (harvested, rep))
-                        });
+                        let fut = async move {
+                            let sieve_staged = if let Some(sieve) = sieve_opt {
+                                distill_session_facts_with_sieve(
+                                    &store_cloned,
+                                    &harvest_input,
+                                    &redactor,
+                                    &sieve,
+                                )
+                                .await
+                                .unwrap_or(0)
+                            } else {
+                                0
+                            };
+                            tokio::task::spawn_blocking(move || {
+                                let harvested = harvest_session_candidates(
+                                    &store_cloned,
+                                    &harvest_input,
+                                    &redactor,
+                                )
+                                .unwrap_or(0)
+                                    + sieve_staged;
+                                curate_session_facts(&store_cloned, Some(&sid), &redactor, false)
+                                    .map(|rep| (harvested, rep))
+                            })
+                            .await
+                        };
                         match tokio::time::timeout(timeout, fut).await {
                             Ok(Ok(Ok((harvested, rep)))) => {
                                 tracing::debug!(
@@ -829,6 +926,67 @@ fn filter_cue_hits_for_passive_recall(
         .collect()
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct SieveSelectedFacts {
+    #[serde(default)]
+    selected_ids: Vec<String>,
+}
+
+const SIEVE_FACT_SELECT_SYSTEM_PROMPT: &str = "\
+You are a strict semantic fact selector (`SemanticSieve`). \
+Given the current task context/cues and a list of stored local facts, select ONLY the 0 to N \
+fact IDs that are genuinely useful for the current task. Return an empty list if none are \
+clearly applicable. Never invent or modify IDs. Output valid JSON ONLY:\n\
+{\"selected_ids\":[]}";
+
+fn format_fact_hits_compact(
+    ranked: &[(FactSearchHit, &str)],
+    max_chars: usize,
+    max_hint_chars: usize,
+) -> Option<String> {
+    if ranked.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for (idx, (hit, bucket)) in ranked.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let short_id: String = hit.fact.id.chars().take(8).collect();
+        let comp = hit.fact.scope.component.trim();
+        let comp_tag = if comp.is_empty() {
+            String::new()
+        } else {
+            format!("|{comp}")
+        };
+        let title = clip_inline_chars(&hit.fact.title, 72);
+        let claim = clip_inline_chars(&hit.fact.claim, 130);
+        let _ = write!(out, "- [{bucket}|{short_id}{comp_tag}] {title}: {claim}");
+        if hit.fact.kind == FactKind::NegativeFinding
+            && let Some(gap) = hit
+                .fact
+                .untested_gap
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, " (gap: {})", clip_inline_chars(gap, 64));
+        }
+        if let Some(warn) = hit
+            .scope_warning
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = write!(out, " [scope: {}]", clip_inline_chars(warn, 48));
+        }
+    }
+    let cap = max_chars.min(MAX_FACT_RECALL_CHARS).min(max_hint_chars);
+    let clipped = clip_digest_anchor(&out, cap);
+    (!clipped.is_empty()).then_some(clipped)
+}
+
+#[async_trait]
 impl FactRecallProvider for FactCloudPlugin {
     fn provider_id(&self) -> &str {
         PLUGIN_ID
@@ -935,43 +1093,142 @@ impl FactRecallProvider for FactCloudPlugin {
         });
         ranked.truncate(limit.clamp(1, 5));
 
-        let mut out = String::new();
-        for (idx, (hit, bucket)) in ranked.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            let short_id: String = hit.fact.id.chars().take(8).collect();
-            let comp = hit.fact.scope.component.trim();
-            let comp_tag = if comp.is_empty() {
-                String::new()
-            } else {
-                format!("|{comp}")
+        format_fact_hits_compact(&ranked, max_chars, self.config.max_hint_chars)
+    }
+
+    async fn select_facts_for_context(
+        &self,
+        ctx: &PluginContext,
+        task_context: &str,
+        cues: &[String],
+        limit: usize,
+        max_chars: usize,
+    ) -> Option<String> {
+        let Some(sieve) = self.sieve.as_ref().filter(|_| self.sieve_fact_select) else {
+            return self.recall_compact(ctx, cues, limit, max_chars);
+        };
+        if !self.config.inject_session_hint
+            || self.config.max_hint_chars == 0
+            || limit == 0
+            || max_chars == 0
+        {
+            return None;
+        }
+        let store = self
+            .open_store_checked(&ctx.workspace_root, &ctx.work_dir)
+            .ok()?;
+
+        // Coarse stage: merge FTS5 cue searches (when cues exist) with active catalog entries
+        // across authorized read_vaults so non-banner tasks still surface semantic candidates.
+        let mut candidates_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
+        let collect_resp =
+            |resp: qioqio_facts::FactSearchResponse,
+             map: &mut HashMap<String, (FactSearchHit, &'static str)>| {
+                for (bucket_label, hits) in [
+                    ("verified", resp.verified_and_active),
+                    ("hypothesis", resp.hypotheses),
+                    ("bounded_neg", resp.bounded_negative_findings),
+                ] {
+                    for hit in hits {
+                        let score = hit.score_breakdown.final_score;
+                        map.entry(hit.fact.id.clone())
+                            .and_modify(|cur| {
+                                if score > cur.0.score_breakdown.final_score {
+                                    *cur = (hit.clone(), bucket_label);
+                                }
+                            })
+                            .or_insert((hit, bucket_label));
+                    }
+                }
             };
-            let title = clip_inline_chars(&hit.fact.title, 72);
-            let claim = clip_inline_chars(&hit.fact.claim, 130);
-            let _ = write!(out, "- [{bucket}|{short_id}{comp_tag}] {title}: {claim}");
-            if hit.fact.kind == FactKind::NegativeFinding
-                && let Some(gap) = hit
-                    .fact
-                    .untested_gap
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+
+        for raw_cue in cues.iter().take(6) {
+            if let Some((product, version)) = split_cue_product_version(raw_cue)
+                && let Ok(resp) = store.search(&FactQuery {
+                    query: product,
+                    vaults: self.config.read_vaults.clone(),
+                    target_version: version,
+                    limit: 10,
+                    ..FactQuery::default()
+                })
             {
-                let _ = write!(out, " (gap: {})", clip_inline_chars(gap, 64));
-            }
-            if let Some(warn) = hit
-                .scope_warning
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let _ = write!(out, " [scope: {}]", clip_inline_chars(warn, 48));
+                collect_resp(resp, &mut candidates_by_id);
             }
         }
+        if candidates_by_id.len() < 12
+            && let Ok(resp) = store.search(&FactQuery {
+                query: String::new(),
+                vaults: self.config.read_vaults.clone(),
+                limit: 24,
+                ..FactQuery::default()
+            })
+        {
+            collect_resp(resp, &mut candidates_by_id);
+        }
+        if candidates_by_id.is_empty() {
+            return None;
+        }
 
-        let cap = max_chars.min(MAX_FACT_RECALL_CHARS).min(self.config.max_hint_chars);
-        let clipped = clip_digest_anchor(&out, cap);
-        (!clipped.is_empty()).then_some(clipped)
+        let mut pool: Vec<(FactSearchHit, &'static str)> = candidates_by_id.into_values().collect();
+        pool.sort_by(|a, b| {
+            b.0.score_breakdown
+                .final_score
+                .total_cmp(&a.0.score_breakdown.final_score)
+                .then_with(|| a.0.fact.id.cmp(&b.0.fact.id))
+        });
+        pool.truncate(24);
+
+        let mut prompt = String::new();
+        let _ = writeln!(prompt, "Max facts to select: {}", limit.clamp(1, 5));
+        if !cues.is_empty() {
+            let _ = writeln!(prompt, "Observed cues: {}", cues.join(", "));
+        }
+        let ctx_clip = clip_text_chars(task_context, 1_200);
+        if !ctx_clip.is_empty() {
+            let _ = writeln!(prompt, "Task context: {ctx_clip}");
+        }
+        prompt.push_str("\nCandidate facts:\n");
+        for (hit, bucket) in &pool {
+            let short_id: String = hit.fact.id.chars().take(8).collect();
+            let title = clip_inline_chars(&hit.fact.title, 72);
+            let claim = clip_inline_chars(&hit.fact.claim, 110);
+            let comp = hit.fact.scope.component.trim();
+            let _ = writeln!(
+                prompt,
+                "- id={short_id} [{bucket}|{}|{}] {title}: {claim}",
+                hit.fact.vault, comp
+            );
+        }
+
+        let Some(selected) = sieve
+            .complete_json::<SieveSelectedFacts>(SIEVE_FACT_SELECT_SYSTEM_PROMPT, &prompt, 256)
+            .await
+        else {
+            // Fail-open to deterministic cue recall on aux LLM timeout/error.
+            return self.recall_compact(ctx, cues, limit, max_chars);
+        };
+        if selected.selected_ids.is_empty() {
+            return None;
+        }
+
+        let mut chosen: Vec<(FactSearchHit, &'static str)> = Vec::new();
+        let mut seen = BTreeSet::new();
+        for raw_id in selected.selected_ids {
+            let needle = raw_id.trim().to_ascii_lowercase();
+            if needle.len() < 6 {
+                continue;
+            }
+            if let Some(entry) = pool.iter().find(|(h, _)| {
+                let id_l = h.fact.id.to_ascii_lowercase();
+                id_l == needle || id_l.starts_with(&needle)
+            }) && seen.insert(entry.0.fact.id.clone())
+            {
+                chosen.push(entry.clone());
+                if chosen.len() >= limit.clamp(1, 5) {
+                    break;
+                }
+            }
+        }
+        format_fact_hits_compact(&chosen, max_chars, self.config.max_hint_chars)
     }
 }

@@ -21,7 +21,64 @@ pub struct PluginsConfig {
     #[serde(default)]
     pub disabled_tools: Vec<String>,
     pub max_stop_retries: usize,
+    /// Optional auxiliary-LLM semantic selection & distillation toggle (`SemanticSieve`) shared
+    /// across `M15` (Fact Cloud), `M16` (Asset Space), and `M17` (Radix Control).
+    /// Disabled (`enabled = false`) by default for zero-overhead deterministic operation.
+    #[serde(default, skip_serializing_if = "SemanticSieveConfig::is_default")]
+    pub semantic_sieve: SemanticSieveConfig,
     pub config: PluginConfigs,
+}
+
+fn default_semantic_sieve_timeout_ms() -> u64 {
+    12_000
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SemanticSieveConfig {
+    /// Master switch enabling auxiliary-LLM semantic selection and distillation across
+    /// `M15` (Fact Cloud), `M16` (Asset Space), and `M17` (Radix Control).
+    /// Overridable via env `QIOQIO_SEMANTIC_SIEVE=1|0` or CLI `--set plugins.semantic_sieve.enabled=true`.
+    pub enabled: bool,
+    /// Optional explicit auxiliary model override (e.g. `glm-5.3-flash`); when omitted,
+    /// resolves from `QIOQIO_SEMANTIC_SIEVE_MODEL` -> `QIOQIO_TIER_FAST_LLM_*` -> primary LLM.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-call timeout budget in milliseconds (fail-open to deterministic path on timeout).
+    #[serde(default = "default_semantic_sieve_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Enable auxiliary-LLM Fact distillation on session end (`M15`).
+    #[serde(default = "default_true")]
+    pub fact_curate: bool,
+    /// Enable auxiliary-LLM Fact reranking/selection over FTS5/catalog candidates (`M15`).
+    #[serde(default = "default_true")]
+    pub fact_select: bool,
+    /// Enable auxiliary-LLM Asset selection for post-compaction session anchors (`M16`).
+    #[serde(default = "default_true")]
+    pub asset_select: bool,
+    /// Enable extended `semantic_cues` & `work_phase` emission in `M17` SemanticMapper.
+    #[serde(default = "default_true")]
+    pub radix_mapper_cues: bool,
+}
+
+impl Default for SemanticSieveConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            model: None,
+            timeout_ms: default_semantic_sieve_timeout_ms(),
+            fact_curate: true,
+            fact_select: true,
+            asset_select: true,
+            radix_mapper_cues: true,
+        }
+    }
+}
+
+impl SemanticSieveConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for PluginsConfig {
@@ -43,6 +100,7 @@ impl Default for PluginsConfig {
             adaptive_routing: false,
             disabled_tools: Vec::new(),
             max_stop_retries: 3,
+            semantic_sieve: SemanticSieveConfig::default(),
             config: PluginConfigs::default(),
         }
     }

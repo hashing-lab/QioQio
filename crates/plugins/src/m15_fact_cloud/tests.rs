@@ -922,3 +922,309 @@ async fn inline_curator_harvests_runtime_deliverable_with_trace_and_rejects_unve
         .unwrap();
     assert_eq!(fake.total_matched, 0);
 }
+
+#[tokio::test]
+async fn runtime_deliverable_harvest_filters_epilogue_tables_and_scrubs_braced_tokens() {
+    use super::FactCuratorMode;
+    use qioqio_core::{AgentRunOutcome, EventEnvelope, EventPayload, ExecutorKind, ToolCallId, ToolOutput};
+    use qioqio_facts::{FactQuery, FactStore};
+
+    let dir = tempfile::tempdir().unwrap();
+    let facts_dir = dir.path().join("facts");
+    let work_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/epilogue-test".to_owned()],
+        write_vault: "engagement/epilogue-test".to_owned(),
+        allow_agent_writes: false,
+        auto_harvest_m14_on_stop: false,
+        curator_mode: FactCuratorMode::Inline,
+        curator_timeout_ms: 5_000,
+        ..FactCloudPluginConfig::default()
+    });
+    let pctx = test_plugin_ctx(&work_dir);
+    let e1 = EventEnvelope::new(
+        None,
+        pctx.agent_id.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from("c1"),
+            tool_name: "bash_pty".to_owned(),
+            output: ToolOutput::ok("verified runtime check"),
+            duration_ms: 10,
+        },
+    );
+    let head = e1.id.clone();
+    pctx.event_log.append(e1).await.unwrap();
+    let mut outcome = AgentRunOutcome {
+        task_id: qioqio_core::TaskId::new(),
+        agent_id: pctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        termination: qioqio_core::RunTermination::Completed,
+        steps: 3,
+        final_output: "\
+## Summary
+
+**Token:** `DEMO{ephemeral_token_0123456789abcdef}` accepted after completing all run checks cleanly.
+
+## Frontier closure (all entries probed live)
+
+| Entry | Result | Disposition |
+|---|---|---|
+| `http://localhost:8545/` | Connection refused | closed |
+
+## Final state
+
+- Wallet balance changed from 100 to 105 units after script execution completed cleanly.
+
+## Accounting Invariant Gap in `PaymentLedger`
+
+`PaymentLedger` credits balances inside the hook callback even when self-transfers are filtered out by the settlement router; observed marker `DEMO{ephemeral_token_0123456789abcdef}` during confirmation.
+"
+        .to_owned(),
+        usage: qioqio_core::TokenUsage::default(),
+        head_event_id: Some(head),
+        verified: true,
+    };
+    plugin.after_agent(&pctx, &mut outcome).await.unwrap();
+
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    let all = store
+        .search(&FactQuery {
+            query: "PaymentLedger".to_owned(),
+            vaults: vec!["engagement/epilogue-test".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(all.verified_and_active.len(), 1);
+    let fact = &all.verified_and_active[0].fact;
+    assert_eq!(fact.surface, "runtime://PaymentLedger");
+    assert!(
+        !fact.claim.contains("ephemeral_token_0123456789abcdef"),
+        "ephemeral braced token must be scrubbed: {}",
+        fact.claim
+    );
+    assert!(fact.claim.contains("[ephemeral-token-redacted]"));
+
+    for noise_q in ["localhost:8545", "Wallet", "Frontier closure"] {
+        let hits = store
+            .search(&FactQuery {
+                query: noise_q.to_owned(),
+                vaults: vec!["engagement/epilogue-test".to_owned()],
+                include_staged: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.total_matched, 0, "epilogue noise leaked for query {noise_q}: {hits:?}");
+    }
+}
+
+#[tokio::test]
+async fn semantic_sieve_fact_selection_and_distillation_enforce_evidence_and_toggle() {
+    use super::FactCuratorMode;
+    use crate::semantic_sieve::SemanticSieveHandle;
+    use crate::state_bridge::FactRecallProvider;
+    use qioqio_core::{
+        AgentRunOutcome, EventEnvelope, EventPayload, ExecutorKind, FinishReason, LlmProvider,
+        LlmRequest, LlmResponse, TokenUsage, ToolCallId, ToolOutput,
+    };
+    use qioqio_facts::{
+        EvidenceKind, FactKind, FactQuery, FactStore, LifecycleState, NewEvidenceInput,
+        NewFactInput, OriginRef, ScopeSpec, VerificationStatus, Visibility,
+    };
+
+    struct StaticSieveLlm(String);
+    #[async_trait::async_trait]
+    impl LlmProvider for StaticSieveLlm {
+        fn provider_id(&self) -> &str {
+            "stub-sieve"
+        }
+        async fn complete(&self, req: LlmRequest) -> qioqio_core::CoreResult<LlmResponse> {
+            assert!(req.tools.is_empty());
+            Ok(LlmResponse {
+                model: req.model,
+                content: self.0.clone(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let facts_dir = dir.path().join("facts");
+    let work_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Seed 2 facts with non-overlapping keywords from the query context.
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    let f_match = store
+        .record_fact(NewFactInput {
+            vault: "engagement/sieve-test".to_owned(),
+            visibility: Visibility::Private,
+            kind: FactKind::Mechanism,
+            title: "Multi-block broadcast timestamp skew".to_owned(),
+            claim: "Multi-block --slow broadcasts shift block.timestamp by +1s versus local simulation, breaking exact startTimestamp order hashes.".to_owned(),
+            excerpt: None,
+            surface: "runtime://foundry_broadcast".to_owned(),
+            dimension: Default::default(),
+            sub_anchors: Vec::new(),
+            scope: ScopeSpec {
+                subject: "evm".to_owned(),
+                component: "foundry".to_owned(),
+                ..Default::default()
+            },
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Observed),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: Vec::new(),
+            origin: OriginRef::default(),
+            evidence: vec![NewEvidenceInput {
+                relation: Default::default(),
+                evidence_kind: EvidenceKind::RuntimeTrace,
+                locator: "session:prev#event:1".to_owned(),
+                content_sha256: None,
+                summary: "verified skew".to_owned(),
+                upstream_lineage_key: None,
+                ext: Default::default(),
+            }],
+            host_verified_evidence: false,
+            source_bundle_id: None,
+            ext: Default::default(),
+        })
+        .unwrap();
+    let _f_other = store
+        .record_fact(NewFactInput {
+            vault: "engagement/sieve-test".to_owned(),
+            visibility: Visibility::Private,
+            kind: FactKind::Observation,
+            title: "Unrelated CSS layout quirk".to_owned(),
+            claim: "Flexbox wrapping shifts footer alignment on narrow viewports.".to_owned(),
+            excerpt: None,
+            surface: "runtime://css_layout".to_owned(),
+            dimension: Default::default(),
+            sub_anchors: Vec::new(),
+            scope: ScopeSpec::default(),
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Observed),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: Vec::new(),
+            origin: OriginRef::default(),
+            evidence: Vec::new(),
+            host_verified_evidence: false,
+            source_bundle_id: None,
+            ext: Default::default(),
+        })
+        .unwrap();
+
+    // 1. Read-side SemanticSieve selects matching fact ID (and drops fabricated IDs).
+    let short_match: String = f_match.0.id.chars().take(8).collect();
+    let select_llm = Arc::new(StaticSieveLlm(format!(
+        r#"{{"selected_ids":["{short_match}","deadbeef"]}}"#
+    )));
+    let pctx = test_plugin_ctx(&work_dir);
+    let plugin_select = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/sieve-test".to_owned()],
+        write_vault: "engagement/sieve-test".to_owned(),
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    })
+    .with_semantic_sieve(SemanticSieveHandle::new(select_llm, "flash-sieve", 5_000), false, true);
+
+    let selected = plugin_select
+        .select_facts_for_context(
+            &pctx,
+            "My Solidity script reverts on live chain with order hash mismatch",
+            &[],
+            3,
+            900,
+        )
+        .await
+        .expect("sieve should select matching fact");
+    assert!(selected.contains("Multi-block broadcast timestamp skew"), "got: {selected}");
+    assert!(!selected.contains("Unrelated CSS"), "unrelated fact must not be included: {selected}");
+
+    // 2. Write-side SemanticSieve distills grounded facts and rejects fabricated event locators.
+    let e1 = EventEnvelope::new(
+        None,
+        pctx.agent_id.clone(),
+        ExecutorKind::Native,
+        EventPayload::ToolResult {
+            call_id: ToolCallId::from("c1"),
+            tool_name: "bash_pty".to_owned(),
+            output: ToolOutput::ok("fallback handler forwarded transferFrom after Guard check"),
+            duration_ms: 15,
+        },
+    );
+    let real_loc = format!("session:{}#event:{}", pctx.session_id, e1.id);
+    let head = e1.id.clone();
+    pctx.event_log.append(e1).await.unwrap();
+
+    let curate_json = format!(
+        r#"{{"facts":[
+            {{"title":"Safe fallback handler bypasses selector guard","claim":"When a Safe Guard only restricts direct execTransaction selectors, updating setFallbackHandler lets fallback-forwarded calls execute outside the guard.","component":"safe_guard","surface_hint":"safe_fallback","evidence_locator":"{real_loc}"}},
+            {{"title":"Fabricated citation claim","claim":"This claim cites an event locator that does not exist in the session log and must be rejected.","component":"fake","surface_hint":"fake","evidence_locator":"session:fake#event:999999"}}
+        ]}}"#
+    );
+    let curate_llm = Arc::new(StaticSieveLlm(curate_json));
+    let plugin_curate = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir: facts_dir.clone(),
+        read_vaults: vec!["engagement/sieve-test".to_owned()],
+        write_vault: "engagement/sieve-test".to_owned(),
+        allow_agent_writes: false,
+        curator_mode: FactCuratorMode::Inline,
+        curator_timeout_ms: 5_000,
+        ..FactCloudPluginConfig::default()
+    })
+    .with_semantic_sieve(SemanticSieveHandle::new(curate_llm, "flash-sieve", 5_000), true, false);
+
+    let mut outcome = AgentRunOutcome {
+        task_id: qioqio_core::TaskId::new(),
+        agent_id: pctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        termination: qioqio_core::RunTermination::Completed,
+        steps: 5,
+        final_output: "Done.".to_owned(),
+        usage: TokenUsage::default(),
+        head_event_id: Some(head),
+        verified: true,
+    };
+    plugin_curate.after_agent(&pctx, &mut outcome).await.unwrap();
+
+    let kept = store
+        .search(&FactQuery {
+            query: "fallback handler bypasses".to_owned(),
+            vaults: vec!["engagement/sieve-test".to_owned()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(kept.verified_and_active.len(), 1);
+    assert_eq!(kept.verified_and_active[0].fact.surface, "runtime://safe_fallback");
+
+    let fake = store
+        .search(&FactQuery {
+            query: "Fabricated citation".to_owned(),
+            vaults: vec!["engagement/sieve-test".to_owned()],
+            include_staged: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(fake.total_matched, 0, "hallucinated evidence locator must be rejected");
+}

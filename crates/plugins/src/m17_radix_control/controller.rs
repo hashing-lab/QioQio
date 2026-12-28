@@ -24,8 +24,8 @@ use crate::state_bridge::{
 use super::advisor::maybe_spawn_advisor;
 use super::observer::clip_chars;
 use super::state::{
-    FrontierStatus, ObjectiveMode, OutcomeClass, RadixSharedState, RadixStage, YieldReason,
-    compensate_paused_duration,
+    FrontierStatus, ObjectiveMode, OutcomeClass, RadixSharedState, RadixStage, WorkPhase,
+    YieldReason, compensate_paused_duration,
 };
 use super::trace::trace_event_from_state;
 use super::{PLUGIN_ID, RadixControlConfig};
@@ -516,10 +516,12 @@ pub async fn handle_before_model(
         return Ok(HookDecision::Continue);
     }
 
+    let task_ctx_hint = build_recall_task_context(model_ctx, shared);
+
     // Priority 2: Bare Stage-2 transition notice (does NOT set advisor_absorbed_ms).
     if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
         let mut notice = build_stage2_notice(shared);
-        append_fact_guidance(&mut notice, shared, fact_recall, ctx, 450);
+        append_fact_guidance(&mut notice, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
         let clipped = clip_chars(&notice, config.max_nudge_chars);
         model_ctx
             .messages
@@ -527,23 +529,37 @@ pub async fn handle_before_model(
         return Ok(HookDecision::Continue);
     }
 
-    // Priority 3: Step-based stagnation damping nudge.
+    // Priority 3: Step-based stagnation damping nudge with exponential backoff when the
+    // prioritized frontier snapshot has not changed since the previous nudge.
     let nudge_msg = shared.read_state(|state| {
         let stag = state.telemetry.stagnation_steps;
         let last_nudged = shared.last_nudged_stagnation_step.load(Ordering::Acquire);
-        if stag < config.stagnation_steps_nudge
-            || stag < last_nudged.saturating_add(config.stagnation_steps_nudge)
+        let top = state.prioritized_open_frontier(5);
+        let frontier_hash = hash_open_frontier(&top);
+        let repeat_count = shared.nudge_same_frontier_count(&frontier_hash);
+        let phase_mult = match state.telemetry.work_phase {
+            Some(WorkPhase::AuthoringTest | WorkPhase::DebuggingExecution) => 2usize,
+            _ => 1usize,
+        };
+        let required_gap = config
+            .stagnation_steps_nudge
+            .saturating_mul(phase_mult)
+            .saturating_mul(1usize << repeat_count.min(4));
+        if stag < config.stagnation_steps_nudge.saturating_mul(phase_mult)
+            || stag < last_nudged.saturating_add(required_gap)
         {
             return None;
         }
-        Some((stag, build_stagnation_nudge(state)))
+        Some((
+            stag,
+            frontier_hash,
+            build_stagnation_nudge(state, repeat_count),
+        ))
     });
 
-    if let Some((stag, mut msg)) = nudge_msg {
-        shared
-            .last_nudged_stagnation_step
-            .store(stag, Ordering::Release);
-        append_fact_guidance(&mut msg, shared, fact_recall, ctx, 450);
+    if let Some((stag, frontier_hash, mut msg)) = nudge_msg {
+        shared.record_nudge_emitted(stag, frontier_hash);
+        append_fact_guidance(&mut msg, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
         let clipped = clip_chars(&msg, config.max_nudge_chars);
         model_ctx
             .messages
@@ -551,7 +567,8 @@ pub async fn handle_before_model(
         return Ok(HookDecision::Continue);
     }
 
-    // Priority 4: Event-driven compact Fact Cloud recall when newly observed component cues match.
+    // Priority 4: Event-driven compact Fact Cloud recall when newly observed component/semantic
+    // cues match (using SemanticSieve context-aware reranking when enabled).
     if let Some(provider) = fact_recall
         && provider.is_recall_enabled()
         && shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS
@@ -559,7 +576,10 @@ pub async fn handle_before_model(
         let new_cues = shared.take_pending_recall_cues();
         if !new_cues.is_empty() {
             let cap = MAX_FACT_RECALL_CHARS.min(config.max_nudge_chars);
-            if let Some(hits) = provider.recall_compact(ctx, &new_cues, 3, cap) {
+            if let Some(hits) = provider
+                .select_facts_for_context(ctx, &task_ctx_hint, &new_cues, 3, cap)
+                .await
+            {
                 shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
                 let msg = format!(
                     "[FactCloud M15 Recall] Matched observed cues [{}]:\n{hits}\n(Treat as scope-bounded clues; call `fact_get` / `fact_search` for full evidence.)",
@@ -578,11 +598,27 @@ pub async fn handle_before_model(
     Ok(HookDecision::Continue)
 }
 
-fn append_fact_guidance(
+fn build_recall_task_context(model_ctx: &ModelHookContext<'_>, shared: &RadixSharedState) -> String {
+    let mut parts = Vec::new();
+    if let Some(user_msg) = model_ctx
+        .messages
+        .iter()
+        .find(|m| m.role == qioqio_core::Role::User && !m.content.trim().is_empty())
+    {
+        parts.push(clip_chars(user_msg.content.trim(), 480));
+    }
+    for slice in shared.recent_slices().into_iter().rev().take(3) {
+        parts.push(clip_chars(&slice, 220));
+    }
+    clip_chars(&parts.join("\n"), 1_100)
+}
+
+async fn append_fact_guidance(
     out: &mut String,
     shared: &RadixSharedState,
     fact_recall: Option<&Arc<dyn FactRecallProvider>>,
     ctx: &PluginContext,
+    task_ctx_hint: &str,
     max_recall_chars: usize,
 ) {
     let Some(provider) = fact_recall.filter(|p| p.is_recall_enabled()) else {
@@ -591,7 +627,9 @@ fn append_fact_guidance(
     if shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS {
         let new_cues = shared.take_pending_recall_cues();
         if !new_cues.is_empty()
-            && let Some(hits) = provider.recall_compact(ctx, &new_cues, 2, max_recall_chars)
+            && let Some(hits) = provider
+                .select_facts_for_context(ctx, task_ctx_hint, &new_cues, 2, max_recall_chars)
+                .await
         {
             shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
             let _ = write!(out, "\n[FactCloud M15 Recall]\n{hits}");
@@ -667,7 +705,19 @@ fn append_primary_alias_note(out: &mut String, primary_hosts: &[String]) {
     }
 }
 
-fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
+fn hash_open_frontier(top: &[&super::state::FrontierEntry]) -> String {
+    let mut raw = String::new();
+    for e in top {
+        let _ = writeln!(
+            raw,
+            "{}|{}|{}|{:?}",
+            e.surface, e.condition, e.vantage, e.status
+        );
+    }
+    fnv1a_hex(raw.as_bytes())
+}
+
+fn build_stagnation_nudge(state: &super::state::RadixState, repeat_count: usize) -> String {
     let mut out = format!(
         "[Radix Nudge] {} steps without new frontier/identity delta. Shift to untested conditions or open frontier:",
         state.telemetry.stagnation_steps
@@ -676,7 +726,7 @@ fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
     if top.is_empty() {
         out.push_str("\n- Enumerate unexplored paths, parameters, or alternate identities.");
     } else {
-        for entry in top {
+        for entry in &top {
             let tag = match entry.status {
                 FrontierStatus::Reopened => {
                     let who = entry.reopened_by_identity.as_deref().unwrap_or("reopen");
@@ -695,6 +745,12 @@ fn build_stagnation_nudge(state: &super::state::RadixState) -> String {
             }
         }
         append_primary_alias_note(&mut out, &state.primary_hosts);
+    }
+    if repeat_count >= 1
+        || top.is_empty()
+        || state.telemetry.work_phase == Some(WorkPhase::InspectingCode)
+    {
+        out.push_str("\n- If you have gathered enough context, write and run a concrete script/test or executable verification step rather than repeating read-only inspection.");
     }
     out
 }

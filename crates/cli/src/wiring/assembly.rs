@@ -65,7 +65,7 @@ use super::plugin_configs::{
     resolve_session_writable_dirs,
     build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
-    build_m16_plugin, build_m17_plugin, regex_escape_pattern,
+    build_m16_plugin, build_m17_plugin, build_semantic_sieve_handle, regex_escape_pattern,
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
@@ -594,6 +594,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             Ok(())
         };
 
+    let semantic_sieve_opt = build_semantic_sieve_handle(
+        profile,
+        reviewer_llm.clone(),
+        mock_script,
+        Some(Arc::clone(&rate_limit_tracker)),
+        llm_trace,
+    );
+    let semantic_sieve_cfg = &profile.plugins.semantic_sieve;
+
     for (plugin_id, is_standby) in &mount_plan {
         let is_standby = *is_standby;
         match plugin_id.as_str() {
@@ -796,7 +805,22 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 } else {
                     None
                 };
-                let plugin = build_m15_plugin(profile, untrusted_repo, m15_redactor);
+                let built = build_m15_plugin(profile, untrusted_repo, m15_redactor);
+                let plugin = match Arc::try_unwrap(built) {
+                    Ok(mut p) => {
+                        if let Some(sieve) = semantic_sieve_opt.clone()
+                            && (semantic_sieve_cfg.fact_curate || semantic_sieve_cfg.fact_select)
+                        {
+                            p = p.with_semantic_sieve(
+                                sieve,
+                                semantic_sieve_cfg.fact_curate,
+                                semantic_sieve_cfg.fact_select,
+                            );
+                        }
+                        Arc::new(p)
+                    }
+                    Err(arc) => arc,
+                };
                 fact_cloud_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -823,13 +847,24 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 } else {
                     None
                 };
-                let plugin = build_m16_plugin(
+                let built = build_m16_plugin(
                     profile,
                     untrusted_repo,
                     workspace_root,
                     session_dir,
                     m16_redactor,
                 );
+                let plugin = match Arc::try_unwrap(built) {
+                    Ok(mut p) => {
+                        if let Some(sieve) = semantic_sieve_opt.clone()
+                            && semantic_sieve_cfg.asset_select
+                        {
+                            p = p.with_semantic_sieve(sieve, true);
+                        }
+                        Arc::new(p)
+                    }
+                    Err(arc) => arc,
+                };
                 asset_space_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
@@ -864,6 +899,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         }
                         if let Some(sg) = &safety_guard_opt {
                             p = p.with_redactor(sg.shared_redactor());
+                        }
+                        if let Some(sieve) = semantic_sieve_opt.clone()
+                            && semantic_sieve_cfg.radix_mapper_cues
+                        {
+                            p = p.with_semantic_sieve(sieve, true);
                         }
                         Arc::new(p)
                     }

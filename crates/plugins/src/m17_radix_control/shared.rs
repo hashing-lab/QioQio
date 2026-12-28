@@ -30,6 +30,8 @@ pub struct RadixSharedState {
     pub cancel_notify: Arc<Notify>,
     pub unmapped_steps: AtomicUsize,
     pub last_nudged_stagnation_step: AtomicUsize,
+    pub same_frontier_nudge_count: AtomicUsize,
+    last_nudge_frontier_hash: StdMutex<Option<String>>,
     pub last_alerted_goal_rejection_streak: AtomicUsize,
     pub last_alerted_transient_streak: AtomicUsize,
     pub last_alerted_error_streak: AtomicUsize,
@@ -64,6 +66,8 @@ impl RadixSharedState {
             cancel_notify: Arc::new(Notify::new()),
             unmapped_steps: AtomicUsize::new(0),
             last_nudged_stagnation_step: AtomicUsize::new(0),
+            same_frontier_nudge_count: AtomicUsize::new(0),
+            last_nudge_frontier_hash: StdMutex::new(None),
             last_alerted_goal_rejection_streak: AtomicUsize::new(0),
             last_alerted_transient_streak: AtomicUsize::new(0),
             last_alerted_error_streak: AtomicUsize::new(0),
@@ -218,8 +222,46 @@ impl RadixSharedState {
         self.last_alerted_transient_streak
             .store(0, Ordering::Release);
         self.last_alerted_error_streak.store(0, Ordering::Release);
+        self.reset_nudge_backoff();
         if let Ok(mut g) = self.consecutive_error_tracker.lock() {
             *g = (None, 0);
+        }
+    }
+
+    pub fn reset_nudge_backoff(&self) {
+        self.last_nudged_stagnation_step
+            .store(0, Ordering::Release);
+        self.same_frontier_nudge_count.store(0, Ordering::Release);
+        if let Ok(mut g) = self.last_nudge_frontier_hash.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn nudge_same_frontier_count(&self, frontier_hash: &str) -> usize {
+        let guard = self
+            .last_nudge_frontier_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_deref() == Some(frontier_hash) {
+            self.same_frontier_nudge_count.load(Ordering::Acquire)
+        } else {
+            0
+        }
+    }
+
+    pub fn record_nudge_emitted(&self, stagnation_step: usize, frontier_hash: String) {
+        self.last_nudged_stagnation_step
+            .store(stagnation_step, Ordering::Release);
+        let mut guard = self
+            .last_nudge_frontier_hash
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_deref() == Some(frontier_hash.as_str()) {
+            self.same_frontier_nudge_count
+                .fetch_add(1, Ordering::AcqRel);
+        } else {
+            *guard = Some(frontier_hash);
+            self.same_frontier_nudge_count.store(1, Ordering::Release);
         }
     }
 

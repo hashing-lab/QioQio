@@ -649,6 +649,8 @@ async fn build_compaction_digest_inner(
     let mut seen_spill_paths: BTreeSet<String> = BTreeSet::new();
     let mut observed_endpoints: Vec<String> = Vec::new();
     let mut seen_endpoints: BTreeSet<String> = BTreeSet::new();
+    let mut mutated_files: Vec<String> = Vec::new();
+    let mut seen_mutated_files: BTreeSet<String> = BTreeSet::new();
     let mut assistant_findings: Vec<String> = Vec::new();
 
     // Consecutive empty-poll fold state: (tool_name, arg_hint, count)
@@ -673,6 +675,16 @@ async fn build_compaction_digest_inner(
                     let arg = extract_tool_arg_summary(tc);
                     if let Some(ref a) = arg {
                         collect_observed_endpoints(a, &mut observed_endpoints, &mut seen_endpoints);
+                    }
+                    if matches!(
+                        tc.name.as_str(),
+                        "write" | "edit" | "apply_patch" | "hashline_edit"
+                    ) && let Some(path) = str_arg(tc, "path").or_else(|| str_arg(tc, "file_path"))
+                    {
+                        let p = head_chars_safe(path, 140);
+                        if seen_mutated_files.insert(p.clone()) {
+                            mutated_files.push(p);
+                        }
                     }
                     call_meta.insert(tc.call_id.as_str().to_owned(), (tc.name.clone(), arg));
                 }
@@ -861,6 +873,19 @@ async fn build_compaction_digest_inner(
             .collect::<Vec<_>>()
             .join("\n");
         sections.push(format!("[Observed Endpoints & Handles]\n{ep_body}"));
+    }
+    if !mutated_files.is_empty() {
+        let files_body = mutated_files
+            .into_iter()
+            .rev()
+            .take(20)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|p| format!("- {p}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        sections.push(format!("[Workspace Modified Files]\n{files_body}"));
     }
     sections.push(format!(
         "[Executed Tools & Offloaded Paths]\n{tools_section}"

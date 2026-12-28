@@ -138,6 +138,7 @@ pub trait DigestAnchorProvider: Send + Sync {
 
 /// Plugin-layer read-only compact fact recall provider implemented by `M15::FactCloudPlugin`
 /// and optionally consumed by event-driven controllers (such as `M17::RadixControlPlugin`).
+#[async_trait]
 pub trait FactRecallProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     /// Returns `false` when recall/hints are disabled (e.g. blind-safe `harvest_only` mode).
@@ -154,6 +155,20 @@ pub trait FactRecallProvider: Send + Sync {
         limit: usize,
         max_chars: usize,
     ) -> Option<String>;
+
+    /// Async context-aware recall hook used when `SemanticSieve` is active: allows an auxiliary
+    /// model to rerank coarse FTS5/catalog candidates against `task_context`, falling back to
+    /// deterministic [`Self::recall_compact`] when disabled or unavailable.
+    async fn select_facts_for_context(
+        &self,
+        ctx: &PluginContext,
+        _task_context: &str,
+        cues: &[String],
+        limit: usize,
+        max_chars: usize,
+    ) -> Option<String> {
+        self.recall_compact(ctx, cues, limit, max_chars)
+    }
 }
 
 /// Domain-agnostic surface candidate passed from `M01` static indexers into `M14` / `M17` via

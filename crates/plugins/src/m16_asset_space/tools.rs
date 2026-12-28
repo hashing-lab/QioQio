@@ -87,8 +87,18 @@ impl AssetToolShared {
         create_if_missing: bool,
     ) -> Result<AssetStore, String> {
         let Some(dir) = self.resolve_dir(scope, ctx) else {
+            let configured: Vec<&str> = [AssetScope::Session, AssetScope::Project, AssetScope::Global]
+                .into_iter()
+                .filter(|s| self.resolve_dir(*s, ctx).is_some())
+                .map(AssetScope::as_str)
+                .collect();
+            let hint = if configured.is_empty() {
+                String::new()
+            } else {
+                format!("; configured scopes: [{}] — retry with one of those", configured.join(", "))
+            };
             return Err(format!(
-                "asset scope '{}' is not configured (set {} or configure m16_asset_space)",
+                "asset scope '{}' is not configured (set {} or configure m16_asset_space){hint}",
                 scope,
                 env_var_for_scope(scope)
             ));

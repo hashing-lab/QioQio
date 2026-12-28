@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::m10_safety_guard::{Redactor, canonicalize_with_nonexistent_tail};
+use crate::semantic_sieve::{SemanticSieveHandle, clip_text_chars};
 use crate::state_bridge::{
     AssetSyncProvider, BridgeAssetInput, BridgeAssetSyncReport, DigestAnchorProvider,
     MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor,
@@ -79,6 +80,8 @@ pub struct AssetSpacePlugin {
     session_envs: Arc<StdMutex<BTreeMap<SessionId, BTreeMap<String, String>>>>,
     catalog_pending: Arc<StdMutex<BTreeSet<SessionId>>>,
     redactor: Arc<Redactor>,
+    sieve: Option<SemanticSieveHandle>,
+    sieve_asset_select: bool,
 }
 
 const TRACKED_SESSION_ENV_KEYS: &[&str] = &[
@@ -106,7 +109,21 @@ impl AssetSpacePlugin {
             session_envs: Arc::new(StdMutex::new(BTreeMap::new())),
             catalog_pending: Arc::new(StdMutex::new(BTreeSet::new())),
             redactor: Arc::new(Redactor::new(&[])),
+            sieve: None,
+            sieve_asset_select: false,
         }
+    }
+
+    /// Attaches an optional auxiliary-LLM `SemanticSieve` handle to rank non-secret session
+    /// assets for relevance when rendering post-compaction working-memory anchors.
+    pub fn with_semantic_sieve(
+        mut self,
+        handle: SemanticSieveHandle,
+        asset_select: bool,
+    ) -> Self {
+        self.sieve = Some(handle);
+        self.sieve_asset_select = asset_select;
+        self
     }
 
     fn record_session_env(&self, session_id: &SessionId, env: &BTreeMap<String, String>) {
@@ -518,11 +535,41 @@ impl AssetSpacePlugin {
         ) else {
             return Ok(None);
         };
-        let Ok(assets) = store.list(None, None, 32) else {
+        let Ok(mut assets) = store.list(None, None, 64) else {
             return Ok(None);
         };
         if assets.is_empty() {
             return Ok(None);
+        }
+        // Prioritize agent-authored assets (notes/artifacts/snippets without `bridge_kind`)
+        // over auto-bridged surface entities so high-signal records are never crowded out
+        // of the post-compaction anchor.
+        assets.sort_by(|a, b| {
+            let rank = |r: &qioqio_assets::AssetRecord| -> u8 {
+                let is_bridged = r.attrs_json.contains_key("bridge_kind");
+                match (is_bridged, r.kind) {
+                    (false, AssetKind::Note | AssetKind::Document | AssetKind::Snippet | AssetKind::File) => 0,
+                    (false, _) => 1,
+                    (true, AssetKind::Note | AssetKind::Document | AssetKind::Snippet | AssetKind::File) => 2,
+                    (true, _) => 3,
+                }
+            };
+            rank(a).cmp(&rank(b)).then_with(|| b.seq.cmp(&a.seq))
+        });
+
+        // Optional SemanticSieve reranking during compaction: promotes the 1–6 most relevant
+        // non-secret session assets for the current task without ever rewriting fields or
+        // exposing `Sensitivity::Secret` records to the auxiliary model.
+        if self.sieve_asset_select
+            && let Some(sieve) = self.sieve.as_ref()
+        {
+            let non_secret_count = assets
+                .iter()
+                .filter(|a| a.sensitivity != Sensitivity::Secret)
+                .count();
+            if non_secret_count > 4 {
+                self.rerank_assets_with_sieve(ctx, sieve, &mut assets).await;
+            }
         }
         let matrix = store
             .matrix(&AssetMatrixQuery {
@@ -545,11 +592,15 @@ impl AssetSpacePlugin {
                 .is_some_and(|rec| rec.sensitivity == Sensitivity::Secret)
         };
 
-        let count_str = if assets.len() == 32 {
-            "32+".to_owned()
+        let count_str = if assets.len() == 64 {
+            "64+".to_owned()
         } else {
             assets.len().to_string()
         };
+        let footer = "\nCall `asset_search(mode=\"graph\"|\"matrix\"|\"path\", scope=\"session\")` for full topology, or `asset_search(mode=\"get\", id=\"<id>\")` for full note details.";
+        let footer_chars = footer.chars().count();
+        let body_budget = max_chars.saturating_sub(footer_chars);
+
         let mut out = String::new();
         if let Some(ref m) = matrix {
             let pending = m.summary.discovered + m.summary.untested;
@@ -568,47 +619,205 @@ impl AssetSpacePlugin {
         out.push_str("Nodes:");
         for a in assets.iter().take(8) {
             let id_short: String = a.id.chars().take(8).collect();
-            let (title_clean, sec_tag): (String, &str) = if a.sensitivity == Sensitivity::Secret {
-                ("[redacted-secret]".to_owned(), " [secret]")
+            let line = if a.sensitivity == Sensitivity::Secret {
+                format!(
+                    "\n- {id_short} ({}, {}): [redacted-secret] [secret]",
+                    a.kind.as_str(),
+                    a.status
+                )
             } else {
-                (a.title.chars().take(48).collect(), "")
+                let title_clean: String = a.title.chars().take(60).collect();
+                let summary_clean = a.summary.split_whitespace().collect::<Vec<_>>().join(" ");
+                if !summary_clean.is_empty() && !summary_clean.eq_ignore_ascii_case(&title_clean) {
+                    let sum_clip: String = summary_clean.chars().take(64).collect();
+                    format!(
+                        "\n- {id_short} ({}, {}): {title_clean} — {sum_clip}",
+                        a.kind.as_str(),
+                        a.status
+                    )
+                } else {
+                    format!(
+                        "\n- {id_short} ({}, {}): {title_clean}",
+                        a.kind.as_str(),
+                        a.status
+                    )
+                }
             };
-            let _ = write!(
-                out,
-                "\n- {id_short} ({}, {}): {title_clean}{sec_tag}",
-                a.kind.as_str(),
-                a.status
-            );
+            if out.chars().count().saturating_add(line.chars().count()) > body_budget {
+                break;
+            }
+            out.push_str(&line);
         }
 
         if let Some(ref m) = matrix
             && !m.rows.is_empty()
         {
-            out.push_str("\nLinks:");
-            for row in m.rows.iter().take(8) {
-                let src_t: String = if is_secret(&row.src_id) {
-                    "[redacted-secret]".to_owned()
-                } else {
-                    row.src_title.chars().take(32).collect()
-                };
-                let dst_t: String = if is_secret(&row.dst_id) {
-                    "[redacted-secret]".to_owned()
-                } else {
-                    row.dst_title.chars().take(32).collect()
-                };
-                let _ = write!(
-                    out,
-                    "\n- {src_t} --({}, {})--> {dst_t}",
-                    row.rel,
-                    row.state.as_str()
-                );
+            let header = "\nLinks:";
+            if out.chars().count().saturating_add(header.chars().count()) <= body_budget {
+                let mut links_buf = String::new();
+                for row in m.rows.iter().take(8) {
+                    let src_t: String = if is_secret(&row.src_id) {
+                        "[redacted-secret]".to_owned()
+                    } else {
+                        row.src_title.chars().take(32).collect()
+                    };
+                    let dst_t: String = if is_secret(&row.dst_id) {
+                        "[redacted-secret]".to_owned()
+                    } else {
+                        row.dst_title.chars().take(32).collect()
+                    };
+                    let line = format!(
+                        "\n- {src_t} --({}, {})--> {dst_t}",
+                        row.rel,
+                        row.state.as_str()
+                    );
+                    if out
+                        .chars()
+                        .count()
+                        .saturating_add(header.chars().count())
+                        .saturating_add(links_buf.chars().count())
+                        .saturating_add(line.chars().count())
+                        > body_budget
+                    {
+                        break;
+                    }
+                    links_buf.push_str(&line);
+                }
+                if !links_buf.is_empty() {
+                    out.push_str(header);
+                    out.push_str(&links_buf);
+                }
             }
         }
-        out.push_str(
-            "\nCall `asset_search(mode=\"graph\"|\"matrix\"|\"path\", scope=\"session\")` for full topology.",
-        );
+        if max_chars > footer_chars {
+            out.push_str(footer);
+        }
         let redacted = self.redactor.redact_str(&out).await;
         Ok(Some(clip_digest_anchor(&redacted, max_chars)))
+    }
+
+    async fn rerank_assets_with_sieve(
+        &self,
+        ctx: &PluginContext,
+        sieve: &SemanticSieveHandle,
+        assets: &mut Vec<qioqio_assets::AssetRecord>,
+    ) {
+        let mut recent_ctx = String::new();
+        if let Ok(Some(head)) = ctx.event_log.head().await
+            && let Ok(events) = ctx.event_log.lineage(&head).await
+        {
+            if let Some(first_user) = events.iter().find_map(|e| match &e.payload {
+                qioqio_core::EventPayload::UserInput { content, .. }
+                    if !content.trim().is_empty() =>
+                {
+                    Some(content.as_str())
+                }
+                _ => None,
+            }) {
+                let _ = writeln!(recent_ctx, "Goal: {}", clip_text_chars(first_user, 360));
+            }
+            let recent_assistant: Vec<&str> = events
+                .iter()
+                .rev()
+                .filter_map(|e| match &e.payload {
+                    qioqio_core::EventPayload::ModelResponse { content, .. }
+                        if content.trim().len() >= 20 =>
+                    {
+                        Some(content.as_str())
+                    }
+                    _ => None,
+                })
+                .take(2)
+                .collect();
+            for msg in recent_assistant.into_iter().rev() {
+                let _ = writeln!(recent_ctx, "Recent: {}", clip_text_chars(msg, 280));
+            }
+        }
+
+        let mut prompt = String::new();
+        if !recent_ctx.trim().is_empty() {
+            prompt.push_str(&recent_ctx);
+            prompt.push('\n');
+        }
+        prompt.push_str("Session assets (select up to 6 most relevant IDs for resuming after compaction):\n");
+        let mut eligible = 0usize;
+        for a in assets.iter().take(28) {
+            if a.sensitivity == Sensitivity::Secret {
+                continue;
+            }
+            let id_short: String = a.id.chars().take(8).collect();
+            let title = clip_text_chars(&a.title, 72);
+            let sum = clip_text_chars(&a.summary, 90);
+            let _ = writeln!(
+                prompt,
+                "- id={id_short} ({}, {}): {title}{}",
+                a.kind.as_str(),
+                a.status,
+                if sum.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {sum}")
+                }
+            );
+            eligible += 1;
+        }
+        if eligible <= 4 {
+            return;
+        }
+
+        #[derive(Debug, Default, Deserialize)]
+        struct SieveSelectedAssets {
+            #[serde(default)]
+            selected_ids: Vec<String>,
+        }
+        const SYSTEM: &str = "\
+You are a strict working-memory asset selector (`SemanticSieve`). \
+Given the current task context and a list of session assets, return the 1 to 6 asset IDs most \
+essential to keep visible after context compaction. Never invent IDs. Output valid JSON ONLY:\n\
+{\"selected_ids\":[]}";
+
+        let Some(selected) = sieve
+            .complete_json::<SieveSelectedAssets>(SYSTEM, &prompt, 192)
+            .await
+        else {
+            return;
+        };
+        if selected.selected_ids.is_empty() {
+            return;
+        }
+
+        let mut prioritized_ids: Vec<String> = Vec::new();
+        for raw in selected.selected_ids.into_iter().take(6) {
+            let needle = raw.trim().to_ascii_lowercase();
+            if needle.len() < 6 {
+                continue;
+            }
+            if let Some(found) = assets.iter().find(|a| {
+                a.sensitivity != Sensitivity::Secret
+                    && (a.id.to_ascii_lowercase() == needle
+                        || a.id.to_ascii_lowercase().starts_with(&needle))
+            }) && !prioritized_ids.contains(&found.id)
+            {
+                prioritized_ids.push(found.id.clone());
+            }
+        }
+        if prioritized_ids.is_empty() {
+            return;
+        }
+
+        let mut reordered = Vec::with_capacity(assets.len());
+        let chosen_set: BTreeSet<String> = prioritized_ids.iter().cloned().collect();
+        for pid in prioritized_ids {
+            if let Some(rec) = assets.iter().find(|a| a.id == pid) {
+                reordered.push(rec.clone());
+            }
+        }
+        for rec in assets.iter() {
+            if !chosen_set.contains(&rec.id) {
+                reordered.push(rec.clone());
+            }
+        }
+        *assets = reordered;
     }
 }
 

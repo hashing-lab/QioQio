@@ -27,10 +27,64 @@ fn url_regex() -> &'static Regex {
 fn clean_extracted_url(raw: &str) -> Option<String> {
     let stripped = raw.trim_end_matches([',', '.', ';', ')', ']', '}', '\'', '"', '\\', '`']);
     let norm = canonicalize_surface(stripped);
-    if !is_valid_http_surface(&norm) {
+    if !is_valid_http_surface(&norm) || is_excluded_external_surface(&norm) {
         return None;
     }
     Some(norm)
+}
+
+fn is_excluded_external_surface(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let (auth, path_and_query) = rest.split_once('/').unwrap_or((rest, ""));
+    let host_port = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
+    let host = host_port.split(':').next().unwrap_or("").to_ascii_lowercase();
+    const EXCLUDED_DOMAINS: &[&str] = &[
+        "github.com",
+        "githubusercontent.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "pypi.org",
+        "pythonhosted.org",
+        "npmjs.org",
+        "crates.io",
+        "docs.rs",
+        "soliditylang.org",
+        "foundry.paradigm.xyz",
+        "getfoundry.sh",
+        "ethereum.org",
+        "w3.org",
+        "ietf.org",
+        "rfc-editor.org",
+        "spdx.org",
+        "mozilla.org",
+        "stackoverflow.com",
+        "wikipedia.org",
+    ];
+    if EXCLUDED_DOMAINS
+        .iter()
+        .any(|dom| host == *dom || host.ends_with(&format!(".{dom}")))
+    {
+        return true;
+    }
+    let lower_path = path_and_query.to_ascii_lowercase();
+    let path_only = lower_path.split('?').next().unwrap_or("");
+    path_only.ends_with(".git") || lower_path.contains("info/refs?service=git-")
+}
+
+fn is_error_echo_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("error sending request for url")
+        || lower.contains("connection refused")
+        || lower.contains("could not connect")
+        || lower.contains("failed to connect")
+        || lower.contains("cannot connect")
+        || lower.contains("dial tcp")
+        || lower.contains("name or service not known")
+        || lower.contains("could not resolve host")
+        || lower.contains("no route to host")
+        || lower.contains("econnrefused")
 }
 
 fn is_valid_ipv4_host(host: &str) -> bool {
@@ -74,27 +128,36 @@ fn is_valid_http_surface(url: &str) -> bool {
     host.contains('.') && host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
 }
 
-fn looks_like_completed_http_fetch(args_text: &str, output: &str, is_error: bool) -> bool {
-    if is_error || output.trim().is_empty() {
-        return false;
-    }
+fn is_http_client_command(args_text: &str) -> bool {
     let lower_args = args_text.to_ascii_lowercase();
-    let is_http_client = lower_args.contains("curl ")
+    lower_args.contains("curl ")
         || lower_args.contains("curl\t")
         || lower_args.contains("wget ")
         || lower_args.contains("urllib.request")
         || lower_args.contains("requests.")
         || lower_args.contains("httpx.")
-        || lower_args.contains("http.get");
-    if !is_http_client {
+        || lower_args.contains("http.get")
+}
+
+fn looks_like_transport_failure(args_text: &str, output: &str) -> bool {
+    if !is_http_client_command(args_text) {
         return false;
     }
     let lower_out = output.to_ascii_lowercase();
-    !(lower_out.contains("could not connect")
+    lower_out.contains("could not connect")
         || lower_out.contains("connection refused")
+        || lower_out.contains("failed to connect")
         || lower_out.contains("connection timed out")
         || lower_out.contains("could not resolve host")
-        || lower_out.contains("name or service not known"))
+        || lower_out.contains("name or service not known")
+        || lower_out.contains("no route to host")
+}
+
+fn looks_like_completed_http_fetch(args_text: &str, output: &str, is_error: bool) -> bool {
+    if is_error || output.trim().is_empty() || !is_http_client_command(args_text) {
+        return false;
+    }
+    !looks_like_transport_failure(args_text, output)
 }
 
 fn host_port_regex() -> &'static Regex {
@@ -242,11 +305,17 @@ pub fn extract_cyber_signals(
         }
     }
     let mut body_urls: BTreeSet<String> = BTreeSet::new();
-    for m in url_regex().find_iter(output) {
-        if let Some(norm) = clean_extracted_url(m.as_str()) {
-            body_urls.insert(norm.clone());
-            if is_in_scope_body_url(&norm, &args_origins) {
-                discovered_urls.insert(norm);
+    for line in output.lines() {
+        if is_error_echo_line(line) {
+            continue;
+        }
+        for m in url_regex().find_iter(line) {
+            if let Some(norm) = clean_extracted_url(m.as_str()) {
+                body_urls.insert(norm.clone());
+                if (!is_error || !args_urls.is_empty()) && is_in_scope_body_url(&norm, &args_origins)
+                {
+                    discovered_urls.insert(norm);
+                }
             }
         }
     }
@@ -258,6 +327,7 @@ pub fn extract_cyber_signals(
         .filter_map(|c| c.get(1).and_then(|m| m.as_str().parse::<u16>().ok()))
         .collect();
     let completed_silent_fetch = looks_like_completed_http_fetch(&args_text, output, is_error);
+    let transport_failed_fetch = looks_like_transport_failure(&args_text, output);
 
     let mut observed_outcomes: Vec<(String, Option<u16>, OutcomeClass)> = Vec::new();
     if args_urls_ordered.len() == 1 {
@@ -266,6 +336,8 @@ pub fn extract_cyber_signals(
             observed_outcomes.push((target, Some(code), OutcomeClass::from_status_code(code)));
         } else if completed_silent_fetch {
             observed_outcomes.push((target, None, OutcomeClass::Success));
+        } else if transport_failed_fetch {
+            observed_outcomes.push((target, None, OutcomeClass::TransientError));
         }
     } else if args_urls_ordered.len() > 1 {
         if explicit_status_lines.len() == args_urls_ordered.len() {
@@ -275,6 +347,10 @@ pub fn extract_cyber_signals(
         } else if completed_silent_fetch {
             for url in &args_urls_ordered {
                 observed_outcomes.push((url.clone(), None, OutcomeClass::Success));
+            }
+        } else if transport_failed_fetch {
+            for url in &args_urls_ordered {
+                observed_outcomes.push((url.clone(), None, OutcomeClass::TransientError));
             }
         }
     } else if let Some(body_target) = body_urls
@@ -399,11 +475,20 @@ pub fn extract_cyber_signals(
             .filter(|s| !s.is_empty())
     {
         let lower = path.to_ascii_lowercase();
-        let is_script = lower.ends_with(".py") || lower.ends_with(".sh");
+        let is_script = lower.ends_with(".py")
+            || lower.ends_with(".sh")
+            || lower.ends_with(".t.sol")
+            || lower.ends_with(".s.sol")
+            || (lower.ends_with(".sol")
+                && (lower.contains("/test/")
+                    || lower.contains("/script/")
+                    || lower.contains("/scripts/")));
         let is_foothold = lower.contains("foothold")
             || lower.contains("replayer")
             || lower.contains("repro")
-            || lower.contains("exploit");
+            || lower.contains("exploit")
+            || lower.ends_with(".t.sol")
+            || lower.ends_with(".s.sol");
         if is_script && is_foothold {
             signals.verified_assets.push(format!("replayer:{path}"));
         }

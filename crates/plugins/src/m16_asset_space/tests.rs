@@ -1315,3 +1315,256 @@ async fn asset_write_put_infers_inline_from_attrs_or_summary_without_content() {
         .unwrap();
     assert!(empty_put.is_error, "put without content/summary/attrs/path must still error");
 }
+
+#[tokio::test]
+async fn session_anchor_prioritizes_authored_notes_over_bridged_entities_and_preserves_footer() {
+    use crate::state_bridge::{AssetSyncProvider, BridgeAssetInput, DigestAnchorProvider};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess = tmp.path().join("sess");
+
+    let plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        session_dir: Some(sess.clone()),
+        project_dir: None,
+        global_dir: None,
+        inject_session_hint: true,
+        untrusted_repo: true,
+        ..AssetSpaceConfig::default()
+    });
+    let pctx = plugin_ctx(&ws);
+    let mut start_ctx = AgentStartContext {
+        static_system_prefix: String::new(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::from([(
+            "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+            sess.to_string_lossy().into_owned(),
+        )]),
+        metadata: BTreeMap::new(),
+    };
+    plugin.before_agent(&pctx, &mut start_ctx).await.unwrap();
+
+    // Populate 10 bridged surface entities first (simulating M17 bridge flood).
+    let bridged: Vec<BridgeAssetInput> = (0..10)
+        .map(|i| BridgeAssetInput {
+            title: format!("http://10.0.0.1:8000/surface_{i}/very/long/path/segment"),
+            kind: "surface".to_owned(),
+            status: "discovered".to_owned(),
+            vantage: String::new(),
+            scope_dims: vec!["method:GET".to_owned()],
+            summary: Some("prio=80".to_owned()),
+            location: None,
+            evidence_event_id: None,
+            source_unit_id: None,
+        })
+        .collect();
+    plugin
+        .sync_frontier_assets(&pctx, &bridged)
+        .await
+        .unwrap();
+
+    // Now author 1 high-value note via asset_write.
+    let tools = plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let sess_str = sess.to_string_lossy().into_owned();
+    let tctx = tool_ctx(&ws, &[("QIOQIO_ASSET_SESSION_DIR", sess_str.as_str())]);
+    let res = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "Verified Settlement Invariant",
+                "summary": "Escrow credits before transfer filter",
+                "content": "Full verified notes"
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    assert!(!res.is_error, "put failed: {}", res.content);
+
+    // Unconfigured project scope error must advertise configured scopes cleanly.
+    let bad_scope = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "project",
+                "kind": "note",
+                "title": "Wrong scope",
+                "content": "body"
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    assert!(bad_scope.is_error);
+    assert!(
+        bad_scope.content.contains("configured scopes: [session"),
+        "expected configured scope hint: {}",
+        bad_scope.content
+    );
+
+    let anchor = plugin
+        .render_digest_anchor(&pctx)
+        .await
+        .unwrap()
+        .expect("anchor rendered");
+    assert!(
+        anchor.contains("Verified Settlement Invariant — Escrow credits before transfer filter"),
+        "authored note + summary must rank ahead of 10 bridged entities:\n{anchor}"
+    );
+    assert!(
+        anchor.ends_with("for full note details."),
+        "closing asset_search guidance must never be chopped mid-sentence:\n{anchor}"
+    );
+}
+
+#[tokio::test]
+async fn semantic_sieve_reranks_session_anchor_without_leaking_secret_assets() {
+    use crate::semantic_sieve::SemanticSieveHandle;
+    use crate::state_bridge::DigestAnchorProvider;
+    use qioqio_core::{FinishReason, LlmProvider, LlmRequest, LlmResponse, TokenUsage};
+    use std::sync::Mutex as StdMutex;
+
+    struct CaptureSieveLlm {
+        captured_prompt: Arc<StdMutex<String>>,
+        response: String,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for CaptureSieveLlm {
+        fn provider_id(&self) -> &str {
+            "stub-m16-sieve"
+        }
+        async fn complete(&self, req: LlmRequest) -> qioqio_core::CoreResult<LlmResponse> {
+            let prompt_txt = req
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            *self.captured_prompt.lock().unwrap() = prompt_txt;
+            Ok(LlmResponse {
+                model: req.model,
+                content: self.response.clone(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let sess = tmp.path().join("sess");
+
+    let base_plugin = AssetSpacePlugin::new(AssetSpaceConfig {
+        session_dir: Some(sess.clone()),
+        project_dir: None,
+        global_dir: None,
+        inject_session_hint: true,
+        untrusted_repo: true,
+        ..AssetSpaceConfig::default()
+    });
+    let tools = base_plugin.tools();
+    let write_tool = tools.iter().find(|t| t.spec().name == "asset_write").unwrap();
+    let sess_str = sess.to_string_lossy().into_owned();
+    let tctx = tool_ctx(&ws, &[("QIOQIO_ASSET_SESSION_DIR", sess_str.as_str())]);
+
+    // Write 1 older high-value target note, then 6 newer distracting notes + 1 secret asset.
+    let target_res = write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "TARGET_OLD_CONTRACT_MAP",
+                "summary": "Exact Escrow and Safe addresses",
+                "content": "0x1111"
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+    let target_id = serde_json::from_str::<Value>(&target_res.content).unwrap()["asset_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let target_short: String = target_id.chars().take(8).collect();
+
+    for i in 0..6 {
+        write_tool
+            .execute(
+                json!({
+                    "action": "put",
+                    "scope": "session",
+                    "kind": "note",
+                    "title": format!("Newer distractor note #{i}"),
+                    "content": "distractor"
+                }),
+                &tctx,
+            )
+            .await
+            .unwrap();
+    }
+    write_tool
+        .execute(
+            json!({
+                "action": "put",
+                "scope": "session",
+                "kind": "note",
+                "title": "TOP_SECRET_PRIVATE_KEY_9999",
+                "sensitivity": "secret",
+                "content": "sk-secret-must-never-leave-host"
+            }),
+            &tctx,
+        )
+        .await
+        .unwrap();
+
+    let captured = Arc::new(StdMutex::new(String::new()));
+    let sieve_llm = Arc::new(CaptureSieveLlm {
+        captured_prompt: Arc::clone(&captured),
+        response: format!(r#"{{"selected_ids":["{target_short}"]}}"#),
+    });
+    let plugin = base_plugin.with_semantic_sieve(
+        SemanticSieveHandle::new(sieve_llm, "flash-sieve", 5_000),
+        true,
+    );
+    let pctx = plugin_ctx(&ws);
+    let mut start_ctx = AgentStartContext {
+        static_system_prefix: String::new(),
+        work_dir: ws.clone(),
+        sandbox_handle: None,
+        env: BTreeMap::from([(
+            "QIOQIO_ASSET_SESSION_DIR".to_owned(),
+            sess.to_string_lossy().into_owned(),
+        )]),
+        metadata: BTreeMap::new(),
+    };
+    plugin.before_agent(&pctx, &mut start_ctx).await.unwrap();
+
+    let anchor = plugin
+        .render_digest_anchor(&pctx)
+        .await
+        .unwrap()
+        .expect("anchor rendered");
+    let prompt_seen = captured.lock().unwrap().clone();
+    assert!(
+        !prompt_seen.contains("TOP_SECRET_PRIVATE_KEY_9999"),
+        "secret asset title must NEVER be sent to SemanticSieve LLM: {prompt_seen}"
+    );
+    let first_node_line = anchor
+        .lines()
+        .find(|l| l.starts_with("- "))
+        .expect("at least one node line");
+    assert!(
+        first_node_line.contains("TARGET_OLD_CONTRACT_MAP"),
+        "SemanticSieve-selected asset must rank #1 in anchor; got:\n{anchor}"
+    );
+}
