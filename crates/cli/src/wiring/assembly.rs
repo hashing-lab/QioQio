@@ -260,6 +260,7 @@ pub(crate) struct AssembledPlugins {
     pub blackboard_plugin: Option<Arc<StateBlackboardPlugin>>,
     pub frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     pub fact_cloud: Option<Arc<qioqio_plugins::FactCloudPlugin>>,
+    pub asset_space: Option<Arc<qioqio_plugins::AssetSpacePlugin>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub radix_control: Option<Arc<RadixControlPlugin>>,
     #[allow(dead_code)]
@@ -1633,6 +1634,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         blackboard_plugin: blackboard_plugin_opt,
         frontier_ledger: frontier_ledger_opt,
         fact_cloud: fact_cloud_opt,
+        asset_space: asset_space_opt,
         radix_control: radix_control_opt,
         pause_tx,
         frontier_worker_static_prefix: baked.static_prefix,

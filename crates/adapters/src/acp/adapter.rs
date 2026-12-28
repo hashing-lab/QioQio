@@ -15,7 +15,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::persistent::PersistentAcpHandle;
-use super::types::{AcpAgentAdapterConfig, AcpMcpServerSpec};
+use super::types::{AcpAgentAdapterConfig, AcpMcpServerSpec, AcpSupervisorAction};
 
 pub(super) struct AcpCancelGuard {
     pub(super) task_id: TaskId,
@@ -39,9 +39,13 @@ impl Drop for AcpCancelGuard {
 pub(super) enum StreamItem {
     Event(EventPayload),
     TextChunk(String),
+    ThoughtChunk(String),
     Usage {
         usage: TokenUsage,
         cumulative: bool,
+        context_used: u64,
+        context_size: u64,
+        is_provider_usage: bool,
     },
 }
 
@@ -50,6 +54,7 @@ pub(super) struct RunResultSlot {
     pub(super) stop_reason: Option<StopReason>,
     pub(super) wall_timed_out: bool,
     pub(super) token_budget_reason: Option<String>,
+    pub(super) supervisor_action: Option<AcpSupervisorAction>,
     pub(super) cancelled: bool,
     pub(super) error: Option<String>,
     pub(super) prompt_usage: Option<TokenUsage>,
@@ -73,26 +78,71 @@ impl RunResultSlot {
 
 pub(super) fn parse_acp_meta_usage(meta: Option<&serde_json::Map<String, Value>>) -> Option<TokenUsage> {
     let map = meta?;
-    let get_u64 = |keys: &[&str]| -> u64 {
-        keys.iter()
-            .find_map(|k| map.get(*k).and_then(Value::as_u64))
-            .unwrap_or(0)
+    let nested_usage = map.get("usage").and_then(Value::as_object);
+    let prompt_details = nested_usage
+        .and_then(|u| u.get("prompt_tokens_details"))
+        .and_then(Value::as_object)
+        .or_else(|| {
+            map.get("prompt_tokens_details")
+                .and_then(Value::as_object)
+        });
+    let completion_details = nested_usage
+        .and_then(|u| u.get("completion_tokens_details"))
+        .and_then(Value::as_object)
+        .or_else(|| {
+            map.get("completion_tokens_details")
+                .and_then(Value::as_object)
+        });
+    let lookup_u64 = |sources: &[Option<&serde_json::Map<String, Value>>], keys: &[&str]| -> u64 {
+        for src in sources.iter().flatten() {
+            for k in keys {
+                if let Some(v) = src.get(*k).and_then(Value::as_u64) {
+                    return v;
+                }
+            }
+        }
+        0
     };
-    let input_tokens = get_u64(&["input_tokens", "inputTokens"]);
-    let output_tokens = get_u64(&["output_tokens", "outputTokens"]);
-    let cached_tokens = get_u64(&[
-        "cached_tokens",
-        "cachedTokens",
-        "cached_read_tokens",
-        "cachedReadTokens",
-    ]);
-    let cache_creation_tokens = get_u64(&["cache_creation_tokens", "cachedWriteTokens"]);
-    let reasoning_tokens = get_u64(&[
-        "reasoning_tokens",
-        "reasoningTokens",
-        "thought_tokens",
-        "thoughtTokens",
-    ]);
+    let input_tokens = lookup_u64(
+        &[Some(map), nested_usage],
+        &["input_tokens", "inputTokens", "prompt_tokens", "promptTokens"],
+    );
+    let output_tokens = lookup_u64(
+        &[Some(map), nested_usage],
+        &[
+            "output_tokens",
+            "outputTokens",
+            "completion_tokens",
+            "completionTokens",
+        ],
+    );
+    let cached_tokens = lookup_u64(
+        &[prompt_details, Some(map), nested_usage],
+        &[
+            "cached_tokens",
+            "cachedTokens",
+            "cached_read_tokens",
+            "cachedReadTokens",
+            "cache_read_input_tokens",
+        ],
+    );
+    let cache_creation_tokens = lookup_u64(
+        &[prompt_details, Some(map), nested_usage],
+        &[
+            "cache_creation_tokens",
+            "cachedWriteTokens",
+            "cache_creation_input_tokens",
+        ],
+    );
+    let reasoning_tokens = lookup_u64(
+        &[completion_details, Some(map), nested_usage],
+        &[
+            "reasoning_tokens",
+            "reasoningTokens",
+            "thought_tokens",
+            "thoughtTokens",
+        ],
+    );
     if input_tokens == 0
         && output_tokens == 0
         && cached_tokens == 0
@@ -184,6 +234,32 @@ impl AcpAgentAdapter {
         } else {
             Ok(std::env::current_dir()?.join(work_dir))
         }
+    }
+
+    /// Builds an [`agent_client_protocol::AcpAgentConfig`] whose child subprocess starts with
+    /// its OS working directory set to `abs_cwd` (so ACP agents like CodeBuddy whose built-in
+    /// file tools consult `process.cwd()` honor `--workdir` even when `NewSessionRequest.cwd`
+    /// differs from the parent harness process cwd).
+    pub(super) fn build_agent_spawn_config(
+        &self,
+        abs_cwd: &Path,
+        mut merged_env: BTreeMap<String, String>,
+    ) -> agent_client_protocol::AcpAgentConfig {
+        merged_env.insert("PWD".to_owned(), abs_cwd.display().to_string());
+        #[cfg(target_os = "linux")]
+        if abs_cwd.is_dir() && Path::new("/usr/bin/env").is_file() {
+            let mut env_args = Vec::with_capacity(self.config.args.len() + 3);
+            env_args.push("-C".to_owned());
+            env_args.push(abs_cwd.display().to_string());
+            env_args.push(self.config.command.display().to_string());
+            env_args.extend(self.config.args.iter().cloned());
+            return agent_client_protocol::AcpAgentConfig::new("/usr/bin/env")
+                .args(env_args)
+                .envs(merged_env);
+        }
+        agent_client_protocol::AcpAgentConfig::new(&self.config.command)
+            .args(self.config.args.clone())
+            .envs(merged_env)
     }
 
     pub(super) fn build_env(&self, ctx: &ExecutionContext) -> BTreeMap<String, String> {

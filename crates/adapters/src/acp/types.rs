@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use async_trait::async_trait;
+use qioqio_core::{TokenUsage, ToolOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -256,6 +258,69 @@ pub enum AcpMcpInjectionMode {
     Both,
 }
 
+/// Real-time structured event emitted by `AcpAgentAdapter` to an outer-loop harness observer.
+#[derive(Debug, Clone)]
+pub enum AcpObservedEvent {
+    ToolCall {
+        call_id: String,
+        tool_name: String,
+        arguments: Value,
+    },
+    ToolResult {
+        call_id: String,
+        tool_name: String,
+        output: ToolOutput,
+        duration_ms: u64,
+    },
+    Usage {
+        used: u64,
+        size: u64,
+        usage: TokenUsage,
+        is_provider_usage: bool,
+    },
+    ThoughtChunk {
+        text: String,
+    },
+    MessageChunk {
+        text: String,
+    },
+}
+
+/// Action returned by an outer-loop [`AcpEventObserver`] to steer or roll over an active ACP turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpSupervisorAction {
+    Continue,
+    /// Cancel the current in-flight turn (`session/cancel`) so the outer loop can immediately
+    /// send a steering prompt on the same persistent ACP session.
+    CancelForSteering {
+        reason: String,
+        prompt: String,
+    },
+    /// Cancel the current in-flight turn so the outer loop can compact state (e.g., M05)
+    /// and open a fresh `session/new` carrying a handoff digest.
+    CancelForRollover {
+        reason: String,
+    },
+}
+
+/// Outer-loop harness observer attached to an [`AcpAgentAdapter`] to bridge plugins
+/// (e.g., M17 passive observation/steering, M05 rollover, ThoughtGuard) without coupling
+/// `qioqio-adapters` to any plugin implementation.
+#[async_trait]
+pub trait AcpEventObserver: Send + Sync {
+    async fn on_event(&self, event: AcpObservedEvent) -> AcpSupervisorAction;
+}
+
+/// Cloneable debug-friendly handle wrapping an [`AcpEventObserver`].
+#[derive(Clone)]
+pub struct AcpEventObserverHandle(pub Arc<dyn AcpEventObserver>);
+
+impl fmt::Debug for AcpEventObserverHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AcpEventObserver(<observer>)")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AcpAgentAdapterConfig {
     pub id: String,
@@ -275,6 +340,8 @@ pub struct AcpAgentAdapterConfig {
     /// When `true`, keeps the ACP child process and `sessionId` alive across
     /// multiple `execute()` calls (Zed-style multi-turn ACP session).
     pub persistent_session: bool,
+    /// Optional real-time event observer for outer-loop harness supervision.
+    pub event_observer: Option<AcpEventObserverHandle>,
 }
 
 impl AcpAgentAdapterConfig {
@@ -299,7 +366,13 @@ impl AcpAgentAdapterConfig {
             permission_policy: AcpPermissionPolicy::ApproveSafeOnly,
             cancel_grace_ms: 400,
             persistent_session: false,
+            event_observer: None,
         }
+    }
+
+    pub fn with_event_observer(mut self, observer: Arc<dyn AcpEventObserver>) -> Self {
+        self.event_observer = Some(AcpEventObserverHandle(observer));
+        self
     }
 
     pub fn pi_acp(id: impl Into<String>) -> Self {

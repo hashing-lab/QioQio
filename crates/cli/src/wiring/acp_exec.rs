@@ -5,8 +5,9 @@ use std::sync::Arc;
 use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use qioqio_adapters::{
-    AcpAgentAdapter, AcpAgentAdapterConfig, AcpMcpInjectionMode as AdapterMcpInjectionMode,
-    AcpPermissionDecision, AcpPermissionPolicy, GenericCliAdapter, GenericCliConfig,
+    AcpAgentAdapter, AcpAgentAdapterConfig, AcpEventObserver,
+    AcpMcpInjectionMode as AdapterMcpInjectionMode, AcpPermissionDecision, AcpPermissionPolicy,
+    GenericCliAdapter, GenericCliConfig,
 };
 use qioqio_core::{
     AgentCapabilities, AgentExecutor, AgentRunOutcome, AgentTask, CoreError, CoreResult,
@@ -23,11 +24,13 @@ use super::profile::expand_env_template;
 use crate::policy::RuntimePolicyPlugin;
 
 /// Live runtime bindings passed into ACP executors so mid-turn `switch_scenario`
-/// updates permission policies immediately and exposes `qioqio-harness` control MCP tools.
+/// updates permission policies immediately, exposes `qioqio-harness` control/memory MCP tools,
+/// and streams real-time ACP events into the outer-loop harness observer.
 #[derive(Clone, Default)]
 pub(crate) struct AcpLiveRuntime {
     pub runtime_policy: Option<Arc<RuntimePolicyPlugin>>,
     pub harness_mcp: Option<Arc<HarnessMcpBridge>>,
+    pub event_observer: Option<Arc<dyn AcpEventObserver>>,
 }
 
 type ScopedPersistentAdapters =
@@ -187,6 +190,10 @@ impl ScopingAcpExecutor {
         // adapter executor (`config || env`).
         .with_persistent_session(self.resolved_binding.effective_persistent_session());
 
+        if let Some(observer) = &self.live_runtime.event_observer {
+            cfg = cfg.with_event_observer(Arc::clone(observer));
+        }
+
         for (k, v) in &self.resolved_binding.env {
             cfg = cfg.with_env(k.clone(), expand_env_template(v));
         }
@@ -266,8 +273,27 @@ impl ScopingAcpExecutor {
         } else {
             ""
         };
+        let exposed = self
+            .live_runtime
+            .harness_mcp
+            .as_ref()
+            .map(|b| b.exposed_tool_names())
+            .unwrap_or_default();
+        let has_facts = exposed.iter().any(|t| t.starts_with("fact_"));
+        let has_assets = exposed.iter().any(|t| t.starts_with("asset_"));
+        let mut memory_hint = String::new();
+        if has_facts {
+            memory_hint.push_str(
+                "\n- Fact Cloud (M15) MCP tools available on `qioqio-harness`: `fact_search`, `fact_get`, `fact_graph`, `fact_record`, `fact_revise`, `fact_feedback` (query prior cross-session knowledge before blind probes, and record verified generic mechanics).",
+            );
+        }
+        if has_assets {
+            memory_hint.push_str(
+                "\n- Asset Space (M16) MCP tools available on `qioqio-harness`: `asset_search`, `asset_write` (persist structured findings, artifacts, and relationships across context rollovers).",
+            );
+        }
         let header = format!(
-            "[QioQio Harness Context]\nActive scenario = {scenario_id}.{triage_hint}\nQioQio MCP control server `qioqio-harness` exposes `switch_scenario` (hot-switch scenario & policies), `harness_status` (inspect live scenario/modules/context), and `todo` / `update_plan` (sync task progress to the user's Summary Panel for multi-step work)."
+            "[QioQio Harness Context]\nActive scenario = {scenario_id}.{triage_hint}\nQioQio MCP server `qioqio-harness` exposes `switch_scenario` (hot-switch scenario & policies), `harness_status` (inspect live scenario/modules/context), and `todo` / `update_plan` (sync task progress to the user's Summary Panel for multi-step work).{memory_hint}"
         );
         if task.static_system_prefix.is_empty() {
             task.static_system_prefix = header;

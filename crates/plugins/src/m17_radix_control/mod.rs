@@ -200,6 +200,91 @@ impl RadixControlPlugin {
         self
     }
 
+    /// Passive shadow-observation entry point for external (ACP) executors.
+    /// Feeds a completed external tool call directly into the same Layer-1 observer
+    /// and Layer-2 async SemanticMapper used by Native `wrap_tool_call`.
+    pub async fn observe_external_tool(
+        &self,
+        ctx: &PluginContext,
+        tool_ctx: &ToolContext,
+        call: &ToolCallSpec,
+        output: &ToolOutput,
+    ) {
+        if !self.config.is_subagent {
+            self.sync_head_event_id(ctx).await;
+        }
+        observer::observe_tool_call(
+            &self.shared,
+            &self.sink_cursors,
+            self.config.extractor_mode,
+            self.config.sink_path.as_ref(),
+            self.config.is_subagent,
+            tool_ctx,
+            call,
+            output,
+        );
+        semantic_mapper::maybe_spawn_mapper(
+            &self.config,
+            &self.shared,
+            self.mapper_llm.as_ref(),
+            self.mapper_model.as_deref(),
+        );
+    }
+
+    /// Evaluates whether M17 currently has a steering/nudge, passive-read validation pivot,
+    /// strategic advisor directive, or M15 semantic-cue recall to inject into an external
+    /// (ACP) session, reusing the exact `controller::handle_before_model` state machine.
+    pub async fn evaluate_external_steering(
+        &self,
+        ctx: &PluginContext,
+        user_goal: &str,
+    ) -> CoreResult<Option<String>> {
+        if self.config.is_subagent {
+            return Ok(None);
+        }
+        self.sync_head_event_id(ctx).await;
+        let mut messages = vec![qioqio_core::ChatMessage::user(user_goal.to_owned())];
+        let tools = Vec::new();
+        let mut visible_tool_mask = None;
+        let pinned_constraints = Vec::new();
+        let step = self.shared.read_state(|s| s.telemetry.total_steps);
+        let mut model_ctx = ModelHookContext {
+            step,
+            static_system_prefix: "",
+            messages: &mut messages,
+            tools: &tools,
+            visible_tool_mask: &mut visible_tool_mask,
+            pinned_constraints: &pinned_constraints,
+            role: "worker",
+        };
+        let decision = controller::handle_before_model(
+            &self.config,
+            &self.shared,
+            self.advisor_llm.as_ref(),
+            self.advisor_model.as_deref(),
+            self.fact_recall.as_ref(),
+            self.pause_rx.as_ref(),
+            self.compaction_counter.as_ref(),
+            self.asset_sync.as_ref(),
+            ctx,
+            &mut model_ctx,
+        )
+        .await?;
+        let injected: Vec<String> = messages
+            .into_iter()
+            .skip(1)
+            .map(|m| m.content)
+            .filter(|c| !c.trim().is_empty())
+            .collect();
+        if !injected.is_empty() {
+            return Ok(Some(injected.join("\n\n")));
+        }
+        if let HookDecision::Block { reason } = decision {
+            return Ok(Some(format!("[Radix M17 Stop/Block] {reason}")));
+        }
+        Ok(None)
+    }
+
     pub fn with_redactor(mut self, redactor: Arc<Redactor>) -> Self {
         self.redactor = Some(redactor);
         self

@@ -247,6 +247,7 @@ pub struct FrontierPump {
     pump_config: FrontierPumpConfig,
     executor_registry: Arc<ExecutorRegistry>,
     options: OrchestratorRuntimeOptions,
+    prefer_acp_worker: bool,
 }
 
 impl FrontierPump {
@@ -261,7 +262,15 @@ impl FrontierPump {
             pump_config,
             executor_registry,
             options,
+            prefer_acp_worker: false,
         }
+    }
+
+    /// When `true`, dispatches 0-history cold Frontier probe slices to a registered ACP worker
+    /// executor (e.g. `acp:codebuddy`) before falling back to `native_runtime`.
+    pub fn with_prefer_acp_worker(mut self, enabled: bool) -> Self {
+        self.prefer_acp_worker = enabled;
+        self
     }
 
     pub fn with_lease_manager(
@@ -850,8 +859,67 @@ impl FrontierPump {
             .map(|m14| m14.config().enable_dimension_convergence)
             .unwrap_or(true);
 
+        let preferred_acp_exec = if self.prefer_acp_worker {
+            let acps = self.executor_registry.list_by_kind(ExecutorKindTag::Acp);
+            acps.iter()
+                .find(|e| e.capabilities().supported_roles.iter().any(|r| r == "worker"))
+                .cloned()
+                .or_else(|| acps.into_iter().next())
+        } else {
+            None
+        };
+
         let (final_output, used_steps, usage, head_event_str) =
-            if let Some(rt) = &self.options.native_runtime {
+            if let Some(exec) = preferred_acp_exec {
+                let mut acp_task = task;
+                // Frontier probe workers are strictly 0-history cold slices.
+                acp_task
+                    .metadata
+                    .insert("persistent_session".to_owned(), json!(false));
+                let ephemeral_bb: Arc<dyn BlackboardStore> =
+                    Arc::new(qioqio_core::InMemoryBlackboardStore::new());
+                let exec_ctx = ExecutionContext {
+                    session_id: probe_sid,
+                    agent_id: probe_agent.clone(),
+                    workspace_root: tool_ctx.workspace_root.clone(),
+                    work_dir: worker_cwd.clone(),
+                    session: probe_session,
+                    event_log: Arc::clone(&probe_log),
+                    blackboard: ephemeral_bb,
+                    sandbox: tool_ctx.sandbox.clone(),
+                    sandbox_handle: tool_ctx.sandbox_handle.clone(),
+                    plugin_manager: None,
+                    tool_registry: None,
+                    blackboard_path: None,
+                    env: probe_env.clone(),
+                    cancel_rx: tool_ctx.cancel.clone(),
+                };
+                let safe_deadline = wait_for_safe_probe_deadline(
+                    Arc::clone(&gear_controller),
+                    hard_deadlock_secs,
+                    false,
+                );
+                tokio::select! {
+                    run_res = exec.execute(acp_task, &exec_ctx) => match run_res {
+                        Ok(out) => (
+                            out.final_output,
+                            out.steps,
+                            out.usage,
+                            out.head_event_id.map(|id| id.to_string()),
+                        ),
+                        Err(err) => (format!("ACP probe executor error: {err}"), 0, TokenUsage::default(), None),
+                    },
+                    _ = safe_deadline => (
+                        format!(
+                            "probe timed out after {}s",
+                            gear_controller.current_wall_budget_secs()
+                        ),
+                        0,
+                        TokenUsage::default(),
+                        None,
+                    ),
+                }
+            } else if let Some(rt) = &self.options.native_runtime {
                 let pm = Arc::new(PluginManager::new(1));
                 for base in &rt.base_plugins {
                     let pid = base.metadata().id.as_str();

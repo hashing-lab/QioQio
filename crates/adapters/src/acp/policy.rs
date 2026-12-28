@@ -83,11 +83,52 @@ pub(super) fn to_permission_view(req: &RequestPermissionRequest) -> AcpPermissio
         .map(|locs| locs.iter().map(|loc| loc.path.clone()).collect())
         .unwrap_or_default();
 
+    let meta_tool_name = req
+        .tool_call
+        .meta
+        .as_ref()
+        .and_then(|m| {
+            m.get("codebuddy.ai/toolName")
+                .or_else(|| m.get("toolName"))
+                .or_else(|| m.get("tool_name"))
+        })
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let raw_inner_tool_name = req
+        .tool_call
+        .fields
+        .raw_input
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .and_then(|m| m.get("toolName").or_else(|| m.get("tool_name")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let resolved_tool_name = req
+        .tool_call
+        .fields
+        .name
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(meta_tool_name)
+        .or(raw_inner_tool_name);
+    let resolved_title = req
+        .tool_call
+        .fields
+        .title
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| resolved_tool_name.clone())
+        .unwrap_or_default();
+
     AcpPermissionRequest {
         session_id: req.session_id.to_string(),
         tool_call_id: req.tool_call.tool_call_id.to_string(),
-        title: req.tool_call.fields.title.clone().unwrap_or_default(),
-        tool_name: req.tool_call.fields.name.clone(),
+        title: resolved_title,
+        tool_name: resolved_tool_name,
         tool_kind,
         locations,
         raw_input: req.tool_call.fields.raw_input.clone(),

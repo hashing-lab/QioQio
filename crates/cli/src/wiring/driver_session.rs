@@ -19,9 +19,10 @@ use crate::mock_script::ScriptedMockLlm;
 use crate::policy::{EventEnrichingSession, LlmTraceSink};
 use crate::progress::ProgressReporter;
 
+use super::acp_harness_bridge::AcpOuterLoopBridge;
 use super::debate::run_coordinated_group_debate;
 use super::exec_run::{effective_model_for_role, is_external_executor, make_agent_task};
-use super::external_exec::execute_external_with_guards;
+use super::external_exec::execute_external_with_guards_and_bridge;
 use super::orchestration::run_hybrid_orchestration;
 
 /// Inputs required by [`SessionDriver::run`] to execute a persistent conversational session.
@@ -43,6 +44,7 @@ where
     pub merge_queue: Option<&'a Arc<dyn WorktreeMergeQueue>>,
     pub mock_script: Option<&'a Arc<ScriptedMockLlm>>,
     pub llm_trace: &'a Arc<LlmTraceSink>,
+    pub acp_outer_bridge: Option<&'a Arc<AcpOuterLoopBridge>>,
 }
 
 /// Returns `true` when `OrchestratorWorker` / `BlackboardSwarm` should execute the scenario's
@@ -102,6 +104,7 @@ impl SessionDriver {
             merge_queue,
             mock_script,
             llm_trace,
+            acp_outer_bridge,
         } = input;
 
         let stamp_untrusted = |task: &mut AgentTask| {
@@ -142,13 +145,14 @@ impl SessionDriver {
                 }
                 stamp_untrusted(&mut task);
                 if is_external_executor(exec.as_ref()) {
-                    execute_external_with_guards(
+                    execute_external_with_guards_and_bridge(
                         profile,
                         exec.as_ref(),
                         task,
                         base_ctx,
                         merge_queue,
                         true,
+                        acp_outer_bridge,
                     )
                     .await?
                 } else {
@@ -271,13 +275,14 @@ impl SessionDriver {
                     }
                     stamp_untrusted(&mut task);
                     if is_external_executor(exec.as_ref()) {
-                        execute_external_with_guards(
+                        execute_external_with_guards_and_bridge(
                             profile,
                             exec.as_ref(),
                             task,
                             base_ctx,
                             merge_queue,
                             true,
+                            acp_outer_bridge,
                         )
                         .await?
                     } else {

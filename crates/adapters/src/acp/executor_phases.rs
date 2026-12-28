@@ -16,7 +16,7 @@ use super::adapter::{
     AcpAgentAdapter, AcpCancelGuard, PiIsolatedAgentDir, RunResultSlot, StreamItem,
     ZcodeIsolatedHomeDir, merge_usage_max, spec_to_acp_mcp, usage_delta,
 };
-use super::types::AcpMcpInjectionMode;
+use super::types::{AcpMcpInjectionMode, AcpObservedEvent, AcpSupervisorAction};
 
 /// Cross-phase shared state for one `AgentExecutor::execute` run. Field order matters:
 /// `_cancel_guard` is declared before `_pi_dir_guard` so their drop order matches the
@@ -29,6 +29,7 @@ pub(super) struct ExecPhaseState {
     pub(super) stream_tx: mpsc::UnboundedSender<StreamItem>,
     pub(super) drain_stop_tx: watch::Sender<bool>,
     pub(super) budget_rx: watch::Receiver<Option<String>>,
+    pub(super) supervisor_rx: watch::Receiver<Option<AcpSupervisorAction>>,
     pub(super) drainer_handle: JoinHandle<(String, TokenUsage, usize, Option<String>)>,
     pub(super) result_slot: Arc<Mutex<RunResultSlot>>,
     pub(super) executor_kind: ExecutorKind,
@@ -41,6 +42,7 @@ pub(super) enum OuterConnectOutcome {
     Cancelled,
     WallTimedOut,
     TokenBudgetExceeded,
+    SupervisorInterrupted,
 }
 
 async fn find_current_turn_acp_permission_deny(
@@ -188,11 +190,17 @@ impl AcpAgentAdapter {
         let (stream_tx, mut stream_rx) = mpsc::unbounded_channel::<StreamItem>();
         let (drain_stop_tx, mut drain_stop_rx) = watch::channel(false);
         let (budget_tx, budget_rx) = watch::channel::<Option<String>>(None);
+        let (supervisor_tx, supervisor_rx) = watch::channel::<Option<AcpSupervisorAction>>(None);
 
         let drain_session = Arc::clone(&ctx.session);
         let drain_agent_id = ctx.agent_id.clone();
         let drain_kind = executor_kind.clone();
         let max_tokens = task.budget.max_tokens;
+        let event_observer = self
+            .config
+            .event_observer
+            .as_ref()
+            .map(|h| Arc::clone(&h.0));
 
         let drainer_handle: JoinHandle<(String, TokenUsage, usize, Option<String>)> =
             tokio::spawn(async move {
@@ -201,12 +209,50 @@ impl AcpAgentAdapter {
                 let mut last_cumulative = TokenUsage::default();
                 let mut tool_steps: usize = 0;
                 let mut last_permission_denial: Option<String> = None;
+                let mut supervisor_triggered = false;
+
+                let mut dispatch_observer = async |obs_event: AcpObservedEvent| {
+                    if supervisor_triggered {
+                        return;
+                    }
+                    let Some(obs) = event_observer.as_ref() else {
+                        return;
+                    };
+                    let action = obs.on_event(obs_event).await;
+                    if !matches!(action, AcpSupervisorAction::Continue) {
+                        supervisor_triggered = true;
+                        let _ = supervisor_tx.send(Some(action));
+                    }
+                };
 
                 let mut handle_item = async |item: StreamItem| match item {
                     StreamItem::Event(payload) => {
-                        if matches!(payload, EventPayload::ToolResult { .. }) {
-                            tool_steps = tool_steps.saturating_add(1);
-                        }
+                        let observed = match &payload {
+                            EventPayload::ToolCall {
+                                call_id,
+                                tool_name,
+                                arguments,
+                            } => Some(AcpObservedEvent::ToolCall {
+                                call_id: call_id.as_str().to_owned(),
+                                tool_name: tool_name.clone(),
+                                arguments: arguments.clone(),
+                            }),
+                            EventPayload::ToolResult {
+                                call_id,
+                                tool_name,
+                                output,
+                                duration_ms,
+                            } => {
+                                tool_steps = tool_steps.saturating_add(1);
+                                Some(AcpObservedEvent::ToolResult {
+                                    call_id: call_id.as_str().to_owned(),
+                                    tool_name: tool_name.clone(),
+                                    output: output.clone(),
+                                    duration_ms: *duration_ms,
+                                })
+                            }
+                            _ => None,
+                        };
                         if let EventPayload::HookDecision {
                             plugin_id,
                             decision,
@@ -233,11 +279,24 @@ impl AcpAgentAdapter {
                         {
                             tracing::warn!(error = %err, "failed to append ACP event");
                         }
+                        if let Some(obs_ev) = observed {
+                            dispatch_observer(obs_ev).await;
+                        }
                     }
                     StreamItem::TextChunk(text) => {
                         accumulated.push_str(&text);
+                        dispatch_observer(AcpObservedEvent::MessageChunk { text }).await;
                     }
-                    StreamItem::Usage { usage, cumulative } => {
+                    StreamItem::ThoughtChunk(text) => {
+                        dispatch_observer(AcpObservedEvent::ThoughtChunk { text }).await;
+                    }
+                    StreamItem::Usage {
+                        usage,
+                        cumulative,
+                        context_used,
+                        context_size,
+                        is_provider_usage,
+                    } => {
                         let delta = if cumulative {
                             let d = usage_delta(&usage, &last_cumulative);
                             merge_usage_max(&mut last_cumulative, &usage);
@@ -249,6 +308,13 @@ impl AcpAgentAdapter {
                             total_usage.accumulate(&delta);
                             let _ = drain_session.record_usage(&delta).await;
                         }
+                        dispatch_observer(AcpObservedEvent::Usage {
+                            used: context_used,
+                            size: context_size,
+                            usage,
+                            is_provider_usage,
+                        })
+                        .await;
                         let used = total_usage.total_tokens();
                         if max_tokens > 0 && used >= max_tokens {
                             let _ = budget_tx.send(Some(format!(
@@ -289,6 +355,7 @@ impl AcpAgentAdapter {
                 stream_tx,
                 drain_stop_tx,
                 budget_rx,
+                supervisor_rx,
                 drainer_handle,
                 executor_kind,
                 executor_id,
@@ -313,6 +380,7 @@ impl AcpAgentAdapter {
         let executor_kind = st.executor_kind;
         let executor_id = st.executor_id;
         let budget_rx = st.budget_rx;
+        let supervisor_rx = st.supervisor_rx;
         let max_wall_secs = st.max_wall_secs;
         let max_tokens = task.budget.max_tokens;
         let _ = st.drain_stop_tx.send(true);
@@ -327,6 +395,7 @@ impl AcpAgentAdapter {
                 stop_reason: g.stop_reason,
                 wall_timed_out: g.wall_timed_out,
                 token_budget_reason: g.token_budget_reason.clone(),
+                supervisor_action: g.supervisor_action.clone(),
                 cancelled: g.cancelled,
                 error: g.error.clone(),
                 prompt_usage: g.prompt_usage,
@@ -362,12 +431,33 @@ impl AcpAgentAdapter {
             }
         }
 
-        if slot.cancelled
-            || matches!(outer_outcome, OuterConnectOutcome::Cancelled)
-            || st.task_token.is_cancelled()
+        let supervisor_interrupted = slot.supervisor_action.is_some()
+            || supervisor_rx.borrow().is_some()
+            || matches!(outer_outcome, OuterConnectOutcome::SupervisorInterrupted);
+
+        if !supervisor_interrupted
+            && (slot.cancelled
+                || matches!(outer_outcome, OuterConnectOutcome::Cancelled)
+                || st.task_token.is_cancelled())
         {
             let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
             return Err(CoreError::Cancelled);
+        }
+
+        if supervisor_interrupted {
+            let steps = ctx.session.increment_step().await?.max(tool_steps);
+            let head_event_id = ctx.session.head_event().await?;
+            return Ok(AgentRunOutcome {
+                task_id: task.task_id.clone(),
+                agent_id: ctx.agent_id.clone(),
+                executor_kind,
+                final_output,
+                steps,
+                usage: used_tokens,
+                head_event_id,
+                verified: true,
+                termination: RunTermination::Completed,
+            });
         }
 
         if slot.wall_timed_out || matches!(outer_outcome, OuterConnectOutcome::WallTimedOut) {

@@ -30,13 +30,23 @@ pub(crate) const HARNESS_MCP_SERVER_NAME: &str = "qioqio-harness";
 pub(crate) const ENV_HARNESS_MCP_ADDR: &str = "QIOQIO_HARNESS_MCP_ADDR";
 pub(crate) const ENV_HARNESS_MCP_TOKEN: &str = "QIOQIO_HARNESS_MCP_TOKEN";
 
-/// Explicit allowlist of live parent-process control tools exposed over `qioqio-harness` MCP.
+/// Explicit allowlist of live parent-process control & memory tools exposed over `qioqio-harness` MCP.
 /// Never exposes raw shell/filesystem tools so ACP permission boundaries cannot be bypassed.
 pub(crate) const ALLOWED_HARNESS_MCP_TOOLS: &[&str] = &[
     "switch_scenario",
     "harness_status",
     "todo",
     "update_plan",
+    // M15 Fact Cloud (exposed only when registered in ToolRegistry for the active session)
+    "fact_search",
+    "fact_get",
+    "fact_graph",
+    "fact_record",
+    "fact_revise",
+    "fact_feedback",
+    // M16 Asset Space (exposed only when registered in ToolRegistry for the active session)
+    "asset_search",
+    "asset_write",
 ];
 
 const MAX_BRIDGE_LINE_BYTES: usize = 4 * 1024 * 1024;
@@ -87,6 +97,7 @@ struct BridgeState {
     workspace_root: PathBuf,
     session_dir: Option<PathBuf>,
     session_id: SessionId,
+    env_overrides: BTreeMap<String, String>,
 }
 
 impl BridgeState {
@@ -124,7 +135,7 @@ impl BridgeState {
                 .ok_or_else(|| format!("harness control tool '{name}' is not registered"))?
         };
 
-        let mut env = BTreeMap::new();
+        let mut env = self.env_overrides.clone();
         if let Some(dir) = &self.session_dir {
             env.insert("QIOQIO_SESSION_DIR".to_owned(), dir.display().to_string());
         }
@@ -194,11 +205,12 @@ impl BridgeState {
     }
 }
 
-/// Live parent-side loopback bridge serving harness control tools to ACP MCP child processes.
+/// Live parent-side loopback bridge serving harness control & memory tools to ACP MCP child processes.
 pub(crate) struct HarnessMcpBridge {
     addr: SocketAddr,
     token: String,
     session_id: SessionId,
+    tool_registry: Arc<StdRwLock<ToolRegistry>>,
     cancel: CancellationToken,
 }
 
@@ -211,6 +223,26 @@ impl HarnessMcpBridge {
         workspace_root: PathBuf,
         session_dir: Option<PathBuf>,
         session_id: SessionId,
+    ) -> Result<Option<Arc<Self>>> {
+        Self::try_start_with_env(
+            tool_registry,
+            session,
+            workspace_root,
+            session_dir,
+            session_id,
+            BTreeMap::new(),
+        )
+    }
+
+    /// Starts the loopback control & memory bridge with explicit session environment bindings
+    /// (such as `QIOQIO_FACTS_DIR` and `QIOQIO_ASSET_SESSION_DIR`) forwarded into bridged tool calls.
+    pub(crate) fn try_start_with_env(
+        tool_registry: Arc<StdRwLock<ToolRegistry>>,
+        session: Arc<dyn SessionState>,
+        workspace_root: PathBuf,
+        session_dir: Option<PathBuf>,
+        session_id: SessionId,
+        env_overrides: BTreeMap<String, String>,
     ) -> Result<Option<Arc<Self>>> {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return Ok(None);
@@ -227,11 +259,12 @@ impl HarnessMcpBridge {
         let cancel = CancellationToken::new();
         let state = BridgeState {
             token: token.clone(),
-            tool_registry,
+            tool_registry: Arc::clone(&tool_registry),
             session,
             workspace_root,
             session_dir,
             session_id: session_id.clone(),
+            env_overrides,
         };
         let loop_cancel = cancel.clone();
         handle.spawn(async move {
@@ -257,8 +290,20 @@ impl HarnessMcpBridge {
             addr,
             token,
             session_id,
+            tool_registry,
             cancel,
         })))
+    }
+
+    pub(crate) fn exposed_tool_names(&self) -> Vec<String> {
+        let Ok(reg) = self.tool_registry.read() else {
+            return Vec::new();
+        };
+        ALLOWED_HARNESS_MCP_TOOLS
+            .iter()
+            .filter(|name| reg.get_registered(name).is_some())
+            .map(|name| (*name).to_owned())
+            .collect()
     }
 
     #[cfg(test)]

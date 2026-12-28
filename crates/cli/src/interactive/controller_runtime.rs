@@ -617,6 +617,7 @@ impl ActorState {
             let acp_runtime = crate::wiring::AcpLiveRuntime {
                 runtime_policy: self.runtime_policy.clone(),
                 harness_mcp: self.harness_mcp_bridge.clone(),
+                event_observer: None,
             };
             self.role_executors = build_role_executors_with_guards(
                 &self.profile,
@@ -649,6 +650,7 @@ impl ActorState {
             let acp_runtime = crate::wiring::AcpLiveRuntime {
                 runtime_policy: self.runtime_policy.clone(),
                 harness_mcp: self.harness_mcp_bridge.clone(),
+                event_observer: None,
             };
             self.role_executors = build_role_executors_with_guards(
                 &self.profile,

@@ -50,6 +50,7 @@ impl AgentExecutor for AcpAgentAdapter {
             self.exec_phase_setup(&task, ctx).await?;
         let max_wall_secs = st.max_wall_secs;
         let mut outer_budget_rx = st.budget_rx.clone();
+        let mut outer_supervisor_rx = st.supervisor_rx.clone();
         let grace_ms = self.config.cancel_grace_ms;
         let wall_deadline = if max_wall_secs > 0 {
             Some(tokio::time::Instant::now() + Duration::from_secs(max_wall_secs))
@@ -80,6 +81,7 @@ impl AgentExecutor for AcpAgentAdapter {
                 st.executor_id.clone(),
                 &st.task_token,
                 st.budget_rx.clone(),
+                st.supervisor_rx.clone(),
                 st.result_slot.clone(),
                 wall_deadline,
             );
@@ -113,6 +115,17 @@ impl AgentExecutor for AcpAgentAdapter {
                     }
                     tokio::time::sleep(token_outer_grace).await;
                 } => OuterConnectOutcome::TokenBudgetExceeded,
+                _ = async {
+                    loop {
+                        if outer_supervisor_rx.borrow().is_some() {
+                            break;
+                        }
+                        if outer_supervisor_rx.changed().await.is_err() {
+                            std::future::pending::<()>().await;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_millis(grace_ms.max(2_500).saturating_add(1_500))).await;
+                } => OuterConnectOutcome::SupervisorInterrupted,
             }
         };
 

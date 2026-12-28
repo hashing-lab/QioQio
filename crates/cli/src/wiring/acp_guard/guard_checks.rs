@@ -1,8 +1,32 @@
 use super::*;
 
 impl AcpPolicyGuard {
+    /// Unwraps deferred MCP execution wrappers (such as CodeBuddy's `DeferExecuteTool`,
+    /// which puts the real MCP tool name in `rawInput.toolName` / `rawInput.tool_name`)
+    /// so permission policies classify the actual QioQio MCP tool accurately.
+    fn unwrap_deferred_mcp_tool_name(view: &AcpPermissionRequest, outer_lower: &str) -> Option<String> {
+        let is_wrapper = outer_lower.is_empty()
+            || matches!(
+                outer_lower,
+                "deferexecutetool" | "defer_execute_tool" | "execute_deferred_tool"
+            );
+        if !is_wrapper {
+            return None;
+        }
+        let map = view.raw_input.as_ref()?.as_object()?;
+        let inner = map
+            .get("toolName")
+            .or_else(|| map.get("tool_name"))
+            .and_then(Value::as_str)?
+            .trim();
+        if inner.is_empty() || Self::has_shell_metacharacters(inner) {
+            return None;
+        }
+        Some(inner.to_ascii_lowercase())
+    }
+
     pub(crate) fn bb_tool_identity(view: &AcpPermissionRequest) -> Option<bool> {
-        let cand_lower = if let Some(name) = &view.tool_name {
+        let mut cand_lower = if let Some(name) = &view.tool_name {
             name.to_ascii_lowercase()
         } else {
             view.title
@@ -10,6 +34,9 @@ impl AcpPolicyGuard {
                 .next()?
                 .to_ascii_lowercase()
         };
+        if let Some(unwrapped) = Self::unwrap_deferred_mcp_tool_name(view, &cand_lower) {
+            cand_lower = unwrapped;
+        }
         let norm = Self::normalize_bb_name(&cand_lower);
         match norm {
             "bb_read" | "bb_list" => Some(true),
@@ -20,11 +47,13 @@ impl AcpPolicyGuard {
         }
     }
 
-    /// Identifies QioQio harness control-plane MCP tools (`qioqio-harness`):
-    /// returns `Some(true)` for read-only introspection (`harness_status`) and
-    /// `Some(false)` for parent-guarded control tools (`switch_scenario`, `todo`, `update_plan`).
+    /// Identifies QioQio harness control-plane & memory MCP tools (`qioqio-harness`):
+    /// returns `Some(true)` for read-only introspection/search tools (`harness_status`,
+    /// `fact_search`, `fact_get`, `fact_graph`, `asset_search`) and `Some(false)` for
+    /// parent-guarded state-mutating control/memory tools (`switch_scenario`, `todo`,
+    /// `update_plan`, `fact_record`, `fact_revise`, `fact_feedback`, `asset_write`).
     pub(crate) fn harness_control_tool_identity(view: &AcpPermissionRequest) -> Option<bool> {
-        let cand_lower = if let Some(name) = &view.tool_name {
+        let mut cand_lower = if let Some(name) = &view.tool_name {
             name.to_ascii_lowercase()
         } else {
             let mut parts = view.title.split_whitespace();
@@ -38,11 +67,44 @@ impl AcpPolicyGuard {
                 first
             }
         };
+        if let Some(unwrapped) = Self::unwrap_deferred_mcp_tool_name(view, &cand_lower) {
+            cand_lower = unwrapped;
+        }
         match Self::normalize_harness_tool_name(&cand_lower) {
-            "harness_status" => Some(true),
-            "switch_scenario" | "todo" | "update_plan" => Some(false),
+            "harness_status" | "fact_search" | "fact_get" | "fact_graph" | "asset_search" => {
+                Some(true)
+            }
+            "switch_scenario"
+            | "todo"
+            | "update_plan"
+            | "fact_record"
+            | "fact_revise"
+            | "fact_feedback"
+            | "asset_write" => Some(false),
             _ => None,
         }
+    }
+
+    /// Returns `true` when the harness MCP tool is a memory-write mutation (`fact_record`,
+    /// `fact_revise`, `fact_feedback`, `asset_write`) that requires blackboard/workspace write
+    /// permission rather than read-only `ApproveSafeOnly`.
+    pub(crate) fn is_harness_memory_write_tool(view: &AcpPermissionRequest) -> bool {
+        let mut cand_lower = if let Some(name) = &view.tool_name {
+            name.to_ascii_lowercase()
+        } else {
+            view.title
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+        };
+        if let Some(unwrapped) = Self::unwrap_deferred_mcp_tool_name(view, &cand_lower) {
+            cand_lower = unwrapped;
+        }
+        matches!(
+            Self::normalize_harness_tool_name(&cand_lower),
+            "fact_record" | "fact_revise" | "fact_feedback" | "asset_write"
+        )
     }
 
     pub(crate) fn validate_harness_control_request(

@@ -27,7 +27,7 @@ use agent_client_protocol::v1::schema::{
     InitializeRequest, McpServer, NewSessionRequest, RequestPermissionRequest,
     RequestPermissionResponse, SessionNotification,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirection};
+use agent_client_protocol::{AcpAgent, Agent, Client, LineDirection};
 use qioqio_core::{AgentTask, EventPayload, HookStage};
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -42,7 +42,7 @@ use super::executor_connect::{
 };
 use super::executor_phases::{ExecPhaseState, OuterConnectOutcome};
 use super::policy::{evaluate_sync_policy, resolve_permission_outcome, to_permission_view};
-use super::types::{AcpPermissionDecision, AcpPermissionPolicy};
+use super::types::{AcpPermissionDecision, AcpPermissionPolicy, AcpSupervisorAction};
 
 /// How long dropping a persistent handle waits for the worker to finish its
 /// graceful SDK shutdown before force-aborting it. The ACP SDK's own worst-case
@@ -61,9 +61,11 @@ struct PersistentTurnRequest {
     followup_prompt: String,
     explicit_model: Option<String>,
     explicit_effort: Option<String>,
+    force_new_session: bool,
     sink: ActiveTurnSink,
     task_token: CancellationToken,
     budget_rx: watch::Receiver<Option<String>>,
+    supervisor_rx: watch::Receiver<Option<AcpSupervisorAction>>,
     result_slot: Arc<Mutex<RunResultSlot>>,
     wall_deadline: Option<tokio::time::Instant>,
     reply_tx: oneshot::Sender<Result<(), agent_client_protocol::Error>>,
@@ -131,11 +133,7 @@ impl AcpAgentAdapter {
         let active_sink: Arc<Mutex<Option<ActiveTurnSink>>> = Arc::new(Mutex::new(None));
 
         let stderr_sink = Arc::clone(&active_sink);
-        let agent = AcpAgent::new(
-            AcpAgentConfig::new(&self.config.command)
-                .args(self.config.args.clone())
-                .envs(merged_env),
-        )
+        let agent = AcpAgent::new(self.build_agent_spawn_config(&abs_cwd, merged_env))
         .with_debug(move |line, dir| {
             if matches!(dir, LineDirection::Stderr)
                 && let Ok(guard) = stderr_sink.lock()
@@ -260,7 +258,8 @@ impl AcpAgentAdapter {
                     };
                     let new_sess = match cx
                         .send_request(
-                            NewSessionRequest::new(cwd_for_session).mcp_servers(mcp_servers),
+                            NewSessionRequest::new(cwd_for_session.clone())
+                                .mcp_servers(mcp_servers.clone()),
                         )
                         .block_task()
                         .await
@@ -271,8 +270,8 @@ impl AcpAgentAdapter {
                             return Ok(());
                         }
                     };
-                    let acp_session_id = new_sess.session_id.clone();
-                    let config_options = new_sess.config_options.clone();
+                    let mut acp_session_id = new_sess.session_id.clone();
+                    let mut config_options = new_sess.config_options.clone();
                     let mut applied_model: Option<String> = None;
                     let mut applied_thought_level: Option<String> = None;
 
@@ -336,6 +335,7 @@ impl AcpAgentAdapter {
                             first_req.first_turn_prompt,
                             &first_req.task_token,
                             first_req.budget_rx,
+                            first_req.supervisor_rx,
                             &first_req.result_slot,
                             first_req.wall_deadline,
                             grace_ms,
@@ -347,7 +347,9 @@ impl AcpAgentAdapter {
                     }
                     let _ = first_req.reply_tx.send(Ok(()));
 
-                    // Process subsequent turns on the SAME live ACP session
+                    // Process subsequent turns on the SAME live ACP session (or open a fresh
+                    // `session/new` in the same subprocess when `force_new_session` is set for
+                    // M05 outer-loop context rollover).
                     while let Some(req) = turn_rx.recv().await {
                         if skip_turn_if_cancelled(&req.task_token, &req.result_slot) {
                             if let Ok(mut g) = active_sink.lock() {
@@ -358,6 +360,44 @@ impl AcpAgentAdapter {
                         }
                         if let Ok(mut g) = active_sink.lock() {
                             *g = Some(req.sink);
+                        }
+                        let mut prompt_text = req.followup_prompt;
+                        if req.force_new_session {
+                            match cx
+                                .send_request(
+                                    NewSessionRequest::new(cwd_for_session.clone())
+                                        .mcp_servers(mcp_servers.clone()),
+                                )
+                                .block_task()
+                                .await
+                            {
+                                Ok(rolled) => {
+                                    acp_session_id = rolled.session_id.clone();
+                                    config_options = rolled.config_options.clone();
+                                    applied_model = None;
+                                    applied_thought_level = None;
+                                    prompt_text = req.first_turn_prompt;
+                                    if let Ok(guard) = active_sink.lock()
+                                        && let Some(sink) = guard.as_ref()
+                                    {
+                                        emit_capability_event(
+                                            &sink.stream_tx,
+                                            &sink.executor_id,
+                                            json!({
+                                                "type": "session_rollover",
+                                                "session_id": acp_session_id.0.as_ref(),
+                                            }),
+                                        );
+                                    }
+                                }
+                                Err(err) => {
+                                    if let Ok(mut g) = active_sink.lock() {
+                                        *g = None;
+                                    }
+                                    let _ = req.reply_tx.send(Err(err));
+                                    return Ok(());
+                                }
+                            }
                         }
                         let resolved_cfg = resolve_session_config_updates(
                             config_options.as_deref(),
@@ -401,14 +441,51 @@ impl AcpAgentAdapter {
                         run_prompt_turn(
                             &cx,
                             &acp_session_id,
-                            req.followup_prompt,
+                            prompt_text.clone(),
                             &req.task_token,
-                            req.budget_rx,
+                            req.budget_rx.clone(),
+                            req.supervisor_rx.clone(),
                             &req.result_slot,
                             req.wall_deadline,
                             grace_ms,
                         )
                         .await;
+                        // Resilience for ACP agents (e.g. CodeBuddy) whose post-cancel abort
+                        // teardown can outlive the initial settle window: if a follow-up turn
+                        // immediately gets `StopReason::Cancelled` without local cancellation or
+                        // supervisor interruption, wait briefly and retry once on the same session.
+                        let transient_post_cancel = req
+                            .result_slot
+                            .lock()
+                            .ok()
+                            .is_some_and(|g| {
+                                matches!(
+                                    g.stop_reason,
+                                    Some(agent_client_protocol::v1::schema::StopReason::Cancelled)
+                                ) && !g.cancelled
+                                    && !g.wall_timed_out
+                                    && g.token_budget_reason.is_none()
+                                    && g.supervisor_action.is_none()
+                                    && g.error.is_none()
+                            });
+                        if transient_post_cancel && !req.task_token.is_cancelled() {
+                            tokio::time::sleep(Duration::from_millis(800)).await;
+                            if let Ok(mut g) = req.result_slot.lock() {
+                                g.stop_reason = None;
+                            }
+                            run_prompt_turn(
+                                &cx,
+                                &acp_session_id,
+                                prompt_text,
+                                &req.task_token,
+                                req.budget_rx,
+                                req.supervisor_rx,
+                                &req.result_slot,
+                                req.wall_deadline,
+                                grace_ms,
+                            )
+                            .await;
+                        }
                         if let Ok(mut g) = active_sink.lock() {
                             *g = None;
                         }
@@ -452,6 +529,11 @@ impl AcpAgentAdapter {
             .unwrap_or_else(|| first_turn_prompt.clone());
         let explicit_model = extract_explicit_model(task);
         let explicit_effort = extract_explicit_effort(task);
+        let force_new_session = task
+            .metadata
+            .get("acp_force_new_session")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
 
         let (reply_tx, reply_rx) = oneshot::channel();
         let req = PersistentTurnRequest {
@@ -459,6 +541,7 @@ impl AcpAgentAdapter {
             followup_prompt,
             explicit_model,
             explicit_effort,
+            force_new_session,
             sink: ActiveTurnSink {
                 stream_tx: st.stream_tx.clone(),
                 executor_id: st.executor_id.clone(),
@@ -467,6 +550,7 @@ impl AcpAgentAdapter {
             },
             task_token: st.task_token.clone(),
             budget_rx: st.budget_rx.clone(),
+            supervisor_rx: st.supervisor_rx.clone(),
             result_slot: Arc::clone(&st.result_slot),
             wall_deadline,
             reply_tx,
@@ -494,6 +578,7 @@ impl AcpAgentAdapter {
         let wall_outer_grace = Duration::from_millis(grace_ms.min(250));
         let token_outer_grace = Duration::from_millis(grace_ms.saturating_add(150));
         let mut outer_budget_rx = st.budget_rx.clone();
+        let mut outer_supervisor_rx = st.supervisor_rx.clone();
 
         let outcome = tokio::select! {
             biased;
@@ -537,6 +622,20 @@ impl AcpAgentAdapter {
             } => {
                 *guard = None;
                 OuterConnectOutcome::TokenBudgetExceeded
+            }
+            _ = async {
+                loop {
+                    if outer_supervisor_rx.borrow().is_some() {
+                        break;
+                    }
+                    if outer_supervisor_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(grace_ms.max(2_500).saturating_add(1_500))).await;
+            } => {
+                *guard = None;
+                OuterConnectOutcome::SupervisorInterrupted
             }
         };
 

@@ -807,6 +807,7 @@ pub(super) async fn exec_run_inner(
     let assembled_orchestrator = assembled.orchestrator;
     let assembled_frontier_ledger = assembled.frontier_ledger;
     let assembled_fact_cloud = assembled.fact_cloud;
+    let assembled_asset_space = assembled.asset_space;
     let assembled_radix_control = assembled.radix_control;
     let assembled_mux_manager = assembled.mux_manager;
     let session_rate_limit_tracker = Arc::clone(&assembled.rate_limit_tracker);
@@ -914,13 +915,44 @@ pub(super) async fn exec_run_inner(
             .get(role_name)
             .is_some_and(|b| b.executor == ExecutorKindTag::Acp)
     });
+    let acp_outer_bridge = if has_acp_role {
+        let (thought_chars, thought_secs) = session_guard_cfg
+            .as_ref()
+            .filter(|cfg| cfg.enabled)
+            .map(|cfg| (cfg.focus.max_reasoning_chars, cfg.focus.max_reasoning_secs))
+            .unwrap_or((0, 0));
+        Some(super::acp_harness_bridge::build_acp_outer_loop_bridge(
+            &profile,
+            assembled.progressive_skills.clone(),
+            assembled.context_hygiene.clone(),
+            assembled_fact_cloud.clone(),
+            assembled_asset_space.clone(),
+            assembled_radix_control.clone(),
+            thought_chars,
+            thought_secs,
+        ))
+    } else {
+        None
+    };
     let harness_mcp_bridge = if has_acp_role {
-        super::harness_mcp::HarnessMcpBridge::try_start(
+        let mut mcp_env = BTreeMap::new();
+        for key in ["QIOQIO_FACTS_DIR", "QIOQIO_ASSET_SESSION_DIR", "QIOQIO_HOME"] {
+            if let Ok(val) = std::env::var(key)
+                && !val.trim().is_empty()
+            {
+                mcp_env.insert(key.to_owned(), val);
+            }
+        }
+        mcp_env
+            .entry("QIOQIO_ASSET_SESSION_DIR".to_owned())
+            .or_insert_with(|| session_dir.join("assets").display().to_string());
+        super::harness_mcp::HarnessMcpBridge::try_start_with_env(
             Arc::clone(&tool_registry),
             Arc::clone(&session),
             workspace_root.clone(),
             Some(session_dir.clone()),
             session_id.clone(),
+            mcp_env,
         )?
     } else {
         None
@@ -928,6 +960,9 @@ pub(super) async fn exec_run_inner(
     let acp_runtime = AcpLiveRuntime {
         runtime_policy: assembled.runtime_policy.clone(),
         harness_mcp: harness_mcp_bridge,
+        event_observer: acp_outer_bridge
+            .as_ref()
+            .map(|b| Arc::clone(b) as Arc<dyn qioqio_adapters::AcpEventObserver>),
     };
 
     let mut role_executors: BTreeMap<String, Arc<dyn AgentExecutor>> = BTreeMap::new();
@@ -1119,6 +1154,16 @@ pub(super) async fn exec_run_inner(
             state_path.display().to_string(),
         );
     }
+    base_env.insert(
+        "QIOQIO_SESSION_DIR".to_owned(),
+        session_dir.display().to_string(),
+    );
+    let asset_session_dir = std::env::var("QIOQIO_ASSET_SESSION_DIR")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| session_dir.join("assets").display().to_string());
+    base_env.insert("QIOQIO_ASSET_SESSION_DIR".to_owned(), asset_session_dir);
 
     let mut base_ctx = ExecutionContext {
         session_id: session_id.clone(),
@@ -1173,9 +1218,28 @@ pub(super) async fn exec_run_inner(
 
     let untrusted_override = args.untrusted_repo || crate::interactive::mode_switch::is_untrusted_env();
 
+    let frontier_synth_role = if profile.roles.contains_key("planner") {
+        "planner"
+    } else {
+        effective_default_role.as_str()
+    };
+    let frontier_acp_worker = profile.scenario.driver == DriverKind::Frontier
+        && m14_enabled
+        && profile
+            .roles
+            .get("worker")
+            .is_some_and(|b| b.executor == ExecutorKindTag::Acp)
+        && profile
+            .roles
+            .get(frontier_synth_role)
+            .is_none_or(|b| b.executor == ExecutorKindTag::Native)
+        && (mock_script.is_some()
+            || super::llm_chain::resolve_synth_env_llm_chain().is_some()
+            || super::llm::build_llm_for_role(&profile, frontier_synth_role, None).is_ok());
+
     let run_outcome_res = if profile.scenario.driver == DriverKind::Frontier
         && m14_enabled
-        && !has_external_role
+        && (!has_external_role || frontier_acp_worker)
         && let Some(orch) = assembled_orchestrator.as_ref()
     {
         let synth_role = if profile.roles.contains_key("planner") {
@@ -1339,6 +1403,7 @@ pub(super) async fn exec_run_inner(
         let mut driver = FrontierDriver::new(
             driver_cfg,
             orch.build_frontier_pump()
+                .with_prefer_acp_worker(frontier_acp_worker)
                 .with_liveness_tracker(Arc::clone(&liveness)),
             synth_llm,
             Arc::clone(&tool_registry),
@@ -1439,6 +1504,7 @@ pub(super) async fn exec_run_inner(
             merge_queue: merge_queue.as_ref(),
             mock_script: mock_script.as_ref(),
             llm_trace: &llm_trace,
+            acp_outer_bridge: acp_outer_bridge.as_ref(),
         })
         .await;
         #[cfg(unix)]

@@ -553,6 +553,7 @@ async fn spawn_controller_with_role_llms(
     let acp_runtime = crate::wiring::AcpLiveRuntime {
         runtime_policy: runtime_policy.clone(),
         harness_mcp: harness_mcp_bridge.clone(),
+        event_observer: None,
     };
     let role_executors = build_role_executors_with_guards(
         &profile,

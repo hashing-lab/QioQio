@@ -14,7 +14,7 @@ use agent_client_protocol::v1::schema::{
     SetSessionConfigOptionRequest, TextContent, ToolCallContent, ToolCallLocation, ToolCallStatus,
     ToolKind,
 };
-use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, Client, LineDirection};
+use agent_client_protocol::{AcpAgent, Agent, Client, LineDirection};
 use qioqio_core::{
     AgentTask, EventPayload, HookStage, TokenUsage, ToolCallId, ToolOutput,
 };
@@ -30,7 +30,30 @@ use super::policy::{
     evaluate_sync_policy, extract_content_text, resolve_permission_outcome, to_permission_view,
     tool_kind_to_str,
 };
-use super::types::{AcpPermissionDecision, AcpPermissionPolicy};
+use super::types::{AcpPermissionDecision, AcpPermissionPolicy, AcpSupervisorAction};
+
+fn unwrap_acp_tool_name(
+    raw_name: Option<&str>,
+    raw_title: Option<&str>,
+    raw_input: Option<&serde_json::Value>,
+) -> Option<String> {
+    let base = raw_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| raw_title.map(str::trim).filter(|s| !s.is_empty()))?;
+    if (base.eq_ignore_ascii_case("DeferExecuteTool")
+        || base.eq_ignore_ascii_case("defer_execute_tool"))
+        && let Some(inner) = raw_input
+            .and_then(serde_json::Value::as_object)
+            .and_then(|m| m.get("toolName").or_else(|| m.get("tool_name")))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(inner.to_owned());
+    }
+    Some(base.to_owned())
+}
 
 const MAX_ACP_TOOL_META_OUTPUT_BYTES: usize = 64 * 1024;
 
@@ -581,6 +604,7 @@ pub(super) fn dispatch_session_notification(
         SessionUpdate::AgentThoughtChunk(chunk) => {
             let text = extract_content_text(&chunk.content);
             if !text.is_empty() {
+                let _ = notif_tx.send(StreamItem::ThoughtChunk(text.clone()));
                 let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
                     executor_id: notif_exec_id.to_owned(),
                     stream: "thought".to_owned(),
@@ -602,12 +626,12 @@ pub(super) fn dispatch_session_notification(
         }
         SessionUpdate::ToolCall(tc) => {
             let call_id_str = tc.tool_call_id.to_string();
-            let tool_name = tc
-                .name
-                .clone()
-                .filter(|n| !n.trim().is_empty())
-                .or_else(|| (!tc.title.trim().is_empty()).then(|| tc.title.clone()))
-                .unwrap_or_else(|| "acp_tool".to_owned());
+            let tool_name = unwrap_acp_tool_name(
+                tc.name.as_deref(),
+                Some(tc.title.as_str()),
+                tc.raw_input.as_ref(),
+            )
+            .unwrap_or_else(|| "acp_tool".to_owned());
             let args = build_acp_tool_arguments(
                 tc.raw_input.as_ref(),
                 (!tc.title.trim().is_empty()).then_some(tc.title.as_str()),
@@ -665,14 +689,21 @@ pub(super) fn dispatch_session_notification(
                         })
                     })
                     .unwrap_or((None, None, false));
-                let tool_name = tcu
-                    .fields
-                    .name
-                    .clone()
-                    .filter(|n| !n.trim().is_empty())
-                    .or(tracked_name)
-                    .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
-                    .unwrap_or_else(|| "acp_tool".to_owned());
+                let tool_name = unwrap_acp_tool_name(
+                    tcu.fields.name.as_deref(),
+                    tcu.fields.title.as_deref(),
+                    tcu.fields.raw_input.as_ref(),
+                )
+                .filter(|n| !n.eq_ignore_ascii_case("DeferExecuteTool"))
+                .or(tracked_name)
+                .or_else(|| {
+                    tcu.fields
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                })
+                .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
+                .unwrap_or_else(|| "acp_tool".to_owned());
                 let args = build_acp_tool_arguments(
                     tcu.fields.raw_input.as_ref(),
                     tcu.fields.title.as_deref(),
@@ -713,14 +744,21 @@ pub(super) fn dispatch_session_notification(
                     ),
                     None => (None, 0, String::new()),
                 };
-                let tool_name = tcu
-                    .fields
-                    .name
-                    .clone()
-                    .filter(|n| !n.trim().is_empty())
-                    .or(tracked_name)
-                    .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
-                    .unwrap_or_else(|| "acp_tool".to_owned());
+                let tool_name = unwrap_acp_tool_name(
+                    tcu.fields.name.as_deref(),
+                    tcu.fields.title.as_deref(),
+                    tcu.fields.raw_input.as_ref(),
+                )
+                .filter(|n| !n.eq_ignore_ascii_case("DeferExecuteTool"))
+                .or(tracked_name)
+                .or_else(|| {
+                    tcu.fields
+                        .name
+                        .clone()
+                        .filter(|n| !n.trim().is_empty())
+                })
+                .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
+                .unwrap_or_else(|| "acp_tool".to_owned());
                 let content = extract_acp_tool_result_text_with_buffered(
                     tcu.fields.raw_output.as_ref(),
                     tcu.fields.content.as_deref(),
@@ -768,20 +806,50 @@ pub(super) fn dispatch_session_notification(
             }));
         }
         SessionUpdate::UsageUpdate(usage) => {
-            let parsed = parse_acp_meta_usage(usage.meta.as_ref())
-                .map(|mut u| {
-                    if u.total_tokens() == 0 && usage.used > 0 {
-                        u.input_tokens = usage.used;
-                    }
-                    u
-                })
-                .unwrap_or(TokenUsage {
-                    input_tokens: usage.used,
-                    ..TokenUsage::default()
-                });
+            let has_nested_provider_usage = usage
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("usage"))
+                .is_some_and(serde_json::Value::is_object);
+            let is_category_estimate = !has_nested_provider_usage
+                && usage
+                    .meta
+                    .as_ref()
+                    .is_some_and(|m| m.contains_key("codebuddy.ai/usageByCategory"));
+            let parsed_meta = parse_acp_meta_usage(usage.meta.as_ref());
+            let (stream_usage, cumulative, is_provider_usage) = if has_nested_provider_usage {
+                let mut u = parsed_meta.unwrap_or_default();
+                if u.total_tokens() == 0 && usage.used > 0 {
+                    u.input_tokens = usage.used;
+                }
+                (u, false, true)
+            } else if is_category_estimate {
+                (TokenUsage::default(), false, false)
+            } else {
+                let u = parsed_meta
+                    .map(|mut u| {
+                        if u.total_tokens() == 0 && usage.used > 0 {
+                            u.input_tokens = usage.used;
+                        }
+                        u
+                    })
+                    .unwrap_or(TokenUsage {
+                        input_tokens: usage.used,
+                        ..TokenUsage::default()
+                    });
+                (u, true, parsed_meta.is_some())
+            };
+            let context_used = if is_provider_usage && stream_usage.input_tokens > 0 {
+                stream_usage.input_tokens
+            } else {
+                usage.used
+            };
             let _ = notif_tx.send(StreamItem::Usage {
-                usage: parsed,
-                cumulative: true,
+                usage: stream_usage,
+                cumulative,
+                context_used,
+                context_size: usage.size,
+                is_provider_usage,
             });
             let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
                 executor_id: notif_exec_id.to_owned(),
@@ -789,10 +857,12 @@ pub(super) fn dispatch_session_notification(
                 content: json!({
                     "used": usage.used,
                     "size": usage.size,
-                    "input_tokens": parsed.input_tokens,
-                    "output_tokens": parsed.output_tokens,
-                    "cached_tokens": parsed.cached_tokens,
-                    "reasoning_tokens": parsed.reasoning_tokens,
+                    "context_used": context_used,
+                    "is_provider_usage": is_provider_usage,
+                    "input_tokens": stream_usage.input_tokens,
+                    "output_tokens": stream_usage.output_tokens,
+                    "cached_tokens": stream_usage.cached_tokens,
+                    "reasoning_tokens": stream_usage.reasoning_tokens,
                 })
                 .to_string(),
                 is_final: false,
@@ -818,6 +888,7 @@ pub(super) async fn run_prompt_turn(
     prompt_text: String,
     inner_token: &CancellationToken,
     mut budget_rx: watch::Receiver<Option<String>>,
+    mut supervisor_rx: watch::Receiver<Option<AcpSupervisorAction>>,
     inner_slot: &Arc<Mutex<RunResultSlot>>,
     wall_deadline: Option<tokio::time::Instant>,
     grace_ms: u64,
@@ -865,6 +936,28 @@ pub(super) async fn run_prompt_turn(
                 guard.token_budget_reason = reason;
             }
         }
+        _ = async {
+            loop {
+                if supervisor_rx.borrow().is_some() {
+                    break;
+                }
+                if supervisor_rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        } => {
+            let action = supervisor_rx.borrow().clone();
+            let _ = cx.send_notification_to(Agent, CancelNotification::new(acp_session_id.clone()));
+            // Give the ACP agent enough time to emit its `PromptResponse(Cancelled)` and finish
+            // tearing down its aborted stream before a follow-up steering prompt is sent on the
+            // same session (CodeBuddy 2.192.0 needs ~200-500ms after cancel to clear abort state).
+            let cancel_wait = Duration::from_millis(grace_ms.max(2_500));
+            let _ = tokio::time::timeout(cancel_wait, &mut prompt_fut).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            if let Ok(mut guard) = inner_slot.lock() {
+                guard.supervisor_action = action;
+            }
+        }
         res = &mut prompt_fut => {
             match res {
                 Ok(prompt_resp) => {
@@ -904,17 +997,14 @@ impl AcpAgentAdapter {
         executor_id: String,
         task_token: &CancellationToken,
         budget_rx: watch::Receiver<Option<String>>,
+        supervisor_rx: watch::Receiver<Option<AcpSupervisorAction>>,
         result_slot: Arc<Mutex<RunResultSlot>>,
         wall_deadline: Option<tokio::time::Instant>,
     ) -> impl Future<Output = Result<(), agent_client_protocol::Error>> {
         let stderr_tx = stream_tx.clone();
         let stderr_exec_id = executor_id.clone();
         let stderr_slot = Arc::clone(&result_slot);
-        let agent = AcpAgent::new(
-            AcpAgentConfig::new(&self.config.command)
-                .args(self.config.args.clone())
-                .envs(merged_env),
-        )
+        let agent = AcpAgent::new(self.build_agent_spawn_config(&abs_cwd, merged_env))
         .with_debug(move |line, dir| {
             if matches!(dir, LineDirection::Stderr) {
                 if let Ok(mut guard) = stderr_slot.lock() {
@@ -1129,6 +1219,7 @@ impl AcpAgentAdapter {
                     full_prompt,
                     &inner_token,
                     inner_budget_rx,
+                    supervisor_rx,
                     &inner_slot,
                     wall_deadline,
                     grace_ms,

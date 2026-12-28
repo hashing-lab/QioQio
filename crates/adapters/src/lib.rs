@@ -16,9 +16,10 @@ mod native;
 pub use qioqio_core::{AgentExecutor, BlackboardStore};
 
 pub use acp::{
-    AcpAgentAdapter, AcpAgentAdapterConfig, AcpAsyncPermissionCallback, AcpMcpInjectionMode,
-    AcpMcpServerSpec, AcpPermissionCallback, AcpPermissionDecision, AcpPermissionOption,
-    AcpPermissionOptionKind, AcpPermissionPolicy, AcpPermissionRequest, AcpWorkspacePolicyConfig,
+    AcpAgentAdapter, AcpAgentAdapterConfig, AcpAsyncPermissionCallback, AcpEventObserver,
+    AcpEventObserverHandle, AcpMcpInjectionMode, AcpMcpServerSpec, AcpObservedEvent,
+    AcpPermissionCallback, AcpPermissionDecision, AcpPermissionOption, AcpPermissionOptionKind,
+    AcpPermissionPolicy, AcpPermissionRequest, AcpSupervisorAction, AcpWorkspacePolicyConfig,
     ENV_DISABLE_MCP_INJECTION, ENV_PERSISTENT_SESSION, is_safe_permission_request,
 };
 pub use blackboard_mcp::BlackboardMcpServer;

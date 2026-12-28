@@ -3,6 +3,7 @@
 pub mod acp_eval;
 pub mod acp_exec;
 pub mod acp_guard;
+pub(crate) mod acp_harness_bridge;
 pub mod acp_scan;
 pub mod assembly;
 pub mod asset_cmd;

@@ -3,17 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
+use qioqio_adapters::AcpSupervisorAction;
 use qioqio_core::{
     AgentExecutor, AgentId, AgentRunOutcome, AgentTask, EventEnvelope, EventPayload,
     ExecutionContext, ExecutorKind, HookStage, RunTermination, SandboxHandle, SandboxKind,
     SandboxProvider, SandboxSpec, SessionState, WorktreeMergeQueue,
 };
+use serde_json::json;
 use qioqio_plugins::m07_deterministic_verifier::{
     DeterministicVerifierConfig, DeterministicVerifierPlugin,
 };
 use qioqio_profiles::{AcpPermissionPolicyConfig, ProfileConfig};
 
 use crate::policy::resolve_git_target_branch;
+use super::acp_harness_bridge::AcpOuterLoopBridge;
 use super::plugin_configs::build_m07_stop_checklist;
 
 pub(super) fn normalize_external_rule_path(raw: &str, base: &Path) -> PathBuf {
@@ -410,7 +413,23 @@ pub(crate) async fn execute_external_with_guards(
     merge_queue: Option<&Arc<dyn WorktreeMergeQueue>>,
     run_m07: bool,
 ) -> Result<AgentRunOutcome> {
+    execute_external_with_guards_and_bridge(
+        profile, exec, task, base_ctx, merge_queue, run_m07, None,
+    )
+    .await
+}
+
+pub(crate) async fn execute_external_with_guards_and_bridge(
+    profile: &ProfileConfig,
+    exec: &dyn AgentExecutor,
+    task: AgentTask,
+    base_ctx: &ExecutionContext,
+    merge_queue: Option<&Arc<dyn WorktreeMergeQueue>>,
+    run_m07: bool,
+    outer_bridge: Option<&Arc<AcpOuterLoopBridge>>,
+) -> Result<AgentRunOutcome> {
     let exec_kind = exec.kind();
+    let is_acp = matches!(exec_kind, ExecutorKind::Acp { .. });
     validate_external_sandbox_policy(
         profile,
         &base_ctx.workspace_root,
@@ -453,9 +472,16 @@ pub(crate) async fn execute_external_with_guards(
 
     let base_prompt = task.prompt.clone();
     let mut current_task = task;
+    if is_acp
+        && let Some(bridge) = outer_bridge
+    {
+        bridge.prepare_initial_task(&mut current_task, &exec_ctx).await;
+    }
+
     let mut total_steps = 0usize;
     let mut total_usage = qioqio_core::TokenUsage::default();
     let mut attempt = 0usize;
+    let mut outer_interventions = 0usize;
 
     let mut outcome = loop {
         let exec_res = exec.execute(current_task.clone(), &exec_ctx).await;
@@ -473,6 +499,75 @@ pub(crate) async fn execute_external_with_guards(
         total_usage.accumulate(&attempt_outcome.usage);
         attempt_outcome.steps = total_steps;
         attempt_outcome.usage = total_usage;
+
+        if is_acp
+            && let Some(bridge) = outer_bridge
+            && let Some(action) = bridge.take_pending_action()
+            && outer_interventions < bridge.max_interventions()
+        {
+            match action {
+                AcpSupervisorAction::Continue => {}
+                AcpSupervisorAction::CancelForSteering { reason, prompt } => {
+                    outer_interventions = outer_interventions.saturating_add(1);
+                    let _ = exec_ctx
+                        .session
+                        .append_event(EventEnvelope::new(
+                            None,
+                            attempt_outcome.agent_id.clone(),
+                            attempt_outcome.executor_kind.clone(),
+                            EventPayload::HookDecision {
+                                stage: HookStage::BeforeModel,
+                                plugin_id: "acp_outer_loop".to_owned(),
+                                decision: "steer".to_owned(),
+                                reason: Some(reason),
+                            },
+                        ))
+                        .await;
+                    bridge.begin_next_turn(&exec_ctx, false);
+                    current_task
+                        .metadata
+                        .insert("persistent_session".to_owned(), json!(true));
+                    current_task.metadata.remove("acp_force_new_session");
+                    current_task.prompt = prompt.clone();
+                    current_task
+                        .metadata
+                        .insert("raw_user_prompt".to_owned(), json!(prompt));
+                    continue;
+                }
+                AcpSupervisorAction::CancelForRollover { reason } => {
+                    outer_interventions = outer_interventions.saturating_add(1);
+                    let handoff = bridge
+                        .build_m05_rollover_handoff(&base_prompt, &exec_ctx, &reason)
+                        .await;
+                    let _ = exec_ctx
+                        .session
+                        .append_event(EventEnvelope::new(
+                            None,
+                            attempt_outcome.agent_id.clone(),
+                            attempt_outcome.executor_kind.clone(),
+                            EventPayload::HookDecision {
+                                stage: HookStage::BeforeModel,
+                                plugin_id: "acp_outer_loop".to_owned(),
+                                decision: "rollover".to_owned(),
+                                reason: Some(reason),
+                            },
+                        ))
+                        .await;
+                    bridge.begin_next_turn(&exec_ctx, true);
+                    current_task
+                        .metadata
+                        .insert("persistent_session".to_owned(), json!(true));
+                    current_task
+                        .metadata
+                        .insert("acp_force_new_session".to_owned(), json!(true));
+                    current_task.prompt = handoff.clone();
+                    current_task
+                        .metadata
+                        .insert("raw_user_prompt".to_owned(), json!(handoff));
+                    continue;
+                }
+            }
+        }
 
         if attempt_outcome.verified && attempt_outcome.final_output.trim().is_empty() {
             let deny_reason =
@@ -546,6 +641,12 @@ pub(crate) async fn execute_external_with_guards(
 
         break attempt_outcome;
     };
+
+    if is_acp
+        && let Some(bridge) = outer_bridge
+    {
+        bridge.finalize_run(&exec_ctx, &mut outcome).await;
+    }
 
     finalize_external_sandbox(
         profile,

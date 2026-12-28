@@ -292,6 +292,14 @@ impl AcpPolicyGuard {
 
     pub(super) fn evaluate_safe_only(&self, view: &AcpPermissionRequest) -> AcpPermissionDecision {
         if Self::harness_control_tool_identity(view).is_some() {
+            if Self::is_harness_memory_write_tool(view) {
+                return AcpPermissionDecision::Deny {
+                    reason: format!(
+                        "fail-closed policy ApproveSafeOnly denied harness memory mutation '{}'",
+                        view.title
+                    ),
+                };
+            }
             return match self.validate_harness_control_request(view) {
                 Ok(()) => AcpPermissionDecision::Approve {
                     prefer_always: false,
