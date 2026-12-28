@@ -66,6 +66,7 @@ impl ModuleValueOrigin {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedModuleState {
     pub spec: &'static ModuleSpec,
+    pub baseline_default: bool,
     pub effective: bool,
     pub origin: ModuleValueOrigin,
     pub inherited_value: bool,
@@ -75,10 +76,12 @@ pub struct ResolvedModuleState {
     pub is_overridden_in_scope: bool,
 }
 
-/// Resolves a single module's effective state and inheritance provenance at `scope`.
+/// Resolves a single module's effective state and inheritance provenance at `scope`,
+/// using `baseline_default` as the active scenario's baseline default before overrides.
 #[must_use]
-pub fn resolve_module_state(
+pub fn resolve_module_state_with_default(
     spec: &'static ModuleSpec,
+    baseline_default: bool,
     scope: ModuleScope,
     global: &BTreeMap<String, bool>,
     project: Option<&BTreeMap<String, bool>>,
@@ -90,7 +93,7 @@ pub fn resolve_module_state(
 
     let (global_eff, global_origin) = match g {
         Some(val) => (val, ModuleValueOrigin::Global),
-        None => (spec.default_enabled, ModuleValueOrigin::Default),
+        None => (baseline_default, ModuleValueOrigin::Default),
     };
     let (project_eff, project_origin) = match p {
         Some(val) => (val, ModuleValueOrigin::Project),
@@ -102,13 +105,14 @@ pub fn resolve_module_state(
     };
 
     let (effective, origin, inherited_value, is_overridden_in_scope) = match scope {
-        ModuleScope::Global => (global_eff, global_origin, spec.default_enabled, g.is_some()),
+        ModuleScope::Global => (global_eff, global_origin, baseline_default, g.is_some()),
         ModuleScope::Project => (project_eff, project_origin, global_eff, p.is_some()),
         ModuleScope::Session => (session_eff, session_origin, project_eff, s.is_some()),
     };
 
     ResolvedModuleState {
         spec,
+        baseline_default,
         effective,
         origin,
         inherited_value,
@@ -119,7 +123,19 @@ pub fn resolve_module_state(
     }
 }
 
-/// Resolves all 13 hot-pluggable modules at `scope`.
+/// Resolves a single module's effective state and inheritance provenance at `scope`.
+#[must_use]
+pub fn resolve_module_state(
+    spec: &'static ModuleSpec,
+    scope: ModuleScope,
+    global: &BTreeMap<String, bool>,
+    project: Option<&BTreeMap<String, bool>>,
+    session: Option<&BTreeMap<String, bool>>,
+) -> ResolvedModuleState {
+    resolve_module_state_with_default(spec, spec.default_enabled, scope, global, project, session)
+}
+
+/// Resolves all hot-pluggable modules (`M01`–`M17`) at `scope`.
 #[must_use]
 pub fn resolve_all_modules(
     scope: ModuleScope,
@@ -180,6 +196,7 @@ pub fn count_scope_override_deltas(overrides: &BTreeMap<String, bool>) -> (usize
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResolvedModuleOptionState {
     pub spec: &'static ModuleOptionSpec,
+    pub baseline_default: bool,
     pub effective: bool,
     pub origin: ModuleValueOrigin,
     pub inherited_value: bool,
@@ -189,10 +206,12 @@ pub struct ResolvedModuleOptionState {
     pub is_overridden_in_scope: bool,
 }
 
-/// Resolves a single module option's effective state and inheritance provenance at `scope`.
+/// Resolves a single module option's effective state and inheritance provenance at `scope`,
+/// using `baseline_default` as the active scenario's baseline default before overrides.
 #[must_use]
-pub fn resolve_module_option_state(
+pub fn resolve_module_option_state_with_default(
     spec: &'static ModuleOptionSpec,
+    baseline_default: bool,
     scope: ModuleScope,
     global: &BTreeMap<String, bool>,
     project: Option<&BTreeMap<String, bool>>,
@@ -204,7 +223,7 @@ pub fn resolve_module_option_state(
 
     let (global_eff, global_origin) = match g {
         Some(val) => (val, ModuleValueOrigin::Global),
-        None => (spec.default_value, ModuleValueOrigin::Default),
+        None => (baseline_default, ModuleValueOrigin::Default),
     };
     let (project_eff, project_origin) = match p {
         Some(val) => (val, ModuleValueOrigin::Project),
@@ -216,13 +235,14 @@ pub fn resolve_module_option_state(
     };
 
     let (effective, origin, inherited_value, is_overridden_in_scope) = match scope {
-        ModuleScope::Global => (global_eff, global_origin, spec.default_value, g.is_some()),
+        ModuleScope::Global => (global_eff, global_origin, baseline_default, g.is_some()),
         ModuleScope::Project => (project_eff, project_origin, global_eff, p.is_some()),
         ModuleScope::Session => (session_eff, session_origin, project_eff, s.is_some()),
     };
 
     ResolvedModuleOptionState {
         spec,
+        baseline_default,
         effective,
         origin,
         inherited_value,
@@ -231,6 +251,18 @@ pub fn resolve_module_option_state(
         session_override: s,
         is_overridden_in_scope,
     }
+}
+
+/// Resolves a single module option's effective state and inheritance provenance at `scope`.
+#[must_use]
+pub fn resolve_module_option_state(
+    spec: &'static ModuleOptionSpec,
+    scope: ModuleScope,
+    global: &BTreeMap<String, bool>,
+    project: Option<&BTreeMap<String, bool>>,
+    session: Option<&BTreeMap<String, bool>>,
+) -> ResolvedModuleOptionState {
+    resolve_module_option_state_with_default(spec, spec.default_value, scope, global, project, session)
 }
 
 /// Resolves all configurable options belonging to `module_id` at `scope`.
@@ -674,6 +706,27 @@ mod tests {
         let catalog_ids: Vec<&str> = HOT_PLUG_MODULES.iter().map(|m| m.id).collect();
         assert_eq!(catalog_ids, qioqio_profiles::KNOWN_PLUGIN_IDS);
         assert_eq!(HOT_PLUG_MODULES.len(), 17);
+    }
+
+    #[test]
+    fn module_preset_titles_match_actual_enabled_counts() {
+        for preset in ModulePreset::ALL {
+            let count = HOT_PLUG_MODULES
+                .iter()
+                .filter(|m| preset.enables(m.id))
+                .count();
+            let token = format!("({count})");
+            assert!(
+                preset.title_for(Locale::EnUs).contains(&token),
+                "EN title '{}' does not match enabled count {count}",
+                preset.title_for(Locale::EnUs)
+            );
+            assert!(
+                preset.title_for(Locale::ZhCn).contains(&token),
+                "ZH title '{}' does not match enabled count {count}",
+                preset.title_for(Locale::ZhCn)
+            );
+        }
     }
 
     #[test]

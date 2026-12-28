@@ -392,6 +392,23 @@ pub(crate) fn append_interaction_segment(segments: &mut Vec<TurnSegment>, item_i
     segments.push(TurnSegment::Interaction { item_id });
 }
 
+/// Inserts a non-streaming timeline card (such as a manual `CheckpointMarker` or sibling
+/// `ErrorBanner`) before any trailing actively-streaming `AssistantTurn`, so auto-scrolling
+/// during live output never pins the card underneath the streaming cursor above the composer.
+pub(crate) fn insert_before_trailing_streaming_turn(
+    items: &mut Vec<TimelineItem>,
+    card: TimelineItem,
+) {
+    if let Some(pos) = items
+        .iter()
+        .rposition(|it| matches!(it, TimelineItem::AssistantTurn { is_streaming: true, .. }))
+    {
+        items.insert(pos, card);
+    } else {
+        items.push(card);
+    }
+}
+
 /// Anchors an interaction card (`ApprovalCard` / `AskUserCard`) at the current chronological
 /// point inside the active streaming `AssistantTurn` (matching `member_id` for Room threads).
 pub(crate) fn anchor_interaction_in_active_turn(

@@ -612,3 +612,195 @@ fn parses_codebuddy_websearch_and_webfetch_without_undefined_or_duplicate_quotes
     assert!(!bash.title.contains('\n'), "title must be single line: {:?}", bash.title);
     assert!(bash.title.starts_with("python3 - <<'EOF'"), "title={:?}", bash.title);
 }
+
+#[test]
+fn parse_codebuddy_acp_model_meta_usage_and_lineage_projection() {
+    // 1. CodeBuddy session/new carries both configOptions and models.availableModels[]._meta
+    let caps = serde_json::json!({
+        "configOptions": [
+            {
+                "id": "model",
+                "name": "Model",
+                "category": "model",
+                "currentValue": "hy4.1-flash",
+                "options": [
+                    { "value": "hy4.1-flash", "name": "Hy4.1 flash" }
+                ]
+            },
+            {
+                "id": "context_window",
+                "name": "Context Window",
+                "currentValue": "300000",
+                "options": [
+                    { "value": "300000", "name": "300K" },
+                    { "value": "600000", "name": "600K" },
+                    { "value": "960000", "name": "960K" }
+                ]
+            },
+            {
+                "id": "multitask",
+                "name": "Multitask",
+                "type": "boolean",
+                "currentValue": false
+            }
+        ],
+        "models": {
+            "currentModelId": "hy4.1-flash",
+            "availableModels": [
+                {
+                    "modelId": "hy4.1-flash",
+                    "name": "Hy4.1 flash",
+                    "_meta": {
+                        "defaultContextWindow": 300000,
+                        "maxInputTokens": 960000,
+                        "contextWindowOptions": [
+                            { "value": "300000", "name": "300K" },
+                            { "value": "600000", "name": "600K" },
+                            { "value": "960000", "name": "960K" }
+                        ],
+                        "effortOptions": ["low", "medium", "high"]
+                    }
+                }
+            ]
+        }
+    });
+    let parsed = parse_acp_config_options(&caps);
+    let model_opt = parsed.iter().find(|o| o.id == "model").expect("model option");
+    let meta = model_opt.choices[0].meta.as_ref().expect("model _meta");
+    assert_eq!(meta.default_context_window, Some(300_000));
+    assert_eq!(meta.max_input_tokens, Some(960_000));
+    assert_eq!(meta.context_window_options.len(), 3);
+    assert_eq!(meta.effort_options, vec!["low", "medium", "high"]);
+    let mt_opt = parsed.iter().find(|o| o.id == "multitask").expect("multitask bool");
+    assert_eq!(mt_opt.current_value.as_deref(), Some("false"));
+
+    // 2. stream-json `acp_usage` decodes to `LiveTurnEvent::ContextUsage`
+    let line = serde_json::json!({
+        "type": "acp_usage",
+        "executor_id": "codebuddy",
+        "usage": {
+            "used": 58472,
+            "size": 300000,
+            "context_used": 58472,
+            "is_provider_usage": true,
+            "input_tokens": 58472,
+            "output_tokens": 2100,
+            "cached_tokens": 12000,
+            "usage_by_category": {
+                "systemPrompt": 12000,
+                "conversation": 34000,
+                "tools": 9000,
+                "mcp": 2472,
+                "skills": 1000,
+                "version": 1
+            }
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ContextUsage {
+        used_tokens,
+        limit_tokens,
+        input_tokens,
+        output_tokens,
+        cached_tokens,
+        is_provider_usage,
+        usage_by_category,
+        ..
+    }) = parse_stream_json_line(&line, "th-cb", "turn-1")
+    else {
+        panic!("expected ContextUsage event");
+    };
+    assert_eq!(used_tokens, Some(58_472));
+    assert_eq!(limit_tokens, Some(300_000));
+    assert_eq!(input_tokens, 58_472);
+    assert_eq!(output_tokens, 2_100);
+    assert_eq!(cached_tokens, 12_000);
+    assert!(is_provider_usage);
+    assert_eq!(usage_by_category[0], ("systemPrompt".to_owned(), 12_000));
+    assert!(!usage_by_category.iter().any(|(k, _)| k == "version"));
+
+    // 3. `read_session_lineage_projection` recovers ACP `stream: "usage"` from events.jsonl
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let log_path = tmp.path().join("events.jsonl");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        use qioqio_core::{AgentId, EventEnvelope, EventLog as _, EventPayload, ExecutorKind, JsonlTreeEventLog};
+        let log = JsonlTreeEventLog::open(&log_path).expect("open log");
+        let e1 = EventEnvelope::new(
+            None,
+            AgentId::new(),
+            ExecutorKind::Native,
+            EventPayload::UserInput {
+                content: "analyze swerve".into(),
+                metadata: std::collections::BTreeMap::new(),
+            },
+        );
+        let h1 = log.append(e1).await.expect("append user");
+        let e2 = EventEnvelope::new(
+            Some(h1),
+            AgentId::new(),
+            ExecutorKind::Acp {
+                adapter: "codebuddy".into(),
+            },
+            EventPayload::ExternalAgentOutput {
+                executor_id: "codebuddy".into(),
+                stream: "usage".into(),
+                content: serde_json::json!({
+                    "used": 64200,
+                    "size": 300000,
+                    "context_used": 64200,
+                    "is_provider_usage": true,
+                    "input_tokens": 64200,
+                    "output_tokens": 1800,
+                    "usage_by_category": {
+                        "systemPrompt": 14000,
+                        "conversation": 50200
+                    }
+                })
+                .to_string(),
+                is_final: false,
+            },
+        );
+        let h2 = log.append(e2).await.expect("append usage");
+        // ACP summary ModelResponse carries cumulative multi-step input_tokens (must stay in
+        // `last_turn_input_tokens` and NEVER overwrite single-request `last_request_input_tokens`
+        // or `active_context_tokens_est`).
+        let e3 = EventEnvelope::new(
+            Some(h2),
+            AgentId::new(),
+            ExecutorKind::Acp {
+                adapter: "codebuddy".into(),
+            },
+            EventPayload::ModelResponse {
+                model: "hy4.1-flash".into(),
+                content: "Post-mortem report".into(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: qioqio_core::TokenUsage {
+                    input_tokens: 5_037_912,
+                    output_tokens: 63_007,
+                    cached_tokens: 4_907_264,
+                    cache_creation_tokens: 0,
+                    reasoning_tokens: 33_894,
+                },
+                finish_reason: qioqio_core::FinishReason::Stop,
+                opaque_state: None,
+            },
+        );
+        let h3 = log.append(e3).await.expect("append acp summary model response");
+        log.set_head(Some(h3)).await.expect("set head");
+    });
+
+    let proj = read_session_lineage_projection(&rt, tmp.path()).expect("projection");
+    assert_eq!(proj.active_context_tokens_est, Some(64_200));
+    assert_eq!(proj.reported_context_limit_tokens, Some(300_000));
+    assert_eq!(proj.last_request_input_tokens, Some(64_200));
+    assert_eq!(proj.last_turn_input_tokens, Some(5_037_912));
+    assert_eq!(
+        proj.usage_by_category,
+        vec![("systemPrompt".to_owned(), 14_000), ("conversation".to_owned(), 50_200)]
+    );
+}

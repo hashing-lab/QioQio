@@ -170,7 +170,9 @@ pub(super) fn discover_skills_with_trust(
 
 fn is_dot_skill_path(path: &Path) -> bool {
     path.ancestors().any(|parent| {
-        parent.ends_with(".agents/skills") || parent.ends_with(".claude/skills")
+        parent.ends_with(".agents/skills")
+            || parent.ends_with(".claude/skills")
+            || parent.ends_with(".codebuddy/skills")
     })
 }
 

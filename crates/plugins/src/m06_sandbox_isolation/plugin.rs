@@ -372,7 +372,7 @@ impl SandboxIsolationPlugin {
         ctx: &PluginContext,
         tool_ctx: &ToolContext,
         call: &ToolCallSpec,
-    ) -> CoreResult<(Option<CoreError>, OnceGrants<'_>, Vec<PathBuf>)> {
+    ) -> CoreResult<(Option<CoreError>, OnceGrants<'_>, Vec<PathBuf>, Vec<PathBuf>)> {
         let mut once_grants = OnceGrants {
             runtime: &self.runtime,
             handle_id: tool_ctx.sandbox_handle.as_ref().map(|handle| handle.id.clone()).unwrap_or_default(),
@@ -384,7 +384,12 @@ impl SandboxIsolationPlugin {
                 .escalate_metadata(ctx, &call.name, &meta_target)
                 .await?
         {
-            return Ok((Some(Self::deny_message(&call.name, &meta_target)), once_grants, Vec::new()));
+            return Ok((
+                Some(Self::deny_message(&call.name, &meta_target)),
+                once_grants,
+                Vec::new(),
+                Vec::new(),
+            ));
         }
 
         let workspace = &ctx.workspace_root;
@@ -402,6 +407,7 @@ impl SandboxIsolationPlugin {
 
         let is_write = WRITE_INTENT_TOOLS.contains(&call.name.as_str());
         let mut approved_writes = Vec::new();
+        let mut approved_reads = Vec::new();
 
         for raw in extract_candidate_paths(&call.name, &call.arguments) {
             if raw.trim().is_empty() {
@@ -414,9 +420,25 @@ impl SandboxIsolationPlugin {
             // 1. Session grants (HITL choice 2 / `/sandbox allow`) pass everything first,
             //    including credential paths — zero hard blocks in interactive sessions.
             //    Explicit `@<path>` user references grant read-only access (never writes).
-            if session_allowed.iter().any(|p| path_is_under(&candidate, p))
-                || (!is_write
-                    && qioqio_tools::explicit_read_grants::is_session_read_granted(
+            //    Also propagate session-level grants to M10/tools via `approved_reads`/`approved_writes`.
+            if session_allowed.iter().any(|p| path_is_under(&candidate, p)) {
+                if is_write {
+                    approved_writes.push(candidate.clone());
+                } else {
+                    approved_reads.push(candidate.clone());
+                }
+                continue;
+            }
+            if (!is_write
+                && (qioqio_tools::explicit_read_grants::is_session_read_granted(
+                    &ctx.session_id,
+                    &candidate,
+                ) || qioqio_tools::explicit_read_grants::is_sensitive_read_approved(
+                    &ctx.session_id,
+                    &candidate,
+                )))
+                || (is_write
+                    && qioqio_tools::approved_write_scope::is_write_approved(
                         &ctx.session_id,
                         &candidate,
                     ))
@@ -436,6 +458,11 @@ impl SandboxIsolationPlugin {
                     .iter()
                     .any(|g| path_is_under(&candidate, g));
                 if already_pending {
+                    if is_write {
+                        approved_writes.push(candidate.clone());
+                    } else {
+                        approved_reads.push(candidate.clone());
+                    }
                     continue;
                 }
                 let (verdict, session_granted) = self
@@ -452,7 +479,13 @@ impl SandboxIsolationPlugin {
                         Some(Self::deny_message(&call.name, &candidate.display().to_string())),
                         once_grants,
                         Vec::new(),
+                        Vec::new(),
                     ));
+                }
+                if is_write {
+                    approved_writes.push(candidate.clone());
+                } else {
+                    approved_reads.push(candidate.clone());
                 }
                 if !session_granted {
                     let parent = candidate
@@ -490,6 +523,7 @@ impl SandboxIsolationPlugin {
                     .iter()
                     .any(|g| path_is_under(&candidate, g));
                 if already_pending {
+                    approved_writes.push(candidate.clone());
                     continue;
                 }
                 let tier = if hit_protected {
@@ -505,11 +539,12 @@ impl SandboxIsolationPlugin {
                         Some(Self::deny_message(&call.name, &candidate.display().to_string())),
                         once_grants,
                         Vec::new(),
+                        Vec::new(),
                     ));
                 }
-                if matches!(tier, RiskTier::Standard) {
-                    approved_writes.push(candidate.clone());
-                }
+                // Propagate BOTH Standard and HighRisk approved writes through to M10/tools
+                // so a user-confirmed write is never re-blocked downstream.
+                approved_writes.push(candidate.clone());
                 if !session_granted {
                     let parent = candidate
                         .parent()
@@ -523,7 +558,7 @@ impl SandboxIsolationPlugin {
                 approved_writes.push(candidate.clone());
             }
         }
-        Ok((None, once_grants, approved_writes))
+        Ok((None, once_grants, approved_writes, approved_reads))
     }
 }
 
@@ -712,16 +747,28 @@ impl HarnessPlugin for SandboxIsolationPlugin {
         match current_mode {
             SandboxMode::Off => return next.call(call).await,
             SandboxMode::Guard => {
-                let (denial, _once_grants, approved_writes) = self
+                let (denial, _once_grants, approved_writes, approved_reads) = self
                     .guard_write_check(ctx, tool_ctx, &call)
                     .await?;
                 return match denial {
                     Some(err) => Err(err),
-                    None => qioqio_tools::approved_write_scope::with_approved_write_scope(
-                        &ctx.session_id,
-                        approved_writes,
-                        next.call(call),
-                    ).await,
+                    None => {
+                        let run_with_writes = qioqio_tools::approved_write_scope::with_approved_write_scope(
+                            &ctx.session_id,
+                            approved_writes,
+                            next.call(call),
+                        );
+                        if approved_reads.is_empty() {
+                            run_with_writes.await
+                        } else {
+                            qioqio_tools::explicit_read_grants::with_approved_sensitive_read_scope(
+                                &ctx.session_id,
+                                approved_reads,
+                                run_with_writes,
+                            )
+                            .await
+                        }
+                    }
                 };
             }
             SandboxMode::StrictUntrusted => {}

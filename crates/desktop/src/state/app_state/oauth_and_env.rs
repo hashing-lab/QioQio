@@ -1164,11 +1164,10 @@ impl AppState {
                                 })
                                 .unwrap_or(1);
                             let ref_label = cp.git_ref.clone();
-                            this.store
-                                .timelines
-                                .entry(tid.clone())
-                                .or_default()
-                                .push(TimelineItem::CheckpointMarker {
+                            let items = this.store.timelines.entry(tid.clone()).or_default();
+                            turn_projection::insert_before_trailing_streaming_turn(
+                                items,
+                                TimelineItem::CheckpointMarker {
                                     id: format!("cp-{}", Uuid::new_v4()),
                                     turn_index,
                                     git_ref: cp.git_ref,
@@ -1179,7 +1178,8 @@ impl AppState {
                                         "Git checkpoint ({} file(s) tracked)",
                                         cp.files_changed
                                     ),
-                                });
+                                },
+                            );
                             this.store.push_toast(
                                 ToastLevel::Success,
                                 format!("Checkpoint #{turn_index} saved ({ref_label})"),

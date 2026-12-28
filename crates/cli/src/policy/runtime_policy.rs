@@ -158,13 +158,6 @@ impl RuntimePolicyPlugin {
             }
         }
 
-        if profile.sandbox.writable_paths.is_empty() {
-            return Err(CoreError::SafetyViolation(format!(
-                "sandbox policy forbids '{}' because writable_paths is empty (read_only_rootfs={})",
-                call.name, profile.sandbox.read_only_rootfs
-            )));
-        }
-
         let canon_ws = std::fs::canonicalize(&ctx.workspace_root)
             .unwrap_or_else(|_| policy_canonicalize_nearest(&ctx.workspace_root));
         let canon_wd = if !tool_ctx.work_dir.as_os_str().is_empty() && tool_ctx.work_dir.exists() {
@@ -182,6 +175,65 @@ impl RuntimePolicyPlugin {
         } else {
             canon_ws.clone()
         };
+
+        let is_target_write_approved = |raw_path: &str| -> bool {
+            let p = Path::new(raw_path);
+            let candidate = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                canon_wd.join(p)
+            };
+            let norm = policy_normalize_rule_path(&candidate, &effective_root);
+            let canon = policy_canonicalize_nearest(&norm);
+            qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &candidate)
+                || qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &norm)
+                || qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon)
+        };
+
+        // If the operator explicitly approved the exact write target(s) via HITL in M06/M10,
+        // honor the one-shot grant here so confirmed writes are never silently re-blocked.
+        match call.name.as_str() {
+            "write" | "edit" => {
+                if let Some(raw_path) = call
+                    .arguments
+                    .get("path")
+                    .or_else(|| call.arguments.get("file_path"))
+                    .and_then(Value::as_str)
+                    && is_target_write_approved(raw_path)
+                {
+                    return Ok(());
+                }
+            }
+            "apply_patch" => {
+                if let Some(patch) = call.arguments.get("patch").and_then(Value::as_str) {
+                    let strip_prefix = call
+                        .arguments
+                        .get("strip_prefix")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok())
+                        .unwrap_or(1);
+                    let mut targets = extract_patch_target_paths(patch, strip_prefix);
+                    if strip_prefix > 0 {
+                        for raw_target in extract_raw_p_patch_targets(patch, strip_prefix) {
+                            if !targets.contains(&raw_target) {
+                                targets.push(raw_target);
+                            }
+                        }
+                    }
+                    if !targets.is_empty() && targets.iter().all(|t| is_target_write_approved(t)) {
+                        return Ok(());
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if profile.sandbox.writable_paths.is_empty() {
+            return Err(CoreError::SafetyViolation(format!(
+                "sandbox policy forbids '{}' because writable_paths is empty (read_only_rootfs={})",
+                call.name, profile.sandbox.read_only_rootfs
+            )));
+        }
 
         let mut resolved_writable: Vec<PathBuf> = Vec::new();
         let mut covers_workspace = false;

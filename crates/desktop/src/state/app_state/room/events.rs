@@ -322,7 +322,8 @@ impl DesktopStore {
         }
 
         if let Some(items) = self.timelines.get_mut(thread_id) {
-            for item in items.iter_mut().rev() {
+            let mut finished_turn_idx: Option<usize> = None;
+            for (idx, item) in items.iter_mut().enumerate().rev() {
                 if let TimelineItem::AssistantTurn {
                     id,
                     is_streaming,
@@ -339,6 +340,7 @@ impl DesktopStore {
                 } = item
                     && *id == turn_id
                 {
+                    finished_turn_idx = Some(idx);
                     *is_streaming = false;
                     if let Some(ref mut tm) = timing {
                         if *duration_ms == 0 {
@@ -386,14 +388,30 @@ impl DesktopStore {
             }
             if let Some(ref err_msg) = error {
                 let (error_kind, title, enriched_detail) = classify_live_turn_error(err_msg);
-                items.push(TimelineItem::ErrorBanner {
+                let banner = TimelineItem::ErrorBanner {
                     id: format!("room-err-{}", &Uuid::new_v4().simple().to_string()[..6]),
                     error_kind,
                     title: format!("@{handle} · {title}"),
                     detail: enriched_detail,
                     recoverable: true,
                     dismissed: false,
+                };
+                let has_streaming_after = finished_turn_idx.is_some_and(|fi| {
+                    items[fi + 1..].iter().any(|it| {
+                        matches!(
+                            it,
+                            TimelineItem::AssistantTurn {
+                                is_streaming: true,
+                                ..
+                            }
+                        )
+                    })
                 });
+                if has_streaming_after && let Some(fi) = finished_turn_idx {
+                    items.insert(fi + 1, banner);
+                } else {
+                    turn_projection::insert_before_trailing_streaming_turn(items, banner);
+                }
             }
             auto_collapse_aged_thinking(
                 items,

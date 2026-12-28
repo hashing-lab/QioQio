@@ -52,7 +52,7 @@ impl Default for SwarmHudState {
             steps: 0,
             max_steps: 64,
             wall_secs: 0,
-            max_wall_secs: 600,
+            max_wall_secs: 0,
             tokens: 0,
             max_tokens: 500_000,
             context_window_override: None,
@@ -313,16 +313,26 @@ pub fn format_hud_plain(
                 "  Blackboard: {} entries{} ({} findings) | Intent lock: {}",
                 hud.bb_entries, keys, hud.bb_findings, lock_txt
             );
+            let steps_used = hud.steps.max(metrics.step_count);
+            let steps_fmt = if hud.max_steps > 0 {
+                format!("{steps_used}/{}", hud.max_steps)
+            } else {
+                steps_used.to_string()
+            };
+            let wall_fmt = if hud.max_wall_secs > 0 {
+                format!("{}s/{}s", hud.wall_secs, hud.max_wall_secs)
+            } else {
+                format!("{}s", hud.wall_secs)
+            };
+            let tokens_used = hud.tokens.max(metrics.usage.total_tokens());
+            let tokens_fmt = if hud.max_tokens > 0 {
+                format!("{tokens_used}/{}", hud.max_tokens)
+            } else {
+                tokens_used.to_string()
+            };
             let _ = write!(
                 out,
-                "  Budget: Steps {}/{} | Wall {}s/{}s | Tokens {}/{} | {}",
-                hud.steps.max(metrics.step_count),
-                hud.max_steps,
-                hud.wall_secs,
-                hud.max_wall_secs,
-                hud.tokens.max(metrics.usage.total_tokens()),
-                hud.max_tokens,
-                badge
+                "  Budget: Steps {steps_fmt} | Wall {wall_fmt} | Tokens {tokens_fmt} | {badge}",
             );
         }
         Locale::ZhCn => {
@@ -335,16 +345,26 @@ pub fn format_hud_plain(
                 "  黑板条目: {} 条{} ({} 条发现) | 意图锁: {}",
                 hud.bb_entries, keys, hud.bb_findings, lock_txt
             );
+            let steps_used = hud.steps.max(metrics.step_count);
+            let steps_fmt = if hud.max_steps > 0 {
+                format!("{steps_used}/{}", hud.max_steps)
+            } else {
+                steps_used.to_string()
+            };
+            let wall_fmt = if hud.max_wall_secs > 0 {
+                format!("{}s/{}s", hud.wall_secs, hud.max_wall_secs)
+            } else {
+                format!("{}s", hud.wall_secs)
+            };
+            let tokens_used = hud.tokens.max(metrics.usage.total_tokens());
+            let tokens_fmt = if hud.max_tokens > 0 {
+                format!("{tokens_used}/{}", hud.max_tokens)
+            } else {
+                tokens_used.to_string()
+            };
             let _ = write!(
                 out,
-                "  预算进度: 步数 {}/{} | 耗时 {}s/{}s | Tokens {}/{} | {}",
-                hud.steps.max(metrics.step_count),
-                hud.max_steps,
-                hud.wall_secs,
-                hud.max_wall_secs,
-                hud.tokens.max(metrics.usage.total_tokens()),
-                hud.max_tokens,
-                badge
+                "  预算进度: 步数 {steps_fmt} | 耗时 {wall_fmt} | Tokens {tokens_fmt} | {badge}",
             );
         }
     }

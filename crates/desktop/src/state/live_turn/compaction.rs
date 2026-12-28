@@ -102,6 +102,9 @@ pub struct SessionCompactionRecord {
     pub before_estimated_tokens: Option<u64>,
     pub after_estimated_tokens: Option<u64>,
     pub timestamp: String,
+    /// `true` when subsequent turn activity (user input, tool calls, or model output)
+    /// exists in active lineage after this compaction checkpoint.
+    pub has_following_activity: bool,
 }
 
 /// Compact tool call/result projected from an external/headless turn in `events.jsonl`.
@@ -141,6 +144,10 @@ pub struct SessionLineageProjection {
     pub compactions: Vec<SessionCompactionRecord>,
     pub turns: Vec<SessionProjectedTurn>,
     pub active_context_tokens_est: Option<u64>,
+    /// Context window capacity reported directly by an ACP runtime's `usage_update` (`size`).
+    pub reported_context_limit_tokens: Option<u64>,
+    /// Optional per-category context breakdown (e.g. CodeBuddy `usageByCategory`).
+    pub usage_by_category: Vec<(String, u64)>,
     /// Prompt input tokens from the single latest model request in active lineage.
     pub last_request_input_tokens: Option<u64>,
     /// Cumulative prompt input tokens summed across all model requests in the latest turn.
@@ -368,6 +375,20 @@ pub fn read_session_lineage_projection(
                 let after_messages = active.len();
                 let after_estimated_tokens = (!active.is_empty())
                     .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+                let has_following_activity = lineage[idx + 1..].iter().any(|later| {
+                    matches!(
+                        &later.payload,
+                        qioqio_core::EventPayload::UserInput { .. }
+                            | qioqio_core::EventPayload::ModelResponse { .. }
+                            | qioqio_core::EventPayload::ToolCall { .. }
+                            | qioqio_core::EventPayload::ToolResult { .. }
+                    ) || matches!(
+                        &later.payload,
+                        qioqio_core::EventPayload::ExternalAgentOutput { stream, content, .. }
+                            if matches!(stream.as_str(), "stdout" | "thought")
+                                && !content.trim().is_empty()
+                    )
+                });
                 compactions.push(SessionCompactionRecord {
                     checkpoint_event_id: env.id.as_str().to_owned(),
                     request_id: request_id.clone(),
@@ -381,24 +402,101 @@ pub fn read_session_lineage_projection(
                         .with_timezone(&chrono::Local)
                         .format("%H:%M")
                         .to_string(),
+                    has_following_activity,
                 });
             }
             other => push_active_msg_from_event(other, &mut active),
         }
     }
     flush_turn(&mut current_turn, &mut turns);
-    let active_context_tokens_est = (!active.is_empty())
-        .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
-    let last_request_input_tokens = lineage.iter().rev().find_map(|env| match &env.payload {
-        qioqio_core::EventPayload::ModelResponse { usage, .. } if usage.input_tokens > 0 => {
-            Some(usage.input_tokens)
-        }
-        _ => None,
+    let last_native_model_idx = lineage.iter().rposition(|env| {
+        matches!(env.payload, qioqio_core::EventPayload::ModelResponse { .. })
+            && !matches!(env.executor_kind, qioqio_core::ExecutorKind::Acp { .. })
     });
+    let mut latest_acp_usage_idx: Option<usize> = None;
+    let mut latest_acp_context_used: Option<u64> = None;
+    let mut reported_context_limit_tokens: Option<u64> = None;
+    let mut usage_by_category: Vec<(String, u64)> = Vec::new();
+    let mut latest_acp_request_input: Option<u64> = None;
+    let mut acp_turn_input_sum: u64 = 0;
+
     let last_user_idx = lineage
         .iter()
         .rposition(|env| matches!(env.payload, qioqio_core::EventPayload::UserInput { .. }))
         .unwrap_or(0);
+
+    for (idx, env) in lineage.iter().enumerate() {
+        if let qioqio_core::EventPayload::ExternalAgentOutput {
+            stream, content, ..
+        } = &env.payload
+            && stream == "usage"
+            && let Ok(val) = serde_json::from_str::<Value>(content)
+        {
+            latest_acp_usage_idx = Some(idx);
+            if let Some(used) = val
+                .get("context_used")
+                .or_else(|| val.get("used"))
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
+                latest_acp_context_used = Some(used);
+            }
+            if let Some(size) = val
+                .get("size")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0)
+            {
+                reported_context_limit_tokens = Some(size);
+            }
+            if let Some(cat_val) = val.get("usage_by_category") {
+                let parsed = super::decode::parse_usage_by_category(cat_val);
+                if !parsed.is_empty() {
+                    usage_by_category = parsed;
+                }
+            }
+            let is_provider = val
+                .get("is_provider_usage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let in_tok = val
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if is_provider && in_tok > 0 {
+                latest_acp_request_input = Some(in_tok);
+                if idx >= last_user_idx {
+                    acp_turn_input_sum = acp_turn_input_sum.saturating_add(in_tok);
+                }
+            }
+        }
+    }
+
+    let acp_is_latest = match (latest_acp_usage_idx, last_native_model_idx) {
+        (Some(acp_i), Some(nat_i)) => acp_i > nat_i,
+        (Some(_), None) => true,
+        (None, _) => false,
+    };
+    let native_active_est = (!active.is_empty())
+        .then(|| qioqio_core::estimate_input_tokens("", &active, std::iter::empty()));
+    let active_context_tokens_est = if acp_is_latest {
+        latest_acp_context_used.or(native_active_est)
+    } else {
+        native_active_est
+    };
+    let native_last_request_input = lineage.iter().rev().find_map(|env| match &env.payload {
+        qioqio_core::EventPayload::ModelResponse { usage, .. }
+            if usage.input_tokens > 0
+                && !matches!(env.executor_kind, qioqio_core::ExecutorKind::Acp { .. }) =>
+        {
+            Some(usage.input_tokens)
+        }
+        _ => None,
+    });
+    let last_request_input_tokens = if acp_is_latest {
+        latest_acp_request_input.or(native_last_request_input)
+    } else {
+        native_last_request_input.or(latest_acp_request_input)
+    };
     let turn_input_sum: u64 = lineage[last_user_idx..]
         .iter()
         .filter_map(|env| match &env.payload {
@@ -408,13 +506,21 @@ pub fn read_session_lineage_projection(
             _ => None,
         })
         .sum();
-    let last_turn_input_tokens = (turn_input_sum > 0).then_some(turn_input_sum);
+    let last_turn_input_tokens = if turn_input_sum > 0 {
+        Some(turn_input_sum)
+    } else if acp_turn_input_sum > 0 {
+        Some(acp_turn_input_sum)
+    } else {
+        None
+    };
     Some(SessionLineageProjection {
         head_event_id,
         lineage_event_ids,
         compactions,
         turns,
         active_context_tokens_est,
+        reported_context_limit_tokens,
+        usage_by_category,
         last_request_input_tokens,
         last_turn_input_tokens,
     })

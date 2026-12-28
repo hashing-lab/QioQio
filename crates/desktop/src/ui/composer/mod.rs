@@ -272,8 +272,10 @@ pub fn render_composer(
     let st_stop = app_state.clone();
     let st_send = app_state.clone();
     let st_steer = app_state.clone();
+    let st_interrupt = app_state.clone();
     let input_for_send = composer_input.clone();
     let input_for_steer = composer_input.clone();
+    let input_for_interrupt = composer_input.clone();
     let inp_up = composer_input.clone();
     let inp_down = composer_input.clone();
     let inp_paste = composer_input.clone();
@@ -303,9 +305,16 @@ pub fn render_composer(
     let inp_ghost_accept = composer_input.clone();
     // Slash commands can execute immediately; don't advertise them as queued messages.
     // Multi-agent rooms never block or queue behind busy siblings.
+    // Mid-run non-destructive steering (`LocalSessionInput::Steer`) is only drained by the
+    // Native `qioqio-core` engine; external ACP runtimes block inside a single `session/prompt`
+    // RPC, so surface `Interrupt & Send` directly for all backends and show `Steer` only where
+    // mid-turn steering is genuinely delivered.
     let single_agent_working = !is_room_thread && is_working;
     let can_queue = can_send && !draft.trim_start().starts_with('/');
+    let supports_mid_run_steer = active_backend == AgentBackend::Native;
+    let can_interrupt_send = single_agent_working && !compacting_active_thread && can_queue;
     let can_steer = single_agent_working
+        && supports_mid_run_steer
         && !compacting_active_thread
         && !draft.trim().is_empty()
         && !draft.trim_start().starts_with('/');
@@ -338,8 +347,14 @@ pub fn render_composer(
     if is_working {
         reserve += 36.0;
     }
-    if can_steer || room_busy_steer_target.is_some() || queue_followup {
-        reserve += 100.0;
+    if can_interrupt_send {
+        reserve += 86.0;
+    }
+    if can_steer {
+        reserve += 64.0;
+    }
+    if room_busy_steer_target.is_some() || queue_followup {
+        reserve += 68.0;
     }
     let toolbar = toolbar_state.read(cx);
     let layout = toolbar.layout(palette.ui_scale, reserve);
@@ -435,15 +450,32 @@ pub fn render_composer(
     });
     let context_label = ctx_usage.percent.map(|pct| format!("{pct}%"))
         .unwrap_or_else(|| tr(locale, "Unknown", "未知").to_owned());
+    let context_breakdown = {
+        let local_rows = store
+            .active_local_session_status()
+            .map(|status| status.context_breakdown.clone())
+            .unwrap_or_default();
+        if !local_rows.is_empty() {
+            local_rows
+        } else {
+            store
+                .active_thread_id
+                .as_ref()
+                .and_then(|tid| store.thread_context_breakdown.get(tid))
+                .map(|cats| format_context_category_breakdown(cats, locale))
+                .unwrap_or_default()
+        }
+    };
+    let (acp_cw_options, acp_cw_selected) = store.active_acp_context_window_options();
     let mut ctx_ring_popover = Some(build_context_ring_popover(
         app_state,
         composer_input,
         ctx_popover_open,
         ctx_usage,
         compaction_cap,
-        store.active_local_session_status()
-            .map(|status| status.context_breakdown.clone())
-            .unwrap_or_default(),
+        context_breakdown,
+        acp_cw_options,
+        acp_cw_selected,
         locale,
         *palette,
     ));
@@ -992,17 +1024,65 @@ pub fn render_composer(
                                                 }),
                                             )
                                         })
+                                        .when(can_interrupt_send, |row| {
+                                            let interrupt_tip = tr(
+                                                locale,
+                                                "Stop the active turn immediately and send this message now",
+                                                "立即打断当前运行中的回合，并立刻发出这条消息",
+                                            );
+                                            row.child(
+                                                action_button(
+                                                    "cmp-interrupt-send-btn",
+                                                    tr(locale, "Interrupt & Send", "打断发送"),
+                                                    ControlTone::Primary,
+                                                    ControlSize::Default,
+                                                    palette,
+                                                )
+                                                .disabled(storage_blocked)
+                                                .accessibility_label(interrupt_tip)
+                                                .tooltip(interrupt_tip)
+                                                .on_click(move |_, window, cx| {
+                                                    if st_interrupt.read(cx).store.workspace_storage_error.is_some() {
+                                                        return;
+                                                    }
+                                                    let raw = expanded_paste_text(
+                                                        &input_for_interrupt.read(cx).content(),
+                                                    );
+                                                    if raw.trim().is_empty()
+                                                        && st_interrupt.read(cx).store.composer_chips.is_empty()
+                                                    {
+                                                        return;
+                                                    }
+                                                    let dispatched = st_interrupt.update(cx, |s, cx| {
+                                                        s.store.dismiss_composer_popup();
+                                                        s.interrupt_and_send_prompt(raw, cx)
+                                                    });
+                                                    if dispatched {
+                                                        input_for_interrupt.update(cx, |inp, cx| {
+                                                            inp.set_value("", window, cx);
+                                                        });
+                                                        st_interrupt.update(cx, |s, _| {
+                                                            s.store.clear_active_composer_draft_text();
+                                                        });
+                                                    }
+                                                }),
+                                            )
+                                        })
                                         .when(can_steer, |row| {
                                             let steer_tip = tr(
                                                 locale,
-                                                "Steer running turn without cancelling active subagents",
-                                                "无损纠偏运行中回合，不中断在途子任务",
+                                                "Inject steering mid-turn without cancelling active run or subagents (Native runtime)",
+                                                "向运行中回合无损插入纠偏指令，不中断当前任务与子代理（Native 运行时）",
                                             );
                                             row.child(
                                                 action_button(
                                                     "cmp-steer-btn",
                                                     tr(locale, "Steer", "纠偏"),
-                                                    ControlTone::Primary,
+                                                    if can_interrupt_send {
+                                                        ControlTone::Secondary
+                                                    } else {
+                                                        ControlTone::Primary
+                                                    },
                                                     ControlSize::Default,
                                                     palette,
                                                 )
@@ -1055,7 +1135,7 @@ pub fn render_composer(
                                                 action_button(
                                                     id,
                                                     tr(locale, "Queue", "排队"),
-                                                    if can_steer {
+                                                    if can_interrupt_send || can_steer {
                                                         ControlTone::Secondary
                                                     } else {
                                                         ControlTone::Primary

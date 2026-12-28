@@ -91,7 +91,8 @@ impl OrchestratorSubagentDelegate {
 
         let agent_id = AgentId::from_string(format!("subagent-{role}"));
         let initial_prompt = Self::build_scoped_prompt(req, is_acp, allow_message_leader);
-        let deadline = Instant::now() + Duration::from_secs(sub_budget.max_wall_secs.max(1));
+        let deadline = (sub_budget.max_wall_secs > 0)
+            .then(|| Instant::now() + Duration::from_secs(sub_budget.max_wall_secs));
 
         let mut current_prompt = initial_prompt;
         let mut is_steering_turn = false;
@@ -107,8 +108,8 @@ impl OrchestratorSubagentDelegate {
                 final_output = "Subagent cancelled.".to_owned();
                 break;
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+            if remaining.is_some_and(|r| r.is_zero()) {
                 aborted = true;
                 final_output = format!(
                     "Subagent executor '{}' timed out after {}s.",
@@ -179,7 +180,12 @@ impl OrchestratorSubagentDelegate {
                     }
                     let _ = hard_kill_rx.changed().await;
                 } => TurnSelect::HardKilled,
-                _ = tokio::time::sleep(remaining) => TurnSelect::TimedOut,
+                _ = async {
+                    match remaining {
+                        Some(rem) => tokio::time::sleep(rem).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => TurnSelect::TimedOut,
                 maybe_steer = steer_rx.recv(), if hard_steer_allowed => {
                     match maybe_steer {
                         Some(msg) => TurnSelect::Steered(msg),

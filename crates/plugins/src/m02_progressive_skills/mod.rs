@@ -294,6 +294,7 @@ pub struct ProgressiveSkillsPlugin {
     /// session boundary and the KV-cache prefix stays byte-stable. Rule/trust evaluation
     /// is never frozen.
     frozen_skills: Arc<RwLock<Option<BTreeMap<String, SkillEntry>>>>,
+    hitl_escalation: Option<Arc<dyn crate::m10_safety_guard::HitlApprover>>,
 }
 
 /// Static epoch-0 bundle of profile-level `force_enable` skills baked once before launching
@@ -338,7 +339,18 @@ impl ProgressiveSkillsPlugin {
             unlocked_tools_cache: StdRwLock::new(BTreeMap::new()),
             imprints: StdRwLock::new(BTreeMap::new()),
             frozen_skills: Arc::new(RwLock::new(None)),
+            hitl_escalation: None,
         }
+    }
+
+    /// Enables interactive HITL escalation instead of silently blocking when a skill's
+    /// `forbidden_commands` contract matches a tool call.
+    pub fn with_hitl_escalation(
+        mut self,
+        hitl: Arc<dyn crate::m10_safety_guard::HitlApprover>,
+    ) -> Self {
+        self.hitl_escalation = Some(hitl);
+        self
     }
 
     /// Freezes the current Stage-1 skills index until the next session boundary.
@@ -916,13 +928,32 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             if let Some((skill_name, blocked_msg)) =
                 check_forbidden_command_with_skill(&active_contracts, &call)
             {
-                if let Ok(mut map) = self.imprints.write() {
-                    map.entry(ctx.session_id.clone())
-                        .or_default()
-                        .coordinator
-                        .on_contract_rejected(&skill_name, &call.name, &blocked_msg);
+                let approved = if let Some(hitl) = &self.hitl_escalation {
+                    let resp = hitl
+                        .request_approval(crate::m10_safety_guard::ApprovalRequest {
+                            session_id: ctx.session_id.clone(),
+                            agent_id: ctx.agent_id.clone(),
+                            tool_name: call.name.clone(),
+                            arguments: call.arguments.clone(),
+                            reason: format!(
+                                "High-risk action: skill '{skill_name}' guard flagged '{}' ({blocked_msg}). Allow once?",
+                                call.name
+                            ),
+                        })
+                        .await?;
+                    resp.approved
+                } else {
+                    false
+                };
+                if !approved {
+                    if let Ok(mut map) = self.imprints.write() {
+                        map.entry(ctx.session_id.clone())
+                            .or_default()
+                            .coordinator
+                            .on_contract_rejected(&skill_name, &call.name, &blocked_msg);
+                    }
+                    return Ok(ToolOutput::err(blocked_msg));
                 }
-                return Ok(ToolOutput::err(blocked_msg));
             }
             propagate_iron_rules_to_subagent(&active_contracts, &mut call);
         }

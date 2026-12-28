@@ -524,6 +524,34 @@ pub(super) fn resolve_session_config_updates(
     }
 }
 
+/// Applies `session/set_config_option` for one boolean ACP config option (e.g. CodeBuddy
+/// `multitask`), returning `true` when the agent accepted the value.
+pub(super) async fn apply_session_config_bool_best_effort(
+    cx: &ConnectionTo<Agent>,
+    acp_session_id: &AcpSessionId,
+    config_id: SessionConfigId,
+    value: bool,
+) -> bool {
+    let config_label = config_id.0.to_string();
+    let req = SetSessionConfigOptionRequest::new(
+        acp_session_id.clone(),
+        config_id,
+        SessionConfigOptionValue::Boolean { value },
+    );
+    match cx.send_request(req).block_task().await {
+        Ok(_) => true,
+        Err(err) => {
+            tracing::debug!(
+                config_id = %config_label,
+                value,
+                error = %err,
+                "ACP agent ignored or rejected boolean session/set_config_option"
+            );
+            false
+        }
+    }
+}
+
 /// Applies `session/set_config_option` for one ACP config option, returning `true`
 /// when the agent accepted the value. Failures stay non-fatal so agents without
 /// dynamic config negotiation simply keep their defaults.
@@ -633,6 +661,7 @@ fn sanitize_config_option(opt: &SessionConfigOption) -> serde_json::Value {
     json!({
         "id": raw.get("id").cloned().unwrap_or(serde_json::Value::Null),
         "name": raw.get("name").cloned().unwrap_or(serde_json::Value::Null),
+        "type": raw.get("type").cloned().unwrap_or(serde_json::Value::Null),
         "category": raw.get("category").cloned().unwrap_or(serde_json::Value::Null),
         "currentValue": raw.get("currentValue").cloned().unwrap_or(serde_json::Value::Null),
         "options": flat_choices,
@@ -665,25 +694,61 @@ pub(super) fn dispatch_session_notification(
         SessionUpdate::AgentMessageChunk(chunk) => {
             let text = extract_content_text(&chunk.content);
             if !text.is_empty() {
-                let _ = notif_tx.send(StreamItem::TextChunk(text.clone()));
-                let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
-                    executor_id: notif_exec_id.to_owned(),
-                    stream: "stdout".to_owned(),
-                    content: text,
-                    is_final: false,
-                }));
+                if let Some(member_meta) = chunk
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("codebuddy.ai/memberEvent"))
+                {
+                    let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                        executor_id: notif_exec_id.to_owned(),
+                        stream: "team_member_event".to_owned(),
+                        content: json!({
+                            "kind": "message",
+                            "member": member_meta,
+                            "text": text,
+                        })
+                        .to_string(),
+                        is_final: false,
+                    }));
+                } else {
+                    let _ = notif_tx.send(StreamItem::TextChunk(text.clone()));
+                    let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                        executor_id: notif_exec_id.to_owned(),
+                        stream: "stdout".to_owned(),
+                        content: text,
+                        is_final: false,
+                    }));
+                }
             }
         }
         SessionUpdate::AgentThoughtChunk(chunk) => {
             let text = extract_content_text(&chunk.content);
             if !text.is_empty() {
-                let _ = notif_tx.send(StreamItem::ThoughtChunk(text.clone()));
-                let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
-                    executor_id: notif_exec_id.to_owned(),
-                    stream: "thought".to_owned(),
-                    content: text,
-                    is_final: false,
-                }));
+                if let Some(member_meta) = chunk
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.get("codebuddy.ai/memberEvent"))
+                {
+                    let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                        executor_id: notif_exec_id.to_owned(),
+                        stream: "team_member_event".to_owned(),
+                        content: json!({
+                            "kind": "thought",
+                            "member": member_meta,
+                            "text": text,
+                        })
+                        .to_string(),
+                        is_final: false,
+                    }));
+                } else {
+                    let _ = notif_tx.send(StreamItem::ThoughtChunk(text.clone()));
+                    let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                        executor_id: notif_exec_id.to_owned(),
+                        stream: "thought".to_owned(),
+                        content: text,
+                        is_final: false,
+                    }));
+                }
             }
         }
         SessionUpdate::UserMessageChunk(chunk) => {
@@ -918,17 +983,77 @@ pub(super) fn dispatch_session_notification(
                 is_final: false,
             }));
         }
+        SessionUpdate::AvailableCommandsUpdate(cmd_upd) => {
+            if let Ok(raw) = serde_json::to_string(&cmd_upd) {
+                let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                    executor_id: notif_exec_id.to_owned(),
+                    stream: "available_commands".to_owned(),
+                    content: raw,
+                    is_final: false,
+                }));
+            }
+        }
+        SessionUpdate::ConfigOptionUpdate(cfg_upd) => {
+            let details: Vec<serde_json::Value> = cfg_upd
+                .config_options
+                .iter()
+                .map(sanitize_config_option)
+                .collect();
+            let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                executor_id: notif_exec_id.to_owned(),
+                stream: "capability".to_owned(),
+                content: json!({
+                    "type": "config_option_update",
+                    "sessionConfigOptionDetails": details,
+                })
+                .to_string(),
+                is_final: false,
+            }));
+        }
+        SessionUpdate::SessionInfoUpdate(info_upd) => {
+            if let Some(team_upd) = info_upd
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("codebuddy.ai/teamUpdate"))
+            {
+                let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                    executor_id: notif_exec_id.to_owned(),
+                    stream: "team_update".to_owned(),
+                    content: team_upd.to_string(),
+                    is_final: false,
+                }));
+            } else if let Some(unsolicited) = info_upd
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("codebuddy.ai/unsolicitedTurn"))
+            {
+                let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                    executor_id: notif_exec_id.to_owned(),
+                    stream: "unsolicited_turn".to_owned(),
+                    content: unsolicited.to_string(),
+                    is_final: false,
+                }));
+            } else if let Ok(raw) = serde_json::to_string(&info_upd) {
+                let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
+                    executor_id: notif_exec_id.to_owned(),
+                    stream: "session_info".to_owned(),
+                    content: raw,
+                    is_final: false,
+                }));
+            }
+        }
         SessionUpdate::UsageUpdate(usage) => {
+            let usage_by_category = usage
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("codebuddy.ai/usageByCategory"))
+                .cloned();
             let has_nested_provider_usage = usage
                 .meta
                 .as_ref()
                 .and_then(|m| m.get("usage"))
                 .is_some_and(serde_json::Value::is_object);
-            let is_category_estimate = !has_nested_provider_usage
-                && usage
-                    .meta
-                    .as_ref()
-                    .is_some_and(|m| m.contains_key("codebuddy.ai/usageByCategory"));
+            let is_category_estimate = !has_nested_provider_usage && usage_by_category.is_some();
             let parsed_meta = parse_acp_meta_usage(usage.meta.as_ref());
             let (stream_usage, cumulative, is_provider_usage) = if has_nested_provider_usage {
                 let mut u = parsed_meta.unwrap_or_default();
@@ -964,20 +1089,25 @@ pub(super) fn dispatch_session_notification(
                 context_size: usage.size,
                 is_provider_usage,
             });
+            let mut payload = json!({
+                "used": usage.used,
+                "size": usage.size,
+                "context_used": context_used,
+                "is_provider_usage": is_provider_usage,
+                "input_tokens": stream_usage.input_tokens,
+                "output_tokens": stream_usage.output_tokens,
+                "cached_tokens": stream_usage.cached_tokens,
+                "reasoning_tokens": stream_usage.reasoning_tokens,
+            });
+            if let Some(cat) = usage_by_category
+                && let Some(obj) = payload.as_object_mut()
+            {
+                obj.insert("usage_by_category".to_owned(), cat);
+            }
             let _ = notif_tx.send(StreamItem::Event(EventPayload::ExternalAgentOutput {
                 executor_id: notif_exec_id.to_owned(),
                 stream: "usage".to_owned(),
-                content: json!({
-                    "used": usage.used,
-                    "size": usage.size,
-                    "context_used": context_used,
-                    "is_provider_usage": is_provider_usage,
-                    "input_tokens": stream_usage.input_tokens,
-                    "output_tokens": stream_usage.output_tokens,
-                    "cached_tokens": stream_usage.cached_tokens,
-                    "reasoning_tokens": stream_usage.reasoning_tokens,
-                })
-                .to_string(),
+                content: payload.to_string(),
                 is_final: false,
             }));
         }
@@ -1117,6 +1247,21 @@ impl AcpAgentAdapter {
         let stderr_tx = stream_tx.clone();
         let stderr_exec_id = executor_id.clone();
         let stderr_slot = Arc::clone(&result_slot);
+        let explicit_context_window = merged_env
+            .get("QIOQIO_ACP_CONTEXT_WINDOW")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_CONTEXT_WINDOW").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let explicit_multitask = merged_env
+            .get("QIOQIO_ACP_MULTITASK")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_ACP_MULTITASK").ok())
+            .and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => Some(true),
+                "0" | "false" | "no" | "off" => Some(false),
+                _ => None,
+            });
         let agent = AcpAgent::new(self.build_agent_spawn_config(&abs_cwd, merged_env))
         .with_debug(move |line, dir| {
             if matches!(dir, LineDirection::Stderr) {
@@ -1322,6 +1467,44 @@ impl AcpAgentAdapter {
                             "config_id": config_label,
                             "effort": requested_effort,
                             "value": value,
+                            "applied": applied,
+                        }),
+                    );
+                }
+                if let Some(ref cw_val) = explicit_context_window {
+                    let applied = apply_session_config_option_best_effort(
+                        &cx,
+                        &acp_session_id,
+                        SessionConfigId::new("context_window"),
+                        cw_val,
+                    )
+                    .await;
+                    emit_capability_event(
+                        &cap_tx,
+                        &cap_exec_id,
+                        json!({
+                            "type": "set_context_window",
+                            "config_id": "context_window",
+                            "value": cw_val,
+                            "applied": applied,
+                        }),
+                    );
+                }
+                if let Some(mt_val) = explicit_multitask {
+                    let applied = apply_session_config_bool_best_effort(
+                        &cx,
+                        &acp_session_id,
+                        SessionConfigId::new("multitask"),
+                        mt_val,
+                    )
+                    .await;
+                    emit_capability_event(
+                        &cap_tx,
+                        &cap_exec_id,
+                        json!({
+                            "type": "set_multitask",
+                            "config_id": "multitask",
+                            "value": mt_val,
                             "applied": applied,
                         }),
                     );
@@ -2078,5 +2261,127 @@ mod auth_error_tests {
         // Tracked canonical tool_name preserved over quoted query title
         assert_eq!(query_calls.len(), 2);
         assert_eq!(query_calls[1].0, "WebSearch");
+    }
+
+    #[test]
+    fn dispatch_session_notification_forwards_codebuddy_usage_categories_and_isolates_team_members() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use agent_client_protocol::v1::schema::SessionNotification;
+        use qioqio_core::EventPayload;
+        use tokio::sync::mpsc;
+
+        use super::super::adapter::StreamItem;
+        use super::{ActiveToolMap, dispatch_session_notification};
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let active: ActiveToolMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let usage_notif: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 58472,
+                "size": 300000,
+                "_meta": {
+                    "codebuddy.ai/usageByCategory": {
+                        "systemPrompt": 12000,
+                        "conversation": 34000,
+                        "tools": 9000,
+                        "mcp": 2472,
+                        "skills": 1000,
+                        "version": 1
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let member_msg: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Worker-A internal finding" },
+                "_meta": {
+                    "codebuddy.ai/memberEvent": {
+                        "teamName": "audit-team",
+                        "memberName": "worker-a",
+                        "agentId": "ag-1"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let lead_msg: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Lead summary" }
+            }
+        }))
+        .unwrap();
+
+        let team_info: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "session_info_update",
+                "_meta": {
+                    "codebuddy.ai/teamUpdate": {
+                        "type": "team_created",
+                        "teamName": "audit-team"
+                    }
+                }
+            }
+        }))
+        .unwrap();
+
+        let cmds_notif: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "compact", "description": "Compact conversation history" }
+                ]
+            }
+        }))
+        .unwrap();
+
+        for notif in [usage_notif, member_msg, lead_msg, team_info, cmds_notif] {
+            dispatch_session_notification(notif, &tx, "codebuddy", &active);
+        }
+
+        let mut stdout_chunks = Vec::new();
+        let mut usage_json: Option<serde_json::Value> = None;
+        let mut member_events = Vec::new();
+        let mut team_updates = Vec::new();
+        let mut avail_cmds = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                StreamItem::TextChunk(t) => stdout_chunks.push(t),
+                StreamItem::Event(EventPayload::ExternalAgentOutput { stream, content, .. }) => {
+                    match stream.as_str() {
+                        "usage" => usage_json = serde_json::from_str(&content).ok(),
+                        "team_member_event" => member_events.push(content),
+                        "team_update" => team_updates.push(content),
+                        "available_commands" => avail_cmds.push(content),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        assert_eq!(stdout_chunks, vec!["Lead summary".to_owned()]);
+        assert_eq!(member_events.len(), 1);
+        assert!(member_events[0].contains("Worker-A internal finding"));
+        assert_eq!(team_updates.len(), 1);
+        assert_eq!(avail_cmds.len(), 1);
+        let usage_val = usage_json.expect("usage event");
+        assert_eq!(usage_val["used"], 58472);
+        assert_eq!(usage_val["size"], 300000);
+        assert_eq!(usage_val["usage_by_category"]["systemPrompt"], 12000);
+        assert_eq!(usage_val["usage_by_category"]["skills"], 1000);
     }
 }

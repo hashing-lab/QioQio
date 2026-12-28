@@ -10,7 +10,21 @@ impl DesktopStore {
     /// Idempotently inserts or updates a `TimelineItem::ContextCompaction` card keyed by full
     /// `checkpoint_event_id`. Returns `true` when a new card was inserted, `false` when updated
     /// in place (preventing duplicates across Daemon replays, retries, and reconciliations).
-    pub(super) fn upsert_compaction_card_in_slice(items: &mut Vec<TimelineItem>, card: TimelineItem) -> bool {
+    ///
+    /// Never places a compaction card underneath an actively streaming `AssistantTurn` (otherwise
+    /// auto-scrolling pins the compaction card below the live stream cursor above the composer).
+    pub(in crate::state::app_state) fn upsert_compaction_card_in_slice(
+        items: &mut Vec<TimelineItem>,
+        card: TimelineItem,
+    ) -> bool {
+        Self::upsert_compaction_card_with_placement(items, card, false)
+    }
+
+    pub(in crate::state::app_state) fn upsert_compaction_card_with_placement(
+        items: &mut Vec<TimelineItem>,
+        card: TimelineItem,
+        place_before_trailing_turn: bool,
+    ) -> bool {
         let TimelineItem::ContextCompaction {
             id: new_id,
             checkpoint_event_id: new_ckpt,
@@ -27,18 +41,38 @@ impl DesktopStore {
             return true;
         };
 
-        for item in items.iter_mut() {
+        let trailing_turn_anchor = |slice: &[TimelineItem]| -> Option<usize> {
+            let last_turn_idx = slice
+                .iter()
+                .rposition(|it| matches!(it, TimelineItem::AssistantTurn { .. }))?;
+            let is_streaming = matches!(
+                &slice[last_turn_idx],
+                TimelineItem::AssistantTurn {
+                    is_streaming: true,
+                    ..
+                }
+            );
+            (is_streaming || place_before_trailing_turn).then_some(last_turn_idx)
+        };
+
+        if let Some(existing_idx) = items.iter().position(|item| {
+            matches!(
+                item,
+                TimelineItem::ContextCompaction {
+                    checkpoint_event_id,
+                    ..
+                } if *checkpoint_event_id == new_ckpt
+            )
+        }) {
             if let TimelineItem::ContextCompaction {
                 id,
-                checkpoint_event_id,
                 summary,
                 before_messages,
                 after_messages,
                 before_estimated_tokens,
                 after_estimated_tokens,
                 ..
-            } = item
-                && *checkpoint_event_id == new_ckpt
+            } = &mut items[existing_idx]
             {
                 *id = new_id;
                 if summary.trim().is_empty() && !new_summary.trim().is_empty() {
@@ -56,11 +90,17 @@ impl DesktopStore {
                 if after_estimated_tokens.is_none() && new_after_toks.is_some() {
                     *after_estimated_tokens = new_after_toks;
                 }
-                return false;
             }
+            if let Some(turn_idx) = trailing_turn_anchor(items)
+                && existing_idx > turn_idx
+            {
+                let moved = items.remove(existing_idx);
+                items.insert(turn_idx, moved);
+            }
+            return false;
         }
 
-        items.push(TimelineItem::ContextCompaction {
+        let new_card = TimelineItem::ContextCompaction {
             id: new_id,
             checkpoint_event_id: new_ckpt,
             summary: new_summary,
@@ -70,7 +110,12 @@ impl DesktopStore {
             after_estimated_tokens: new_after_toks,
             timestamp: new_ts,
             expanded: new_expanded,
-        });
+        };
+        if let Some(turn_idx) = trailing_turn_anchor(items) {
+            items.insert(turn_idx, new_card);
+        } else {
+            items.push(new_card);
+        }
         true
     }
 
@@ -274,11 +319,25 @@ impl DesktopStore {
                 timestamp: rec.timestamp.clone(),
                 expanded: false,
             };
-            Self::upsert_compaction_card_in_slice(&mut next_timeline, card);
+            Self::upsert_compaction_card_with_placement(
+                &mut next_timeline,
+                card,
+                rec.has_following_activity,
+            );
         }
 
         if let Some(est) = proj.active_context_tokens_est {
             next_thread.active_context_tokens_est = Some(est);
+            next_thread.context_used_tokens = est;
+        }
+        if let Some(lim) = proj.reported_context_limit_tokens
+            && lim > 0
+        {
+            next_thread.context_limit_tokens = lim;
+        }
+        if !proj.usage_by_category.is_empty() {
+            self.thread_context_breakdown
+                .insert(thread_id.to_owned(), proj.usage_by_category.clone());
         }
         if let Some(req_in) = proj.last_request_input_tokens {
             next_thread.last_input_tokens = Some(req_in);

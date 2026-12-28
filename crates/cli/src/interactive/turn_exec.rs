@@ -331,6 +331,7 @@ pub(crate) struct TurnRuntime {
     pub mock_script: Option<Arc<ScriptedMockLlm>>,
     pub plan_mode_active: bool,
     pub untrusted_repo: bool,
+    pub explicit_untrusted_repo: bool,
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub active_roster: Option<TeamRosterPreset>,
     pub llm_trace: Arc<crate::policy::LlmTraceSink>,
@@ -370,6 +371,10 @@ fn build_turn_task(
     }
     if rt.untrusted_repo {
         task.metadata.insert("untrusted_repo".to_owned(), json!(true));
+    }
+    if rt.explicit_untrusted_repo {
+        task.metadata
+            .insert("explicit_untrusted_repo".to_owned(), json!(true));
     }
     task
 }

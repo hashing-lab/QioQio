@@ -357,9 +357,32 @@ impl DesktopStore {
         } else {
             self.active_agent_backend
         };
-        self.acp_config_options.insert(backend, options);
+        if let Some(existing) = self.acp_config_options.get(&backend) {
+            let mut merged = existing.clone();
+            for mut incoming in options {
+                if let Some(prev) = merged.iter_mut().find(|o| o.id == incoming.id) {
+                    for ch in &mut incoming.choices {
+                        if ch.meta.is_none()
+                            && let Some(prev_ch) = prev
+                                .choices
+                                .iter()
+                                .find(|p| p.value.eq_ignore_ascii_case(&ch.value))
+                        {
+                            ch.meta = prev_ch.meta.clone();
+                        }
+                    }
+                    *prev = incoming;
+                } else {
+                    merged.push(incoming);
+                }
+            }
+            self.acp_config_options.insert(backend, merged);
+        } else {
+            self.acp_config_options.insert(backend, options);
+        }
         self.acp_probe_errors.remove(&backend);
         self.sync_active_thread_model_for_acp(backend);
+        self.refresh_persisted_thread_context_limits();
         self.reconcile_active_reasoning_effort();
     }
 
@@ -643,6 +666,7 @@ impl DesktopStore {
                 && !current_model.trim().is_empty()
                 && self.has_gateway_pool_model(&current_model))
         {
+            self.refresh_persisted_thread_context_limits();
             self.reconcile_active_reasoning_effort();
             return;
         }

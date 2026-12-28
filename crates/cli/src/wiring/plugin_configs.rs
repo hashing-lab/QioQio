@@ -678,9 +678,10 @@ pub(crate) fn build_m13_plugin_with_mux(
     if !m13.enable_dehydrator && !m13.lossless_valve_mode {
         cfg.enabled_tools.clear();
     }
+    let has_wall_budget = profile.safety.budget.max_wall_secs > 0;
     let slot_clock = SlotClockConfig {
-        enabled: m13.slot_clock_enabled,
-        total_budget_secs: Some(profile.safety.budget.max_wall_secs),
+        enabled: m13.slot_clock_enabled && has_wall_budget,
+        total_budget_secs: has_wall_budget.then_some(profile.safety.budget.max_wall_secs),
         salvage_threshold_pct: m13.salvage_threshold_pct.min(100),
         ..SlotClockConfig::default()
     };

@@ -251,33 +251,34 @@ impl HarnessPlugin for OutputCompressorPlugin {
         if self.slot_clock.enabled {
             let limits = ctx.session.budget_limits().await;
             let usage = ctx.session.budget_usage().await;
-            let total_secs = self
+            if let Some(total_secs) = self
                 .slot_clock
                 .total_budget_secs
+                .filter(|&s| s > 0)
                 .or((limits.max_wall_secs > 0).then_some(limits.max_wall_secs))
-                .unwrap_or(600);
-            let elapsed_secs = self
-                .slot_clock
-                .elapsed_secs_fn
-                .as_ref()
-                .map_or(usage.elapsed_secs, |f| f());
-            let remaining_secs = total_secs.saturating_sub(elapsed_secs);
-
-            parts.push(format!(
-                "[Clock: elapsed {}/{} · remaining {}]",
-                format_compact_duration(elapsed_secs),
-                format_compact_duration(total_secs),
-                format_compact_duration(remaining_secs)
-            ));
-
-            if total_secs > 0
-                && remaining_secs.saturating_mul(100)
-                    < total_secs.saturating_mul(u64::from(self.slot_clock.salvage_threshold_pct))
             {
+                let elapsed_secs = self
+                    .slot_clock
+                    .elapsed_secs_fn
+                    .as_ref()
+                    .map_or(usage.elapsed_secs, |f| f());
+                let remaining_secs = total_secs.saturating_sub(elapsed_secs);
+
                 parts.push(format!(
-                    "[SALVAGE_MODE] Remaining wall budget < {}% — stop opening new branches and harvest/verify partial findings now.",
-                    self.slot_clock.salvage_threshold_pct
+                    "[Clock: elapsed {}/{} · remaining {}]",
+                    format_compact_duration(elapsed_secs),
+                    format_compact_duration(total_secs),
+                    format_compact_duration(remaining_secs)
                 ));
+
+                if remaining_secs.saturating_mul(100)
+                    < total_secs.saturating_mul(u64::from(self.slot_clock.salvage_threshold_pct))
+                {
+                    parts.push(format!(
+                        "[SALVAGE_MODE] Remaining wall budget < {}% — stop opening new branches and harvest/verify partial findings now.",
+                        self.slot_clock.salvage_threshold_pct
+                    ));
+                }
             }
         }
 

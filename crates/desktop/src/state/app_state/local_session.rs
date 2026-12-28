@@ -83,6 +83,17 @@ impl DesktopStore {
         match output {
             LocalSessionOutput::LocalStatus { status } => {
                 self.set_thread_scenario(thread_id, &status.scenario);
+                if (status.context_used_tokens > 0 || status.context_window_tokens > 0)
+                    && let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+                {
+                    if status.context_used_tokens > 0 && t.active_context_tokens_est.is_none() {
+                        t.active_context_tokens_est = Some(status.context_used_tokens);
+                        t.context_used_tokens = status.context_used_tokens;
+                    }
+                    if status.context_window_tokens > 0 && t.context_limit_tokens == 0 {
+                        t.context_limit_tokens = status.context_window_tokens;
+                    }
+                }
                 self.local_session_status
                     .insert(thread_id.to_owned(), status);
             }

@@ -109,7 +109,9 @@ impl Tool for WebSearchTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
-        if matches!(self.config.egress_policy, WebEgressPolicy::Offline) {
+        if matches!(self.config.egress_policy, WebEgressPolicy::Offline)
+            && !super::egress::is_egress_key_approved("web_search")
+        {
             return Ok(ToolOutput::err(
                 "web_search blocked: outbound web access is disabled by offline egress policy.",
             ));

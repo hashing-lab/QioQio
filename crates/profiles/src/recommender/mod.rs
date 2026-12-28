@@ -547,7 +547,9 @@ fn build_compact_classifier_prompt(input: &RecommendInput) -> String {
     )
 }
 
-pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
+/// Returns the canonical `plugins.enabled` list for built-in scenario profiles,
+/// or `None` for custom/unknown scenario names.
+pub fn known_default_plugins_for_scenario(scenario_profile: &str) -> Option<Vec<String>> {
     let normalized = normalize_scenario_name(scenario_profile);
     let ids: &[&str] = match normalized.as_str() {
         "infinity" => &[
@@ -564,6 +566,7 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m11_multi_agent_orchestrator",
             "m12_temporary_scaffolds",
             "m13_output_compressor",
+            "m15_fact_cloud",
         ],
         "minimal" => &[
             "m02_progressive_skills",
@@ -571,6 +574,19 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m06_sandbox_isolation",
             "m10_safety_guard",
             "m13_output_compressor",
+        ],
+        "commander" => &[
+            "m01_exact_search",
+            "m02_progressive_skills",
+            "m04_state_blackboard",
+            "m05_context_hygiene",
+            "m06_sandbox_isolation",
+            "m07_deterministic_verifier",
+            "m09_model_router",
+            "m10_safety_guard",
+            "m11_multi_agent_orchestrator",
+            "m13_output_compressor",
+            "m15_fact_cloud",
         ],
         "cyber" => &[
             "m01_exact_search",
@@ -583,6 +599,7 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m11_multi_agent_orchestrator",
             "m13_output_compressor",
             "m14_frontier_ledger",
+            "m15_fact_cloud",
         ],
         "code-audit" => &[
             "m01_exact_search",
@@ -597,6 +614,7 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m12_temporary_scaffolds",
             "m13_output_compressor",
             "m14_frontier_ledger",
+            "m15_fact_cloud",
         ],
         "general-collab-proposal" => &[
             "m02_progressive_skills",
@@ -629,11 +647,13 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m11_multi_agent_orchestrator",
             "m13_output_compressor",
             "m14_frontier_ledger",
+            "m15_fact_cloud",
         ],
         "zero-day-audit" => &[
             "m01_exact_search",
             "m02_progressive_skills",
             "m05_context_hygiene",
+            "m06_sandbox_isolation",
             "m07_deterministic_verifier",
             "m08_clean_critic",
             "m09_model_router",
@@ -644,7 +664,7 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m16_asset_space",
             "m17_radix_control",
         ],
-        _ => &[
+        "software-dev" => &[
             "m01_exact_search",
             "m02_progressive_skills",
             "m03_deferred_tools",
@@ -658,6 +678,143 @@ pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
             "m12_temporary_scaffolds",
             "m13_output_compressor",
         ],
+        _ => return None,
     };
-    ids.iter().map(|id| (*id).to_owned()).collect()
+    Some(ids.iter().map(|id| (*id).to_owned()).collect())
+}
+
+pub fn default_plugins_for_scenario(scenario_profile: &str) -> Vec<String> {
+    known_default_plugins_for_scenario(scenario_profile)
+        .unwrap_or_else(|| known_default_plugins_for_scenario("software-dev").expect("software-dev"))
+}
+
+/// Returns scenario-specific boolean plugin config overrides that differ from the base
+/// `PluginConfigs` defaults (kept in 1:1 sync with `profiles/scenarios/*.toml`).
+pub fn default_plugin_bool_options_for_scenario(
+    scenario_profile: &str,
+) -> &'static [(&'static str, bool)] {
+    let normalized = normalize_scenario_name(scenario_profile);
+    match normalized.as_str() {
+        "code-audit" | "deep-research" => &[("m15_fact_cloud.auto_harvest_m14_on_stop", true)],
+        "zero-day-audit" => &[("m15_fact_cloud.allow_agent_writes", false)],
+        "cyber" => &[
+            ("m10_safety_guard.redact_secrets_in_output", false),
+            ("m15_fact_cloud.allow_agent_writes", false),
+            ("m15_fact_cloud.auto_harvest_m14_on_stop", true),
+        ],
+        "general-collab-proposal" => &[("m10_safety_guard.require_hitl_for_high_risk", false)],
+        _ => &[],
+    }
+}
+
+/// Looks up a scenario-specific boolean plugin option default (`"<module_id>.<toml_key>"`).
+pub fn default_plugin_bool_option_for_scenario(
+    scenario_profile: &str,
+    option_key: &str,
+) -> Option<bool> {
+    default_plugin_bool_options_for_scenario(scenario_profile)
+        .iter()
+        .find(|(k, _)| *k == option_key)
+        .map(|(_, v)| *v)
+}
+
+#[cfg(test)]
+mod default_plugin_sync_tests {
+    use super::{default_plugin_bool_option_for_scenario, default_plugins_for_scenario};
+
+    const SYNCED_SCENARIOS: &[&str] = &[
+        "code-audit",
+        "commander",
+        "cyber",
+        "deep-research",
+        "general-collab-proposal",
+        "infinity",
+        "minimal",
+        "research-fast",
+        "software-dev",
+        "zero-day-audit",
+    ];
+
+    const TRACKED_BOOL_OPTIONS: &[(&str, bool)] = &[
+        ("m01_exact_search.enable_ast_grep", true),
+        ("m03_deferred_tools.enable_codemode", true),
+        ("m05_context_hygiene.pin_safety_rules", true),
+        ("m08_clean_critic.verify_citations", true),
+        ("m08_clean_critic.anonymize_author", true),
+        ("m09_model_router.enable_reasoning_sandwich", true),
+        ("m10_safety_guard.require_hitl_for_high_risk", true),
+        ("m10_safety_guard.redact_secrets_in_output", true),
+        ("m10_safety_guard.protect_existing_tests", true),
+        ("m11_multi_agent_orchestrator.subagent_to_leader_messaging", true),
+        ("m11_multi_agent_orchestrator.leader_to_subagent_steering", true),
+        ("m11_multi_agent_orchestrator.allow_mixed_acp_native", true),
+        ("m12_temporary_scaffolds.loop_detection_enabled", true),
+        ("m12_temporary_scaffolds.reflector_enabled", true),
+        ("m15_fact_cloud.inject_session_hint", true),
+        ("m15_fact_cloud.allow_agent_writes", true),
+        ("m15_fact_cloud.auto_harvest_m14_on_stop", false),
+        ("m16_asset_space.inject_session_hint", true),
+        ("m16_asset_space.allow_agent_writes", true),
+    ];
+
+    #[test]
+    fn default_plugins_match_canonical_scenario_tomls() {
+        let scenarios_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../profiles/scenarios");
+        for scenario in SYNCED_SCENARIOS {
+            let path = scenarios_dir.join(format!("{scenario}.toml"));
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            let doc: toml::Value = toml::from_str(&raw).expect("valid scenario toml");
+            let expected: Vec<String> = doc
+                .get("plugins")
+                .and_then(|p| p.get("enabled"))
+                .and_then(toml::Value::as_array)
+                .expect("plugins.enabled array")
+                .iter()
+                .filter_map(toml::Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            assert_eq!(
+                default_plugins_for_scenario(scenario),
+                expected,
+                "default_plugins_for_scenario({scenario:?}) drifted from {}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn default_plugin_bool_options_match_canonical_scenario_tomls() {
+        let scenarios_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../profiles/scenarios");
+        for scenario in SYNCED_SCENARIOS {
+            let path = scenarios_dir.join(format!("{scenario}.toml"));
+            let raw = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", path.display()));
+            let doc: toml::Value = toml::from_str(&raw).expect("valid scenario toml");
+            let cfg_tbl = doc
+                .get("plugins")
+                .and_then(|p| p.get("config"))
+                .and_then(toml::Value::as_table);
+
+            for &(full_key, base_default) in TRACKED_BOOL_OPTIONS {
+                let (mod_id, opt_key) = full_key.split_once('.').expect("module.option key");
+                let toml_val = cfg_tbl
+                    .and_then(|cfg| cfg.get(mod_id))
+                    .and_then(toml::Value::as_table)
+                    .and_then(|m| m.get(opt_key))
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(base_default);
+                let actual = default_plugin_bool_option_for_scenario(scenario, full_key)
+                    .unwrap_or(base_default);
+                assert_eq!(
+                    actual,
+                    toml_val,
+                    "default_plugin_bool_option_for_scenario({scenario:?}, {full_key:?}) drifted from {}",
+                    path.display()
+                );
+            }
+        }
+    }
 }

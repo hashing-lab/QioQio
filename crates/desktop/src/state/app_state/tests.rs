@@ -450,12 +450,14 @@ fn reasoning_effort_support_respects_model_and_acp_capabilities() {
                 label: "Low".into(),
                 description: None,
                 group: None,
+                meta: None,
             },
             AcpConfigChoice {
                 value: "medium".into(),
                 label: "Medium".into(),
                 description: None,
                 group: None,
+                meta: None,
             },
         ],
     }];
@@ -2893,4 +2895,94 @@ fn create_standalone_thread_allocates_clean_dir_and_inherits_preferences() {
     store.delete_thread(&tid2);
     assert!(!wd1.exists());
     assert!(!wd2.exists());
+}
+
+#[test]
+fn compaction_card_never_pins_below_streaming_or_following_turn() {
+    let mut timeline = vec![
+        TimelineItem::UserMessage {
+            id: "u-1".into(),
+            text: "Start scan".into(),
+            chips: Vec::new(),
+            timestamp: "00:16".into(),
+            target_member_handles: Vec::new(),
+        },
+        TimelineItem::AssistantTurn {
+            id: "turn-live".into(),
+            model_id: "hy4.1-flash".into(),
+            agent_backend: Some(AgentBackend::AcpCodeBuddy),
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: true,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        },
+    ];
+
+    let card = TimelineItem::ContextCompaction {
+        id: "compact-ckpt-1".into(),
+        checkpoint_event_id: "ckpt-1".into(),
+        summary: "Auto compacted".into(),
+        before_messages: 359,
+        after_messages: 6,
+        before_estimated_tokens: Some(260_700),
+        after_estimated_tokens: Some(9_400),
+        timestamp: "00:16".into(),
+        expanded: false,
+    };
+
+    // 1. Inserting while a turn is actively streaming places the card BEFORE the streaming turn.
+    assert!(DesktopStore::upsert_compaction_card_in_slice(&mut timeline, card.clone()));
+    assert!(matches!(&timeline[0], TimelineItem::UserMessage { id, .. } if id == "u-1"));
+    assert!(matches!(
+        &timeline[1],
+        TimelineItem::ContextCompaction { checkpoint_event_id, .. } if checkpoint_event_id == "ckpt-1"
+    ));
+    assert!(matches!(&timeline[2], TimelineItem::AssistantTurn { id, .. } if id == "turn-live"));
+
+    // 2. If a persisted timeline previously stranded the card AFTER a completed turn whose events
+    //    followed the checkpoint, reconciling relocates it cleanly before that turn.
+    timeline.swap(1, 2);
+    if let TimelineItem::AssistantTurn { is_streaming, .. } = &mut timeline[1] {
+        *is_streaming = false;
+    }
+    assert!(matches!(&timeline[2], TimelineItem::ContextCompaction { .. }));
+    assert!(!DesktopStore::upsert_compaction_card_with_placement(
+        &mut timeline,
+        card,
+        true
+    ));
+    assert!(matches!(
+        &timeline[1],
+        TimelineItem::ContextCompaction { checkpoint_event_id, .. } if checkpoint_event_id == "ckpt-1"
+    ));
+    assert!(matches!(&timeline[2], TimelineItem::AssistantTurn { id, .. } if id == "turn-live"));
+
+    // 3. `insert_before_trailing_streaming_turn` keeps manual CheckpointMarker / ErrorBanner
+    //    above a live streaming AssistantTurn and appends normally when idle.
+    if let TimelineItem::AssistantTurn { is_streaming, .. } = &mut timeline[2] {
+        *is_streaming = true;
+    }
+    super::turn_projection::insert_before_trailing_streaming_turn(
+        &mut timeline,
+        TimelineItem::CheckpointMarker {
+            id: "cp-manual".into(),
+            turn_index: 1,
+            git_ref: "abc1234".into(),
+            files_changed: 2,
+            added: 10,
+            removed: 3,
+            summary: "manual".into(),
+        },
+    );
+    assert!(matches!(&timeline[2], TimelineItem::CheckpointMarker { id, .. } if id == "cp-manual"));
+    assert!(matches!(&timeline[3], TimelineItem::AssistantTurn { id, .. } if id == "turn-live"));
 }

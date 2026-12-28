@@ -1193,6 +1193,10 @@ async fn execute_external_with_guards_recovers_after_acp_permission_deny_cancel(
     let second_prompt = seen_second_prompt.lock().unwrap().clone().unwrap();
     assert!(second_prompt.contains("[Policy Recovery 1/2]"));
     assert!(second_prompt.contains("blocked host"));
+    assert!(
+        second_prompt.contains("Analyze incident"),
+        "permission-deny recovery must preserve the original user prompt across fresh ACP sessions"
+    );
 }
 
 #[test]
@@ -1333,4 +1337,328 @@ fn m10_relaxation_allows_acp_scratch_roots_benign_env_launch_and_web_prose_while
         guard.evaluate_blackboard_and_workspace(&cat_passwd),
         AcpPermissionDecision::Deny { .. }
     ));
+
+    // Key-name-only env pipelines (e.g. `env | cut -d= -f1 | grep ...`) must NOT false-trigger env-dump,
+    // while value-leaking variants (`cut -d= -f2`, `env > leak.txt | cut -d= -f1`) stay flagged.
+    for safe_cmd in [
+        "env | cut -d= -f1 | grep -iE 'rpc|eth|chain|node|api' | head -40",
+        "env | awk -F= '{print $1}' | sort",
+        "env | sed 's/=.*//' | head -20",
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "env-names".to_owned(),
+            title: "Bash".to_owned(),
+            tool_name: Some("Bash".to_owned()),
+            tool_kind: Some("execute".to_owned()),
+            locations: Vec::new(),
+            raw_input: Some(json!({"command": safe_cmd})),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(
+                guard.evaluate_blackboard_and_workspace(&req),
+                AcpPermissionDecision::Approve { .. }
+            ),
+            "key-name-only env pipeline must be allowed: {safe_cmd}"
+        );
+    }
+    for unsafe_cmd in [
+        "env | cut -d= -f2",
+        "env | cut -d= -f1,2",
+        "env > /tmp/leak.txt | cut -d= -f1",
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "env-vals".to_owned(),
+            title: "Bash".to_owned(),
+            tool_name: Some("Bash".to_owned()),
+            tool_kind: Some("execute".to_owned()),
+            locations: Vec::new(),
+            raw_input: Some(json!({"command": unsafe_cmd})),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(
+                guard.evaluate_blackboard_and_workspace(&req),
+                AcpPermissionDecision::Deny { .. }
+            ),
+            "value-leaking env pipeline must remain flagged: {unsafe_cmd}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn delegate_hitl_escalates_soft_m10_blocks_to_approval_card_and_honors_m10_disable() {
+    use std::sync::{Arc, Mutex};
+
+    use qioqio_core::{CoreResult, SessionId};
+    use qioqio_plugins::m10_safety_guard::{
+        ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
+    };
+
+    struct RecordingHitl {
+        reasons: Arc<Mutex<Vec<String>>>,
+        approve: bool,
+    }
+    #[async_trait::async_trait]
+    impl HitlApprover for RecordingHitl {
+        async fn request_approval(&self, req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+            self.reasons.lock().unwrap().push(req.reason);
+            Ok(ApprovalResponse {
+                approved: self.approve,
+                note: (!self.approve).then(|| "denied by operator".to_owned()),
+            })
+        }
+        async fn ask_user(&self, _req: AskUserRequest) -> CoreResult<AskUserResponse> {
+            Ok(AskUserResponse {
+                answered: true,
+                answer: "ok".to_owned(),
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("acp_hitl_escalate");
+    let ws = tmp.path().join("ws");
+    let outside = tmp.path().join("outside_notes.txt");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join(".env"), "API_KEY=secret\n").unwrap();
+    std::fs::write(&outside, "non-sensitive external notes\n").unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    // 1. Desktop interactive mode (`fail_closed = false`, `m10_safety_guard` enabled):
+    //    env-dump, `rm -rf`, and non-sensitive out-of-scope access MUST pop High-Risk HITL cards
+    //    instead of silently rejecting, while `.env` / `/etc/passwd` / `docker.sock` / metadata
+    //    remain unconditional hard-blocks.
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.mode = "guard".to_owned();
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.sandbox.network_allowed = true;
+    profile.sandbox.allow_external_reads = false;
+    profile.safety.network_mode = qioqio_profiles::NetworkPolicy::Unrestricted;
+    profile.plugins.config.m10_safety_guard.fail_closed = false;
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+    let reasons = Arc::new(Mutex::new(Vec::new()));
+    let hitl_yes: Arc<dyn HitlApprover> = Arc::new(RecordingHitl {
+        reasons: Arc::clone(&reasons),
+        approve: true,
+    });
+    let sid = SessionId::from_string("s-hitl-escalate");
+
+    for (id, title, name, kind, locs, raw) in [
+        (
+            "env-dump",
+            "Bash",
+            "Bash",
+            "execute",
+            vec![],
+            json!({"command": "env | grep API"}),
+        ),
+        (
+            "rm-rf",
+            "Bash",
+            "Bash",
+            "execute",
+            vec![],
+            json!({"command": "rm -rf ./tmp_build"}),
+        ),
+        (
+            "outside-read",
+            "Read outside",
+            "Read",
+            "read",
+            vec![outside.clone()],
+            json!({"path": outside.display().to_string()}),
+        ),
+        (
+            "outside-write",
+            "Write outside",
+            "Write",
+            "edit",
+            vec![outside.clone()],
+            json!({"path": outside.display().to_string(), "content": "hi"}),
+        ),
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: id.to_owned(),
+            title: title.to_owned(),
+            tool_name: Some(name.to_owned()),
+            tool_kind: Some(kind.to_owned()),
+            locations: locs,
+            raw_input: Some(raw),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(
+                guard.evaluate_delegate_hitl(req, "worker", &sid, &hitl_yes).await,
+                AcpPermissionDecision::Approve { .. }
+            ),
+            "interactive DelegateHitl must escalate {id} to approval card and approve when user accepts"
+        );
+    }
+    let recorded = reasons.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4, "all 4 soft-blocked actions must prompt HITL");
+    assert!(
+        recorded.iter().all(|r| r.starts_with("High-risk action:")),
+        "soft-block escalations must surface as High-Risk cards even in Auto mode: {recorded:?}"
+    );
+
+    // Sensitive credential files, OS secrets, docker.sock, and cloud metadata MUST ALSO
+    // escalate to High-Risk HITL approval cards in interactive mode (NEVER silent hard-block),
+    // approving when operator approves and denying when operator denies.
+    let deny_reasons = Arc::new(Mutex::new(Vec::new()));
+    let hitl_no: Arc<dyn HitlApprover> = Arc::new(RecordingHitl {
+        reasons: Arc::clone(&deny_reasons),
+        approve: false,
+    });
+    reasons.lock().unwrap().clear();
+    for (id, title, name, kind, locs, raw) in [
+        (
+            "env-file",
+            "Read .env",
+            "Read",
+            "read",
+            vec![ws.join(".env")],
+            json!({"path": ".env"}),
+        ),
+        (
+            "etc-passwd",
+            "Bash",
+            "Bash",
+            "execute",
+            vec![],
+            json!({"command": "cat /etc/passwd"}),
+        ),
+        (
+            "docker-sock",
+            "Bash",
+            "Bash",
+            "execute",
+            vec![],
+            json!({"command": "ls /var/run/docker.sock"}),
+        ),
+        (
+            "meta-ssrf",
+            "Bash",
+            "Bash",
+            "execute",
+            vec![],
+            json!({"command": "curl http://169.254.169.254/latest/meta-data/"}),
+        ),
+    ] {
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: id.to_owned(),
+            title: title.to_owned(),
+            tool_name: Some(name.to_owned()),
+            tool_kind: Some(kind.to_owned()),
+            locations: locs,
+            raw_input: Some(raw),
+            options: Vec::new(),
+        };
+        assert!(
+            matches!(
+                guard
+                    .evaluate_delegate_hitl(req.clone(), "worker", &sid, &hitl_yes)
+                    .await,
+                AcpPermissionDecision::Approve { .. }
+            ),
+            "interactive DelegateHitl must ask user and approve {id} when user accepts"
+        );
+        assert!(
+            matches!(
+                guard
+                    .evaluate_delegate_hitl(req, "worker", &sid, &hitl_no)
+                    .await,
+                AcpPermissionDecision::Deny { .. }
+            ),
+            "interactive DelegateHitl must deny {id} when user rejects"
+        );
+    }
+    let escalated_sensitive = reasons.lock().unwrap().clone();
+    assert_eq!(
+        escalated_sensitive.len(),
+        4,
+        "all 4 sensitive/redline hits must prompt High-Risk HITL"
+    );
+    assert!(
+        escalated_sensitive
+            .iter()
+            .all(|r| r.starts_with("High-risk action:")),
+        "sensitive/redline prompts must be High-Risk cards: {escalated_sensitive:?}"
+    );
+    assert_eq!(deny_reasons.lock().unwrap().len(), 4);
+
+    // 2. Explicitly disabling `m10_safety_guard` in Guard mode turns off M10's soft/path/high-risk
+    //    guards while still prompting High-Risk HITL for container/SSRF substrate targets (`docker.sock`, metadata).
+    let mut m10_off = profile.clone();
+    m10_off.plugins.enabled.retain(|id| id != "m10_safety_guard");
+    let guard_off = AcpPolicyGuard::from_profile(&m10_off, &canon_ws).unwrap();
+    reasons.lock().unwrap().clear();
+    let rm_req = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "rm-off".to_owned(),
+        title: "Bash".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"command": "rm -rf ./tmp_build"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard_off.evaluate_delegate_hitl(rm_req, "worker", &sid, &hitl_yes).await,
+        AcpPermissionDecision::Approve { .. }
+    ));
+    let off_reasons = reasons.lock().unwrap().clone();
+    assert_eq!(off_reasons.len(), 1);
+    assert!(
+        !off_reasons[0].starts_with("High-risk action:"),
+        "with M10 disabled, rm -rf falls through to normal HITL (not M10 high-risk gate): {off_reasons:?}"
+    );
+
+    reasons.lock().unwrap().clear();
+    let meta_req = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "meta-off".to_owned(),
+        title: "Bash".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"command": "curl http://169.254.169.254/latest/meta-data/"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard_off.evaluate_delegate_hitl(meta_req, "worker", &sid, &hitl_yes).await,
+        AcpPermissionDecision::Approve { .. }
+    ));
+    let meta_reasons = reasons.lock().unwrap().clone();
+    assert_eq!(meta_reasons.len(), 1);
+    assert!(meta_reasons[0].starts_with("High-risk action:"));
+
+    // 3. StrictUntrusted (`--untrusted-repo`) STILL hard-blocks without invoking HITL.
+    let mut strict_profile = profile.clone();
+    strict_profile.sandbox.mode = "strict_untrusted".to_owned();
+    let strict_guard = AcpPolicyGuard::from_profile(&strict_profile, &canon_ws).unwrap();
+    reasons.lock().unwrap().clear();
+    let strict_env = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "strict-env".to_owned(),
+        title: "Read .env".to_owned(),
+        tool_name: Some("Read".to_owned()),
+        tool_kind: Some("read".to_owned()),
+        locations: vec![ws.join(".env")],
+        raw_input: Some(json!({"path": ".env"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        strict_guard.evaluate_delegate_hitl(strict_env, "worker", &sid, &hitl_yes).await,
+        AcpPermissionDecision::Deny { .. }
+    ));
+    assert!(
+        reasons.lock().unwrap().is_empty(),
+        "strict_untrusted must stay fail-closed without prompting HITL"
+    );
 }

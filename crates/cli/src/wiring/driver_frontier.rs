@@ -176,7 +176,11 @@ impl FrontierDriverConfig {
         } else {
             max_steps_per_probe
         };
-        let max_waves = (budget.max_steps / step_divisor).clamp(4, 64);
+        let max_waves = if budget.max_steps == 0 {
+            64
+        } else {
+            (budget.max_steps / step_divisor).clamp(4, 64)
+        };
         let static_system_prefix = profile
             .model
             .static_system_prefix

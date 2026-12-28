@@ -36,9 +36,9 @@ pinned_constraints = [
 ]
 
 [safety.budget]
-max_steps = 400
+max_steps = 0
 max_tokens = 50000000
-max_wall_secs = 7200
+max_wall_secs = 0
 
 [plugins]
 max_stop_retries = 3

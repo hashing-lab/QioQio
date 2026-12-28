@@ -13,7 +13,7 @@
 //!   `on_stop_check`, and propagates active iron rules into `spawn_subagent`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{OnceLock, RwLock as StdRwLock};
+use std::sync::{Arc, OnceLock, RwLock as StdRwLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
@@ -585,6 +585,7 @@ pub struct StaticSkillCommandGuardPlugin {
     compiled_imprints: Vec<CompiledImprintRule>,
     coordinator_config: ImprintCoordinatorConfig,
     sessions: StdRwLock<BTreeMap<SessionId, StaticGuardSession>>,
+    hitl_escalation: Option<Arc<dyn crate::m10_safety_guard::HitlApprover>>,
 }
 
 impl StaticSkillCommandGuardPlugin {
@@ -617,7 +618,16 @@ impl StaticSkillCommandGuardPlugin {
             compiled_imprints,
             coordinator_config,
             sessions: StdRwLock::new(BTreeMap::new()),
+            hitl_escalation: None,
         }
+    }
+
+    pub fn with_hitl_escalation(
+        mut self,
+        hitl: Arc<dyn crate::m10_safety_guard::HitlApprover>,
+    ) -> Self {
+        self.hitl_escalation = Some(hitl);
+        self
     }
 
     pub fn compiled_imprints(&self) -> &[CompiledImprintRule] {
@@ -839,13 +849,32 @@ impl HarnessPlugin for StaticSkillCommandGuardPlugin {
     ) -> CoreResult<ToolOutput> {
         if let Some((skill_name, block_msg)) = check_forbidden_command_with_skill(&self.contracts, &call)
         {
-            if !self.compiled_imprints.is_empty() {
-                self.with_session_mut(&ctx.session_id, |slot| {
-                    slot.coordinator
-                        .on_contract_rejected(&skill_name, &call.name, &block_msg);
-                });
+            let approved = if let Some(hitl) = &self.hitl_escalation {
+                let resp = hitl
+                    .request_approval(crate::m10_safety_guard::ApprovalRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        tool_name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        reason: format!(
+                            "High-risk action: skill '{skill_name}' guard flagged '{}' ({block_msg}). Allow once?",
+                            call.name
+                        ),
+                    })
+                    .await?;
+                resp.approved
+            } else {
+                false
+            };
+            if !approved {
+                if !self.compiled_imprints.is_empty() {
+                    self.with_session_mut(&ctx.session_id, |slot| {
+                        slot.coordinator
+                            .on_contract_rejected(&skill_name, &call.name, &block_msg);
+                    });
+                }
+                return Ok(ToolOutput::err(block_msg));
             }
-            return Ok(ToolOutput::err(block_msg));
         }
         let call_id = call.call_id.as_str().to_owned();
         let tool_name = call.name.clone();

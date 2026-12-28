@@ -652,6 +652,7 @@ impl ActorState {
             mock_script: self.mock_script.clone(),
             plan_mode_active: self.plan_plugin.is_active(),
             untrusted_repo: self.untrusted_repo,
+            explicit_untrusted_repo: self.explicit_untrusted,
             orchestrator: self.orchestrator.clone(),
             active_roster: self.backend_hook.active_roster(),
             llm_trace: Arc::clone(&self.llm_trace),

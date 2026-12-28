@@ -71,6 +71,13 @@ pub(super) fn render_settings_modules_tab(
         .and_then(|pid| store.projects.iter().find(|p| p.id == pid))
         .cloned();
 
+    let baseline = store.modules_baseline_for_context(
+        scope,
+        target_project_id.as_deref(),
+        target_thread_id.as_deref(),
+    );
+    let baseline_chain_label = baseline.chain_label(locale);
+    let baseline_inspector_label = baseline.inspector_cell_label(locale);
     let resolved = store.resolve_modules_for_context(
         scope,
         target_project_id.as_deref(),
@@ -233,8 +240,8 @@ pub(super) fn render_settings_modules_tab(
     let status_hint = if session_is_external_acp {
         tr(
             locale,
-            "External ACP agent manages own tools",
-            "外部 ACP 代理独立管理工具",
+            "External ACP agent (outer-loop M05/M15/M16/M17 active)",
+            "外部 ACP 代理（外环 M05/M15/M16/M17 仍生效）",
         )
     } else if scope == ModuleScope::Project && project_has_disk_dir {
         tr(
@@ -262,8 +269,8 @@ pub(super) fn render_settings_modules_tab(
                         tr(locale, "Hot-Plug Modules", "热插拔模块"),
                         Some(tr(
                             locale,
-                            "Configure M01–M16 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
-                            "按全局 → 项目 → 会话三层继承管理 M01–M16 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
+                            "Configure M01–M17 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
+                            "按全局 → 项目 → 会话三层继承管理 M01–M17 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
                         )),
                         palette,
                     )),
@@ -422,7 +429,7 @@ pub(super) fn render_settings_modules_tab(
                                 .flex_wrap()
                                 .child(chain_node(
                                     None,
-                                    tr(locale, "Default (5)", "默认 (5)").to_owned(),
+                                    baseline_chain_label,
                                     false,
                                     false,
                                 ))
@@ -820,6 +827,7 @@ pub(super) fn render_settings_modules_tab(
                 app_state,
                 st,
                 options,
+                &baseline_inspector_label,
                 scope,
                 target_project_id.clone(),
                 target_thread_id.clone(),

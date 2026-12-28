@@ -546,6 +546,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
             .chain([
+                // Mount M06 BEFORE M10 so M06's tiered HITL (Allow once / Allow for session /
+                // Deny) handles out-of-workspace writes and credentials first and propagates
+                // approved paths to M10 without double-prompting or silent shadowing.
+                "m06_sandbox_isolation",
                 "m10_safety_guard",
                 "m04_state_blackboard",
                 "m14_frontier_ledger",
@@ -561,6 +565,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         !matches!(
                             *id,
                             "m13_output_compressor"
+                                | "m06_sandbox_isolation"
                                 | "m10_safety_guard"
                                 | "m04_state_blackboard"
                                 | "m14_frontier_ledger"
@@ -717,17 +722,24 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_imprint_mode(resolved_imprint_mode)
                     .with_inject_forced_skill_body(resolved_inject_forced_body)
                     .with_max_active_imprints_per_turn(m02.max_active_imprints_per_turn);
-                let plugin = Arc::new(
-                    ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
-                        skill_roots,
-                        overlay_roots,
-                        agents_md_paths: m02.agents_md_paths.iter().map(PathBuf::from).collect(),
-                        max_agents_md_lines: 100,
-                        max_agents_md_bytes: m02.max_inline_skill_bytes,
-                        max_index_skills: 64,
-                    })
-                    .with_policy_options(policy_opts),
-                );
+                let interactive_hitl_escalation = !profile.plugins.config.m10_safety_guard.fail_closed
+                    && !matches!(
+                        super::plugin_configs::resolve_sandbox_mode(profile),
+                        qioqio_sandbox::SandboxMode::StrictUntrusted
+                    );
+                let mut m02_plugin = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+                    skill_roots,
+                    overlay_roots,
+                    agents_md_paths: m02.agents_md_paths.iter().map(PathBuf::from).collect(),
+                    max_agents_md_lines: 100,
+                    max_agents_md_bytes: m02.max_inline_skill_bytes,
+                    max_index_skills: 64,
+                })
+                .with_policy_options(policy_opts);
+                if interactive_hitl_escalation {
+                    m02_plugin = m02_plugin.with_hitl_escalation(Arc::clone(&hitl));
+                }
+                let plugin = Arc::new(m02_plugin);
                 if !builtin_skills.is_empty() {
                     plugin.set_builtin_skill_roots(builtin_skills);
                 }
@@ -1189,6 +1201,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 let allowed_env_keys: BTreeSet<String> =
                     profile.safety.env_allowlist.iter().cloned().collect();
 
+                let escalate_policy_blocks_to_hitl = !m10.fail_closed
+                    && !matches!(
+                        super::plugin_configs::resolve_sandbox_mode(profile),
+                        qioqio_sandbox::SandboxMode::StrictUntrusted
+                    );
                 let cfg = SafetyGuardConfig {
                     allowed_paths,
                     writable_paths,
@@ -1208,8 +1225,10 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     },
                     capture_process_env: m10.redact_secrets_in_output,
                     max_tool_calls: None,
-                    max_steps_override: Some(profile.safety.budget.max_steps),
-                    max_tokens_override: Some(profile.safety.budget.max_tokens),
+                    max_steps_override: (profile.safety.budget.max_steps > 0)
+                        .then_some(profile.safety.budget.max_steps),
+                    max_tokens_override: (profile.safety.budget.max_tokens > 0)
+                        .then_some(profile.safety.budget.max_tokens),
                     require_approval_tools,
                     high_risk_command_patterns: high_risk,
                     require_hitl_for_high_risk: m10.require_hitl_for_high_risk,
@@ -1219,6 +1238,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     denied_command_patterns,
                     pin_safety_constraints: true,
                     redact_secrets_in_output: m10.redact_secrets_in_output,
+                    escalate_policy_blocks_to_hitl,
                 };
                 let approver = Arc::clone(&hitl);
                 let sg = Arc::new(
@@ -1228,7 +1248,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     ),
                 );
                 safety_guard_opt = Some(Arc::clone(&sg));
-                pm.mount(sg, &mut reg)?;
+                mount_maybe_standby(&pm, &mut reg, sg, is_standby)?;
             }
             "m11_multi_agent_orchestrator" => {
                 let m11_cfg = &profile.plugins.config.m11_multi_agent_orchestrator;

@@ -14,6 +14,10 @@ kind = "local"
 mode = "guard"
 writable_paths = ["."]
 
+[safety.budget]
+max_steps = 0
+max_wall_secs = 0
+
 [plugins]
 disabled_tools = ["browser_research"]
 enabled = [

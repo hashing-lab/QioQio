@@ -77,6 +77,7 @@ impl AppState {
                         this.store.acp_probe_errors.remove(&backend);
                         this.store.acp_config_options.insert(backend, options);
                         this.store.sync_active_thread_model_for_acp(backend);
+                        this.store.refresh_persisted_thread_context_limits();
                     }
                     Err(err) => {
                         this.store.acp_probe_errors.insert(backend, err);

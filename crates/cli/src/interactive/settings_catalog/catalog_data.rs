@@ -107,8 +107,8 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         section: SettingsSection::General,
         title_en: "Budget: Max Steps",
         title_zh: "预算上限：最大步数",
-        desc_en: "Maximum model/tool loop steps per turn (>= 1)",
-        desc_zh: "单轮最大执行步数上限 (>= 1)",
+        desc_en: "Maximum model/tool loop steps per turn (0 = unlimited)",
+        desc_zh: "单轮最大执行步数上限（0 = 不限）",
         kv_impact: KvCacheImpact::Live,
         durability: None,
     },
@@ -118,8 +118,8 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         section: SettingsSection::General,
         title_en: "Budget: Max Tokens",
         title_zh: "预算上限：最大 Token",
-        desc_en: "Maximum cumulative token budget per session (>= 1)",
-        desc_zh: "单次会话累计 Token 上限 (>= 1)",
+        desc_en: "Maximum cumulative token budget per session (0 = unlimited)",
+        desc_zh: "单次会话累计 Token 上限（0 = 不限）",
         kv_impact: KvCacheImpact::Live,
         durability: None,
     },
@@ -129,12 +129,12 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         section: SettingsSection::General,
         title_en: "Budget: Max Wall Seconds",
         title_zh: "预算上限：最长耗时(秒)",
-        desc_en: "Per-turn wall-clock timeout budget in seconds (>= 1)",
-        desc_zh: "单轮挂钟超时预算上限（秒，>= 1）",
+        desc_en: "Per-turn wall-clock timeout budget in seconds (0 = disabled; only security benchmarks enable by default)",
+        desc_zh: "单轮挂钟超时预算上限（秒，0 = 禁用；默认仅安全跑分场景启用）",
         kv_impact: KvCacheImpact::Live,
         durability: None,
     },
-    // 2. Harness Hot-Plug Modules (M01-M12)
+    // 2. Harness Hot-Plug Modules (M01-M17)
     SettingEntryMeta {
         id: "m01_exact_search",
         aliases: &["m01"],
@@ -520,6 +520,39 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         kv_impact: KvCacheImpact::ResetPrefix,
         durability: Some(DurabilityBadge::Substrate),
     },
+    SettingEntryMeta {
+        id: "m15_fact_cloud",
+        aliases: &["m15", "fact_cloud", "openfact"],
+        section: SettingsSection::Plugins,
+        title_en: "M15 Local Fact Cloud (OpenFact)",
+        title_zh: "M15 本地事实云 (OpenFact)",
+        desc_en: "Cross-session domain-agnostic facts, evidence refs & relation graphs",
+        desc_zh: "跨会话领域无关事实库、反假证伪边界与前置关系图",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m16_asset_space",
+        aliases: &["m16", "asset_space", "assets"],
+        section: SettingsSection::Plugins,
+        title_en: "M16 Asset Space",
+        title_zh: "M16 通用资产空间",
+        desc_en: "3-layer scoped asset store, deduplicated blobs, link matrix & secret isolation",
+        desc_zh: "三层作用域资产库、去重存储、关系矩阵与密钥隔离",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m17_radix_control",
+        aliases: &["m17", "radix_control", "radix"],
+        section: SettingsSection::Plugins,
+        title_en: "M17 Radix Control",
+        title_zh: "M17 基数控制与主动建图",
+        desc_en: "Passive observation, identity-scoped frontier reopening & KV-safe tail advisor",
+        desc_zh: "零手工工具被动观测、跨身份前沿重开与 KV 缓存保活控制",
+        kv_impact: KvCacheImpact::Live,
+        durability: Some(DurabilityBadge::Capability),
+    },
     // 3. Pluggable Infrastructure & Role Executors
     SettingEntryMeta {
         id: "sandbox_backend",
@@ -659,6 +692,10 @@ pub fn resolve_plugin_id(raw: &str) -> Option<&'static str> {
         "m11" | "m11_multi_agent_orchestrator" => Some("m11_multi_agent_orchestrator"),
         "m12" | "m12_temporary_scaffolds" | "scaffolds" => Some("m12_temporary_scaffolds"),
         "m13" | "m13_output_compressor" | "compressor" => Some("m13_output_compressor"),
+        "m14" | "m14_frontier_ledger" | "frontier_ledger" | "frontier" => Some("m14_frontier_ledger"),
+        "m15" | "m15_fact_cloud" | "fact_cloud" | "openfact" => Some("m15_fact_cloud"),
+        "m16" | "m16_asset_space" | "asset_space" | "assets" => Some("m16_asset_space"),
+        "m17" | "m17_radix_control" | "radix_control" | "radix" => Some("m17_radix_control"),
         _ => None,
     }
 }
@@ -669,8 +706,37 @@ pub fn plugin_durability(plugin_id: &str) -> DurabilityBadge {
         | "m07_deterministic_verifier"
         | "m08_clean_critic"
         | "m11_multi_agent_orchestrator"
-        | "m13_output_compressor" => DurabilityBadge::Capability,
+        | "m13_output_compressor"
+        | "m15_fact_cloud"
+        | "m16_asset_space"
+        | "m17_radix_control" => DurabilityBadge::Capability,
         "m12_temporary_scaffolds" => DurabilityBadge::Scaffold,
         _ => DurabilityBadge::Substrate,
+    }
+}
+
+#[cfg(test)]
+mod plugin_parity_tests {
+    use super::{catalog_meta, resolve_plugin_id};
+
+    #[test]
+    fn cli_plugin_catalog_and_resolver_match_known_plugin_ids() {
+        for &plugin_id in qioqio_profiles::KNOWN_PLUGIN_IDS {
+            assert_eq!(
+                resolve_plugin_id(plugin_id),
+                Some(plugin_id),
+                "resolve_plugin_id missing canonical plugin {plugin_id}"
+            );
+            let short = &plugin_id[..3];
+            assert_eq!(
+                resolve_plugin_id(short),
+                Some(plugin_id),
+                "resolve_plugin_id missing shorthand {short} -> {plugin_id}"
+            );
+            assert!(
+                catalog_meta(plugin_id).is_some(),
+                "SETTINGS_CATALOG missing canonical plugin {plugin_id}"
+            );
+        }
     }
 }

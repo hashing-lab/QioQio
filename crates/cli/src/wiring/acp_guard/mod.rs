@@ -30,6 +30,9 @@ pub(crate) struct AcpPolicyGuard {
     pub(super) enforce_network_scope: bool,
     pub(super) allow_external_reads: bool,
     pub(super) is_permissive_sandbox: bool,
+    pub(super) m10_enabled: bool,
+    pub(super) m10_require_hitl_for_high_risk: bool,
+    pub(super) escalate_soft_blocks_to_hitl: bool,
     pub(super) allowed_cidrs: Vec<IpNet>,
     pub(super) allowed_domains: Vec<String>,
 }
@@ -280,6 +283,15 @@ impl AcpPolicyGuard {
                     || profile.safety.network_mode != NetworkPolicy::Unrestricted
                     || (profile.safety.fail_closed && !profile.sandbox.network_allowed)));
         let allow_external_reads = profile.sandbox.allow_external_reads && is_permissive_sandbox;
+        let m10_enabled = profile
+            .plugins
+            .effective_enabled()
+            .iter()
+            .any(|id| id == "m10_safety_guard");
+        let m10_require_hitl_for_high_risk =
+            profile.plugins.config.m10_safety_guard.require_hitl_for_high_risk;
+        let escalate_soft_blocks_to_hitl =
+            is_permissive_sandbox && !profile.plugins.config.m10_safety_guard.fail_closed;
 
         Ok(Self {
             effective_root,
@@ -292,6 +304,9 @@ impl AcpPolicyGuard {
             enforce_network_scope,
             allow_external_reads,
             is_permissive_sandbox,
+            m10_enabled,
+            m10_require_hitl_for_high_risk,
+            escalate_soft_blocks_to_hitl,
             allowed_cidrs,
             allowed_domains: profile.safety.allowed_domains.clone(),
         })
@@ -299,3 +314,4 @@ impl AcpPolicyGuard {
 }
 
 mod guard_checks;
+pub(crate) use guard_checks::AcpGuardCheckError;

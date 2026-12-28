@@ -299,6 +299,12 @@ pub fn run_desktop_app() {
     let initial_theme = store.config.theme_mode;
     let initial_locale = store.active_locale();
 
+    let automation_listener = crate::infra::automation::maybe_start_automation_listener();
+    let (automation_guard, mut automation_rx) = match automation_listener {
+        Some((guard, rx)) => (Some(guard), Some(rx)),
+        None => (None, None),
+    };
+
     let app = gpui_kit::application().with_assets(crate::ui::brand_icons::QioQioAssets);
     app.on_reopen(|cx| {
         open_or_activate_main_window(cx);
@@ -362,7 +368,20 @@ pub fn run_desktop_app() {
             }
         })
         .detach();
+
+        if let Some(mut auto_rx) = automation_rx.take() {
+            let auto_state = app_state.clone();
+            cx.spawn(async move |cx| {
+                while let Some(req) = auto_rx.recv().await {
+                    cx.update(|cx| {
+                        crate::infra::automation::handle_automation_request(req, &auto_state, cx);
+                    });
+                }
+            })
+            .detach();
+        }
     });
+    drop(automation_guard);
     drop(instance_lock);
 }
 

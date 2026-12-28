@@ -80,6 +80,17 @@ pub enum LiveTurnEvent {
         executor_id: String,
         options: Vec<AcpDynamicConfigOption>,
     },
+    ContextUsage {
+        thread_id: String,
+        turn_id: String,
+        used_tokens: Option<u64>,
+        limit_tokens: Option<u64>,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+        is_provider_usage: bool,
+        usage_by_category: Vec<(String, u64)>,
+    },
     PlanUpdated {
         thread_id: String,
         turn_id: String,

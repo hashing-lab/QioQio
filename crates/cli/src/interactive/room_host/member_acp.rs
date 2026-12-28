@@ -125,13 +125,16 @@ pub(super) async fn execute_acp_member_turn(
             metadata.insert("explicit_model".to_owned(), json!(true));
         }
 
+        let mut budget = shared.base_config.profile.safety.budget.to_budget_limits();
+        budget.max_steps = 0;
+        budget.max_wall_secs = 0;
         let task = AgentTask {
             task_id: TaskId::new(),
             prompt: first_turn_prompt,
             role: spec.handle.clone(),
             static_system_prefix: String::new(),
             model: acp.model_id.clone().unwrap_or_default(),
-            budget: shared.base_config.profile.safety.budget.to_budget_limits(),
+            budget,
             metadata,
         };
         let mut env = BTreeMap::new();
@@ -258,9 +261,14 @@ fn spawn_acp_member(
     effective_workdir: &Path,
     generation: u64,
 ) -> Result<AcpMemberRuntime> {
-    let profile = &shared.base_config.profile;
+    let mut profile = shared.base_config.profile.clone();
+    profile.safety.budget.max_steps = 0;
+    profile.safety.budget.max_wall_secs = 0;
+    if !shared.base_options.untrusted_repo {
+        profile.plugins.config.m10_safety_guard.fail_closed = false;
+    }
     let Some((ExecutorKindTag::Acp, Some(template_name))) =
-        resolve_acp_executor_alias(&spec.executor, profile)
+        resolve_acp_executor_alias(&spec.executor, &profile)
     else {
         bail!(
             "unknown ACP executor '{}' for member '@{}'",
@@ -305,7 +313,7 @@ fn spawn_acp_member(
     let executor = build_acp_executor(
         &spec.handle,
         &binding,
-        profile,
+        &profile,
         effective_workdir,
         session_id.clone(),
         hitl,

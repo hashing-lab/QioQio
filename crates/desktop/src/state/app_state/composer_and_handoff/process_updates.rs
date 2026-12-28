@@ -233,6 +233,76 @@ impl DesktopStore {
             } => {
                 self.record_acp_capabilities(&executor_id, options);
             }
+            LiveTurnEvent::ContextUsage {
+                thread_id,
+                turn_id,
+                used_tokens,
+                limit_tokens,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                is_provider_usage,
+                usage_by_category,
+            } => {
+                if !usage_by_category.is_empty() {
+                    self.thread_context_breakdown
+                        .insert(thread_id.clone(), usage_by_category);
+                }
+                if is_provider_usage
+                    && (input_tokens > 0 || output_tokens > 0 || cached_tokens > 0)
+                    && let Some(items) = self.timelines.get_mut(&thread_id)
+                {
+                    for item in items.iter_mut().rev() {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            tokens_in,
+                            tokens_out,
+                            cached_tokens: t_cached,
+                            ..
+                        } = item
+                            && *id == turn_id
+                        {
+                            if input_tokens > 0 {
+                                *tokens_in = (*tokens_in).max(input_tokens);
+                            }
+                            if output_tokens > 0 {
+                                *tokens_out = (*tokens_out).max(output_tokens);
+                            }
+                            if cached_tokens > 0 {
+                                *t_cached = (*t_cached).max(cached_tokens);
+                            }
+                            break;
+                        }
+                    }
+                }
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    let mut changed = false;
+                    if let Some(used) = used_tokens
+                        && t.active_context_tokens_est != Some(used)
+                    {
+                        t.active_context_tokens_est = Some(used);
+                        t.context_used_tokens = used;
+                        changed = true;
+                    }
+                    if let Some(limit) = limit_tokens
+                        && t.context_limit_tokens != limit
+                    {
+                        t.context_limit_tokens = limit;
+                        changed = true;
+                    }
+                    if is_provider_usage
+                        && input_tokens > 0
+                        && t.last_input_tokens != Some(input_tokens)
+                    {
+                        t.last_input_tokens = Some(input_tokens);
+                        changed = true;
+                    }
+                    if changed {
+                        let clone = t.clone();
+                        let _ = self.db.upsert_thread(&clone);
+                    }
+                }
+            }
             LiveTurnEvent::DelegationProgress {
                 thread_id, turn_id, call_id, step,
             } => {
@@ -355,6 +425,10 @@ impl DesktopStore {
                         }
                         if let Some(est) = proj.active_context_tokens_est {
                             t.active_context_tokens_est = Some(est);
+                            t.context_used_tokens = est;
+                        }
+                        if let Some(lim) = proj.reported_context_limit_tokens {
+                            t.context_limit_tokens = lim;
                         }
                         if let Some(ref head) = proj.head_event_id {
                             t.synced_event_head_id = Some(head.clone());

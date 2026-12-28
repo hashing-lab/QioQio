@@ -107,6 +107,7 @@ pub fn scenario_display_label(id: &str, locale: Locale) -> String {
         "minimal" => tr(locale, "Minimal", "精简").to_owned(),
         "software-dev" => tr(locale, "Software Dev", "研发").to_owned(),
         "code-audit" => tr(locale, "Code Audit", "代码审计").to_owned(),
+        "commander" => tr(locale, "Commander", "指挥官").to_owned(),
         "zero-day-audit" => tr(locale, "Zero-Day Audit", "零日审计").to_owned(),
         "cyber" => tr(locale, "Cyber", "安全研究").to_owned(),
         "general-collab-proposal" => tr(locale, "Collab", "协同设计").to_owned(),
@@ -125,6 +126,7 @@ pub fn scenario_short_badge(id: &str, locale: Locale) -> String {
         "minimal" => tr(locale, "minimal", "精简").to_owned(),
         "software-dev" => tr(locale, "dev", "研发").to_owned(),
         "code-audit" => tr(locale, "audit", "审计").to_owned(),
+        "commander" => tr(locale, "cmd", "指挥").to_owned(),
         "zero-day-audit" => tr(locale, "0day", "零日").to_owned(),
         "cyber" => tr(locale, "cyber", "安全").to_owned(),
         "general-collab-proposal" => tr(locale, "collab", "协作").to_owned(),
@@ -153,6 +155,11 @@ pub fn scenario_description(id: &str, locale: Locale) -> &'static str {
             locale,
             "Code security audit · deep inspection, Shell PoC verification & findings review",
             "代码审计场景 · 深度静态分析、漏洞排查与 Shell/PoC 验证",
+        ),
+        "commander" => tr(
+            locale,
+            "Commander orchestrator · multi-agent delegation, shared blackboard & fact cloud",
+            "指挥官编排场景 · 多智能体委派、共享黑板与事实云协同",
         ),
         "zero-day-audit" => tr(
             locale,

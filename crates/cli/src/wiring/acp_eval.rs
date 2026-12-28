@@ -9,7 +9,7 @@ use qioqio_plugins::m10_safety_guard::{ApprovalRequest, HitlApprover};
 use serde_json::{Value, json};
 
 use crate::policy::{extract_patch_target_paths, policy_path_within_writable};
-use super::acp_guard::AcpPolicyGuard;
+use super::acp_guard::{AcpGuardCheckError, AcpPolicyGuard};
 use super::acp_scan::acp_collect_structured_paths;
 
 impl AcpPolicyGuard {
@@ -511,34 +511,38 @@ impl AcpPolicyGuard {
         session_id: &SessionId,
         hitl: &Arc<dyn HitlApprover>,
     ) -> AcpPermissionDecision {
+        let mut high_risk_hitl_reason: Option<String> = None;
         if Self::harness_control_tool_identity(&view).is_some() {
-            return match self.validate_harness_control_request(&view) {
-                Ok(()) => AcpPermissionDecision::Approve {
-                    prefer_always: false,
-                },
-                Err(reason) => AcpPermissionDecision::Deny { reason },
-            };
-        }
-        if let Some(is_ro) = Self::bb_tool_identity(&view) {
-            if let Err(reason) = self.validate_bb_request(&view) {
-                return AcpPermissionDecision::Deny { reason };
+            match self.validate_harness_control_request(&view) {
+                Ok(()) => {
+                    return AcpPermissionDecision::Approve {
+                        prefer_always: false,
+                    };
+                }
+                Err(reason) if self.escalate_soft_blocks_to_hitl => {
+                    high_risk_hitl_reason = Some(format!(
+                        "High-risk action: ACP role '{role_name}' requests guarded harness tool ({reason})"
+                    ));
+                }
+                Err(reason) => return AcpPermissionDecision::Deny { reason },
             }
-            if is_ro {
-                return AcpPermissionDecision::Approve {
-                    prefer_always: false,
-                };
+        } else if let Some(is_ro) = Self::bb_tool_identity(&view) {
+            match self.validate_bb_request(&view) {
+                Ok(()) if is_ro => {
+                    return AcpPermissionDecision::Approve {
+                        prefer_always: false,
+                    };
+                }
+                Ok(()) => {}
+                Err(reason) if self.escalate_soft_blocks_to_hitl => {
+                    high_risk_hitl_reason = Some(format!(
+                        "High-risk action: ACP role '{role_name}' requests guarded blackboard tool ({reason})"
+                    ));
+                }
+                Err(reason) => return AcpPermissionDecision::Deny { reason },
             }
         } else {
-            if !Self::is_pure_web_fetch_or_search(&view)
-                && self.matches_regexes(&self.high_risk_regexes, &view)
-            {
-                return AcpPermissionDecision::Deny {
-                    reason: format!(
-                        "fail-closed DelegateHitl blocked high-risk command '{}'",
-                        view.title
-                    ),
-                };
-            }
+            let enforce_m10 = self.m10_enabled || !self.is_permissive_sandbox;
             if matches!(view.tool_kind.as_deref(), Some("read" | "search"))
                 && (Self::raw_input_has_command_payload(view.raw_input.as_ref())
                     || Self::has_shell_metacharacters(&view.title)
@@ -547,39 +551,94 @@ impl AcpPolicyGuard {
                         .as_deref()
                         .is_some_and(Self::has_shell_metacharacters))
             {
-                return AcpPermissionDecision::Deny {
-                    reason: format!(
-                        "fail-closed DelegateHitl blocked command/shell payload in read-labeled request '{}'",
-                        view.title
-                    ),
-                };
+                let msg = format!(
+                    "fail-closed DelegateHitl blocked command/shell payload in read-labeled request '{}'",
+                    view.title
+                );
+                if self.escalate_soft_blocks_to_hitl {
+                    high_risk_hitl_reason.get_or_insert_with(|| {
+                        format!(
+                            "High-risk action: ACP role '{role_name}' requests guarded operation ({msg})"
+                        )
+                    });
+                } else {
+                    return AcpPermissionDecision::Deny { reason: msg };
+                }
             }
 
             let (is_bb, is_bb_read_only, is_cmd, is_write, is_read) =
                 self.classify_request(&view);
-            let paths = match self.check_m10_hard_blocks_for(&view, is_cmd, is_write, is_bb) {
+            let paths = match self.check_m10_guards_for(&view, is_cmd, is_write, is_bb) {
                 Ok(p) => p,
-                Err(reason) => return AcpPermissionDecision::Deny { reason },
+                Err(AcpGuardCheckError::HardBlock(reason)) => {
+                    return AcpPermissionDecision::Deny { reason };
+                }
+                Err(AcpGuardCheckError::SoftEscalate(soft_reason)) => {
+                    high_risk_hitl_reason.get_or_insert_with(|| {
+                        format!(
+                            "High-risk action: ACP role '{role_name}' requests guarded operation ({soft_reason})"
+                        )
+                    });
+                    self.extract_candidate_paths(&view, is_cmd, is_bb)
+                }
             };
+
+            if enforce_m10
+                && !Self::is_pure_web_fetch_or_search(&view)
+                && self.matches_regexes(&self.high_risk_regexes, &view)
+            {
+                if self.escalate_soft_blocks_to_hitl {
+                    if self.m10_require_hitl_for_high_risk {
+                        high_risk_hitl_reason.get_or_insert_with(|| {
+                            format!(
+                                "High-risk action: ACP role '{role_name}' requests high-risk command '{}'",
+                                view.title
+                            )
+                        });
+                    }
+                } else {
+                    return AcpPermissionDecision::Deny {
+                        reason: format!(
+                            "fail-closed DelegateHitl blocked high-risk command '{}'",
+                            view.title
+                        ),
+                    };
+                }
+            }
 
             if is_write {
                 if self.resolved_writable.is_empty() {
-                    return AcpPermissionDecision::Deny {
-                        reason: format!(
-                            "fail-closed DelegateHitl blocked write in read-only sandbox '{}'",
-                            view.title
-                        ),
-                    };
-                }
-                if !self.covers_ws && paths.is_empty() {
-                    return AcpPermissionDecision::Deny {
-                        reason: format!(
-                            "fail-closed DelegateHitl blocked write without target path under partial writable_paths '{}'",
-                            view.title
-                        ),
-                    };
-                }
-                if !paths.is_empty()
+                    let msg = format!(
+                        "fail-closed DelegateHitl blocked write in read-only sandbox '{}'",
+                        view.title
+                    );
+                    if self.escalate_soft_blocks_to_hitl {
+                        high_risk_hitl_reason.get_or_insert_with(|| {
+                            format!(
+                                "High-risk action: ACP role '{role_name}' requests write in read-only sandbox '{}'",
+                                view.title
+                            )
+                        });
+                    } else {
+                        return AcpPermissionDecision::Deny { reason: msg };
+                    }
+                } else if !self.covers_ws && paths.is_empty() {
+                    let msg = format!(
+                        "fail-closed DelegateHitl blocked write without target path under partial writable_paths '{}'",
+                        view.title
+                    );
+                    if self.escalate_soft_blocks_to_hitl {
+                        high_risk_hitl_reason.get_or_insert_with(|| {
+                            format!(
+                                "High-risk action: ACP role '{role_name}' requests write without target path '{}'",
+                                view.title
+                            )
+                        });
+                    } else {
+                        return AcpPermissionDecision::Deny { reason: msg };
+                    }
+                } else if enforce_m10
+                    && !paths.is_empty()
                     && !paths.iter().all(|raw| {
                         policy_path_within_writable(
                             raw,
@@ -589,26 +648,36 @@ impl AcpPolicyGuard {
                         )
                     })
                 {
-                    return AcpPermissionDecision::Deny {
-                        reason: format!(
-                            "fail-closed DelegateHitl blocked write outside writable_paths '{}'",
-                            view.title
-                        ),
-                    };
+                    if self.escalate_soft_blocks_to_hitl {
+                        high_risk_hitl_reason.get_or_insert_with(|| {
+                            format!(
+                                "High-risk action: ACP role '{role_name}' requests write outside workspace '{}'",
+                                view.title
+                            )
+                        });
+                    } else {
+                        return AcpPermissionDecision::Deny {
+                            reason: format!(
+                                "fail-closed DelegateHitl blocked write outside writable_paths '{}'",
+                                view.title
+                            ),
+                        };
+                    }
                 }
             }
 
-            if (is_read
-                && (!is_bb || is_bb_read_only)
-                && !is_cmd
-                && !Self::raw_input_has_command_payload(view.raw_input.as_ref())
-                && !Self::has_shell_metacharacters(&view.title)
-                && !view
-                    .tool_name
-                    .as_deref()
-                    .is_some_and(Self::has_shell_metacharacters)
-                && view.is_safe_read_only())
-                || (!is_bb && self.is_safe_web_fetch(&view))
+            if high_risk_hitl_reason.is_none()
+                && ((is_read
+                    && (!is_bb || is_bb_read_only)
+                    && !is_cmd
+                    && !Self::raw_input_has_command_payload(view.raw_input.as_ref())
+                    && !Self::has_shell_metacharacters(&view.title)
+                    && !view
+                        .tool_name
+                        .as_deref()
+                        .is_some_and(Self::has_shell_metacharacters)
+                    && view.is_safe_read_only())
+                    || (!is_bb && self.is_safe_web_fetch(&view)))
             {
                 return AcpPermissionDecision::Approve {
                     prefer_always: false,
@@ -629,10 +698,12 @@ impl AcpPolicyGuard {
                 "locations": view.locations,
                 "raw_input": view.raw_input,
             }),
-            reason: format!(
-                "ACP role '{role_name}' requests permission for '{}'",
-                view.title
-            ),
+            reason: high_risk_hitl_reason.unwrap_or_else(|| {
+                format!(
+                    "ACP role '{role_name}' requests permission for '{}'",
+                    view.title
+                )
+            }),
         };
         match hitl.request_approval(req).await {
             Ok(resp) if resp.approved => AcpPermissionDecision::Approve {

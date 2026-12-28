@@ -822,6 +822,8 @@ impl DesktopStore {
         self.delete_live_views_for_thread(thread_id);
         self.local_sessions.remove(thread_id);
         self.local_session_status.remove(thread_id);
+        self.thread_context_breakdown.remove(thread_id);
+        self.thread_acp_context_window.remove(thread_id);
         self.local_blackboard.remove(thread_id);
         self.local_background_jobs.remove(thread_id);
         self.background_job_outputs

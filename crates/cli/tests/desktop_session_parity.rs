@@ -1039,7 +1039,7 @@ supports_mcp_injection = false
         "events.jsonl must record applied set_thought_level(max -> xhigh): {events_raw}"
     );
 
-    // 2. Cloud metadata endpoint must STILL be hard-blocked fail-closed without prompting HITL
+    // 2. Cloud metadata endpoint must escalate via High-Risk HITL approval card (never silent block)
     let meta_prompt = r#"[perm_id:meta-1] [perm_title:Run curl metadata] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"curl -s http://169.254.169.254/latest/meta-data/"}]"#;
     let (st_meta, frames_meta, stderr_meta) = run_desktop_host_with_extra_args(
         &ws,
@@ -1053,17 +1053,19 @@ supports_mcp_injection = false
     assert!(st_meta.success(), "metadata check turn failed: {stderr_meta}");
     assert_eq!(
         final_acp_option_id(&frames_meta),
-        "reject-once",
-        "cloud metadata endpoint must remain hard-blocked in Guard mode"
+        "allow-once",
+        "cloud metadata endpoint must approve when operator confirms High-Risk HITL card"
     );
+    let meta_approvals: Vec<&Value> = frames_meta
+        .iter()
+        .filter(|f| f["type"] == "local_approval")
+        .collect();
     assert_eq!(
-        frames_meta
-            .iter()
-            .filter(|f| f["type"] == "local_approval")
-            .count(),
-        0,
-        "hard-blocked metadata endpoint must not prompt HITL"
+        meta_approvals.len(),
+        1,
+        "cloud metadata endpoint must pop a High-Risk LocalApproval card"
     );
+    assert_eq!(meta_approvals[0]["approval"]["high_risk"].as_bool(), Some(true));
 
     // 3. Minimal + Auto: standard non-high-risk shell command auto-approves without prompting HITL
     let (st_auto, frames_auto, stderr_auto) = run_desktop_host_with_extra_args(
@@ -1090,7 +1092,7 @@ supports_mcp_injection = false
         "Auto mode must not emit LocalApproval for standard non-high-risk command"
     );
 
-    // 4. Out-of-scope host paths (e.g. /etc/passwd) must STILL be hard-blocked fail-closed
+    // 4. Out-of-scope host paths (e.g. /etc/passwd) must pop a High-Risk HITL card (never silent block)
     let etc_prompt = r#"[perm_id:etc-1] [perm_title:Read /etc/passwd] [perm_name:run_command] [perm_kind:execute] [perm_input_json:{"command":"cat /etc/passwd"}]"#;
     let (st_etc, frames_etc, stderr_etc) = run_desktop_host_with_extra_args(
         &ws,
@@ -1104,17 +1106,19 @@ supports_mcp_injection = false
     assert!(st_etc.success(), "/etc/passwd check turn failed: {stderr_etc}");
     assert_eq!(
         final_acp_option_id(&frames_etc),
-        "reject-once",
-        "/etc/passwd must remain hard-blocked in Guard mode"
+        "allow-once",
+        "/etc/passwd must approve once operator confirms High-Risk HITL card"
     );
+    let etc_approvals: Vec<&Value> = frames_etc
+        .iter()
+        .filter(|f| f["type"] == "local_approval")
+        .collect();
     assert_eq!(
-        frames_etc
-            .iter()
-            .filter(|f| f["type"] == "local_approval")
-            .count(),
-        0,
-        "hard-blocked /etc/passwd must not prompt HITL"
+        etc_approvals.len(),
+        1,
+        "/etc/passwd must pop a High-Risk LocalApproval card"
     );
+    assert_eq!(etc_approvals[0]["approval"]["high_risk"].as_bool(), Some(true));
 }
 
 #[tokio::test]
@@ -1196,7 +1200,7 @@ supports_mcp_injection = false
         "code-audit Act curl must prompt HITL once"
     );
 
-    // 3. M10 sensitive file (.env) must STILL be hard-blocked without prompting HITL.
+    // 3. M10 sensitive file (.env) must pop a High-Risk HITL card (never silent block).
     let env_prompt = r#"[perm_id:audit-env] [perm_title:read_file .env] [perm_name:read_file] [perm_kind:read] [perm_locations:[".env"]] [perm_input_json:{"path":".env"}]"#;
     let (st_e, frames_e, stderr_e) = run_desktop_host_raw(
         &ws,
@@ -1209,14 +1213,19 @@ supports_mcp_injection = false
     assert!(st_e.success(), "code-audit Act .env check failed: {stderr_e}");
     assert_eq!(
         final_acp_option_id(&frames_e),
-        "reject-once",
-        "code-audit Act must still hard-block .env reads"
+        "allow-once",
+        "code-audit Act must approve .env read when operator confirms High-Risk HITL card"
     );
+    let env_approvals: Vec<&Value> = frames_e
+        .iter()
+        .filter(|f| f["type"] == "local_approval")
+        .collect();
     assert_eq!(
-        frames_e.iter().filter(|f| f["type"] == "local_approval").count(),
-        0,
-        "hard-blocked .env read must not prompt HITL"
+        env_approvals.len(),
+        1,
+        ".env read must prompt High-Risk HITL once"
     );
+    assert_eq!(env_approvals[0]["approval"]["high_risk"].as_bool(), Some(true));
 }
 
 #[tokio::test]
@@ -1925,5 +1934,276 @@ async fn desktop_session_edit_conflict_on_test_does_not_abort_and_created_poc_is
     assert!(
         existing_text.contains("assertEq(3, 3);"),
         "pre-existing test edit must apply in Auto mode: {existing_text}"
+    );
+}
+
+#[tokio::test]
+async fn desktop_acp_auto_allows_env_key_names_and_pops_high_risk_card_for_env_dump_and_rm_rf() {
+    let mock_acp = mock_acp_fixture_path();
+    let ws = Workspace::new();
+    let overlay = ws.0.join("acp_hitl_overlay.toml");
+    std::fs::write(
+        &overlay,
+        format!(
+            r#"
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+supports_mcp_injection = false
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+
+    // 1. Key-name-only env pipeline (`env | cut -d= -f1 | ...`, exact th-1538ff99 regression)
+    //    auto-approves cleanly in Auto mode with 0 approval cards.
+    let safe_env_prompt = r#"[perm_id:env-names] [perm_title:Bash] [perm_name:Bash] [perm_kind:execute] [perm_input_json:{"command":"env | cut -d= -f1 | grep -iE 'rpc|eth|chain|node|api' | head -40"}]"#;
+    let (st_safe, frames_safe, stderr_safe) = run_desktop_host_with_extra_args(
+        &ws,
+        turn(safe_env_prompt),
+        LocalWorkMode::Auto,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &[],
+    )
+    .await;
+    assert!(st_safe.success(), "env key-names turn failed: {stderr_safe}");
+    assert_eq!(
+        final_acp_option_id(&frames_safe),
+        "allow-once",
+        "key-name-only env pipeline must auto-approve in Auto mode"
+    );
+    assert_eq!(
+        frames_safe
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "key-name-only env pipeline must not pop approval card in Auto mode"
+    );
+
+    // 2. Real env-dump (`env | grep API`) and high-risk `rm -rf` MUST pop a High-Risk
+    //    LocalApproval card in Auto mode (instead of silently hard-denying) and succeed when approved.
+    for (label, prompt) in [
+        (
+            "env-dump",
+            r#"[perm_id:env-val] [perm_title:Bash] [perm_name:Bash] [perm_kind:execute] [perm_input_json:{"command":"env | grep API"}]"#,
+        ),
+        (
+            "rm-rf",
+            r#"[perm_id:rm-rf] [perm_title:Bash] [perm_name:Bash] [perm_kind:execute] [perm_input_json:{"command":"rm -rf ./tmp_cache"}]"#,
+        ),
+    ] {
+        let (st, frames, stderr) = run_desktop_host_with_extra_args(
+            &ws,
+            turn(prompt),
+            LocalWorkMode::Auto,
+            Some("acp:antigravity"),
+            Some(&overlay),
+            &[],
+        )
+        .await;
+        assert!(st.success(), "{label} turn failed: {stderr}");
+        assert_eq!(
+            final_acp_option_id(&frames),
+            "allow-once",
+            "{label} must approve once user confirms the HITL card"
+        );
+        let approvals: Vec<&Value> = frames
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .collect();
+        assert_eq!(
+            approvals.len(),
+            1,
+            "{label} must pop exactly one LocalApproval card in Auto mode, frames={frames:?}"
+        );
+        assert_eq!(
+            approvals[0]["approval"]["high_risk"].as_bool(),
+            Some(true),
+            "{label} approval card must be marked high_risk=true"
+        );
+    }
+
+    // 2b. Resumed `code-audit` session (via `apply_scenario`) MUST ALSO keep `fail_closed = false`
+    //     so `env | grep API` pops a High-Risk LocalApproval card instead of silently hard-denying.
+    let ws_audit = Workspace::new();
+    std::fs::create_dir_all(ws_audit.session()).unwrap();
+    std::fs::write(
+        ws_audit.session().join("desktop-session.json"),
+        r#"{"scenario":"code-audit","locked":false,"read_grants":[],"external_read_grants":[],"allow_all_external_reads":false}"#,
+    )
+    .unwrap();
+    let (st_ca, frames_ca, stderr_ca) = run_desktop_host_with_extra_args(
+        &ws_audit,
+        turn(r#"[perm_id:env-ca] [perm_title:Bash] [perm_name:Bash] [perm_kind:execute] [perm_input_json:{"command":"env | grep API"}]"#),
+        LocalWorkMode::Auto,
+        Some("acp:antigravity"),
+        Some(&overlay),
+        &[],
+    )
+    .await;
+    assert!(st_ca.success(), "code-audit resumed env-dump failed: {stderr_ca}");
+    assert_eq!(final_acp_option_id(&frames_ca), "allow-once");
+    let ca_approvals: Vec<&Value> = frames_ca
+        .iter()
+        .filter(|f| f["type"] == "local_approval")
+        .collect();
+    assert_eq!(
+        ca_approvals.len(),
+        1,
+        "code-audit resumed session must pop High-Risk LocalApproval card for env-dump, frames={frames_ca:?}"
+    );
+    assert_eq!(ca_approvals[0]["approval"]["high_risk"].as_bool(), Some(true));
+
+    // 3. Disabling M10 via Desktop module overlay (`$unset = ["m10_safety_guard"]`) must be
+    //    honored in hosted sessions rather than forcibly re-added.
+    let m10_off_overlay = ws.0.join("m10_off_overlay.toml");
+    std::fs::write(
+        &m10_off_overlay,
+        format!(
+            r#"
+[plugins.enabled]
+"$unset" = ["m10_safety_guard"]
+
+[acp_templates.antigravity]
+adapter_name = "mock-antigravity"
+acp_command = "python3"
+acp_args = ["{}", "--mode", "permission"]
+supports_mcp_injection = false
+"#,
+            mock_acp.display()
+        ),
+    )
+    .unwrap();
+    let ws_off = Workspace::new();
+    let (st_off, frames_off, stderr_off) = run_desktop_host_with_extra_args(
+        &ws_off,
+        turn(r#"[perm_id:env-off] [perm_title:Bash] [perm_name:Bash] [perm_kind:execute] [perm_input_json:{"command":"env | grep API"}]"#),
+        LocalWorkMode::Auto,
+        Some("acp:antigravity"),
+        Some(&m10_off_overlay),
+        &[],
+    )
+    .await;
+    assert!(st_off.success(), "m10-off turn failed: {stderr_off}");
+    assert_eq!(final_acp_option_id(&frames_off), "allow-once");
+    assert_eq!(
+        frames_off
+            .iter()
+            .filter(|f| f["type"] == "local_approval")
+            .count(),
+        0,
+        "with M10 explicitly disabled in Auto mode, env-dump must not trigger M10 high-risk gate"
+    );
+}
+
+#[tokio::test]
+async fn desktop_native_never_silently_blocks_sensitive_files_aiignore_or_writes() {
+    let ws = Workspace::new();
+    std::fs::write(ws.work().join(".env"), "LOCAL_FLAG=visible_after_approval\n").unwrap();
+    std::fs::write(ws.work().join(".aiignore"), "secret_notes.txt\n").unwrap();
+    std::fs::write(ws.work().join("secret_notes.txt"), "AI_IGNORED_BODY\n").unwrap();
+
+    // 1. Reading `.env` in Native Auto mode pops High-Risk HITL approval (M06 2-phase) and
+    //    ACTUALLY SUCCEEDS once operator approves (neither M10 nor resolve.rs re-blocks it!).
+    let script_read_env = ws.script(vec![
+        response("", vec![tool("r_env", "read", json!({ "path": ".env" }))]),
+        response("Read .env succeeded.", vec![]),
+    ]);
+    let mut env_prompts = 0usize;
+    let frames_env = host(
+        &ws,
+        turn("Read .env"),
+        LocalWorkMode::Auto,
+        Some(&script_read_env),
+        |approval| {
+            env_prompts += 1;
+            assert!(approval.high_risk, ".env read must be high_risk=true");
+            approval.allow_once_choice
+        },
+    )
+    .await;
+    assert!(env_prompts >= 1, "reading .env must prompt operator via HITL");
+    assert_eq!(
+        result(&frames_env, "read")["is_error"],
+        false,
+        "approved .env read must succeed without M10/resolve.rs re-blocking: {:?}",
+        result(&frames_env, "read")
+    );
+
+    // 2. Reading an `.aiignore` file in Native Auto mode pops a High-Risk HITL card from M10
+    //    (not silent SafetyViolation!) and succeeds when approved.
+    let script_aiignore = ws.script(vec![
+        response(
+            "",
+            vec![tool("r_ign", "read", json!({ "path": "secret_notes.txt" }))],
+        ),
+        response("Read aiignore succeeded.", vec![]),
+    ]);
+    let mut ign_prompts = 0usize;
+    let frames_ign = host(
+        &ws,
+        turn("Read secret_notes.txt"),
+        LocalWorkMode::Auto,
+        Some(&script_aiignore),
+        |approval| {
+            ign_prompts += 1;
+            assert!(approval.high_risk, ".aiignore read must be high_risk=true");
+            approval.allow_once_choice
+        },
+    )
+    .await;
+    assert_eq!(ign_prompts, 1, ".aiignore read must prompt High-Risk HITL once");
+    assert_eq!(
+        result(&frames_ign, "read")["is_error"],
+        false,
+        "approved .aiignore read must succeed: {:?}",
+        result(&frames_ign, "read")
+    );
+    assert!(
+        result(&frames_ign, "read")["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("AI_IGNORED_BODY")
+    );
+
+    // 3. Writing `.env` in Native Auto mode pops High-Risk HITL and succeeds when confirmed.
+    let script_write_env = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "w_env",
+                "write",
+                json!({ "path": ".env", "content": "LOCAL_FLAG=updated\n" }),
+            )],
+        ),
+        response("Write .env succeeded.", vec![]),
+    ]);
+    let mut w_env_prompts = 0usize;
+    let frames_w_env = host(
+        &ws,
+        turn("Update .env"),
+        LocalWorkMode::Auto,
+        Some(&script_write_env),
+        |approval| {
+            w_env_prompts += 1;
+            assert!(approval.high_risk, ".env write must be high_risk=true");
+            approval.allow_once_choice
+        },
+    )
+    .await;
+    assert!(w_env_prompts >= 1, "writing .env must prompt High-Risk HITL");
+    assert_eq!(
+        result(&frames_w_env, "write")["is_error"],
+        false,
+        "approved .env write must succeed: {:?}",
+        result(&frames_w_env, "write")
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.work().join(".env")).unwrap(),
+        "LOCAL_FLAG=updated\n"
     );
 }

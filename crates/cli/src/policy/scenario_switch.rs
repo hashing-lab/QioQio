@@ -65,7 +65,7 @@ pub fn scenario_restriction_rank(scenario: &str) -> u8 {
     match normalize_scenario_name(scenario).as_str() {
         "minimal" => 0,
         "software-dev" | "general-collab-proposal" | "infinity" => 1,
-        "code-audit" | "research-fast" | "deep-research" => 2,
+        "code-audit" | "zero-day-audit" | "research-fast" | "deep-research" => 2,
         "cyber" => 3,
         _ => 1,
     }
@@ -77,6 +77,7 @@ pub fn scenario_short_badge(scenario: &str) -> Option<&'static str> {
         "minimal" => None,
         "software-dev" => Some("[dev]"),
         "code-audit" => Some("[audit]"),
+        "zero-day-audit" => Some("[0day]"),
         "cyber" => Some("[cyber]"),
         "general-collab-proposal" => Some("[collab]"),
         "infinity" => Some("[∞]"),
@@ -98,6 +99,9 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
         }
         "code-audit" => {
             "Read-only code & security audit mode active (file writes/mutating commands blocked, M14 FrontierMatrix & EvidenceRecord ledger enabled): cite exact file:line evidence, trace concrete exploit paths, use frontier_sweep for isolated deep sweeps, and avoid unverified speculation."
+        }
+        "zero-day-audit" => {
+            "Zero-Day Audit mode active (read-only rootfs, M15 Fact Cloud, M16 Asset Space, M17 Radix Control enabled): map attack surfaces systematically across all 4 vantages, verify concrete exploit paths with exact file:line evidence, and preserve clean-epoch continuity."
         }
         "cyber" => {
             "Authorized cyber security / pentest / CTF mode active (strict sandbox & scoped target network whitelist, M14 FrontierMatrix & M11 FrontierPump enabled): stay strictly within authorized target scope, drive systematic coverage via pump_frontier_wave or isolated frontier_sweep, record verified evidence/invariants with evidence_event_id, and never exfiltrate unrelated secrets."

@@ -98,8 +98,12 @@ impl Tool for AuditedRgTool {
         }
 
         let raw_path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-        let target_rel =
-            resolve_contained_target(&ctx.work_dir, raw_path, self.config.allow_outside_workdir)?;
+        let target_rel = resolve_contained_target(
+            &ctx.session_id,
+            &ctx.work_dir,
+            raw_path,
+            self.config.allow_outside_workdir,
+        )?;
 
         let mode = args
             .get("mode")
@@ -254,6 +258,7 @@ impl Tool for AstGrepTool {
             )));
         }
         let target_rel = resolve_contained_target(
+            &ctx.session_id,
             &ctx.work_dir,
             trimmed_path,
             self.config.allow_outside_workdir,

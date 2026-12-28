@@ -1713,6 +1713,12 @@ fn build_capability_snapshot(
     skills.extend(codex_skills);
     mcp_servers.extend(codex_mcps);
 
+    // 5. CodeBuddy (~/.codebuddy/skills, ~/.codebuddy/settings.json)
+    let (cb_src, cb_skills, cb_mcps) = scan_codebuddy(home_dir, search_dirs, shim_dir, now_ms);
+    sources.push(cb_src);
+    skills.extend(cb_skills);
+    mcp_servers.extend(cb_mcps);
+
     // 5. Tools 聚合：Native + Plugins + MCP
     let tools = build_tools_catalog(plugins, &mcp_servers);
 
@@ -2087,6 +2093,146 @@ fn scan_codex(
         plugin_count,
         last_scanned_at: now_ms,
         notes: Some("只读扫描 ~/.codex/skills 与 ~/.codex/config.toml（仅提取 envKeys）".into()),
+    };
+    (record, skills, mcps)
+}
+
+fn scan_codebuddy(
+    home_dir: Option<&Path>,
+    search_dirs: &[PathBuf],
+    shim_dir: Option<&Path>,
+    now_ms: u64,
+) -> (
+    AgentSourceRecord,
+    Vec<DiscoveredSkillRecord>,
+    Vec<DiscoveredMcpRecord>,
+) {
+    let bin = find_real_binary_in_dirs(&["codebuddy"], search_dirs, shim_dir);
+    let Some(home) = home_dir else {
+        return (
+            AgentSourceRecord {
+                id: "codebuddy".into(),
+                label: "CodeBuddy".into(),
+                detected: bin.is_some(),
+                read_only: true,
+                binary_path: bin,
+                config_dir: None,
+                skill_scan_status: "not_found".into(),
+                mcp_scan_status: "not_found".into(),
+                skill_count: 0,
+                mcp_count: 0,
+                plugin_count: 0,
+                last_scanned_at: now_ms,
+                notes: None,
+            },
+            vec![],
+            vec![],
+        );
+    };
+
+    let cb_dir = home.join(".codebuddy");
+    let settings_json = cb_dir.join("settings.json");
+    let mcp_json = cb_dir.join("mcp.json");
+    let dot_mcp_json = cb_dir.join(".mcp.json");
+    let detected = bin.is_some() || cb_dir.is_dir();
+
+    let skills_dir = cb_dir.join("skills");
+    let (skill_status, skills) =
+        if !is_symlink_to_macos_tcc_folder(&skills_dir, Some(home)) && skills_dir.is_dir() {
+            let items = scan_skills_dir(
+                &skills_dir,
+                "codebuddy",
+                "CodeBuddy",
+                true,
+                Some(home),
+                now_ms,
+            );
+            let st = if items.is_empty() { "empty" } else { "ok" };
+            (st.to_string(), items)
+        } else {
+            ("not_found".to_string(), vec![])
+        };
+
+    let mut mcps = Vec::new();
+    let mut mcp_status = "not_found".to_string();
+    let mut hook_rule_count = 0usize;
+    let mut plugin_count = 0usize;
+    let mut seen_mcp_names: BTreeSet<String> = BTreeSet::new();
+
+    for candidate in [&settings_json, &mcp_json, &dot_mcp_json] {
+        if !candidate.is_file() {
+            continue;
+        }
+        match fs::read_to_string(candidate) {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(doc) => {
+                    if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
+                        for (name, val) in map {
+                            if seen_mcp_names.insert(name.clone())
+                                && let Some(rec) = parse_json_mcp_entry(
+                                    name,
+                                    val,
+                                    "codebuddy",
+                                    "CodeBuddy",
+                                    "global",
+                                    None,
+                                    candidate,
+                                )
+                            {
+                                mcps.push(rec);
+                            }
+                        }
+                    }
+                    if candidate == &settings_json {
+                        if let Some(hooks_obj) = doc.get("hooks").and_then(Value::as_object) {
+                            for entries in hooks_obj.values() {
+                                if let Some(arr) = entries.as_array() {
+                                    hook_rule_count += arr.len();
+                                }
+                            }
+                        }
+                        if let Some(plugins_obj) =
+                            doc.get("enabledPlugins").and_then(Value::as_object)
+                        {
+                            plugin_count = plugins_obj
+                                .values()
+                                .filter(|v| v.as_bool() == Some(true))
+                                .count();
+                        }
+                    }
+                    if mcp_status != "error" {
+                        mcp_status = if mcps.is_empty() { "empty" } else { "ok" }.into();
+                    }
+                }
+                Err(_) => mcp_status = "error".into(),
+            },
+            Err(_) => mcp_status = "error".into(),
+        }
+    }
+
+    let notes = if hook_rule_count > 0 {
+        format!(
+            "只读扫描 ~/.codebuddy/skills、~/.codebuddy/settings.json（MCP / Hooks / skillOverrides）；已发现 {hook_rule_count} 条 Hook 规则"
+        )
+    } else {
+        "只读扫描 ~/.codebuddy/skills、~/.codebuddy/settings.json（MCP / Hooks / skillOverrides）"
+            .to_owned()
+    };
+
+    let record = AgentSourceRecord {
+        id: "codebuddy".into(),
+        label: "CodeBuddy".into(),
+        detected,
+        read_only: true,
+        binary_path: bin,
+        config_dir: cb_dir.is_dir().then(|| cb_dir.display().to_string()),
+        skill_scan_status: skill_status,
+        mcp_scan_status: mcp_status,
+        skill_count: skills.len(),
+        mcp_count: mcps.len(),
+        plugin_count,
+        last_scanned_at: now_ms,
+        notes: Some(notes),
     };
     (record, skills, mcps)
 }
@@ -6515,5 +6661,71 @@ Authorization = "Bearer tok-alpha"
                 .decision,
             CapabilityDecision::Deny
         );
+    }
+
+    #[test]
+    fn scan_codebuddy_discovers_skills_mcp_env_keys_only_and_hook_count() {
+        let tmp =
+            std::env::temp_dir().join(format!("qioqio-codebuddy-cap-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let fake_home = tmp.join("home");
+        let cb_skill = fake_home.join(".codebuddy/skills/defi-review");
+        fs::create_dir_all(&cb_skill).unwrap();
+        fs::write(
+            cb_skill.join("SKILL.md"),
+            "---\nname: defi-review\ndescription: Review AMM invariants\n---\nCheck get_D.\n",
+        )
+        .unwrap();
+        fs::write(
+            fake_home.join(".codebuddy/settings.json"),
+            serde_json::to_string(&json!({
+                "mcpServers": {
+                    "foundry-mcp": {
+                        "command": "npx",
+                        "args": ["-y", "foundry-mcp"],
+                        "env": {
+                            "ALCHEMY_KEY": "super-secret-value-never-persist"
+                        }
+                    }
+                },
+                "hooks": {
+                    "PreToolUse": [
+                        { "matcher": "Bash", "hooks": [{ "type": "command", "command": "echo ok" }] }
+                    ],
+                    "Stop": [
+                        { "hooks": [{ "type": "command", "command": "cargo test" }] }
+                    ]
+                },
+                "enabledPlugins": {
+                    "security-pack": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let (src, skills, mcps) = scan_codebuddy(Some(&fake_home), &[], None, 1_000);
+        assert_eq!(src.id, "codebuddy");
+        assert!(src.detected);
+        assert!(src.read_only);
+        assert_eq!(src.skill_count, 1);
+        assert_eq!(src.mcp_count, 1);
+        assert_eq!(src.plugin_count, 1);
+        assert!(
+            src.notes.as_deref().unwrap_or("").contains("2 条 Hook 规则"),
+            "expected hook count in notes: {:?}",
+            src.notes
+        );
+        assert_eq!(skills[0].source, "codebuddy");
+        assert_eq!(skills[0].name, "defi-review");
+        assert_eq!(mcps[0].name, "foundry-mcp");
+        assert_eq!(mcps[0].env_keys, vec!["ALCHEMY_KEY".to_string()]);
+        let serialized = serde_json::to_string(&mcps).unwrap();
+        assert!(
+            !serialized.contains("super-secret-value-never-persist"),
+            "env secret value must NEVER leak into MCP metadata"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

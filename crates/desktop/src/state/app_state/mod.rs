@@ -385,19 +385,9 @@ pub fn supported_reasoning_efforts(
     acp_options: &[AcpDynamicConfigOption],
 ) -> Option<ReasoningEffortSupport> {
     if backend != AgentBackend::Native {
-        let opt = acp_options.iter().find(|o| {
-            o.category
-                .as_deref()
-                .is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
-                || {
-                    let id = o.id.to_ascii_lowercase();
-                    id.contains("effort") || id.contains("reasoning") || id.contains("thinking")
-                }
-        })?;
-        let mut levels = Vec::new();
-        for ch in &opt.choices {
-            let v = ch.value.trim().to_ascii_lowercase();
-            let mapped = if v == "low" || v.contains("low") {
+        let map_effort = |raw: &str| {
+            let v = raw.trim().to_ascii_lowercase();
+            if v == "low" || v.contains("low") {
                 Some(ReasoningEffort::Low)
             } else if v == "medium" || v.contains("med") {
                 Some(ReasoningEffort::Medium)
@@ -407,33 +397,59 @@ pub fn supported_reasoning_efforts(
                 Some(ReasoningEffort::High)
             } else {
                 None
-            };
-            if let Some(m) = mapped
-                && !levels.contains(&m)
-            {
-                levels.push(m);
+            }
+        };
+        let opt = acp_options.iter().find(|o| {
+            o.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("thought_level"))
+                || {
+                    let id = o.id.to_ascii_lowercase();
+                    id.contains("effort") || id.contains("reasoning") || id.contains("thinking")
+                }
+        });
+        let model_effort_meta: Option<&[String]> = acp_options
+            .iter()
+            .find(|o| {
+                o.category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                    || o.id.eq_ignore_ascii_case("model")
+            })
+            .and_then(|o| {
+                o.choices
+                    .iter()
+                    .find(|c| c.value.eq_ignore_ascii_case(model_id))
+            })
+            .and_then(|c| c.meta.as_ref())
+            .filter(|m| !m.effort_options.is_empty())
+            .map(|m| m.effort_options.as_slice());
+
+        let mut levels = Vec::new();
+        if let Some(meta_efforts) = model_effort_meta {
+            for raw in meta_efforts {
+                if let Some(m) = map_effort(raw)
+                    && !levels.contains(&m)
+                {
+                    levels.push(m);
+                }
+            }
+        } else {
+            let opt = opt?;
+            for ch in &opt.choices {
+                if let Some(m) = map_effort(&ch.value)
+                    && !levels.contains(&m)
+                {
+                    levels.push(m);
+                }
             }
         }
         if levels.is_empty() {
             return None;
         }
         let default = opt
-            .current_value
-            .as_deref()
-            .and_then(|raw| {
-                let v = raw.trim().to_ascii_lowercase();
-                if v.contains("low") {
-                    Some(ReasoningEffort::Low)
-                } else if v.contains("med") {
-                    Some(ReasoningEffort::Medium)
-                } else if v.contains("max") || v.contains("xhigh") {
-                    Some(ReasoningEffort::Max)
-                } else if v.contains("high") {
-                    Some(ReasoningEffort::High)
-                } else {
-                    None
-                }
-            })
+            .and_then(|o| o.current_value.as_deref())
+            .and_then(map_effort)
             .filter(|d| levels.contains(d))
             .unwrap_or_else(|| {
                 if levels.contains(&ReasoningEffort::High) {
@@ -824,6 +840,10 @@ pub struct DesktopStore {
     pub(crate) local_sessions: HashMap<ThreadId, LiveTurnHandle>,
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
+    /// Per-thread categorized context usage breakdown (e.g. CodeBuddy `usageByCategory`).
+    pub(crate) thread_context_breakdown: HashMap<ThreadId, Vec<(String, u64)>>,
+    /// Per-thread selected ACP `context_window` tier value (e.g. `"300000"`, `"600000"`, `"960000"`).
+    pub(crate) thread_acp_context_window: HashMap<ThreadId, String>,
     pub(crate) local_blackboard: HashMap<ThreadId, Vec<BlackboardEntrySummary>>,
     pub local_background_jobs: HashMap<ThreadId, Vec<qioqio_daemon::local_session::LocalBackgroundJob>>,
     pub background_job_outputs: HashMap<(ThreadId, String), BackgroundJobOutputCache>,
@@ -850,6 +870,8 @@ pub struct DesktopStore {
     /// Thinking blocks explicitly toggled by the user `(turn_id, seg_idx)` so delayed
     /// auto-collapse never overrides manual expand/collapse choices.
     pub(crate) user_toggled_thinking: HashSet<(String, Option<usize>)>,
+    /// Fold keys explicitly expanded by the user for coalesced process clusters and completed-turn folds.
+    pub expanded_process_folds: HashSet<String>,
     pub compaction_in_flight: Option<ThreadId>,
     /// Compaction timeline cards that succeeded in runtime/daemon but failed SQLite persistence.
     /// Held so subsequent standalone `StatusUpdate` / `Welcome` frames cannot persist usage

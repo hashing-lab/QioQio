@@ -18,6 +18,7 @@ use qioqio_core::SessionId;
 
 tokio::task_local! {
     static APPROVED_READS: (SessionId, Vec<PathBuf>);
+    static APPROVED_SENSITIVE_READS: (SessionId, Vec<PathBuf>);
 }
 
 fn registry() -> &'static RwLock<BTreeMap<SessionId, BTreeSet<PathBuf>>> {
@@ -118,6 +119,41 @@ pub async fn with_approved_read_scope<F: Future>(
     run: F,
 ) -> F::Output {
     APPROVED_READS.scope((session_id.clone(), paths), run).await
+}
+
+/// Runs `run` with one-shot explicit sensitive-read grants for `paths` bound strictly to this
+/// task and `session_id` (used when an interactive operator explicitly approves reading a
+/// sensitive credential file such as `.env`, `~/.ssh/*`, or an `.aiignore` path via HITL).
+pub async fn with_approved_sensitive_read_scope<F: Future>(
+    session_id: &SessionId,
+    paths: Vec<PathBuf>,
+    run: F,
+) -> F::Output {
+    APPROVED_SENSITIVE_READS
+        .scope((session_id.clone(), paths), run)
+        .await
+}
+
+/// Returns `true` when `candidate` (or its canonical path) is covered by an active
+/// task-local one-shot sensitive-read HITL approval for `session_id`.
+pub fn is_sensitive_read_approved(session_id: &SessionId, candidate: &Path) -> bool {
+    APPROVED_SENSITIVE_READS
+        .try_with(|(owner, paths)| {
+            if owner != session_id || paths.is_empty() {
+                return false;
+            }
+            if paths.iter().any(|granted| candidate == granted || candidate.starts_with(granted)) {
+                return true;
+            }
+            std::fs::canonicalize(candidate)
+                .ok()
+                .is_some_and(|canon| {
+                    paths
+                        .iter()
+                        .any(|granted| canon == *granted || canon.starts_with(granted))
+                })
+        })
+        .unwrap_or(false)
 }
 
 /// Returns `true` when `candidate` (or its canonical path) is covered by an active

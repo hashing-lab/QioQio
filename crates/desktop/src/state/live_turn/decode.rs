@@ -1,5 +1,34 @@
 use super::*;
 
+/// Parses structured category token counts (for example CodeBuddy's
+/// `codebuddy.ai/usageByCategory`: `{systemPrompt, conversation, tools, mcp, skills}`)
+/// into a stable, ordered `(category_key, tokens)` list.
+#[must_use]
+pub(crate) fn parse_usage_by_category(val: &Value) -> Vec<(String, u64)> {
+    let Some(obj) = val.as_object() else {
+        return Vec::new();
+    };
+    const PREFERRED_ORDER: &[&str] = &["systemPrompt", "conversation", "tools", "mcp", "skills"];
+    let mut out = Vec::new();
+    for &key in PREFERRED_ORDER {
+        if let Some(tokens) = obj.get(key).and_then(Value::as_u64).filter(|n| *n > 0) {
+            out.push((key.to_owned(), tokens));
+        }
+    }
+    let mut extra: Vec<(String, u64)> = obj
+        .iter()
+        .filter_map(|(k, v)| {
+            if k == "version" || PREFERRED_ORDER.contains(&k.as_str()) {
+                return None;
+            }
+            v.as_u64().filter(|n| *n > 0).map(|n| (k.clone(), n))
+        })
+        .collect();
+    extra.sort_by(|a, b| a.0.cmp(&b.0));
+    out.extend(extra);
+    out
+}
+
 /// Parses one NDJSON line emitted by `qioqio-harness chat --print --output-format stream-json`.
 #[must_use]
 pub fn parse_stream_json_line(
@@ -206,6 +235,57 @@ pub fn parse_stream_json_value(
                 turn_id: turn_id.to_owned(),
                 executor_id,
                 options,
+            })
+        }
+        "acp_usage" => {
+            let usage = val.get("usage")?;
+            let used_tokens = usage
+                .get("context_used")
+                .or_else(|| usage.get("used"))
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0);
+            let limit_tokens = usage
+                .get("size")
+                .and_then(Value::as_u64)
+                .filter(|n| *n > 0);
+            let input_tokens = usage
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let output_tokens = usage
+                .get("output_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let cached_tokens = usage
+                .get("cached_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let is_provider_usage = usage
+                .get("is_provider_usage")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let usage_by_category = usage
+                .get("usage_by_category")
+                .map(parse_usage_by_category)
+                .unwrap_or_default();
+            if used_tokens.is_none()
+                && limit_tokens.is_none()
+                && input_tokens == 0
+                && output_tokens == 0
+                && usage_by_category.is_empty()
+            {
+                return None;
+            }
+            Some(LiveTurnEvent::ContextUsage {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                used_tokens,
+                limit_tokens,
+                input_tokens,
+                output_tokens,
+                cached_tokens,
+                is_provider_usage,
+                usage_by_category,
             })
         }
         "plan_update" => {

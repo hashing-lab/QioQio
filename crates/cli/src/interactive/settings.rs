@@ -289,13 +289,19 @@ pub fn build_setting_change(
             })?,
             None,
         ),
-        "max_steps" | "max_tokens" | "max_wall_secs" | "m02.max_inline_skill_bytes" | "m04.top_k" => {
+        "m02.max_inline_skill_bytes" | "m04.top_k" => {
             let parsed = trimmed.parse::<u64>().map_err(|_| {
                 format!("{} {key}='{trimmed}' (expected > 0)", tr(locale, TextKey::SettingsInvalidValuePrefix))
             })?;
             if parsed == 0 {
                 return Err(format!("{} {key} must be >= 1", tr(locale, TextKey::SettingsInvalidValuePrefix)));
             }
+            (parsed.to_string(), None)
+        }
+        "max_steps" | "max_tokens" | "max_wall_secs" => {
+            let parsed = trimmed.parse::<u64>().map_err(|_| {
+                format!("{} {key}='{trimmed}' (expected >= 0, 0 = disabled)", tr(locale, TextKey::SettingsInvalidValuePrefix))
+            })?;
             (parsed.to_string(), None)
         }
         "m11.default_topology" => {

@@ -1270,12 +1270,14 @@ fn ui_acp_model_picker_shows_only_live_acp_models_never_static_catalog(cx: &mut 
                         label: "6.2 Sol".to_owned(),
                         group: None,
                         description: Some("Fast coding model".to_owned()),
+                        meta: None,
                     },
                     AcpConfigChoice {
                         value: "gpt-6-luna".to_owned(),
                         label: "6 Luna".to_owned(),
                         group: None,
                         description: Some("Fast affordable model".to_owned()),
+                        meta: None,
                     },
                 ],
             }],
@@ -1627,12 +1629,14 @@ fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut 
                         label: "6.2 Sol".to_owned(),
                         group: None,
                         description: None,
+                        meta: None,
                     },
                     AcpConfigChoice {
                         value: "gpt-6-luna".to_owned(),
                         label: "6 Luna".to_owned(),
                         group: None,
                         description: None,
+                        meta: None,
                     },
                 ],
             }],
@@ -4586,6 +4590,7 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
                     label: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                     group: None,
                     description: None,
+                    meta: None,
                 }],
             }],
         );
@@ -4601,6 +4606,7 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
                     label: "Antigravity Official".to_owned(),
                     group: None,
                     description: None,
+                    meta: None,
                 }],
             }],
         );
@@ -9250,3 +9256,259 @@ fn ui_settings_split_skill_and_mcp_standalone_pages_with_search_and_uncapped_lis
         (PrimaryMode::Settings, SettingsTab::Skills)
     );
 }
+
+#[gpui_kit::test]
+fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{SessionStatus, TimelineItem};
+    use qioqio_desktop::i18n::LanguagePreference;
+    use qioqio_desktop::infra::service::AgentBackend;
+    use qioqio_desktop::state::{
+        AcpChoiceMeta, AcpConfigChoice, AcpDynamicConfigOption, LiveTurnEvent,
+    };
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // 1. Native running turn + non-empty draft: shows `打断发送` + `纠偏` + `排队`
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.disable_auto_acp_probe = true;
+        s.active_agent_backend = AgentBackend::Native;
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+            t.status = SessionStatus::Streaming;
+            t.agent_backend = AgentBackend::Native;
+        }
+    });
+    ui.render(cx);
+    ui.click(cx, "cmp-textarea-wrap");
+    ui.input(cx, "直接改用新方案");
+    ui.assert_visible(cx, "cmp-interrupt-send-btn");
+    ui.assert_visible(cx, "cmp-steer-btn");
+    ui.assert_visible(cx, "cmp-queue-btn");
+
+    // 2. CodeBuddy ACP running turn + non-empty draft: shows `打断发送` + `排队`, hides Native-only `纠偏`
+    ui.store_update(cx, |s| {
+        s.active_agent_backend = AgentBackend::AcpCodeBuddy;
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+            t.status = SessionStatus::Streaming;
+            t.agent_backend = AgentBackend::AcpCodeBuddy;
+            t.model_id = "hy4.1-flash".to_owned();
+        }
+        s.record_acp_capabilities(
+            "acp:codebuddy",
+            vec![AcpDynamicConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: Some("model".to_owned()),
+                current_value: Some("hy4.1-flash".to_owned()),
+                choices: vec![AcpConfigChoice {
+                    value: "hy4.1-flash".to_owned(),
+                    label: "Hy4.1 flash".to_owned(),
+                    group: None,
+                    description: None,
+                    meta: Some(AcpChoiceMeta {
+                        default_context_window: Some(300_000),
+                        max_input_tokens: Some(960_000),
+                        context_window_options: vec![
+                            ("300000".to_owned(), "300K".to_owned()),
+                            ("600000".to_owned(), "600K".to_owned()),
+                            ("960000".to_owned(), "960K".to_owned()),
+                        ],
+                        effort_options: vec![
+                            "low".to_owned(),
+                            "medium".to_owned(),
+                            "high".to_owned(),
+                        ],
+                    }),
+                }],
+            }],
+        );
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "cmp-interrupt-send-btn");
+    ui.assert_absent(cx, "cmp-steer-btn");
+    ui.assert_visible(cx, "cmp-queue-btn");
+
+    // 3. Clicking `打断发送` immediately interrupts active turn and dispatches the new message
+    ui.click(cx, "cmp-interrupt-send-btn");
+    let has_new_user_msg = ui.store_read(cx, |s| {
+        s.timelines.get(&tid).is_some_and(|items| {
+            items.iter().any(|item| {
+                matches!(item, TimelineItem::UserMessage { text, .. } if text == "直接改用新方案")
+            })
+        })
+    });
+    assert!(
+        has_new_user_msg,
+        "Interrupt & Send must dispatch the new user message immediately"
+    );
+
+    // 4. Context Ring reflects CodeBuddy's live `ContextUsage` + exposes `300K / 600K / 960K` tier switch
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::ContextUsage {
+            thread_id: tid.clone(),
+            turn_id: "turn-cb".to_owned(),
+            used_tokens: Some(60_000),
+            limit_tokens: Some(300_000),
+            input_tokens: 60_000,
+            output_tokens: 1_200,
+            cached_tokens: 0,
+            is_provider_usage: true,
+            usage_by_category: vec![
+                ("systemPrompt".to_owned(), 15_000),
+                ("conversation".to_owned(), 45_000),
+            ],
+        });
+        s.context_popover_open = true;
+    });
+    ui.render(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().context_percent()),
+        20
+    );
+    ui.assert_visible(cx, "cmp-ctx-window-tiers");
+    ui.click(cx, "ctx-tier-600000");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().context_limit_tokens),
+        600_000
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().context_percent()),
+        10
+    );
+}
+
+#[gpui_kit::test]
+fn timeline_folds_consecutive_process_clusters_and_full_completed_turns(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{
+        SessionStatus, ThinkingBlock, TimelineItem, ToolKind, ToolStatus, TurnSegment,
+        WorkLogEntry,
+    };
+    use qioqio_desktop::i18n::LanguagePreference;
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    let mk_entry = |id: &str, status: ToolStatus| WorkLogEntry {
+        id: id.to_owned(),
+        kind: ToolKind::Bash,
+        status,
+        title: "Bash".to_owned(),
+        target: format!("cmd-{id}"),
+        duration_ms: 80,
+        summary: String::new(),
+        detail_output: "ok".to_owned(),
+        expanded: false,
+        diff_stats: None,
+        delegated_agent: None,
+    };
+    let mk_think = || {
+        TurnSegment::Thinking(ThinkingBlock {
+            text: "Checking invariant".to_owned(),
+            duration_ms: 300,
+            expanded: false,
+            is_active: false,
+        })
+    };
+
+    // 1. Streaming multi-step turn: alternating Thinking + ToolGroup between prose collapses into ONE cluster,
+    //    while the live running command at the tail remains directly visible.
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+            t.status = SessionStatus::RunningTools;
+        }
+        s.timelines.insert(
+            tid.clone(),
+            vec![TimelineItem::AssistantTurn {
+                id: "t-fold-1".to_owned(),
+                model_id: "hy4.1-flash".to_owned(),
+                agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
+                thinking: None,
+                work_log: vec![
+                    mk_entry("e1", ToolStatus::Success),
+                    mk_entry("e2", ToolStatus::Success),
+                    mk_entry("e3", ToolStatus::Running),
+                ],
+                work_log_collapsed: true,
+                markdown: "中间进度说明\n\n最终复盘结论".to_owned(),
+                segments: vec![
+                    mk_think(),
+                    TurnSegment::ToolGroup {
+                        id: "g1".to_owned(),
+                        entry_ids: vec!["e1".to_owned()],
+                        collapsed: true,
+                    },
+                    mk_think(),
+                    TurnSegment::ToolGroup {
+                        id: "g2".to_owned(),
+                        entry_ids: vec!["e2".to_owned()],
+                        collapsed: true,
+                    },
+                    TurnSegment::Markdown {
+                        id: "md-mid".to_owned(),
+                        text: "中间进度说明".to_owned(),
+                    },
+                    TurnSegment::ToolGroup {
+                        id: "g3".to_owned(),
+                        entry_ids: vec!["e3".to_owned()],
+                        collapsed: true,
+                    },
+                ],
+                is_streaming: true,
+                duration_ms: 2_000,
+                tokens_in: 1_000,
+                tokens_out: 200,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            }],
+        );
+    });
+    ui.render(cx);
+
+    ui.assert_visible(cx, "proc-cluster-t-fold-1-0");
+    ui.assert_absent(cx, "think-hdr-t-fold-1");
+    ui.assert_visible(cx, "wl-hdr-t-fold-1"); // live trailing g3 stays visible
+
+    // Expanding the cluster reveals inner thinking & tool steps
+    ui.click(cx, "proc-cluster-t-fold-1-0");
+    ui.assert_visible(cx, "think-hdr-t-fold-1");
+
+    // 2. Once completed with a final result Markdown, ALL preceding steps + intermediate narration
+    //    collapse into ONE single top-level fold (`turn-proc-fold-t-fold-1`) above the final result.
+    ui.store_update(cx, |s| {
+        s.expanded_process_folds.clear();
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+            t.status = SessionStatus::Completed;
+        }
+        if let Some(TimelineItem::AssistantTurn {
+            is_streaming,
+            work_log,
+            segments,
+            ..
+        }) = s.timelines.get_mut(&tid).and_then(|v| v.last_mut())
+        {
+            *is_streaming = false;
+            work_log[2].status = ToolStatus::Success;
+            segments.push(TurnSegment::Markdown {
+                id: "md-final".to_owned(),
+                text: "最终复盘结论".to_owned(),
+            });
+        }
+    });
+    ui.render(cx);
+
+    ui.assert_visible(cx, "turn-proc-fold-t-fold-1");
+    ui.assert_absent(cx, "proc-cluster-t-fold-1-0");
+    ui.assert_absent(cx, "think-hdr-t-fold-1");
+
+    // Clicking the completed-turn fold opens the full process (with inner cluster neatly folded),
+    // and clicking it again collapses it cleanly back to the single line.
+    ui.click(cx, "turn-proc-fold-t-fold-1");
+    ui.assert_visible(cx, "proc-cluster-t-fold-1-0");
+    ui.click(cx, "turn-proc-fold-t-fold-1");
+    ui.assert_absent(cx, "proc-cluster-t-fold-1-0");
+}
+

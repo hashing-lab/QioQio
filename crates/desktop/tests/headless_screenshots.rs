@@ -2157,6 +2157,7 @@ fn capture_headless_showcase_screenshots() {
                         label: "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
                         group: None,
                         description: None,
+                        meta: None,
                     }],
                 }],
             );

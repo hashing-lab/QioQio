@@ -169,9 +169,9 @@ impl ModulePreset {
     #[must_use]
     pub const fn title_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Minimal => tr(locale, "Minimal Default (6)", "精简默认 (6)"),
+            Self::Minimal => tr(locale, "Minimal Default (5)", "精简默认 (5)"),
             Self::SoftwareDev => tr(locale, "Software Dev (12)", "软件研发 (12)"),
-            Self::Full => tr(locale, "Full Suite (13)", "全部启用 (13)"),
+            Self::Full => tr(locale, "Full Suite (15)", "全部启用 (15)"),
             Self::SafetyOnly => tr(locale, "Safety Core (2)", "最小安全 (2)"),
         }
     }
@@ -181,8 +181,8 @@ impl ModulePreset {
         match self {
             Self::Minimal => tr(
                 locale,
-                "Desktop default baseline (skills, hygiene, sandbox, safety, subagents, compressor)",
-                "桌面端默认基线（技能、洁净、沙箱、安全、子代理编排、压缩）",
+                "CLI minimal baseline (skills, hygiene, sandbox, safety, compressor)",
+                "精简默认基线（技能、洁净、沙箱、安全、输出压缩）",
             ),
             Self::SoftwareDev => tr(
                 locale,
@@ -191,8 +191,8 @@ impl ModulePreset {
             ),
             Self::Full => tr(
                 locale,
-                "Enable all M01–M16 modules (including M08 Clean Critic, M15 Fact Cloud & M16 Asset Space; excludes opt-in M14)",
-                "开启 M01–M16 全部核心与扩展模块（含 M08 洁净盲审、M15 事实云与 M16 资产空间；不含按需开启的 M14）",
+                "Enable all core & extended modules (incl. M08 Clean Critic, M15 Fact Cloud & M16 Asset Space; excludes opt-in M14 & M17)",
+                "开启全部核心与扩展模块（含 M08 洁净盲审、M15 事实云与 M16 资产空间；不含按需开启的 M14 与 M17）",
             ),
             Self::SafetyOnly => tr(
                 locale,
@@ -223,7 +223,7 @@ impl ModulePreset {
     }
 }
 
-/// Static descriptor for one standard hot-pluggable Harness module (`M01`–`M13`).
+/// Static descriptor for one standard hot-pluggable Harness module (`M01`–`M17`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ModuleSpec {
     pub code: &'static str,

@@ -285,6 +285,7 @@ pub(super) fn render_module_inspector(
     app_state: &Entity<AppState>,
     state: ResolvedModuleState,
     options: Vec<ResolvedModuleOptionState>,
+    baseline_label: &str,
     scope: ModuleScope,
     target_project_id: Option<String>,
     target_thread_id: Option<String>,
@@ -309,7 +310,7 @@ pub(super) fn render_module_inspector(
         (pal.bg_surface, pal.text_muted, pal.border_subtle)
     };
 
-    let default_str = if spec.default_enabled {
+    let default_str = if state.baseline_default {
         tr(locale, "ON", "开启")
     } else {
         tr(locale, "OFF", "关闭")
@@ -521,7 +522,7 @@ pub(super) fn render_module_inspector(
                                 .w_full()
                                 .gap_1p5()
                                 .child(render_provenance_cell(
-                                    tr(locale, "Default", "默认"),
+                                    baseline_label,
                                     default_str,
                                     state.origin == ModuleValueOrigin::Default,
                                     palette,

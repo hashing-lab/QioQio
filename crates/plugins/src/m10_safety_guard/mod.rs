@@ -128,6 +128,11 @@ pub struct SafetyGuardConfig {
     pub pin_safety_constraints: bool,
     #[serde(default = "default_true")]
     pub redact_secrets_in_output: bool,
+    /// When `true` (interactive Desktop sessions), escalate sensitive-file, `.aiignore`,
+    /// `docker.sock`, out-of-workspace write, `denied_commands`, and `web_fetch` egress
+    /// policy hits to High-Risk HITL approval cards instead of silently blocking.
+    #[serde(default)]
+    pub escalate_policy_blocks_to_hitl: bool,
 }
 
 impl Default for SafetyGuardConfig {
@@ -155,6 +160,7 @@ impl Default for SafetyGuardConfig {
             denied_command_patterns: Vec::new(),
             pin_safety_constraints: true,
             redact_secrets_in_output: true,
+            escalate_policy_blocks_to_hitl: false,
         }
     }
 }
@@ -422,6 +428,89 @@ impl SafetyGuardPlugin {
         }
         Ok(one_shot_paths)
     }
+
+    async fn escalate_high_risk_paths(
+        &self,
+        ctx: &PluginContext,
+        call: &ToolCallSpec,
+        targets: &[path_guard::HighRiskPathTarget],
+    ) -> CoreResult<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut sensitive_reads = Vec::new();
+        let mut approved_writes = Vec::new();
+        for target in targets {
+            let resp = self
+                .hitl
+                .request_approval(ApprovalRequest {
+                    session_id: ctx.session_id.clone(),
+                    agent_id: ctx.agent_id.clone(),
+                    tool_name: call.name.clone(),
+                    arguments: call.arguments.clone(),
+                    reason: format!(
+                        "High-risk action: '{}' requests access to '{}' ({}). Allow?",
+                        call.name, target.raw, target.reason
+                    ),
+                })
+                .await?;
+            if !resp.approved {
+                let detail = resp.note.unwrap_or_else(|| target.reason.clone());
+                return Err(CoreError::HookBlocked {
+                    stage: HookStage::WrapToolCall,
+                    plugin_id: PLUGIN_ID.to_owned(),
+                    reason: ensure_policy_block_prefix(&detail),
+                });
+            }
+            if target.is_write {
+                approved_writes.push(target.canonical.clone());
+            } else {
+                sensitive_reads.push(target.canonical.clone());
+            }
+        }
+        Ok((sensitive_reads, approved_writes))
+    }
+}
+
+async fn run_tool_with_approved_scopes<'a>(
+    session_id: &SessionId,
+    one_shot_reads: Vec<PathBuf>,
+    one_shot_sensitive_reads: Vec<PathBuf>,
+    one_shot_writes: Vec<PathBuf>,
+    next: ToolCallNext<'a>,
+    call: ToolCallSpec,
+) -> CoreResult<ToolOutput> {
+    let run_base = async move {
+        if one_shot_reads.is_empty() {
+            next.call(call).await
+        } else {
+            qioqio_tools::explicit_read_grants::with_approved_read_scope(
+                session_id,
+                one_shot_reads,
+                next.call(call),
+            )
+            .await
+        }
+    };
+    let run_sensitive = async move {
+        if one_shot_sensitive_reads.is_empty() {
+            run_base.await
+        } else {
+            qioqio_tools::explicit_read_grants::with_approved_sensitive_read_scope(
+                session_id,
+                one_shot_sensitive_reads,
+                run_base,
+            )
+            .await
+        }
+    };
+    if one_shot_writes.is_empty() {
+        run_sensitive.await
+    } else {
+        qioqio_tools::approved_write_scope::with_approved_write_scope(
+            session_id,
+            one_shot_writes,
+            run_sensitive,
+        )
+        .await
+    }
 }
 
 impl Default for SafetyGuardPlugin {
@@ -543,7 +632,7 @@ impl HarnessPlugin for SafetyGuardPlugin {
                 return Err(CoreError::BudgetExceeded(reason));
             }
         }
-        let out_of_scope_reads = match path_guard::inspect_structured_tool_paths_with_options(
+        let path_inspection = match path_guard::inspect_structured_tool_paths_detailed(
             ctx,
             tool_ctx,
             &call.name,
@@ -554,7 +643,7 @@ impl HarnessPlugin for SafetyGuardPlugin {
             &self.sensitive_globset,
             self.options.enforce_ai_ignore_files,
         ) {
-            Ok(targets) => targets,
+            Ok(insp) => insp,
             Err(err) => {
                 self.log_hook_decision(
                     ctx,
@@ -566,11 +655,43 @@ impl HarnessPlugin for SafetyGuardPlugin {
                 return Err(err);
             }
         };
-        let one_shot_reads = if out_of_scope_reads.is_empty() {
+        let (one_shot_sensitive_reads, one_shot_writes) =
+            if path_inspection.high_risk_targets.is_empty() {
+                (Vec::new(), Vec::new())
+            } else if self.config.escalate_policy_blocks_to_hitl {
+                match self
+                    .escalate_high_risk_paths(ctx, &call, &path_inspection.high_risk_targets)
+                    .await
+                {
+                    Ok(grants) => grants,
+                    Err(err) => {
+                        self.log_hook_decision(
+                            ctx,
+                            HookStage::WrapToolCall,
+                            "block",
+                            err.to_string(),
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let first = &path_inspection.high_risk_targets[0];
+                let err = CoreError::SafetyViolation(format_harness_policy_block(&first.reason));
+                self.log_hook_decision(
+                    ctx,
+                    HookStage::WrapToolCall,
+                    "safety_violation",
+                    err.to_string(),
+                )
+                .await;
+                return Err(err);
+            };
+        let one_shot_reads = if path_inspection.out_of_scope_reads.is_empty() {
             Vec::new()
         } else {
             match self
-                .escalate_out_of_scope_reads(ctx, &call.name, &out_of_scope_reads)
+                .escalate_out_of_scope_reads(ctx, &call.name, &path_inspection.out_of_scope_reads)
                 .await
             {
                 Ok(paths) => paths,
@@ -587,11 +708,12 @@ impl HarnessPlugin for SafetyGuardPlugin {
             }
         };
         self.check_test_tamper_protection(ctx, tool_ctx, &call).await?;
-        if let Err(err) = hitl::check_denied_and_hitl(
+        if let Err(err) = hitl::check_denied_and_hitl_with_escalation(
             ctx,
             &call.name,
             &call.arguments,
             self.config.require_hitl_for_high_risk,
+            self.config.escalate_policy_blocks_to_hitl,
             &self.config.require_approval_tools,
             self.config.require_approval_on_patch_delete,
             &self.denied_command_regexes,
@@ -618,17 +740,83 @@ impl HarnessPlugin for SafetyGuardPlugin {
         } else {
             None
         };
-        let mut pending_created_paths = guards::collect_pending_created_paths(tool_ctx, &call);
-        let mut out = if one_shot_reads.is_empty() {
-            next.call(call).await?
+        let web_egress_retry = if matches!(tool_name.as_str(), "web_fetch" | "web_search")
+            && self.config.escalate_policy_blocks_to_hitl
+        {
+            Some((call.clone(), next.clone()))
         } else {
-            qioqio_tools::explicit_read_grants::with_approved_read_scope(
-                &ctx.session_id,
-                one_shot_reads,
-                next.call(call),
-            )
-            .await?
+            None
         };
+        let mut pending_created_paths = guards::collect_pending_created_paths(tool_ctx, &call);
+        let mut out = run_tool_with_approved_scopes(
+            &ctx.session_id,
+            one_shot_reads,
+            one_shot_sensitive_reads,
+            one_shot_writes,
+            next,
+            call,
+        )
+        .await?;
+        if let Some((web_call, web_next)) = web_egress_retry
+            && out.is_error
+        {
+            if web_call.name == "web_fetch"
+                && out.content.starts_with("egress policy blocked ")
+                && let Some(raw_url) = web_call.arguments.get("url").and_then(Value::as_str)
+            {
+                let resp = self
+                    .hitl
+                    .request_approval(ApprovalRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        tool_name: "web_fetch".to_owned(),
+                        arguments: web_call.arguments.clone(),
+                        reason: format!(
+                            "High-risk action: web_fetch to '{raw_url}' was blocked by egress policy ({}). Allow once?",
+                            out.content
+                        ),
+                    })
+                    .await?;
+                if resp.approved {
+                    let approved_url = qioqio_tools::web::parse_and_validate_url_syntax(raw_url)
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| raw_url.to_owned());
+                    out = qioqio_tools::web::with_approved_egress_url(
+                        approved_url,
+                        web_next.call(web_call),
+                    )
+                    .await?;
+                }
+            } else if web_call.name == "web_search"
+                && out.content.starts_with("web_search blocked: ")
+            {
+                let query = web_call
+                    .arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<query>");
+                let resp = self
+                    .hitl
+                    .request_approval(ApprovalRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        tool_name: "web_search".to_owned(),
+                        arguments: web_call.arguments.clone(),
+                        reason: format!(
+                            "High-risk action: web_search for '{query}' was blocked by offline egress policy ({}). Allow once?",
+                            out.content
+                        ),
+                    })
+                    .await?;
+                if resp.approved {
+                    out = qioqio_tools::web::with_approved_egress_url(
+                        "web_search".to_owned(),
+                        web_next.call(web_call),
+                    )
+                    .await?;
+                }
+            }
+        }
         if !out.is_error {
             if out.metadata.get("created").and_then(Value::as_bool) == Some(true)
                 && let Some(path) = out.metadata.get("path").and_then(Value::as_str)

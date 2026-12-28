@@ -77,6 +77,12 @@ pub fn render_modules_popup_modal(
             }
         };
 
+    let baseline = store.modules_baseline_for_context(
+        scope,
+        target_pid.as_deref(),
+        target_tid.as_deref(),
+    );
+    let baseline_chain_label = baseline.chain_label(locale);
     let resolved = store.resolve_modules_for_context(
         scope,
         target_pid.as_deref(),
@@ -231,8 +237,8 @@ pub fn render_modules_popup_modal(
                                                     .text_color(pal.warning)
                                                     .child(tr(
                                                         locale,
-                                                        "· External ACP agent",
-                                                        "· 外部 ACP 代理",
+                                                        "· External ACP (outer-loop active)",
+                                                        "· 外部 ACP（外环模块生效）",
                                                     )),
                                             )
                                         }),
@@ -254,24 +260,24 @@ pub fn render_modules_popup_modal(
                                         .text_color(pal.text_muted)
                                         .child(match (scope, locale) {
                                             (ModuleScope::Session, Locale::ZhCn) => format!(
-                                                "{subtitle} · 继承链：默认 (5) → 全局 ({}) → 项目 ({}) → 本会话 ({})",
+                                                "{subtitle} · 继承链：{baseline_chain_label} → 全局 ({}) → 项目 ({}) → 本会话 ({})",
                                                 fmt_delta(g_add, g_rem),
                                                 fmt_delta(p_add, p_rem),
                                                 fmt_delta(s_add, s_rem),
                                             ),
                                             (ModuleScope::Session, Locale::EnUs) => format!(
-                                                "{subtitle} · Default (5) → Global ({}) → Project ({}) → Session ({})",
+                                                "{subtitle} · {baseline_chain_label} → Global ({}) → Project ({}) → Session ({})",
                                                 fmt_delta(g_add, g_rem),
                                                 fmt_delta(p_add, p_rem),
                                                 fmt_delta(s_add, s_rem),
                                             ),
                                             (_, Locale::ZhCn) => format!(
-                                                "{subtitle} · 继承链：默认 (5) → 全局 ({}) → 本项目 ({})",
+                                                "{subtitle} · 继承链：{baseline_chain_label} → 全局 ({}) → 本项目 ({})",
                                                 fmt_delta(g_add, g_rem),
                                                 fmt_delta(p_add, p_rem),
                                             ),
                                             (_, Locale::EnUs) => format!(
-                                                "{subtitle} · Default (5) → Global ({}) → Project ({})",
+                                                "{subtitle} · {baseline_chain_label} → Global ({}) → Project ({})",
                                                 fmt_delta(g_add, g_rem),
                                                 fmt_delta(p_add, p_rem),
                                             ),

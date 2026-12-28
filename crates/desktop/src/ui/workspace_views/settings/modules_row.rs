@@ -20,6 +20,7 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
         "m14_frontier_ledger" => LucideIcon::Compass,
         "m15_fact_cloud" => LucideIcon::Globe,
         "m16_asset_space" => LucideIcon::Layers,
+        "m17_radix_control" => LucideIcon::Activity,
         _ => LucideIcon::Blocks,
     }
 }

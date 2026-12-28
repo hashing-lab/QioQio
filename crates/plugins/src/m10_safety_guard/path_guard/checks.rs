@@ -46,6 +46,24 @@ pub struct OutOfScopeReadTarget {
     pub canonical: PathBuf,
 }
 
+/// A high-risk path access (`docker.sock`, sensitive credential file such as `.env` /
+/// `*.pem` / `~/.ssh/*`, `.aiignore` rule, or write outside workspace/`writable_paths`)
+/// returned so interactive sessions can escalate it to a High-Risk HITL approval card
+/// instead of silently blocking.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HighRiskPathTarget {
+    pub raw: String,
+    pub canonical: PathBuf,
+    pub is_write: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PathGuardInspection {
+    pub out_of_scope_reads: Vec<OutOfScopeReadTarget>,
+    pub high_risk_targets: Vec<HighRiskPathTarget>,
+}
+
 fn clean_patch_header(raw: &str, strip_prefix: usize) -> Option<String> {
     let p = raw.split('\t').next().unwrap_or(raw).trim().trim_matches('"');
     if p.is_empty() || p == "/dev/null" {
@@ -254,9 +272,43 @@ pub fn inspect_structured_tool_paths_with_options(
     sensitive_globset: &GlobSet,
     enforce_ai_ignore_files: bool,
 ) -> CoreResult<Vec<OutOfScopeReadTarget>> {
+    let inspection = inspect_structured_tool_paths_detailed(
+        ctx,
+        tool_ctx,
+        tool_name,
+        args,
+        allowed_paths,
+        writable_paths,
+        allow_work_dir,
+        sensitive_globset,
+        enforce_ai_ignore_files,
+    )?;
+    if let Some(first) = inspection.high_risk_targets.first() {
+        return Err(CoreError::SafetyViolation(format_harness_policy_block(
+            &first.reason,
+        )));
+    }
+    Ok(inspection.out_of_scope_reads)
+}
+
+/// Detailed path inspection returning BOTH ordinary out-of-workspace reads and high-risk
+/// path hits (`docker.sock`, sensitive files, `.aiignore`, out-of-scope/non-writable writes)
+/// so interactive sessions can ask the operator via HITL instead of silently blocking.
+#[allow(clippy::too_many_arguments)]
+pub fn inspect_structured_tool_paths_detailed(
+    ctx: &PluginContext,
+    tool_ctx: &ToolContext,
+    tool_name: &str,
+    args: &Value,
+    allowed_paths: &[PathBuf],
+    writable_paths: Option<&[PathBuf]>,
+    allow_work_dir: bool,
+    sensitive_globset: &GlobSet,
+    enforce_ai_ignore_files: bool,
+) -> CoreResult<PathGuardInspection> {
     let candidates = extract_structured_tool_paths(tool_name, args);
     if candidates.is_empty() {
-        return Ok(Vec::new());
+        return Ok(PathGuardInspection::default());
     }
     let canon_work_dir = canonicalize_with_nonexistent_tail(&tool_ctx.work_dir).ok();
     let canon_ws_root = canonicalize_with_nonexistent_tail(&ctx.workspace_root).ok();
@@ -281,12 +333,8 @@ pub fn inspect_structured_tool_paths_with_options(
     };
 
     let mut out_of_scope_reads = Vec::new();
+    let mut high_risk_targets = Vec::new();
     for raw in &candidates {
-        if raw.to_ascii_lowercase().contains("docker.sock") {
-            return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                &format!("docker.sock access forbidden: '{raw}'"),
-            )));
-        }
         let raw_expanded = if !is_write && (raw == "~" || raw.starts_with("~/")) {
             qioqio_tools::explicit_read_grants::expand_tilde_path(raw)
         } else {
@@ -303,6 +351,29 @@ pub fn inspect_structured_tool_paths_with_options(
                 "path resolution failed for '{raw}': {e}"
             )))
         })?;
+        let approved_one_shot_sensitive_read = !is_write
+            && (qioqio_tools::explicit_read_grants::is_sensitive_read_approved(
+                &ctx.session_id,
+                &canon,
+            ) || qioqio_tools::explicit_read_grants::is_sensitive_read_approved(
+                &ctx.session_id,
+                &norm,
+            ));
+        let approved_one_shot_write = is_write
+            && qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon);
+        if approved_one_shot_sensitive_read || approved_one_shot_write {
+            // Operator already explicitly confirmed this exact path via HITL (e.g. M06).
+            continue;
+        }
+        if raw.to_ascii_lowercase().contains("docker.sock") {
+            high_risk_targets.push(HighRiskPathTarget {
+                raw: raw.clone(),
+                canonical: canon,
+                is_write,
+                reason: format!("docker.sock access forbidden: '{raw}'"),
+            });
+            continue;
+        }
         // Explicit `@<path>` references grant read-only access for this session
         // (including cross-workspace or sensitive files) while NEVER exempting writes.
         if !is_write
@@ -326,9 +397,13 @@ pub fn inspect_structured_tool_paths_with_options(
                 .file_name()
                 .is_some_and(|f| sensitive_globset.is_match(f))
         {
-            return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                &format!("access to sensitive file '{raw}' is forbidden"),
-            )));
+            high_risk_targets.push(HighRiskPathTarget {
+                raw: raw.clone(),
+                canonical: canon,
+                is_write,
+                reason: format!("access to sensitive file '{raw}' is forbidden"),
+            });
+            continue;
         }
         if is_path_ai_ignored(
             &ai_ignore,
@@ -337,12 +412,16 @@ pub fn inspect_structured_tool_paths_with_options(
             canon_work_dir.as_deref(),
             canon_ws_root.as_deref(),
         ) {
-            return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                &format!("access to AI-ignored path '{raw}' is forbidden"),
-            )));
+            high_risk_targets.push(HighRiskPathTarget {
+                raw: raw.clone(),
+                canonical: canon,
+                is_write,
+                reason: format!("access to AI-ignored path '{raw}' is forbidden"),
+            });
+            continue;
         }
         let approved_write = is_write
-            && (qioqio_tools::approved_write_scope::is_write_approved(&ctx.session_id, &canon)
+            && (approved_one_shot_write
                 || qioqio_tools::approved_write_scope::is_session_writable_root_granted(
                     &ctx.session_id,
                     &canon,
@@ -350,20 +429,28 @@ pub fn inspect_structured_tool_paths_with_options(
         let in_allowed_roots = allowed_roots.iter().any(|r| canon.starts_with(r));
         if is_write {
             if !approved_write && !in_allowed_roots {
-                return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                    &format!(
+                high_risk_targets.push(HighRiskPathTarget {
+                    raw: raw.clone(),
+                    canonical: canon.clone(),
+                    is_write: true,
+                    reason: format!(
                         "path '{raw}' (resolved '{}') escapes allowed scope",
                         canon.display()
                     ),
-                )));
+                });
+                continue;
             }
             if !approved_write
                 && let Some(ref w_roots) = writable_roots
                 && !w_roots.iter().any(|r| canon.starts_with(r))
             {
-                return Err(CoreError::SafetyViolation(format_harness_policy_block(
-                    &format!("write target '{raw}' outside writable_paths"),
-                )));
+                high_risk_targets.push(HighRiskPathTarget {
+                    raw: raw.clone(),
+                    canonical: canon,
+                    is_write: true,
+                    reason: format!("write target '{raw}' outside writable_paths"),
+                });
+                continue;
             }
         } else if !in_allowed_roots
             && !qioqio_tools::explicit_read_grants::is_external_read_scope_allowed(
@@ -381,5 +468,8 @@ pub fn inspect_structured_tool_paths_with_options(
             });
         }
     }
-    Ok(out_of_scope_reads)
+    Ok(PathGuardInspection {
+        out_of_scope_reads,
+        high_risk_targets,
+    })
 }

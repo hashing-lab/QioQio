@@ -1,3 +1,4 @@
+pub mod automation;
 pub mod config;
 pub mod db;
 pub mod env_check;

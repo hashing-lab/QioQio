@@ -226,6 +226,13 @@ impl HostedSessionState {
             .cloned()
             .with_context(|| format!("unknown Desktop scenario '{target}'"))?;
         let backend = profile.plugins.config.m04_state_blackboard.backend;
+        let user_disabled_m10 = !self.untrusted
+            && !profile
+                .plugins
+                .enabled
+                .iter()
+                .any(|id| id == "m10_safety_guard");
+        let user_m10_cfg = (!self.untrusted).then_some(profile.plugins.config.m10_safety_guard);
         self.constrain_profile(&mut preset)?;
         // The five-layer preset includes user role instructions. Drop the previous scenario's
         // instructions before applying the new policy so its dynamic message stays current.
@@ -233,6 +240,19 @@ impl HostedSessionState {
             binding.role_prompt = None;
         }
         apply_scenario_profile_preserving_prefix(profile, preset);
+        profile.safety.budget.max_steps = 0;
+        profile.safety.budget.max_wall_secs = 0;
+        if user_disabled_m10 {
+            profile.plugins.enabled.retain(|id| id != "m10_safety_guard");
+        }
+        if let Some(m10_cfg) = user_m10_cfg {
+            profile.plugins.config.m10_safety_guard.require_hitl_for_high_risk =
+                m10_cfg.require_hitl_for_high_risk;
+            profile.plugins.config.m10_safety_guard.redact_secrets_in_output =
+                m10_cfg.redact_secrets_in_output;
+            profile.plugins.config.m10_safety_guard.enable_ask_user = m10_cfg.enable_ask_user;
+            profile.plugins.config.m10_safety_guard.fail_closed = false;
+        }
         profile.plugins.config.m04_state_blackboard.backend = backend;
         if profile.scenario.id == "cyber" {
             profile.sandbox.kind = qioqio_core::SandboxKind::Local;
@@ -447,19 +467,41 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
     let isolated = untrusted || is_untrusted_profile(profile);
     let model_window = crate::policy::telemetry::effective_context_window(profile, None);
     let non_security_budget = !is_security_budget_scenario(&profile.scenario.id);
-    for required in ["m06_sandbox_isolation", "m10_safety_guard"] {
-        if !profile.plugins.enabled.iter().any(|id| id == required) {
-            profile.plugins.enabled.push(required.to_owned());
-        }
+    if !profile
+        .plugins
+        .enabled
+        .iter()
+        .any(|id| id == "m06_sandbox_isolation")
+    {
+        profile.plugins.enabled.push("m06_sandbox_isolation".to_owned());
+    }
+    if untrusted
+        && !profile
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m10_safety_guard")
+    {
+        profile.plugins.enabled.push("m10_safety_guard".to_owned());
     }
     let config = &mut profile.plugins.config;
-    config.m10_safety_guard.enable_ask_user = true;
-    config.m10_safety_guard.require_hitl_for_high_risk = true;
-    config.m10_safety_guard.redact_secrets_in_output = true;
-    if !untrusted {
+    if untrusted {
+        config.m10_safety_guard.fail_closed = true;
+        config.m10_safety_guard.enable_ask_user = true;
+        config.m10_safety_guard.require_hitl_for_high_risk = true;
+        config.m10_safety_guard.redact_secrets_in_output = true;
+    } else {
+        // Interactive Desktop sessions escalate soft M10 blocks (`env`/`printenv`, high-risk
+        // commands, non-sensitive out-of-workspace paths) to Desktop HITL approval cards instead
+        // of silently denying, while respecting explicit user toggles in Settings -> Modules.
+        config.m10_safety_guard.fail_closed = false;
         // Keep test-tamper protection opt-in rather than blocking everyday Desktop test edits.
         config.m10_safety_guard.protect_existing_tests = false;
     }
+    // Disable `max_steps` and `max_wall_secs` across all interactive Desktop sessions
+    // (step/wall-clock cutoffs are reserved for headless security benchmark scenarios).
+    profile.safety.budget.max_steps = 0;
+    profile.safety.budget.max_wall_secs = 0;
     // Non-security scenarios scale token budgets to the model's full ceiling (security scenarios
     // like `cyber*` / `zero-day-audit` preserve their dedicated budget & compaction thresholds).
     if non_security_budget {

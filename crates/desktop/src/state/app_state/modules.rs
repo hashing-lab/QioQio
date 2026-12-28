@@ -2,13 +2,15 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::domain::{
-    HOT_PLUG_MODULES, ModulePreset, ModuleScope, ProjectId, ResolvedModuleOptionState,
-    ResolvedModuleState, ThreadId, is_known_module_id, is_known_module_option_key,
-    module_options_for, read_project_profile_module_option_overrides,
-    read_project_profile_module_overrides, render_desktop_modules_overlay_toml_with_options,
-    resolve_all_modules, resolve_module_options_for, sanitize_module_overrides,
-    sync_project_profile_toml_with_options,
+    HOT_PLUG_MODULES, ModuleOptionSpec, ModulePreset, ModuleScope, ModuleSpec, ProjectId,
+    ResolvedModuleOptionState, ResolvedModuleState, ThreadId, is_known_module_id,
+    is_known_module_option_key, module_options_for, normalize_desktop_scenario_id,
+    read_project_profile_module_option_overrides, read_project_profile_module_overrides,
+    render_desktop_modules_overlay_toml_with_options, resolve_module_option_state_with_default,
+    resolve_module_state_with_default, sanitize_module_overrides, scenario_display_label,
+    scenario_short_badge, sync_project_profile_toml_with_options,
 };
+use crate::i18n::{Locale, tr};
 
 use super::{DesktopStore, PrimaryMode, SettingsTab};
 
@@ -18,6 +20,61 @@ pub enum ModulesPopover {
     Project,
     Session,
     Preset,
+}
+
+/// Effective scenario baseline before Global → Project → Session user overrides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModulesBaseline {
+    pub scenario_id: Option<String>,
+    pub enabled_ids: Option<Vec<String>>,
+}
+
+impl ModulesBaseline {
+    #[must_use]
+    pub fn is_module_enabled(&self, spec: &ModuleSpec) -> bool {
+        match self.enabled_ids.as_deref() {
+            Some(enabled) => enabled.iter().any(|id| id == spec.id),
+            None => spec.default_enabled,
+        }
+    }
+
+    #[must_use]
+    pub fn option_default(&self, spec: &ModuleOptionSpec) -> bool {
+        self.scenario_id
+            .as_deref()
+            .and_then(|sc| qioqio_profiles::default_plugin_bool_option_for_scenario(sc, spec.key))
+            .unwrap_or(spec.default_value)
+    }
+
+    #[must_use]
+    pub fn enabled_count(&self) -> usize {
+        HOT_PLUG_MODULES
+            .iter()
+            .filter(|spec| self.is_module_enabled(spec))
+            .count()
+    }
+
+    #[must_use]
+    pub fn chain_label(&self, locale: Locale) -> String {
+        let count = self.enabled_count();
+        match self.scenario_id.as_deref() {
+            Some(sc) if sc != "minimal" => {
+                format!("{} ({count})", scenario_display_label(sc, locale))
+            }
+            _ => match locale {
+                Locale::ZhCn => format!("默认 ({count})"),
+                Locale::EnUs => format!("Default ({count})"),
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn inspector_cell_label(&self, locale: Locale) -> String {
+        match self.scenario_id.as_deref() {
+            Some(sc) if sc != "minimal" => scenario_short_badge(sc, locale),
+            _ => tr(locale, "Default", "默认").to_owned(),
+        }
+    }
 }
 
 /// Target opened in the floating Modules quick-config popup (triggered from the left sidebar
@@ -116,6 +173,109 @@ impl DesktopStore {
             .map(|t| &t.module_option_overrides)
     }
 
+    fn resolve_module_context_ids(
+        &self,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> (Option<String>, Option<String>) {
+        let resolved_project_id: Option<String> = match scope {
+            ModuleScope::Global => None,
+            ModuleScope::Project => project_id
+                .map(str::to_owned)
+                .or_else(|| self.effective_modules_target_project_id()),
+            ModuleScope::Session => {
+                let tid = thread_id
+                    .map(str::to_owned)
+                    .or_else(|| self.effective_modules_target_thread_id());
+                tid.as_deref()
+                    .and_then(|id| self.threads.iter().find(|t| t.id == id))
+                    .map(|t| t.project_id.clone())
+                    .or_else(|| project_id.map(str::to_owned))
+            }
+        };
+        let resolved_thread_id: Option<String> = match scope {
+            ModuleScope::Session => thread_id
+                .map(str::to_owned)
+                .or_else(|| self.effective_modules_target_thread_id()),
+            ModuleScope::Global | ModuleScope::Project => None,
+        };
+        (resolved_project_id, resolved_thread_id)
+    }
+
+    /// Computes the active scenario baseline (module set & option defaults) for `(scope, project_id, thread_id)`
+    /// before Global → Project → Session overrides are layered on top.
+    #[must_use]
+    pub fn modules_baseline_for_context(
+        &self,
+        scope: ModuleScope,
+        project_id: Option<&str>,
+        thread_id: Option<&str>,
+    ) -> ModulesBaseline {
+        let (resolved_project_id, resolved_thread_id) =
+            self.resolve_module_context_ids(scope, project_id, thread_id);
+        match scope {
+            ModuleScope::Global => ModulesBaseline {
+                scenario_id: None,
+                enabled_ids: None,
+            },
+            ModuleScope::Project => {
+                let scenario_id = resolved_project_id
+                    .as_deref()
+                    .and_then(|pid| self.project_default_scenarios.get(pid))
+                    .map(|sc| normalize_desktop_scenario_id(sc));
+                let enabled_ids = scenario_id
+                    .as_deref()
+                    .and_then(qioqio_profiles::known_default_plugins_for_scenario);
+                ModulesBaseline {
+                    scenario_id,
+                    enabled_ids,
+                }
+            }
+            ModuleScope::Session => {
+                let live_status = resolved_thread_id
+                    .as_deref()
+                    .and_then(|tid| self.local_session_status.get(tid));
+                let thread = resolved_thread_id
+                    .as_deref()
+                    .and_then(|tid| self.threads.iter().find(|t| t.id == tid));
+                let scenario_id = thread
+                    .and_then(|t| t.scenario_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        live_status
+                            .map(|st| st.scenario.trim())
+                            .filter(|s| !s.is_empty())
+                    })
+                    .or_else(|| {
+                        thread
+                            .and_then(|t| self.project_default_scenarios.get(&t.project_id))
+                            .map(String::as_str)
+                    })
+                    .or_else(|| {
+                        resolved_project_id
+                            .as_deref()
+                            .and_then(|pid| self.project_default_scenarios.get(pid))
+                            .map(String::as_str)
+                    })
+                    .map(normalize_desktop_scenario_id);
+                let enabled_ids = scenario_id
+                    .as_deref()
+                    .and_then(qioqio_profiles::known_default_plugins_for_scenario)
+                    .or_else(|| {
+                        live_status
+                            .filter(|st| !st.enabled_modules.is_empty())
+                            .map(|st| st.enabled_modules.clone())
+                    });
+                ModulesBaseline {
+                    scenario_id,
+                    enabled_ids,
+                }
+            }
+        }
+    }
+
     /// Resolves all configurable per-module options for `module_id` at `(scope, project_id, thread_id)`.
     #[must_use]
     pub fn resolve_module_options_for_context(
@@ -125,27 +285,9 @@ impl DesktopStore {
         project_id: Option<&str>,
         thread_id: Option<&str>,
     ) -> Vec<ResolvedModuleOptionState> {
-        let resolved_project_id: Option<String> = match scope {
-            ModuleScope::Global => None,
-            ModuleScope::Project => project_id
-                .map(str::to_owned)
-                .or_else(|| self.effective_modules_target_project_id()),
-            ModuleScope::Session => {
-                let tid = thread_id
-                    .map(str::to_owned)
-                    .or_else(|| self.effective_modules_target_thread_id());
-                tid.as_deref()
-                    .and_then(|id| self.threads.iter().find(|t| t.id == id))
-                    .map(|t| t.project_id.clone())
-                    .or_else(|| project_id.map(str::to_owned))
-            }
-        };
-        let resolved_thread_id: Option<String> = match scope {
-            ModuleScope::Session => thread_id
-                .map(str::to_owned)
-                .or_else(|| self.effective_modules_target_thread_id()),
-            ModuleScope::Global | ModuleScope::Project => None,
-        };
+        let (resolved_project_id, resolved_thread_id) =
+            self.resolve_module_context_ids(scope, project_id, thread_id);
+        let baseline = self.modules_baseline_for_context(scope, project_id, thread_id);
         let proj_ov = resolved_project_id
             .as_deref()
             .and_then(|pid| self.project_module_option_overrides(pid));
@@ -153,16 +295,21 @@ impl DesktopStore {
             .as_deref()
             .and_then(|tid| self.thread_module_option_overrides(tid));
 
-        resolve_module_options_for(
-            module_id,
-            scope,
-            &self.config.module_option_overrides,
-            proj_ov,
-            sess_ov,
-        )
+        module_options_for(module_id)
+            .map(|spec| {
+                resolve_module_option_state_with_default(
+                    spec,
+                    baseline.option_default(spec),
+                    scope,
+                    &self.config.module_option_overrides,
+                    proj_ov,
+                    sess_ov,
+                )
+            })
+            .collect()
     }
 
-    /// Resolves all 13 hot-pluggable modules for a concrete `(scope, project_id, thread_id)` context.
+    /// Resolves all hot-pluggable modules (`M01`–`M17`) for a concrete `(scope, project_id, thread_id)` context.
     #[must_use]
     pub fn resolve_modules_for_context(
         &self,
@@ -170,28 +317,9 @@ impl DesktopStore {
         project_id: Option<&str>,
         thread_id: Option<&str>,
     ) -> Vec<ResolvedModuleState> {
-        let resolved_project_id: Option<String> = match scope {
-            ModuleScope::Global => None,
-            ModuleScope::Project => project_id
-                .map(str::to_owned)
-                .or_else(|| self.effective_modules_target_project_id()),
-            ModuleScope::Session => {
-                let tid = thread_id
-                    .map(str::to_owned)
-                    .or_else(|| self.effective_modules_target_thread_id());
-                tid.as_deref()
-                    .and_then(|id| self.threads.iter().find(|t| t.id == id))
-                    .map(|t| t.project_id.clone())
-                    .or_else(|| project_id.map(str::to_owned))
-            }
-        };
-        let resolved_thread_id: Option<String> = match scope {
-            ModuleScope::Session => thread_id
-                .map(str::to_owned)
-                .or_else(|| self.effective_modules_target_thread_id()),
-            ModuleScope::Global | ModuleScope::Project => None,
-        };
-
+        let (resolved_project_id, resolved_thread_id) =
+            self.resolve_module_context_ids(scope, project_id, thread_id);
+        let baseline = self.modules_baseline_for_context(scope, project_id, thread_id);
         let proj_ov = resolved_project_id
             .as_deref()
             .and_then(|pid| self.project_module_overrides(pid));
@@ -199,22 +327,19 @@ impl DesktopStore {
             .as_deref()
             .and_then(|tid| self.thread_module_overrides(tid));
 
-        let mut modules = resolve_all_modules(scope, &self.config.module_overrides, proj_ov, sess_ov);
-        if let Some(tid) = resolved_thread_id.as_deref()
-            && let Some(thread) = self.threads.iter().find(|thread| thread.id == tid)
-        {
-            let scenario = thread.scenario_id.as_ref()
-                .or_else(|| self.project_default_scenarios.get(&thread.project_id));
-            if let Some(scenario) = scenario {
-                let enabled = qioqio_profiles::default_plugins_for_scenario(scenario);
-                for module in &mut modules {
-                    if module.origin == crate::domain::ModuleValueOrigin::Default {
-                        module.effective = enabled.iter().any(|id| id == module.spec.id);
-                    }
-                }
-            }
-        }
-        modules
+        HOT_PLUG_MODULES
+            .iter()
+            .map(|spec| {
+                resolve_module_state_with_default(
+                    spec,
+                    baseline.is_module_enabled(spec),
+                    scope,
+                    &self.config.module_overrides,
+                    proj_ov,
+                    sess_ov,
+                )
+            })
+            .collect()
     }
 
     /// Hydrates empty SQLite project overrides and cached default scenarios from
@@ -765,4 +890,105 @@ impl DesktopStore {
 #[allow(dead_code)]
 fn _ensure_catalog_linked(_p: &Path) -> usize {
     HOT_PLUG_MODULES.len()
+}
+
+#[cfg(test)]
+mod scenario_baseline_tests {
+    use super::*;
+    use crate::domain::ModuleValueOrigin;
+
+    #[test]
+    fn scenario_baseline_drives_modules_options_and_toggles_truthfully() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rt = std::sync::Arc::new(
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt"),
+        );
+        let mut store = DesktopStore::bootstrap(
+            rt,
+            dir.path().join("desktop.toml"),
+            dir.path().join("desktop.db"),
+            true,
+            crate::state::app_state::TracingRingBuffer::new(),
+        );
+        let tid = store.create_thread(None, Some("Audit Check".to_owned()));
+        store
+            .threads
+            .iter_mut()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .scenario_id = Some("code-audit".to_owned());
+
+        let baseline = store.modules_baseline_for_context(ModuleScope::Session, None, Some(&tid));
+        assert_eq!(baseline.enabled_count(), 13);
+        assert_eq!(baseline.chain_label(Locale::ZhCn), "代码审计 (13)");
+        assert_eq!(baseline.chain_label(Locale::EnUs), "Code Audit (13)");
+
+        let m15 = store
+            .resolve_modules_for_context(ModuleScope::Session, None, Some(&tid))
+            .into_iter()
+            .find(|m| m.spec.id == "m15_fact_cloud")
+            .expect("m15");
+        assert!(m15.effective);
+        assert!(m15.baseline_default);
+        assert!(m15.inherited_value);
+        assert_eq!(m15.origin, ModuleValueOrigin::Default);
+
+        // Toggling M15 OFF in code-audit must write an explicit false override (not a no-op).
+        store.toggle_module_override(ModuleScope::Session, None, Some(&tid), "m15_fact_cloud");
+        assert_eq!(
+            store
+                .thread_module_overrides(&tid)
+                .and_then(|m| m.get("m15_fact_cloud").copied()),
+            Some(false)
+        );
+        // Toggling M15 back ON cleans up the override back to scenario inheritance.
+        store.toggle_module_override(ModuleScope::Session, None, Some(&tid), "m15_fact_cloud");
+        assert_eq!(
+            store
+                .thread_module_overrides(&tid)
+                .and_then(|m| m.get("m15_fact_cloud").copied()),
+            None
+        );
+
+        // Scenario-specific option default: code-audit enables auto_harvest_m14_on_stop = true.
+        let harvest_key = "m15_fact_cloud.auto_harvest_m14_on_stop";
+        let harvest = store
+            .resolve_module_options_for_context("m15_fact_cloud", ModuleScope::Session, None, Some(&tid))
+            .into_iter()
+            .find(|o| o.spec.key == harvest_key)
+            .expect("harvest option");
+        assert!(harvest.effective);
+        assert!(harvest.baseline_default);
+        assert!(harvest.inherited_value);
+
+        store.toggle_module_option_override(ModuleScope::Session, None, Some(&tid), harvest_key);
+        assert_eq!(
+            store
+                .thread_module_option_overrides(&tid)
+                .and_then(|m| m.get(harvest_key).copied()),
+            Some(false)
+        );
+
+        // zero-day-audit disables allow_agent_writes on M15 and enables M16 + M17.
+        store
+            .threads
+            .iter_mut()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .scenario_id = Some("zero-day-audit".to_owned());
+        let writes = store
+            .resolve_module_options_for_context("m15_fact_cloud", ModuleScope::Session, None, Some(&tid))
+            .into_iter()
+            .find(|o| o.spec.key == "m15_fact_cloud.allow_agent_writes")
+            .expect("allow_agent_writes");
+        assert!(!writes.effective);
+        assert!(!writes.baseline_default);
+        assert!(!writes.inherited_value);
+        let z_mods = store.resolve_modules_for_context(ModuleScope::Session, None, Some(&tid));
+        assert!(z_mods.iter().find(|m| m.spec.id == "m16_asset_space").unwrap().effective);
+        assert!(z_mods.iter().find(|m| m.spec.id == "m17_radix_control").unwrap().effective);
+    }
 }

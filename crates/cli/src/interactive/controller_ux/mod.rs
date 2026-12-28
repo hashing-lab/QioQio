@@ -112,7 +112,7 @@ impl ActorState {
 
     pub(super) fn update_hud_for_observed_event(&mut self, env: &EventEnvelope) -> bool {
         let role_lbl = self.format_lane_role_label(env);
-        let max_steps = self.profile.safety.budget.max_steps.max(1);
+        let max_steps = self.profile.safety.budget.max_steps;
         let mut need_bb_refresh = false;
         let mut changed = false;
 
@@ -125,11 +125,16 @@ impl ActorState {
             }
             EventPayload::ToolCall { tool_name, .. } => {
                 let step = self.metrics.step_count.saturating_add(1);
+                let step_lbl = if max_steps > 0 {
+                    format!("step {step}/{max_steps}")
+                } else {
+                    format!("step {step}")
+                };
                 self.hud
-                    .set_lane(&role_lbl, &format!("running {tool_name} (step {step}/{max_steps})"));
+                    .set_lane(&role_lbl, &format!("running {tool_name} ({step_lbl})"));
                 self.hud.push_agent_line(
                     agent_key,
-                    format!("tool -> {tool_name} (step {step}/{max_steps})"),
+                    format!("tool -> {tool_name} ({step_lbl})"),
                 );
                 changed = true;
             }
@@ -711,7 +716,11 @@ impl ActorState {
                 self.telemetry.set_plan_mode(self.plan_plugin.is_active());
                 let snap = self.telemetry.collect(None).await;
                 Ok(SlashOutcome::Output(
-                    crate::interactive::inspect_catalog::format_hooks_report(&self.profile, &snap),
+                    crate::interactive::inspect_catalog::format_hooks_report_with_workspace(
+                        &self.profile,
+                        &snap,
+                        Some(&self.workdir),
+                    ),
                 ))
             }
             SlashCommand::Copy => {

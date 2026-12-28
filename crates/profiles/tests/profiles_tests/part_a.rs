@@ -75,7 +75,7 @@ max_tokens = 123456
     assert_eq!(cfg.sandbox.kind, SandboxKind::GitWorktree);
     assert_eq!(cfg.safety.budget.max_steps, 42);
     assert_eq!(cfg.safety.budget.max_tokens, 123_456);
-    assert_eq!(cfg.safety.budget.max_wall_secs, 600);
+    assert_eq!(cfg.safety.budget.max_wall_secs, 0);
     assert_eq!(
         cfg.roles.get("worker").and_then(|r| r.model.as_deref()),
         Some("gpt-5-codex")
@@ -230,7 +230,7 @@ fn role_binding_acp_template_resolution_and_sandbox_budget_conversion() {
     let limits = cfg.safety.budget.to_budget_limits();
     assert_eq!(limits.max_steps, 64);
     assert_eq!(limits.max_tokens, 500_000);
-    assert_eq!(limits.max_wall_secs, 600);
+    assert_eq!(limits.max_wall_secs, 0);
 }
 
 #[test]
@@ -263,13 +263,6 @@ enabled = ["m99_nonexistent"]
 [plugins]
 max_stop_retries = 0
 enabled = ["m07_deterministic_verifier"]
-"#,
-        ),
-        (
-            "zero budget max_steps",
-            r#"
-[safety.budget]
-max_steps = 0
 "#,
         ),
         (
@@ -789,4 +782,73 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     );
     assert!(proposal.acp_templates.contains_key("gemini_cli"));
     assert!(proposal.acp_templates.contains_key("opencode"));
+}
+
+#[test]
+fn max_wall_secs_is_disabled_outside_security_benchmark_scenarios() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let profiles_dir = manifest_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .join("profiles");
+
+    for scenario in [
+        "minimal",
+        "infinity",
+        "software-dev",
+        "code-audit",
+        "general-collab-proposal",
+        "deep-research",
+        "research-fast",
+        "commander",
+    ] {
+        let cfg = ProfileLoader::from_profiles_dir(&profiles_dir, None, Some(scenario), None)
+            .unwrap_or_else(|e| panic!("failed to load non-security scenario '{scenario}': {e}"));
+        assert_eq!(
+            cfg.safety.budget.max_steps, 0,
+            "non-security scenario '{scenario}' must disable max_steps (0)"
+        );
+        assert_eq!(
+            cfg.safety.budget.max_wall_secs, 0,
+            "non-security scenario '{scenario}' must disable max_wall_secs (0)"
+        );
+    }
+
+    for scenario in [
+        "cyber",
+        "cyber-container",
+        "cyber-tsecbench",
+        "cyber-session",
+        "cyber-radix",
+        "cyber-commander",
+        "zero-day-audit",
+    ] {
+        let cfg = ProfileLoader::from_profiles_dir(&profiles_dir, None, Some(scenario), None)
+            .unwrap_or_else(|e| panic!("failed to load security bench scenario '{scenario}': {e}"));
+        assert!(
+            cfg.safety.budget.max_steps > 0,
+            "security benchmark scenario '{scenario}' must preserve max_steps > 0"
+        );
+        assert!(
+            cfg.safety.budget.max_wall_secs > 0,
+            "security benchmark scenario '{scenario}' must preserve max_wall_secs > 0"
+        );
+    }
+
+    // Zero values for all three safety.budget limits (`0 = unlimited/disabled`) must pass validation.
+    let zero_budget_layer = ProfileSource::inline(
+        "zero-budget",
+        r#"
+[safety.budget]
+max_steps = 0
+max_tokens = 0
+max_wall_secs = 0
+"#,
+    );
+    let zero_cfg = ProfileLoader::load(None, None, Some(&zero_budget_layer), None)
+        .expect("zero safety.budget fields must validate cleanly as unlimited");
+    assert_eq!(zero_cfg.safety.budget.max_steps, 0);
+    assert_eq!(zero_cfg.safety.budget.max_tokens, 0);
+    assert_eq!(zero_cfg.safety.budget.max_wall_secs, 0);
 }

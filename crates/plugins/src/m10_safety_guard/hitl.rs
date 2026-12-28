@@ -83,17 +83,71 @@ pub async fn check_denied_and_hitl(
     hitl_regexes: &[Regex],
     hitl: &dyn HitlApprover,
 ) -> CoreResult<()> {
+    check_denied_and_hitl_with_escalation(
+        ctx,
+        tool_name,
+        args,
+        require_hitl_for_high_risk,
+        false,
+        require_approval_tools,
+        require_approval_on_patch_delete,
+        denied_regexes,
+        high_risk_regexes,
+        hitl_regexes,
+        hitl,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn check_denied_and_hitl_with_escalation(
+    ctx: &PluginContext,
+    tool_name: &str,
+    args: &Value,
+    require_hitl_for_high_risk: bool,
+    escalate_denied_to_hitl: bool,
+    require_approval_tools: &BTreeSet<String>,
+    require_approval_on_patch_delete: bool,
+    denied_regexes: &[Regex],
+    high_risk_regexes: &[Regex],
+    hitl_regexes: &[Regex],
+    hitl: &dyn HitlApprover,
+) -> CoreResult<()> {
     let mut cmds = Vec::new();
     if !denied_regexes.is_empty()
         || (require_hitl_for_high_risk && (!high_risk_regexes.is_empty() || !hitl_regexes.is_empty()))
     {
         collect_command_strings(args, 0, &mut cmds);
     }
-    if !denied_regexes.is_empty()
+    let matched_denied = !denied_regexes.is_empty()
         && cmds
             .iter()
-            .any(|c| denied_regexes.iter().any(|re| re.is_match(c)))
-    {
+            .any(|c| denied_regexes.iter().any(|re| re.is_match(c)));
+    if matched_denied {
+        if escalate_denied_to_hitl {
+            let resp = hitl
+                .request_approval(ApprovalRequest {
+                    session_id: ctx.session_id.clone(),
+                    agent_id: ctx.agent_id.clone(),
+                    tool_name: tool_name.to_owned(),
+                    arguments: args.clone(),
+                    reason: format!(
+                        "High-risk action: command in tool '{tool_name}' matched denied_commands policy — confirm before running"
+                    ),
+                })
+                .await?;
+            if !resp.approved {
+                let detail = resp
+                    .note
+                    .unwrap_or_else(|| format!("HITL denied command in tool '{tool_name}'"));
+                return Err(CoreError::HookBlocked {
+                    stage: HookStage::WrapToolCall,
+                    plugin_id: PLUGIN_ID.to_owned(),
+                    reason: ensure_policy_block_prefix(&detail),
+                });
+            }
+            return Ok(());
+        }
         return Err(CoreError::SafetyViolation(format_harness_policy_block(
             &format!("command in tool '{tool_name}' matched denied_commands policy"),
         )));

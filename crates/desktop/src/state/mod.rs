@@ -30,9 +30,9 @@ pub use blackboard::{
 };
 pub use harness_bridge::{HarnessSessionBridge, HarnessUiDelta, translate_server_frame};
 pub use live_turn::{
-    AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary, CompactionInvokeError,
-    HarnessCompactOutcome, HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle,
-    SessionCompactionRecord, SessionEventSummary, SessionLineageProjection,
+    AcpChoiceMeta, AcpConfigChoice, AcpDynamicConfigOption, BlackboardEntrySummary,
+    CompactionInvokeError, HarnessCompactOutcome, HarnessDoctorSnapshot, LiveTurnEvent,
+    LiveTurnHandle, SessionCompactionRecord, SessionEventSummary, SessionLineageProjection,
     estimate_session_active_context_tokens,
     load_thread_session_events, load_workspace_blackboard_entries, parse_acp_config_options,
     probe_acp_backend_config_options, read_session_lineage_projection, rollback_thread_session_to,

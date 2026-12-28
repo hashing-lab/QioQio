@@ -180,7 +180,7 @@ pub(crate) fn effective_engine_config_for_profile(
 /// Context occupancy percentage above which `<harness_hud>` appends a warning.
 pub const HUD_HIGH_WATERMARK_PCT: f64 = 75.0;
 
-/// Canonical list of all M01-M15 harness plugin IDs in order.
+/// Canonical list of all M01-M17 harness plugin IDs in order.
 pub const KNOWN_MODULE_IDS: &[&str] = &[
     "m01_exact_search",
     "m02_progressive_skills",

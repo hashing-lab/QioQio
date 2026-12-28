@@ -60,6 +60,7 @@ fn canonicalize_with_nonexistent_tail(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 pub(super) fn resolve_contained_target(
+    session_id: &qioqio_core::SessionId,
     work_dir: &Path,
     raw_target: &str,
     allow_outside_workdir: bool,
@@ -84,7 +85,15 @@ pub(super) fn resolve_contained_target(
                 candidate.display()
             ))
         })?;
-        if !canon_target.starts_with(&canon_root) {
+        let approved_external =
+            qioqio_tools::explicit_read_grants::is_external_read_scope_allowed(
+                session_id,
+                &canon_target,
+            ) || qioqio_tools::explicit_read_grants::is_sensitive_read_approved(
+                session_id,
+                &canon_target,
+            );
+        if !approved_external && !canon_target.starts_with(&canon_root) {
             return Err(CoreError::SafetyViolation(format!(
                 "path '{}' escapes work_dir '{}'",
                 raw_target,

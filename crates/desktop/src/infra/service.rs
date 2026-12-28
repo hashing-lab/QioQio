@@ -1098,16 +1098,26 @@ pub struct LocalSkillInfo {
     pub path: PathBuf,
 }
 
-/// Scans `<workspace>/skills/*/SKILL.md`, `<workspace>/.qioqio/skills/*/SKILL.md`, and
-/// `$QIOQIO_HOME/skills/*/SKILL.md` for read-only skill definitions.
+/// Scans project (`skills/`, `.qioqio/skills/`, `.codebuddy/skills/`, `.agents/skills/`)
+/// and user (`$QIOQIO_HOME/skills/`, `~/.codebuddy/skills/`, `~/.agents/skills/`) roots
+/// for read-only `SKILL.md` definitions (first match wins by precedence).
 #[must_use]
 pub fn discover_local_skills(workspace_root: Option<&Path>) -> Vec<LocalSkillInfo> {
     let mut roots: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(ws) = workspace_root {
         roots.push((ws.join("skills"), "workspace"));
         roots.push((ws.join(".qioqio").join("skills"), ".qioqio"));
+        roots.push((ws.join(".codebuddy").join("skills"), ".codebuddy"));
+        roots.push((ws.join(".agents").join("skills"), ".agents"));
     }
     roots.push((qioqio_home_dir().join("skills"), "user"));
+    if let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    {
+        roots.push((home.join(".codebuddy").join("skills"), "codebuddy-user"));
+        roots.push((home.join(".agents").join("skills"), "agents-user"));
+    }
 
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();

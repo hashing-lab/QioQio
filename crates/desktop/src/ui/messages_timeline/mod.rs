@@ -50,6 +50,7 @@ mod file_changes_card;
 pub(crate) mod inline_image;
 mod message_time;
 pub(crate) mod path_links;
+mod process_fold;
 pub(crate) mod thread_search;
 pub use thread_search::render_thread_search_bar;
 mod turns;

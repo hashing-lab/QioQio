@@ -570,9 +570,9 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
             }
         }
 
-        let untrusted_task = current_task
+        let strict_untrusted_task = current_task
             .metadata
-            .get("untrusted_repo")
+            .get("explicit_untrusted_repo")
             .and_then(serde_json::Value::as_bool)
             == Some(true)
             || matches!(
@@ -582,7 +582,7 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
         let user_cancelled = exec_ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
         if is_acp
             && !attempt_outcome.verified
-            && !untrusted_task
+            && !strict_untrusted_task
             && !user_cancelled
             && perm_deny_retries < 2
             && let RunTermination::Blocked { ref reason } = attempt_outcome.termination
@@ -606,10 +606,12 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
             if let Some(bridge) = outer_bridge {
                 bridge.begin_next_turn(&exec_ctx, false);
             }
+            let original_goal: String = base_prompt.chars().take(12_000).collect();
             let recovery_prompt = format!(
                 "[Policy Recovery {perm_deny_retries}/2]\n\
                  Your previous tool call was blocked by QioQio sandbox/permission policy ({reason}), which caused the turn to cancel.\n\
-                 Do NOT repeat that blocked call. Continue completing the user's request using allowed tools or summarize your verified findings so far."
+                 Do NOT repeat that blocked call. Continue completing the original user request below using allowed tools, or synthesize your verified findings so far.\n\n\
+                 Original user request:\n{original_goal}"
             );
             current_task
                 .metadata

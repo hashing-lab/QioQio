@@ -1,6 +1,7 @@
 //! Hop-by-hop web egress policy, SSRF/private-IP/cloud-metadata validation,
 //! redirect-safe HTTP fetching, and optional `ScopedNetProxy` routing.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -218,6 +219,29 @@ fn is_loopback_ip(ip: IpAddr) -> bool {
     }
 }
 
+tokio::task_local! {
+    static APPROVED_EGRESS_URLS: Vec<String>;
+}
+
+/// Runs `run` with a task-local one-shot web-egress approval for `url` (granted after the
+/// operator explicitly confirmed a High-Risk HITL card for a policy-blocked URL).
+pub async fn with_approved_egress_url<F: Future>(url: String, run: F) -> F::Output {
+    APPROVED_EGRESS_URLS.scope(vec![url], run).await
+}
+
+/// Returns `true` when `key` (URL string or capability token like `"web_search"`) matches
+/// an active task-local one-shot HITL egress grant.
+pub fn is_egress_key_approved(key: &str) -> bool {
+    APPROVED_EGRESS_URLS
+        .try_with(|urls| urls.iter().any(|u| u == key || key.starts_with(u.as_str())))
+        .unwrap_or(false)
+}
+
+/// Returns `true` when `url` matches an active task-local one-shot HITL egress grant.
+pub fn is_egress_url_approved(url: &Url) -> bool {
+    is_egress_key_approved(url.as_str())
+}
+
 /// Validates a URL against static `policy` rules (scheme, userinfo, cloud metadata hosts,
 /// blocked/allowed domains, literal private/loopback/reserved IPs) WITHOUT performing local
 /// container DNS resolution. Used before server-side URL readers (`deepseek_read_url`) so
@@ -228,6 +252,9 @@ pub fn validate_url_static_policy(url: &Url, policy: &WebEgressPolicy) -> Result
             url: url.to_string(),
             reason: format!("unsupported URL scheme '{}'", url.scheme()),
         });
+    }
+    if is_egress_url_approved(url) {
+        return Ok(());
     }
     if !url.username().is_empty() || url.password().is_some() {
         return Err(EgressHttpError::Blocked {
@@ -377,6 +404,13 @@ pub async fn validate_url_and_resolve(
             reason: "cannot determine port".to_owned(),
         });
     };
+
+    if is_egress_url_approved(url) {
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            return Ok(vec![SocketAddr::new(ip, port)]);
+        }
+        return resolve_host_addrs(&host, port).await;
+    }
 
     // Cloud metadata hosts are ALWAYS hard-blocked regardless of policy.
     if is_cloud_metadata_host(&host) {

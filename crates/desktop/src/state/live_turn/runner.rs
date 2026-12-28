@@ -258,7 +258,10 @@ async fn run_host(
                     ) {
                         continue;
                     }
-                    if matches!(event, LiveTurnEvent::TurnComplete { .. }) {
+                    if matches!(
+                        event,
+                        LiveTurnEvent::TurnComplete { .. } | LiveTurnEvent::TurnError { .. }
+                    ) {
                         final_event = Some(event);
                     } else {
                         tx.send(event).map_err(|_| "Desktop session receiver closed".to_owned())?;

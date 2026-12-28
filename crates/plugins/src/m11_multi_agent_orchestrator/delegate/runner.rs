@@ -384,21 +384,30 @@ impl OrchestratorSubagentDelegate {
             let scaled = (u128::from(remaining_pool) * u128::from(pct)) / 100;
             u64::try_from(scaled).unwrap_or(u64::MAX).max(1)
         };
-        let wall_ceiling = self
-            .options
-            .default_hypothesis_timeout_secs
-            .min(self.config.default_budget.max_wall_secs.max(1))
-            .max(1);
-        let mut max_wall_secs = req
-            .max_wall_secs
-            .map(|s| s.clamp(1, wall_ceiling))
-            .unwrap_or(wall_ceiling);
+        let mut max_wall_secs = if self.config.default_budget.max_wall_secs == 0 {
+            // Parent session has wall-clock timeout disabled (`0 = unlimited`):
+            // honor an explicit caller-provided subagent cap if non-zero, otherwise unlimited.
+            req.max_wall_secs.filter(|&s| s > 0).unwrap_or(0)
+        } else {
+            let wall_ceiling = self
+                .options
+                .default_hypothesis_timeout_secs
+                .min(self.config.default_budget.max_wall_secs)
+                .max(1);
+            req.max_wall_secs
+                .map(|s| s.clamp(1, wall_ceiling))
+                .unwrap_or(wall_ceiling)
+        };
         if let Some(deadline) = self.parent_deadline {
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
                 .as_secs()
                 .max(1);
-            max_wall_secs = max_wall_secs.min(remaining);
+            max_wall_secs = if max_wall_secs == 0 {
+                remaining
+            } else {
+                max_wall_secs.min(remaining)
+            };
         }
 
         BudgetLimits {
@@ -800,8 +809,12 @@ impl OrchestratorSubagentDelegate {
                 child_opts.sticky_resume_enabled = false;
                 child_opts.subagent_max_steps =
                     u32::try_from(sub_budget.max_steps).unwrap_or(120).clamp(1, 120);
-                child_opts.default_hypothesis_timeout_secs =
-                    sub_budget.max_wall_secs.clamp(1, 900);
+                if sub_budget.max_wall_secs > 0 {
+                    child_opts.default_hypothesis_timeout_secs =
+                        sub_budget.max_wall_secs.clamp(1, 900);
+                }
+                let child_parent_deadline = (sub_budget.max_wall_secs > 0)
+                    .then(|| Instant::now() + Duration::from_secs(sub_budget.max_wall_secs));
                 Some(Arc::new(OrchestratorSubagentDelegate {
                     config: self.config.clone(),
                     // Empty executor registry forces nested leaf helpers onto the sandboxed
@@ -815,9 +828,7 @@ impl OrchestratorSubagentDelegate {
                     comm_hub: Arc::clone(child_hub),
                     room_dispatcher_slot: Arc::new(RwLock::new(None)),
                     nesting_depth: spawned_depth,
-                    parent_deadline: Some(
-                        Instant::now() + Duration::from_secs(sub_budget.max_wall_secs),
-                    ),
+                    parent_deadline: child_parent_deadline,
                 }))
             } else {
                 None
@@ -1036,14 +1047,19 @@ impl OrchestratorSubagentDelegate {
         )
         .with_config(rt.engine_config.clone());
 
-        let timeout = Duration::from_secs(sub_budget.max_wall_secs.max(1));
-        // For long-running subagents (>= 120s), grant a bounded 30s grace window beyond
+        // `max_wall_secs == 0` disables wall-clock timeout for subagents (unlimited).
+        // For bounded long-running subagents (>= 120s), grant a bounded 30s grace window beyond
         // `engine.run`'s own `max_wall_secs` check so an in-flight handoff wrap-up response
         // can finish streaming cleanly instead of being dropped mid-sentence.
-        let hard_timeout = if sub_budget.max_wall_secs >= 120 {
-            timeout + Duration::from_secs(30)
+        let hard_timeout = if sub_budget.max_wall_secs == 0 {
+            None
         } else {
-            timeout
+            let timeout = Duration::from_secs(sub_budget.max_wall_secs);
+            Some(if sub_budget.max_wall_secs >= 120 {
+                timeout + Duration::from_secs(30)
+            } else {
+                timeout
+            })
         };
 
         // Inject a pre-deadline handoff steering nudge so long-running subagents can report
@@ -1098,7 +1114,12 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                 }
                 let _ = sub_cancel_rx.changed().await;
             } => SubagentSelectOutcome::Cancelled,
-            _ = tokio::time::sleep(hard_timeout) => SubagentSelectOutcome::TimedOut,
+            _ = async {
+                match hard_timeout {
+                    Some(ht) => tokio::time::sleep(ht).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => SubagentSelectOutcome::TimedOut,
             res = engine.run_with_initial_messages(task, prior_history, &exec_ctx) => {
                 SubagentSelectOutcome::Finished(Box::new(res))
             }

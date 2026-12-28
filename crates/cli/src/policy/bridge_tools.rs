@@ -226,6 +226,10 @@ impl Tool for AuditedRgBridgeTool {
                 ctx.work_dir.join(expanded)
             };
             qioqio_tools::explicit_read_grants::is_session_read_granted(&ctx.session_id, &candidate)
+                || qioqio_tools::explicit_read_grants::is_sensitive_read_approved(
+                    &ctx.session_id,
+                    &candidate,
+                )
         };
         if let Some(path_arg) = args.get("path").and_then(Value::as_str)
             && self.is_denied_path_str(path_arg)

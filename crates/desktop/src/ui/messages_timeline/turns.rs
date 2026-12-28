@@ -1311,12 +1311,13 @@ fn render_markdown_chunk_group(
     v_flex().w_full().min_w_0().children(children)
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct AssistantTurnRenderOptions<'a> {
     pub id_prefix: &'a str,
     pub show_fork_action: bool,
     pub max_image_w: f32,
     pub max_image_h: f32,
+    pub expanded_process_folds: Option<std::collections::HashSet<String>>,
 }
 
 impl Default for AssistantTurnRenderOptions<'static> {
@@ -1326,6 +1327,7 @@ impl Default for AssistantTurnRenderOptions<'static> {
             show_fork_action: true,
             max_image_w: 560.0,
             max_image_h: 380.0,
+            expanded_process_folds: None,
         }
     }
 }
@@ -1371,6 +1373,7 @@ pub(super) fn render_assistant_turn(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
+    let expanded_process_folds = app_state.read(cx).store.expanded_process_folds.clone();
     render_assistant_turn_inner(
         app_state,
         id,
@@ -1402,7 +1405,13 @@ pub(super) fn render_assistant_turn(
         highlighter,
         palette,
         locale,
-        AssistantTurnRenderOptions::default(),
+        AssistantTurnRenderOptions {
+            id_prefix: "",
+            show_fork_action: true,
+            max_image_w: 560.0,
+            max_image_h: 380.0,
+            expanded_process_folds: Some(expanded_process_folds),
+        },
     )
 }
 
@@ -1725,32 +1734,67 @@ fn render_assistant_turn_inner(
                     .test_support(),
             )
         })
-        // Chronological interleaved segments (live multi-step turns: Thinking -> Prose -> ToolGroup -> Prose...)
+        // Chronological interleaved segments with smart process folding:
+        // - Consecutive Thinking + ToolGroup runs between prose collapse into ONE cluster row.
+        // - Completed turns ending with a final result Markdown collapse all preceding reasoning,
+        //   tool calls, and intermediate progress notes into ONE disclosure row above the result.
         .when(use_segments, |this| {
+            let empty_folds = std::collections::HashSet::new();
+            let expanded_folds = opts.expanded_process_folds.as_ref().unwrap_or(&empty_folds);
+            let search_hits_this_turn = search_bundle.as_ref().is_some_and(|(sctx, _, _)| {
+                sctx.open
+                    && !sctx.query.is_empty()
+                    && sctx
+                        .results
+                        .active_match()
+                        .is_some_and(|m| m.item_id == id)
+            });
+
+            let visible_segments: Vec<(usize, TurnSegment)> = segments
+                .into_iter()
+                .enumerate()
+                .filter(|(_, seg)| match seg {
+                    TurnSegment::Thinking(tb) => {
+                        !crate::state::sanitize_thinking_text(&tb.text).is_empty()
+                    }
+                    TurnSegment::ToolGroup { entry_ids, .. } => entry_ids
+                        .iter()
+                        .any(|eid| work_log.iter().any(|e| e.id == *eid)),
+                    TurnSegment::Markdown { text, .. } => !text.trim().is_empty(),
+                    TurnSegment::Interaction { item_id } => anchored_interactions
+                        .is_some_and(|view| view.items.contains_key(item_id)),
+                })
+                .collect();
+
             let mut seen_primary_think = false;
             let mut seen_primary_wl = false;
-            let mut prev_was_process = false;
-            let mut seg_els: Vec<AnyElement> = Vec::with_capacity(segments.len());
-            for (seg_idx, seg) in segments.into_iter().enumerate() {
+            let mut render_one = |orig_seg_idx: usize,
+                                  seg: &TurnSegment,
+                                  needs_md_breathing: bool,
+                                  search_bundle: &mut Option<(
+                                      &thread_search::ThreadSearchViewContext<'_>,
+                                      &mut Window,
+                                      &mut App,
+                                  )>|
+             -> Option<AnyElement> {
                 match seg {
                     TurnSegment::Thinking(tb) => {
                         let clean_text = crate::state::sanitize_thinking_text(&tb.text).to_owned();
                         if clean_text.is_empty() {
-                            continue;
+                            return None;
                         }
                         let is_primary = !seen_primary_think;
                         seen_primary_think = true;
-                        prev_was_process = true;
                         let sb = search_bundle
                             .as_mut()
                             .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
-                        seg_els.push(
+                        Some(
                             render_thinking_disclosure(
                                 app_state,
                                 id,
-                                Some(seg_idx),
+                                Some(orig_seg_idx),
                                 is_primary,
-                                &tb,
+                                tb,
                                 clean_text,
                                 pfx,
                                 sb,
@@ -1758,7 +1802,7 @@ fn render_assistant_turn_inner(
                                 locale,
                             )
                             .into_any_element(),
-                        );
+                        )
                     }
                     TurnSegment::ToolGroup {
                         id: group_id,
@@ -1770,19 +1814,18 @@ fn render_assistant_turn_inner(
                             .filter_map(|eid| work_log.iter().find(|e| e.id == *eid))
                             .collect();
                         if group_entries.is_empty() {
-                            continue;
+                            return None;
                         }
                         let is_primary = !seen_primary_wl;
                         seen_primary_wl = true;
-                        prev_was_process = true;
-                        seg_els.push(
+                        Some(
                             render_tool_group(
                                 app_state,
                                 id,
-                                Some(&group_id),
+                                Some(group_id),
                                 is_primary,
                                 group_entries,
-                                collapsed,
+                                *collapsed,
                                 is_streaming && awaiting_action,
                                 project_root,
                                 &md_image_paths,
@@ -1793,28 +1836,26 @@ fn render_assistant_turn_inner(
                                 locale,
                             )
                             .into_any_element(),
-                        );
+                        )
                     }
                     TurnSegment::Markdown { id: seg_id, text } => {
                         if text.trim().is_empty() {
-                            continue;
+                            return None;
                         }
-                        let needs_breathing = prev_was_process;
-                        prev_was_process = false;
                         let sb = search_bundle
                             .as_mut()
                             .map(|(ctx, w, c)| (*ctx, &mut **w, &mut **c));
-                        seg_els.push(
+                        Some(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .when(needs_breathing, gpui_kit::Styled::pt_2)
+                                .when(needs_md_breathing, gpui_kit::Styled::pt_2)
                                 .child(render_markdown_chunk_group(
                                     app_state,
                                     id,
-                                    Some(seg_idx),
+                                    Some(orig_seg_idx),
                                     &format!("{pfx}{id}-{seg_id}"),
-                                    &text,
+                                    text,
                                     project_root,
                                     workspace_files,
                                     research_source_count,
@@ -1826,86 +1867,226 @@ fn render_assistant_turn_inner(
                                     locale,
                                 ))
                                 .into_any_element(),
-                        );
+                        )
                     }
                     TurnSegment::Interaction { item_id } => {
-                        if let Some(view) = anchored_interactions
-                            && let Some(item) = view.items.get(&item_id)
-                        {
-                            match item {
-                                TimelineItem::ApprovalCard {
-                                    id: card_id,
-                                    tier,
-                                    tool_name,
-                                    target,
-                                    preview,
-                                    reason,
-                                    resolution: Some(dec),
-                                    participant,
-                                } => {
-                                    prev_was_process = true;
-                                    seg_els.push(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .py_0p5()
-                                            .child(render_approval_card_item(
+                        let view = anchored_interactions?;
+                        let item = view.items.get(item_id)?;
+                        match item {
+                            TimelineItem::ApprovalCard {
+                                id: card_id,
+                                tier,
+                                tool_name,
+                                target,
+                                preview,
+                                reason,
+                                resolution: Some(dec),
+                                participant,
+                            } => Some(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .py_0p5()
+                                    .child(render_approval_card_item(
+                                        app_state,
+                                        card_id,
+                                        *tier,
+                                        tool_name,
+                                        target,
+                                        preview,
+                                        reason,
+                                        Some(*dec),
+                                        participant.as_ref(),
+                                        false,
+                                        false,
+                                        view.expanded_resolved_approvals.contains(card_id),
+                                        palette,
+                                        locale,
+                                    ))
+                                    .into_any_element(),
+                            ),
+                            TimelineItem::AskUserCard {
+                                id: card_id,
+                                question,
+                                options,
+                                selected_ids,
+                                multi_select,
+                                custom_note,
+                                submitted: true,
+                                participant,
+                            } => Some(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .py_0p5()
+                                    .child(render_ask_user_card(
+                                        app_state,
+                                        card_id,
+                                        question,
+                                        options,
+                                        selected_ids,
+                                        *multi_select,
+                                        custom_note,
+                                        true,
+                                        participant.as_ref(),
+                                        view.expanded_submitted_ask_users.contains(card_id),
+                                        palette,
+                                        locale,
+                                    ))
+                                    .into_any_element(),
+                            ),
+                            _ => None,
+                        }
+                    }
+                }
+            };
+
+            let display_plan = process_fold::plan_turn_segment_display(
+                id,
+                &visible_segments,
+                &work_log,
+                is_streaming,
+                expanded_folds,
+                locale,
+            );
+            let mut prev_was_process = false;
+            let mut seg_els: Vec<AnyElement> = Vec::with_capacity(display_plan.len());
+            for block in display_plan {
+                match block {
+                    process_fold::SegmentDisplayItem::FullTurnFold {
+                        fold_key,
+                        prefix_indices,
+                        label,
+                        has_error,
+                    } => {
+                        let is_expanded =
+                            expanded_folds.contains(&fold_key) || search_hits_this_turn;
+                        let mut inner_els: Vec<AnyElement> = Vec::new();
+                        if is_expanded {
+                            let inner_plan = process_fold::plan_cluster_run(
+                                id,
+                                &visible_segments,
+                                &prefix_indices,
+                                &work_log,
+                                expanded_folds,
+                                locale,
+                            );
+                            let mut inner_prev_proc = false;
+                            for inner_block in inner_plan {
+                                match inner_block {
+                                    process_fold::SegmentDisplayItem::ProcessCluster {
+                                        fold_key: c_key,
+                                        first_orig_seg_idx,
+                                        visible_indices,
+                                        label: c_label,
+                                        has_error: c_err,
+                                    } => {
+                                        let c_exp = expanded_folds.contains(&c_key)
+                                            || search_hits_this_turn;
+                                        let mut c_children = Vec::new();
+                                        if c_exp {
+                                            for vi in visible_indices {
+                                                let (orig_i, seg) = &visible_segments[vi];
+                                                if let Some(el) =
+                                                    render_one(*orig_i, seg, false, &mut search_bundle)
+                                                {
+                                                    c_children.push(el);
+                                                }
+                                            }
+                                        }
+                                        inner_els.push(
+                                            process_fold::render_process_fold_disclosure(
                                                 app_state,
-                                                card_id,
-                                                *tier,
-                                                tool_name,
-                                                target,
-                                                preview,
-                                                reason,
-                                                Some(*dec),
-                                                participant.as_ref(),
+                                                id,
+                                                format!("{pfx}proc-cluster-{id}-{first_orig_seg_idx}").into(),
+                                                c_key,
                                                 false,
-                                                false,
-                                                view.expanded_resolved_approvals
-                                                    .contains(card_id),
+                                                c_exp,
+                                                c_label,
+                                                c_err,
+                                                c_children,
                                                 palette,
-                                                locale,
-                                            ))
-                                            .into_any_element(),
-                                    );
+                                            ),
+                                        );
+                                        inner_prev_proc = true;
+                                    }
+                                    process_fold::SegmentDisplayItem::Single(vi) => {
+                                        let (orig_i, seg) = &visible_segments[vi];
+                                        let is_md = matches!(seg, TurnSegment::Markdown { .. });
+                                        if let Some(el) = render_one(
+                                            *orig_i,
+                                            seg,
+                                            is_md && inner_prev_proc,
+                                            &mut search_bundle,
+                                        ) {
+                                            inner_els.push(el);
+                                        }
+                                        inner_prev_proc = !is_md;
+                                    }
+                                    process_fold::SegmentDisplayItem::FullTurnFold { .. } => {}
                                 }
-                                TimelineItem::AskUserCard {
-                                    id: card_id,
-                                    question,
-                                    options,
-                                    selected_ids,
-                                    multi_select,
-                                    custom_note,
-                                    submitted: true,
-                                    participant,
-                                } => {
-                                    prev_was_process = true;
-                                    seg_els.push(
-                                        div()
-                                            .w_full()
-                                            .min_w_0()
-                                            .py_0p5()
-                                            .child(render_ask_user_card(
-                                                app_state,
-                                                card_id,
-                                                question,
-                                                options,
-                                                selected_ids,
-                                                *multi_select,
-                                                custom_note,
-                                                true,
-                                                participant.as_ref(),
-                                                view.expanded_submitted_ask_users
-                                                    .contains(card_id),
-                                                palette,
-                                                locale,
-                                            ))
-                                            .into_any_element(),
-                                    );
-                                }
-                                _ => {}
                             }
                         }
+                        seg_els.push(process_fold::render_process_fold_disclosure(
+                            app_state,
+                            id,
+                            format!("{pfx}turn-proc-fold-{id}").into(),
+                            fold_key,
+                            true,
+                            is_expanded,
+                            label,
+                            has_error,
+                            inner_els,
+                            palette,
+                        ));
+                        prev_was_process = true;
+                    }
+                    process_fold::SegmentDisplayItem::ProcessCluster {
+                        fold_key,
+                        first_orig_seg_idx,
+                        visible_indices,
+                        label,
+                        has_error,
+                    } => {
+                        let is_expanded =
+                            expanded_folds.contains(&fold_key) || search_hits_this_turn;
+                        let mut cluster_els = Vec::new();
+                        if is_expanded {
+                            for vi in visible_indices {
+                                let (orig_i, seg) = &visible_segments[vi];
+                                if let Some(el) =
+                                    render_one(*orig_i, seg, false, &mut search_bundle)
+                                {
+                                    cluster_els.push(el);
+                                }
+                            }
+                        }
+                        seg_els.push(process_fold::render_process_fold_disclosure(
+                            app_state,
+                            id,
+                            format!("{pfx}proc-cluster-{id}-{first_orig_seg_idx}").into(),
+                            fold_key,
+                            false,
+                            is_expanded,
+                            label,
+                            has_error,
+                            cluster_els,
+                            palette,
+                        ));
+                        prev_was_process = true;
+                    }
+                    process_fold::SegmentDisplayItem::Single(vi) => {
+                        let (orig_i, seg) = &visible_segments[vi];
+                        let is_md = matches!(seg, TurnSegment::Markdown { .. });
+                        if let Some(el) = render_one(
+                            *orig_i,
+                            seg,
+                            is_md && prev_was_process,
+                            &mut search_bundle,
+                        ) {
+                            seg_els.push(el);
+                        }
+                        prev_was_process = !is_md;
                     }
                 }
             }

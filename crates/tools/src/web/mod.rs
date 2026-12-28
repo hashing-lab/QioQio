@@ -30,8 +30,10 @@ pub use doc_seam::{
 pub use egress::{
     DEFAULT_FETCH_TIMEOUT_SECS, DEFAULT_MAX_FETCH_BYTES, DEFAULT_MAX_REDIRECTS,
     DEFAULT_USER_AGENT, EgressHttpError, GuardedHttpOptions, GuardedHttpResponse, MAX_URL_CHARS,
-    WebEgressPolicy, guarded_http_get, is_private_or_reserved_ip, parse_and_validate_url_syntax,
+    WebEgressPolicy, guarded_http_get, is_egress_key_approved, is_egress_url_approved,
+    is_private_or_reserved_ip, parse_and_validate_url_syntax,
     strip_sensitive_cross_origin_headers, validate_url_and_resolve, validate_url_static_policy,
+    with_approved_egress_url,
 };
 pub use fetch::WebFetchTool;
 pub use html_md::{ExtractedMarkdown, decode_html_bytes, html_to_markdown};

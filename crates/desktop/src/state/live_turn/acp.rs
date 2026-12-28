@@ -1,12 +1,23 @@
 use super::*;
 
+/// Optional per-model metadata advertised by ACP agents (for example CodeBuddy's
+/// `models.availableModels[]._meta` carrying context window tiers & supported reasoning efforts).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpChoiceMeta {
+    pub default_context_window: Option<u64>,
+    pub max_input_tokens: Option<u64>,
+    pub context_window_options: Vec<(String, String)>,
+    pub effort_options: Vec<String>,
+}
+
 /// One selectable value returned by an ACP agent's `session/new` `configOptions`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AcpConfigChoice {
     pub value: String,
     pub label: String,
     pub group: Option<String>,
     pub description: Option<String>,
+    pub meta: Option<AcpChoiceMeta>,
 }
 
 /// Sanitized dynamic config option advertised by an ACP agent (e.g. `model`, `thought_level`, `mode`).
@@ -17,6 +28,72 @@ pub struct AcpDynamicConfigOption {
     pub category: Option<String>,
     pub current_value: Option<String>,
     pub choices: Vec<AcpConfigChoice>,
+}
+
+fn parse_acp_choice_meta(item: &Value) -> Option<AcpChoiceMeta> {
+    let meta = item.get("_meta").and_then(Value::as_object)?;
+    let parse_u64 = |v: &Value| {
+        v.as_u64()
+            .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            .filter(|n| *n > 0)
+    };
+    let default_context_window = meta.get("defaultContextWindow").and_then(parse_u64);
+    let max_input_tokens = meta.get("maxInputTokens").and_then(parse_u64);
+    let context_window_options = meta
+        .get("contextWindowOptions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|opt| {
+                    let val = opt
+                        .get("value")
+                        .and_then(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        })
+                        .filter(|s| !s.is_empty())?;
+                    let name = opt
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&val)
+                        .to_owned();
+                    Some((val, name))
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let effort_options = meta
+        .get("effortOptions")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("value").and_then(Value::as_str))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if default_context_window.is_none()
+        && max_input_tokens.is_none()
+        && context_window_options.is_empty()
+        && effort_options.is_empty()
+    {
+        None
+    } else {
+        Some(AcpChoiceMeta {
+            default_context_window,
+            max_input_tokens,
+            context_window_options,
+            effort_options,
+        })
+    }
 }
 
 /// Parses sanitized `sessionConfigOptionDetails` (or raw `configOptions`, with fallback to
@@ -46,10 +123,12 @@ pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
                 .get("category")
                 .and_then(Value::as_str)
                 .map(str::to_owned);
-            let current_value = item
-                .get("currentValue")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let current_value = item.get("currentValue").and_then(|v| match v {
+                Value::String(s) => Some(s.clone()),
+                Value::Bool(b) => Some(b.to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            });
             let mut choices = Vec::new();
             if let Some(opts) = item.get("options").and_then(Value::as_array) {
                 for opt in opts {
@@ -73,6 +152,7 @@ pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
                                         .get("description")
                                         .and_then(Value::as_str)
                                         .map(str::to_owned),
+                                    meta: parse_acp_choice_meta(sub),
                                 });
                             }
                         }
@@ -92,6 +172,7 @@ pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
                                 .get("description")
                                 .and_then(Value::as_str)
                                 .map(str::to_owned),
+                            meta: parse_acp_choice_meta(opt),
                         });
                     }
                 }
@@ -106,16 +187,9 @@ pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
         }
     }
 
-    // Fallback: some ACP servers expose `models.availableModels` instead of `configOptions[id=model]`
-    let has_model_opt = out.iter().any(|o| {
-        (o.category
-            .as_deref()
-            .is_some_and(|c| c.eq_ignore_ascii_case("model"))
-            || o.id.eq_ignore_ascii_case("model"))
-            && !o.choices.is_empty()
-    });
-    if !has_model_opt
-        && let Some(models_obj) = caps.get("models")
+    // Parse `models.availableModels` either to enrich an existing `configOptions[id=model]`
+    // with per-model `_meta` (context windows / effort options) or as a fallback model list.
+    if let Some(models_obj) = caps.get("models")
         && let Some(avail) = models_obj
             .get("availableModels")
             .and_then(Value::as_array)
@@ -124,7 +198,7 @@ pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
             .get("currentModelId")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let mut choices = Vec::new();
+        let mut parsed_models = Vec::new();
         for item in avail {
             if let Some(val) = item
                 .get("modelId")
@@ -142,21 +216,38 @@ pub fn parse_acp_config_options(caps: &Value) -> Vec<AcpDynamicConfigOption> {
                     .get("description")
                     .and_then(Value::as_str)
                     .map(str::to_owned);
-                choices.push(AcpConfigChoice {
+                parsed_models.push(AcpConfigChoice {
                     value: val.to_owned(),
                     label,
                     group: None,
                     description,
+                    meta: parse_acp_choice_meta(item),
                 });
             }
         }
-        if !choices.is_empty() {
+        if let Some(existing) = out.iter_mut().find(|o| {
+            (o.category
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                || o.id.eq_ignore_ascii_case("model"))
+                && !o.choices.is_empty()
+        }) {
+            for choice in &mut existing.choices {
+                if choice.meta.is_none()
+                    && let Some(found) = parsed_models
+                        .iter()
+                        .find(|m| m.value.eq_ignore_ascii_case(&choice.value))
+                {
+                    choice.meta = found.meta.clone();
+                }
+            }
+        } else if !parsed_models.is_empty() {
             out.push(AcpDynamicConfigOption {
                 id: "model".to_owned(),
                 name: "Model".to_owned(),
                 category: Some("model".to_owned()),
                 current_value,
-                choices,
+                choices: parsed_models,
             });
         }
     }

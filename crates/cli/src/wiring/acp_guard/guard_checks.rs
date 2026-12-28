@@ -632,7 +632,28 @@ impl AcpPolicyGuard {
         }
         Self::is_pure_web_fetch_or_search(view)
     }
+}
 
+pub(crate) enum AcpGuardCheckError {
+    /// Non-negotiable security redline (`docker.sock`, cloud metadata, sensitive credential
+    /// files `.env`/keys/`/etc/passwd`/`/etc/shadow`, explicit `denied_commands`) — ALWAYS
+    /// hard-denied without prompting HITL.
+    HardBlock(String),
+    /// Soft M10 policy guard (env-dump, non-sensitive out-of-scope path, non-metadata network
+    /// scope) — hard-denied in non-HITL / `fail_closed` / `StrictUntrusted` modes, or escalated
+    /// to an interactive High-Risk HITL approval card in `DelegateHitl` sessions.
+    SoftEscalate(String),
+}
+
+impl AcpGuardCheckError {
+    pub(crate) fn into_reason(self) -> String {
+        match self {
+            Self::HardBlock(r) | Self::SoftEscalate(r) => r,
+        }
+    }
+}
+
+impl AcpPolicyGuard {
     #[cfg(test)]
     pub(crate) fn check_m10_hard_blocks(
         &self,
@@ -650,42 +671,66 @@ impl AcpPolicyGuard {
         is_write: bool,
         is_bb: bool,
     ) -> std::result::Result<Vec<String>, String> {
+        self.check_m10_guards_for(view, is_cmd, is_write, is_bb)
+            .map_err(AcpGuardCheckError::into_reason)
+    }
+
+    pub(crate) fn check_m10_guards_for(
+        &self,
+        view: &AcpPermissionRequest,
+        is_cmd: bool,
+        is_write: bool,
+        is_bb: bool,
+    ) -> std::result::Result<Vec<String>, AcpGuardCheckError> {
+        let mut soft_escalation: Option<String> = None;
+        let fail_or_escalate = |soft_slot: &mut Option<String>, msg: String| {
+            if self.escalate_soft_blocks_to_hitl {
+                soft_slot.get_or_insert(msg);
+                Ok(())
+            } else {
+                Err(AcpGuardCheckError::HardBlock(msg))
+            }
+        };
+
         if Self::contains_docker_sock(view) {
-            return Err(format!(
-                "fail-closed M10 blocked docker.sock access in '{}'",
-                view.title
-            ));
+            fail_or_escalate(
+                &mut soft_escalation,
+                format!("fail-closed M10 blocked docker.sock access in '{}'", view.title),
+            )?;
         }
         if is_bb {
+            if let Some(reason) = soft_escalation {
+                return Err(AcpGuardCheckError::SoftEscalate(reason));
+            }
             return Ok(Vec::new());
         }
 
-        if acp_is_env_dump(&view.title)
-            || view.tool_name.as_deref().is_some_and(acp_is_env_dump)
-        {
-            return Err(format!(
-                "fail-closed M10 blocked env-dump command in '{}'",
-                view.title
-            ));
-        }
-        if let Some(raw) = &view.raw_input {
-            let mut cmd_strings = Vec::new();
-            Self::collect_command_strings(raw, 0, &mut cmd_strings);
-            for s in cmd_strings {
-                if acp_is_env_dump(&s) {
-                    return Err(format!(
-                        "fail-closed M10 blocked env-dump command in '{}'",
-                        view.title
-                    ));
-                }
-            }
+        if self.matches_regexes(&self.denied_command_regexes, view) {
+            fail_or_escalate(
+                &mut soft_escalation,
+                format!(
+                    "fail-closed M10 blocked denied command pattern in '{}'",
+                    view.title
+                ),
+            )?;
         }
 
-        if self.matches_regexes(&self.denied_command_regexes, view) {
-            return Err(format!(
-                "fail-closed M10 blocked denied command pattern in '{}'",
-                view.title
-            ));
+        let enforce_m10 = self.m10_enabled || !self.is_permissive_sandbox;
+
+        if enforce_m10 {
+            let mut is_env_dump = acp_is_env_dump(&view.title)
+                || view.tool_name.as_deref().is_some_and(acp_is_env_dump);
+            if !is_env_dump && let Some(raw) = &view.raw_input {
+                let mut cmd_strings = Vec::new();
+                Self::collect_command_strings(raw, 0, &mut cmd_strings);
+                is_env_dump = cmd_strings.iter().any(|s| acp_is_env_dump(s));
+            }
+            if is_env_dump {
+                fail_or_escalate(
+                    &mut soft_escalation,
+                    format!("fail-closed M10 blocked env-dump command in '{}'", view.title),
+                )?;
+            }
         }
 
         let is_benign_runtime_path = |canon: &Path| -> bool {
@@ -707,25 +752,37 @@ impl AcpPolicyGuard {
         };
         let allow_outside_read = self.allow_external_reads && !is_write;
         let paths = self.extract_candidate_paths(view, is_cmd, is_bb);
-        for raw in &paths {
-            let canon = self.resolve_candidate_path(raw).map_err(|err| {
-                format!("fail-closed M10 could not resolve path '{raw}': {err}")
-            })?;
-            if self.path_matches_sensitive(raw, &canon) {
-                return Err(format!(
-                    "fail-closed M10 blocked sensitive path '{raw}'"
-                ));
-            }
-            if !self.allowed_roots.iter().any(|root| canon.starts_with(root)) {
-                // Even when external reads are enabled, keep core OS identity files blocked.
-                let canon_s = canon.to_string_lossy();
-                let is_core_os_secret = canon_s == "/etc/passwd"
-                    || canon_s == "/etc/master.passwd"
-                    || canon_s == "/etc/gshadow";
-                if is_core_os_secret || (!allow_outside_read && !is_benign_runtime_path(&canon)) {
-                    return Err(format!(
-                        "fail-closed M10 blocked out-of-scope path '{raw}'"
-                    ));
+        if enforce_m10 {
+            for raw in &paths {
+                let canon = match self.resolve_candidate_path(raw) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 could not resolve path '{raw}': {err}"),
+                        )?;
+                        continue;
+                    }
+                };
+                if self.path_matches_sensitive(raw, &canon) {
+                    fail_or_escalate(
+                        &mut soft_escalation,
+                        format!("fail-closed M10 blocked sensitive path '{raw}'"),
+                    )?;
+                    continue;
+                }
+                if !self.allowed_roots.iter().any(|root| canon.starts_with(root)) {
+                    let canon_s = canon.to_string_lossy();
+                    let is_core_os_secret = canon_s == "/etc/passwd"
+                        || canon_s == "/etc/master.passwd"
+                        || canon_s == "/etc/gshadow";
+                    if is_core_os_secret || (!allow_outside_read && !is_benign_runtime_path(&canon))
+                    {
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 blocked out-of-scope path '{raw}'"),
+                        )?;
+                    }
                 }
             }
         }
@@ -745,10 +802,49 @@ impl AcpPolicyGuard {
             vals_to_scan.push(json!({ "text": view.title }));
         }
 
-        if self.enforce_network_scope {
+        // Cloud instance metadata endpoints: escalated to High-Risk HITL in interactive
+        // sessions (never silently blocked), hard-blocked in strict/headless modes.
+        for val in &vals_to_scan {
+            if let Ok(targets) = acp_extract_network_targets(val) {
+                for cidr in &targets.cidrs {
+                    let ip = cidr.addr().to_string();
+                    if matches!(
+                        ip.as_str(),
+                        "169.254.169.254" | "169.254.170.2" | "fd00:ec2::254"
+                    ) {
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 blocked cloud metadata endpoint '{cidr}'"),
+                        )?;
+                    }
+                }
+                for dom in &targets.domains {
+                    let lower = dom.trim().to_ascii_lowercase();
+                    if lower == "metadata.google.internal"
+                        || lower == "metadata.goog"
+                        || lower == "instance-data"
+                    {
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 blocked cloud metadata host '{dom}'"),
+                        )?;
+                    }
+                }
+            }
+        }
+
+        if self.enforce_network_scope && enforce_m10 {
             for val in &vals_to_scan {
-                let targets = acp_extract_network_targets(val)
-                    .map_err(|err| format!("fail-closed M10 network guard: {err}"))?;
+                let targets = match acp_extract_network_targets(val) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 network guard: {err}"),
+                        )?;
+                        continue;
+                    }
+                };
                 for cidr in targets.cidrs {
                     let allowed = self
                         .allowed_cidrs
@@ -756,47 +852,25 @@ impl AcpPolicyGuard {
                         .any(|net| net.contains(&cidr.addr()))
                         || sandbox_cidr_allowed(cidr.addr(), &self.allowed_cidrs);
                     if !allowed {
-                        return Err(format!(
-                            "fail-closed M10 blocked disallowed network CIDR '{cidr}'"
-                        ));
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 blocked disallowed network CIDR '{cidr}'"),
+                        )?;
                     }
                 }
                 for dom in targets.domains {
                     if !sandbox_domain_allowed(&dom, &self.allowed_domains) {
-                        return Err(format!(
-                            "fail-closed M10 blocked disallowed network domain '{dom}'"
-                        ));
+                        fail_or_escalate(
+                            &mut soft_escalation,
+                            format!("fail-closed M10 blocked disallowed network domain '{dom}'"),
+                        )?;
                     }
                 }
             }
-        } else {
-            // Guard-mode public egress still hard-blocks cloud instance metadata endpoints.
-            for val in &vals_to_scan {
-                if let Ok(targets) = acp_extract_network_targets(val) {
-                    for cidr in targets.cidrs {
-                        let ip = cidr.addr().to_string();
-                        if matches!(
-                            ip.as_str(),
-                            "169.254.169.254" | "169.254.170.2" | "fd00:ec2::254"
-                        ) {
-                            return Err(format!(
-                                "fail-closed M10 blocked cloud metadata endpoint '{cidr}'"
-                            ));
-                        }
-                    }
-                    for dom in targets.domains {
-                        let lower = dom.trim().to_ascii_lowercase();
-                        if lower == "metadata.google.internal"
-                            || lower == "metadata.goog"
-                            || lower == "instance-data"
-                        {
-                            return Err(format!(
-                                "fail-closed M10 blocked cloud metadata host '{dom}'"
-                            ));
-                        }
-                    }
-                }
-            }
+        }
+
+        if let Some(reason) = soft_escalation {
+            return Err(AcpGuardCheckError::SoftEscalate(reason));
         }
 
         Ok(paths)

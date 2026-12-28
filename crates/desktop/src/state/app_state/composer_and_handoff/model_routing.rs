@@ -462,10 +462,137 @@ impl DesktopStore {
         {
             return live;
         }
+        for opts in self.acp_config_options.values() {
+            let model_opt = opts.iter().find(|o| {
+                o.category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                    || o.id.eq_ignore_ascii_case("model")
+            });
+            if let Some(choice) = model_opt.and_then(|opt| {
+                opt.choices
+                    .iter()
+                    .find(|c| c.value.eq_ignore_ascii_case(model_id))
+            }) {
+                if let Some(limit) = choice
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.default_context_window.or(m.max_input_tokens))
+                {
+                    return limit;
+                }
+                if model_opt
+                    .and_then(|o| o.current_value.as_deref())
+                    .is_some_and(|cv| cv.eq_ignore_ascii_case(model_id))
+                    && let Some(cw_limit) = opts
+                        .iter()
+                        .find(|o| o.id.eq_ignore_ascii_case("context_window"))
+                        .and_then(|o| o.current_value.as_deref())
+                        .and_then(parse_ctx_str)
+                {
+                    return cw_limit;
+                }
+            }
+        }
         catalog_models()
             .into_iter()
             .find(|m| m.id == model_id)
             .map(|m| m.context_limit)
             .unwrap_or(0)
+    }
+
+    /// Returns selectable ACP context-window tiers (e.g. CodeBuddy `300K / 600K / 960K`)
+    /// and the currently active tier value for the active thread, when supported.
+    #[must_use]
+    pub fn active_acp_context_window_options(&self) -> (Vec<(String, String)>, Option<String>) {
+        let Some(thread) = self.active_thread() else {
+            return (Vec::new(), None);
+        };
+        let backend = self.thread_agent_backend(&thread.id);
+        if backend == AgentBackend::Native {
+            return (Vec::new(), None);
+        }
+        let Some(opts) = self.acp_config_options.get(&backend) else {
+            return (Vec::new(), None);
+        };
+        let model_choice = opts
+            .iter()
+            .find(|o| {
+                o.category
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("model"))
+                    || o.id.eq_ignore_ascii_case("model")
+            })
+            .and_then(|o| {
+                o.choices
+                    .iter()
+                    .find(|c| c.value.eq_ignore_ascii_case(&thread.model_id))
+            });
+        let cw_opt = opts
+            .iter()
+            .find(|o| o.id.eq_ignore_ascii_case("context_window"));
+        let tiers: Vec<(String, String)> = model_choice
+            .and_then(|c| c.meta.as_ref())
+            .filter(|m| !m.context_window_options.is_empty())
+            .map(|m| m.context_window_options.clone())
+            .or_else(|| {
+                cw_opt
+                    .filter(|o| !o.choices.is_empty())
+                    .map(|o| {
+                        o.choices
+                            .iter()
+                            .map(|c| (c.value.clone(), c.label.clone()))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        if tiers.len() < 2 {
+            return (Vec::new(), None);
+        }
+        let selected = self
+            .thread_acp_context_window
+            .get(&thread.id)
+            .cloned()
+            .or_else(|| {
+                (thread.context_limit_tokens > 0)
+                    .then(|| thread.context_limit_tokens.to_string())
+                    .filter(|v| tiers.iter().any(|(tv, _)| tv == v))
+            })
+            .or_else(|| {
+                cw_opt
+                    .and_then(|o| o.current_value.clone())
+                    .filter(|v| tiers.iter().any(|(tv, _)| tv == v))
+            })
+            .or_else(|| {
+                model_choice
+                    .and_then(|c| c.meta.as_ref())
+                    .and_then(|m| m.default_context_window)
+                    .map(|n| n.to_string())
+                    .filter(|v| tiers.iter().any(|(tv, _)| tv == v))
+            })
+            .or_else(|| tiers.first().map(|(v, _)| v.clone()));
+        (tiers, selected)
+    }
+
+    /// Selects a preferred ACP `context_window` tier (e.g. `"300000"`, `"600000"`, `"960000"`)
+    /// for the active thread and updates its visible context window capacity immediately.
+    pub fn set_active_thread_acp_context_window(&mut self, value: String) {
+        let trimmed = value.trim().to_owned();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(tid) = self.active_thread_id.clone() else {
+            return;
+        };
+        self.thread_acp_context_window
+            .insert(tid.clone(), trimmed.clone());
+        if let Ok(limit) = trimmed.parse::<u64>()
+            && limit > 0
+            && let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)
+        {
+            t.context_limit_tokens = limit;
+            let clone = t.clone();
+            let _ = self.db.upsert_thread(&clone);
+        }
     }
 }

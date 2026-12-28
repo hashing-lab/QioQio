@@ -677,3 +677,256 @@ async fn m10_test_guard_returns_recoverable_conflict_and_exempts_session_created
         .expect("rehydrated session-created test file must stay editable after resume");
     assert_eq!(resumed_ok.content, "rewritten");
 }
+
+#[tokio::test]
+async fn m10_and_m02_escalate_all_policy_blocks_to_hitl_without_silent_denial() {
+    use std::sync::Mutex;
+    use qioqio_plugins::m02_progressive_skills::{
+        ActiveSkillContract, StaticSkillCommandGuardPlugin,
+    };
+    use qioqio_plugins::m10_safety_guard::{
+        ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
+        SafetyGuardConfig,
+    };
+    use regex::Regex;
+
+    struct RecordingHitl {
+        approve: bool,
+        reasons: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HitlApprover for RecordingHitl {
+        async fn request_approval(&self, req: ApprovalRequest) -> qioqio_core::CoreResult<ApprovalResponse> {
+            self.reasons.lock().unwrap().push(req.reason);
+            Ok(ApprovalResponse {
+                approved: self.approve,
+                note: (!self.approve).then(|| "operator clicked deny".to_owned()),
+            })
+        }
+
+        async fn ask_user(&self, _req: AskUserRequest) -> qioqio_core::CoreResult<AskUserResponse> {
+            Ok(AskUserResponse {
+                answered: false,
+                answer: String::new(),
+            })
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::write(ws.join(".env"), "TOKEN=secret_ok\n").unwrap();
+    std::fs::write(ws.join(".aiignore"), "hidden.txt\n").unwrap();
+    std::fs::write(ws.join("hidden.txt"), "HIDDEN_OK\n").unwrap();
+
+    let (_log, ctx) = make_exec_ctx(ws);
+    let pctx = PluginContext {
+        session_id: ctx.session_id.clone(),
+        agent_id: ctx.agent_id.clone(),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.to_path_buf(),
+        work_dir: ws.to_path_buf(),
+        session: ctx.session.clone(),
+        event_log: ctx.event_log.clone(),
+        blackboard: ctx.blackboard.clone(),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let tctx = ToolContext::new(ctx.session_id.clone(), ctx.agent_id.clone(), ws.to_path_buf());
+
+    // 1. M10 with `escalate_policy_blocks_to_hitl = true`:
+    //    docker.sock, .env, .aiignore, denied_command_patterns, web_fetch egress, web_search offline
+    //    ALL prompt HITL and succeed when approved.
+    let hitl_allow = Arc::new(RecordingHitl {
+        approve: true,
+        reasons: Mutex::new(Vec::new()),
+    });
+    let cfg = SafetyGuardConfig {
+        escalate_policy_blocks_to_hitl: true,
+        denied_command_patterns: vec![r"^\s*dangerous_cmd\b".to_owned()],
+        ..SafetyGuardConfig::default()
+    };
+    let m10 = SafetyGuardPlugin::new(cfg, Some(hitl_allow.clone()));
+
+    let out_env = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "read", json!({ "path": ".env" })),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("ENV_OK")) })),
+        )
+        .await
+        .expect("approved .env read must succeed");
+    assert_eq!(out_env.content, "ENV_OK");
+
+    let out_ign = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(ToolCallId::new(), "read", json!({ "path": "hidden.txt" })),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("HIDDEN_OK")) })),
+        )
+        .await
+        .expect("approved .aiignore read must succeed");
+    assert_eq!(out_ign.content, "HIDDEN_OK");
+
+    let out_sock = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "read",
+                json!({ "path": "/var/run/docker.sock" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("SOCK_OK")) })),
+        )
+        .await
+        .expect("approved docker.sock read must succeed");
+    assert_eq!(out_sock.content, "SOCK_OK");
+
+    let out_denied_cmd = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "bash_pty",
+                json!({ "command": "dangerous_cmd --test" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("CMD_OK")) })),
+        )
+        .await
+        .expect("approved denied_command_patterns match must succeed");
+    assert_eq!(out_denied_cmd.content, "CMD_OK");
+
+    let out_wf = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "web_fetch",
+                json!({ "url": "http://127.0.0.1:8080/health" }),
+            ),
+            ToolCallNext::new(|_| {
+                Box::pin(async {
+                    if qioqio_tools::web::is_egress_key_approved("http://127.0.0.1:8080/health") {
+                        Ok(ToolOutput::ok("FETCH_OK"))
+                    } else {
+                        Ok(ToolOutput::err(
+                            "egress policy blocked 'http://127.0.0.1:8080/health': loopback IP",
+                        ))
+                    }
+                })
+            }),
+        )
+        .await
+        .expect("approved web_fetch egress must succeed on retry");
+    assert!(!out_wf.is_error);
+    assert_eq!(out_wf.content, "FETCH_OK");
+
+    let out_ws = m10
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "web_search",
+                json!({ "query": "rust tokio" }),
+            ),
+            ToolCallNext::new(|_| {
+                Box::pin(async {
+                    if qioqio_tools::web::is_egress_key_approved("web_search") {
+                        Ok(ToolOutput::ok("SEARCH_OK"))
+                    } else {
+                        Ok(ToolOutput::err(
+                            "web_search blocked: outbound web access is disabled by offline egress policy.",
+                        ))
+                    }
+                })
+            }),
+        )
+        .await
+        .expect("approved web_search offline egress must succeed on retry");
+    assert!(!out_ws.is_error);
+    assert_eq!(out_ws.content, "SEARCH_OK");
+
+    let reasons = hitl_allow.reasons.lock().unwrap().clone();
+    assert_eq!(
+        reasons.len(),
+        6,
+        "all 6 M10 guard hits must prompt operator via High-Risk HITL: {reasons:?}"
+    );
+    assert!(
+        reasons.iter().all(|r| r.starts_with("High-risk action:")),
+        "all escalated M10 prompts must be High-Risk: {reasons:?}"
+    );
+
+    // 2. M02 StaticSkillCommandGuardPlugin with HITL escalation:
+    //    approving runs the command; denying blocks cleanly.
+    let contract = ActiveSkillContract {
+        name: "audit-skill".to_owned(),
+        sha256: "deadbeef".to_owned(),
+        unlock_tools: Vec::new(),
+        forbid_cmd_patterns: vec![(
+            r"\bforbidden_tool\b".to_owned(),
+            Regex::new(r"\bforbidden_tool\b").unwrap(),
+        )],
+        forbid_cmd_hint: Some("Use safer wrapper instead".to_owned()),
+        on_stop_check: Vec::new(),
+        iron_rules: Vec::new(),
+        synthesizer_rules: Vec::new(),
+        reasoning_prohibitions: Vec::new(),
+        imprints: Vec::new(),
+    };
+    let hitl_m02_allow = Arc::new(RecordingHitl {
+        approve: true,
+        reasons: Mutex::new(Vec::new()),
+    });
+    let m02_allow = StaticSkillCommandGuardPlugin::new(vec![contract.clone()])
+        .with_hitl_escalation(hitl_m02_allow.clone());
+    let m02_ok = m02_allow
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "bash_pty",
+                json!({ "command": "forbidden_tool --go" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("M02_ALLOW_OK")) })),
+        )
+        .await
+        .expect("approved M02 forbid_cmd_regex command must execute");
+    assert!(!m02_ok.is_error);
+    assert_eq!(m02_ok.content, "M02_ALLOW_OK");
+    assert_eq!(hitl_m02_allow.reasons.lock().unwrap().len(), 1);
+    assert!(
+        hitl_m02_allow.reasons.lock().unwrap()[0].starts_with("High-risk action:"),
+        "M02 HITL escalation must be marked High-Risk"
+    );
+
+    let hitl_m02_deny = Arc::new(RecordingHitl {
+        approve: false,
+        reasons: Mutex::new(Vec::new()),
+    });
+    let m02_deny = StaticSkillCommandGuardPlugin::new(vec![contract])
+        .with_hitl_escalation(hitl_m02_deny.clone());
+    let m02_blocked = m02_deny
+        .wrap_tool_call(
+            &pctx,
+            &tctx,
+            ToolCallSpec::new(
+                ToolCallId::new(),
+                "bash_pty",
+                json!({ "command": "forbidden_tool --go" }),
+            ),
+            ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("UNREACHABLE")) })),
+        )
+        .await
+        .expect("M02 operator deny returns structured ToolOutput::err");
+    assert!(m02_blocked.is_error);
+    assert_eq!(hitl_m02_deny.reasons.lock().unwrap().len(), 1);
+}

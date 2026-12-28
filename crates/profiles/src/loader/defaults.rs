@@ -169,7 +169,7 @@ pinned_constraints = []
 [safety.budget]
 max_steps = 64
 max_tokens = 500000
-max_wall_secs = 600
+max_wall_secs = 0
 
 [plugins]
 disable_scaffolds = false

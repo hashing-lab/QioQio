@@ -12,31 +12,117 @@ pub(super) struct AcpNetworkTargets {
     pub(super) domains: Vec<String>,
 }
 
+fn is_env_key_names_only_stage(stage_lower: &str) -> bool {
+    let tokens: Vec<&str> = stage_lower
+        .split_whitespace()
+        .map(|t| t.trim_matches(['"', '\'']))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let Some(&cmd) = tokens.first() else {
+        return false;
+    };
+    if matches!(cmd, "cut" | "/usr/bin/cut" | "/bin/cut") {
+        let mut has_eq_delim = false;
+        let mut field_specs = Vec::new();
+        let mut i = 1usize;
+        while i < tokens.len() {
+            let tok = tokens[i];
+            if tok == "-d=" || tok == "--delimiter==" {
+                has_eq_delim = true;
+            } else if matches!(tok, "-d" | "--delimiter")
+                && tokens.get(i + 1).copied() == Some("=")
+            {
+                has_eq_delim = true;
+                i += 1;
+            } else if let Some(f) = tok
+                .strip_prefix("-f")
+                .or_else(|| tok.strip_prefix("--fields="))
+            {
+                if !f.is_empty() {
+                    field_specs.push(f);
+                } else if let Some(&next) = tokens.get(i + 1) {
+                    field_specs.push(next);
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+        return has_eq_delim && field_specs.len() == 1 && field_specs[0] == "1";
+    }
+    if matches!(cmd, "awk" | "/usr/bin/awk" | "gawk" | "mawk") {
+        let has_eq_fs = tokens.windows(2).any(|w| w[0] == "-f" && w[1] == "=")
+            || tokens.iter().any(|t| *t == "-f=" || *t == "fs==");
+        let prints_first_only = stage_lower.contains("$1")
+            && !stage_lower.contains("$0")
+            && !(2..=9).any(|n| stage_lower.contains(&format!("${n}")));
+        return has_eq_fs && prints_first_only;
+    }
+    if matches!(cmd, "sed" | "/usr/bin/sed" | "/bin/sed") {
+        return stage_lower.contains("s/=.*//") || stage_lower.contains("s/=.*$//");
+    }
+    false
+}
+
 pub(super) fn acp_is_env_dump(raw: &str) -> bool {
     let lower = raw.to_ascii_lowercase();
     if lower.contains("/proc/self/environ") || lower.contains("export -p") {
         return true;
     }
-    // Check each shell command segment separated by command chaining operators (`;`, `|`, `&`, `\n`, `` ` ``).
-    for seg in lower.split([';', '|', '&', '\n', '\r', '`', '(', ')']) {
-        let mut tokens = seg
-            .split_whitespace()
-            .map(|t| t.trim_matches(['"', '\'']))
-            .filter(|t| !t.is_empty());
-        let Some(first) = tokens.next() else {
-            continue;
-        };
-        if matches!(first, "printenv" | "/usr/bin/printenv" | "/bin/printenv") {
-            return true;
-        }
-        if matches!(first, "env" | "/usr/bin/env" | "/bin/env") {
-            // Bare `env` / `env -0` / `env -i` dumps the environment, whereas
-            // `env FOO=bar cmd` or `/usr/bin/env python3 script.py` launches a program.
-            let has_launched_command = tokens.any(|tok| {
-                !tok.starts_with('-') && !tok.contains('=') && !tok.starts_with('>') && !tok.starts_with('<')
-            });
-            if !has_launched_command {
+    // Split into command pipelines first (`||` treated as a chain separator, single `|` kept
+    // intact so we can detect key-names-only filters such as `env | cut -d= -f1`).
+    let normalized = lower.replace("||", ";");
+    for pipeline in normalized.split([';', '&', '\n', '\r', '`', '(', ')']) {
+        let stages: Vec<&str> = pipeline.split('|').collect();
+        for (idx, seg) in stages.iter().enumerate() {
+            let tokens: Vec<&str> = seg
+                .split_whitespace()
+                .map(|t| t.trim_matches(['"', '\'']))
+                .filter(|t| !t.is_empty())
+                .collect();
+            let Some(&first) = tokens.first() else {
+                continue;
+            };
+            if matches!(first, "printenv" | "/usr/bin/printenv" | "/bin/printenv") {
                 return true;
+            }
+            if matches!(first, "env" | "/usr/bin/env" | "/bin/env") {
+                // Bare `env` / `env -0` / `env -i` dumps the environment, whereas
+                // `env FOO=bar cmd` or `/usr/bin/env python3 script.py` launches a program.
+                // Skip shell redirection operators and their filename targets (e.g. `env > leak.txt`).
+                let mut has_launched_command = false;
+                let mut skip_next_redir_target = false;
+                for &tok in &tokens[1..] {
+                    if skip_next_redir_target {
+                        skip_next_redir_target = false;
+                        continue;
+                    }
+                    if matches!(tok, ">" | ">>" | "1>" | "1>>" | "2>" | "2>>" | "&>" | "<" | "<<") {
+                        skip_next_redir_target = true;
+                        continue;
+                    }
+                    if tok.starts_with('>')
+                        || tok.starts_with('<')
+                        || tok.starts_with("1>")
+                        || tok.starts_with("2>")
+                        || tok.starts_with("&>")
+                    {
+                        continue;
+                    }
+                    if !tok.starts_with('-') && !tok.contains('=') {
+                        has_launched_command = true;
+                        break;
+                    }
+                }
+                if !has_launched_command {
+                    let has_redir = seg.contains('>');
+                    let piped_to_names_only = !has_redir
+                        && stages
+                            .get(idx + 1)
+                            .is_some_and(|next| is_env_key_names_only_stage(next));
+                    if !piped_to_names_only {
+                        return true;
+                    }
+                }
             }
         }
     }

@@ -10,6 +10,26 @@ fn format_token_count(tok: u64) -> String {
     }
 }
 
+pub(super) fn format_context_category_breakdown(
+    categories: &[(String, u64)],
+    locale: Locale,
+) -> Vec<String> {
+    categories
+        .iter()
+        .map(|(key, tokens)| {
+            let label = match key.as_str() {
+                "systemPrompt" => tr(locale, "System prompt", "系统提示词"),
+                "conversation" => tr(locale, "Conversation", "对话历史"),
+                "tools" => tr(locale, "Tools", "工具定义"),
+                "mcp" => "MCP",
+                "skills" => tr(locale, "Skills", "技能"),
+                other => other,
+            };
+            format!("{label}: {} tokens", format_token_count(*tokens))
+        })
+        .collect()
+}
+
 /// Circular ring indicator for context window utilization, with concise read-only hover
 /// Tooltip and interactive click Popover showing truthful actual/estimated/unknown token usage
 /// and session-scoped context compaction capability.
@@ -21,6 +41,8 @@ pub(super) fn build_context_ring_popover(
     usage: ContextUsageView,
     compaction: SessionCompactionCapability,
     context_breakdown: Vec<String>,
+    acp_context_window_options: Vec<(String, String)>,
+    selected_context_window: Option<String>,
     locale: Locale,
     palette: DesktopPalette,
 ) -> FloatingPopover {
@@ -140,7 +162,10 @@ pub(super) fn build_context_ring_popover(
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let st_compact = app_action.clone();
+            let st_cw = app_action.clone();
             let comp = compaction.clone();
+            let cw_options = acp_context_window_options.clone();
+            let cw_selected = selected_context_window.clone();
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
@@ -228,6 +253,56 @@ pub(super) fn build_context_ring_popover(
                         col.child(v_flex().gap_1().children(context_breakdown.iter().cloned().map(|row| {
                             div().text_size(palette.fonts.xs).text_color(palette.text_secondary).child(row)
                         })))
+                    })
+                    .when(cw_options.len() >= 2, |col| {
+                        col.child(
+                            v_flex()
+                                .id("cmp-ctx-window-tiers")
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Context window tier",
+                                            "上下文窗口档位",
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap_1()
+                                        .flex_wrap()
+                                        .children(cw_options.iter().cloned().map(|(val, label)| {
+                                            let active = cw_selected.as_deref() == Some(val.as_str());
+                                            let st_tier = st_cw.clone();
+                                            let val_click = val.clone();
+                                            crate::ui::controls::action_button(
+                                                gpui_kit::ElementId::Name(
+                                                    format!("ctx-tier-{val}").into(),
+                                                ),
+                                                label,
+                                                if active {
+                                                    ControlTone::Primary
+                                                } else {
+                                                    ControlTone::Secondary
+                                                },
+                                                ControlSize::Compact,
+                                                &palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                st_tier.update(cx, |s, cx| {
+                                                    s.store.set_active_thread_acp_context_window(
+                                                        val_click.clone(),
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            })
+                                        })),
+                                )
+                                .test_support(),
+                        )
                     })
                     .child(match comp.support {
                         CompactionSupport::Supported => {

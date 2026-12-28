@@ -59,7 +59,7 @@ impl Default for BudgetProfileConfig {
         Self {
             max_steps: core.max_steps,
             max_tokens: core.max_tokens,
-            max_wall_secs: core.max_wall_secs,
+            max_wall_secs: 0,
         }
     }
 }

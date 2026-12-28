@@ -282,6 +282,37 @@ pub(crate) fn write_persisted_event(
                     }))?;
                 }
             }
+            "usage" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let usage = redactor.redact_value(raw_val);
+                    write_line(&json!({
+                        "type": "acp_usage",
+                        "executor_id": executor_id,
+                        "usage": usage,
+                    }))?;
+                }
+            }
+            "available_commands" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let commands = redactor.redact_value(raw_val);
+                    write_line(&json!({
+                        "type": "acp_commands",
+                        "executor_id": executor_id,
+                        "commands": commands,
+                    }))?;
+                }
+            }
+            "team_update" | "team_member_event" | "unsolicited_turn" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let event = redactor.redact_value(raw_val);
+                    write_line(&json!({
+                        "type": "acp_team_event",
+                        "executor_id": executor_id,
+                        "stream": stream,
+                        "event": event,
+                    }))?;
+                }
+            }
             _ => {}
         },
         EventPayload::ModelResponse { tool_calls, .. } => {

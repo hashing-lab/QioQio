@@ -145,6 +145,48 @@ impl DesktopStore {
         }
     }
 
+    pub fn toggle_process_fold(&mut self, fold_key: &str) {
+        if !self.expanded_process_folds.remove(fold_key) {
+            self.expanded_process_folds.insert(fold_key.to_owned());
+        }
+    }
+
+    /// Toggles the top-level completed-turn process fold (`turn_id`). When collapsing back to the
+    /// single summary row, re-collapses inner thinking/tool segments so the fold stays cleanly shut.
+    pub fn toggle_turn_process_fold(&mut self, turn_id: &str, fold_key: &str) {
+        if self.expanded_process_folds.remove(fold_key) {
+            if let Some(tid) = self.active_thread_id.clone()
+                && let Some(items) = self.timelines.get_mut(&tid)
+            {
+                for item in items {
+                    if let TimelineItem::AssistantTurn {
+                        id,
+                        thinking,
+                        work_log_collapsed,
+                        segments,
+                        ..
+                    } = item
+                        && id == turn_id
+                    {
+                        *work_log_collapsed = true;
+                        if let Some(tb) = thinking.as_mut() {
+                            tb.expanded = false;
+                        }
+                        for seg in segments.iter_mut() {
+                            match seg {
+                                TurnSegment::Thinking(tb) => tb.expanded = false,
+                                TurnSegment::ToolGroup { collapsed, .. } => *collapsed = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            self.expanded_process_folds.insert(fold_key.to_owned());
+        }
+    }
+
     pub fn toggle_work_log_collapsed(&mut self, turn_id: &str) {
         if let Some(tid) = self.active_thread_id.clone() {
             if let Some(items) = self.timelines.get_mut(&tid) {
@@ -158,6 +200,9 @@ impl DesktopStore {
                         && id == turn_id
                     {
                         *work_log_collapsed = !*work_log_collapsed;
+                        if !*work_log_collapsed {
+                            self.expanded_process_folds.insert(format!("{turn_id}:full"));
+                        }
                         for seg in segments.iter_mut() {
                             if let TurnSegment::ToolGroup { collapsed, .. } = seg {
                                 *collapsed = *work_log_collapsed;

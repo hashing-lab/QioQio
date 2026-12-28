@@ -73,7 +73,7 @@ impl AppState {
                                 self.store.active_agent_backend.display_name()
                             ),
                             Some(
-                                "Usage: /agent native|claude|codex|antigravity|zcode|pi"
+                                "Usage: /agent native|claude|codex|antigravity|zcode|codebuddy|pi"
                                     .to_string(),
                             ),
                         );
@@ -414,6 +414,110 @@ impl AppState {
     /// Immediately sends a specific queued message: refuses during in-flight context compaction,
     /// quietly cancels any active streaming/tool turn, restores the queued item's attachments,
     /// and dispatches it right away while preserving the remaining queue order.
+    /// Immediately cancels any active running turn on the active thread and dispatches `raw_text`
+    /// right away (without waiting for the current turn to complete).
+    ///
+    /// When a local `qioqio-harness` subprocess is active and holds `SessionWriteLock`, cancels
+    /// that subprocess and inserts the new prompt at the head of the thread's queue so
+    /// `LiveTurnEvent::TurnCancelled` drains and dispatches it as soon as the lock is released.
+    pub fn interrupt_and_send_prompt(
+        &mut self,
+        raw_text: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(detail) = self.store.workspace_storage_error.clone() {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Error,
+                crate::i18n::tr(
+                    locale,
+                    "Workspace storage unavailable; message not sent",
+                    "工作区存储不可用，消息未发送",
+                ),
+                Some(detail),
+            );
+            cx.notify();
+            return false;
+        }
+        let trimmed = raw_text.trim();
+        if trimmed.is_empty() && self.store.composer_chips.is_empty() {
+            return false;
+        }
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            self.submit_prompt_and_stream(raw_text, cx);
+            return true;
+        };
+        if self.store.compaction_in_flight.as_deref() == Some(tid.as_str()) {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "Waiting for context compaction to finish",
+                    "请等待上下文压缩完成后再发送",
+                ),
+                None,
+            );
+            cx.notify();
+            return false;
+        }
+        if !trimmed.is_empty()
+            && self.store.prompt_history.last().map(String::as_str) != Some(trimmed)
+        {
+            self.store.prompt_history.push(trimmed.to_owned());
+            if self.store.prompt_history.len() > 50 {
+                self.store.prompt_history.remove(0);
+            }
+        }
+
+        if let Some(handle) = self.store.local_sessions.get(&tid)
+            && !handle.is_room
+        {
+            let chips = std::mem::take(&mut self.store.composer_chips);
+            handle.cancel();
+            self.store
+                .queued_messages
+                .entry(tid)
+                .or_default()
+                .insert(
+                    0,
+                    QueuedMessage {
+                        id: Uuid::new_v4().to_string(),
+                        text: trimmed.to_owned(),
+                        created_at: local_hhmm_now(),
+                        chips,
+                        schedule_id: None,
+                        schedule_run_id: None,
+                        work_mode_override: None,
+                    },
+                );
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "Interrupting current turn to send now",
+                    "正在打断当前回合，即将立即发送",
+                ),
+                None,
+            );
+            cx.notify();
+            return true;
+        }
+
+        if self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| t.status.is_active_work())
+        {
+            self.store.stop_thread_quietly(&tid);
+        }
+        self.submit_prompt_and_stream(raw_text, cx);
+        true
+    }
+
     pub fn send_queued_message_now(&mut self, msg_id: String, cx: &mut Context<Self>) {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
@@ -641,6 +745,12 @@ impl AppState {
                             (active_backend, None, route.model_id, eff, route.extra_env)
                         };
                     extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+                    if effective_backend != AgentBackend::Native
+                        && let Some(cw_val) = self.store.thread_acp_context_window.get(&thread_id)
+                        && !extra_env.iter().any(|(k, _)| k == "QIOQIO_ACP_CONTEXT_WINDOW")
+                    {
+                        extra_env.push(("QIOQIO_ACP_CONTEXT_WINDOW".to_owned(), cw_val.clone()));
+                    }
                     if !extra_env.iter().any(|(k, _)| k == "QIOQIO_LANG") {
                         extra_env.push((
                             "QIOQIO_LANG".to_owned(),

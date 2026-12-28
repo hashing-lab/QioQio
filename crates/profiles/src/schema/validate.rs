@@ -216,15 +216,7 @@ impl ProfileConfig {
             ));
         }
 
-        if self.safety.budget.max_steps == 0
-            || self.safety.budget.max_tokens == 0
-            || self.safety.budget.max_wall_secs == 0
-        {
-            return Err(ProfileError::validation(
-                "safety.budget",
-                "max_steps, max_tokens, and max_wall_secs must all be > 0",
-            ));
-        }
+        // `safety.budget.{max_steps, max_tokens, max_wall_secs}` all allow `0` (unlimited/disabled).
 
         for cidr in &self.safety.allowed_cidrs {
             validate_cidr(cidr)?;

@@ -148,6 +148,7 @@ pub(super) fn render_member_trace_children(
         show_fork_action: false,
         max_image_w: max_img_w,
         max_image_h: max_img_h,
+        expanded_process_folds: None,
     };
 
     if !public_turns.is_empty() && !private_turns.is_empty() {
@@ -193,7 +194,7 @@ pub(super) fn render_member_trace_children(
                     highlighter,
                     palette,
                     locale,
-                    turn_opts,
+                    turn_opts.clone(),
                 ))
                 .test_support()
                 .into_any_element(),
@@ -296,7 +297,7 @@ pub(super) fn render_member_trace_children(
                 highlighter,
                 palette,
                 locale,
-                turn_opts,
+                turn_opts.clone(),
             ));
         }
 
