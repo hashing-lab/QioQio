@@ -344,6 +344,12 @@ fn apply_mapper_delta(
             && state.telemetry.work_phase != Some(phase)
         {
             state.telemetry.work_phase = Some(phase);
+            if matches!(
+                phase,
+                WorkPhase::AuthoringTest | WorkPhase::DebuggingExecution | WorkPhase::Verified
+            ) {
+                shared.mark_active_validation();
+            }
             any = true;
         }
         any

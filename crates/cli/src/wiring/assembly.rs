@@ -961,13 +961,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m15) as Arc<dyn DigestAnchorProvider>);
                 }
-                if m16_enabled && let Some(m16) = &asset_space_opt {
-                    m05_plugin =
-                        m05_plugin.with_digest_anchor_provider(Arc::clone(m16) as Arc<dyn DigestAnchorProvider>);
-                }
+                // Register M17 before M16 so M17's compaction-time frontier/identity sync into
+                // M16 completes right before M16 renders its Session Anchor (and SemanticSieve rerank).
                 if m17_enabled && let Some(m17) = &radix_control_opt {
                     m05_plugin =
                         m05_plugin.with_digest_anchor_provider(Arc::clone(m17) as Arc<dyn DigestAnchorProvider>);
+                }
+                if m16_enabled && let Some(m16) = &asset_space_opt {
+                    m05_plugin =
+                        m05_plugin.with_digest_anchor_provider(Arc::clone(m16) as Arc<dyn DigestAnchorProvider>);
                 }
                 if m17_enabled || radix_control_opt.is_some() {
                     m05_plugin = m05_plugin.with_compaction_counter(compaction_counter.clone());

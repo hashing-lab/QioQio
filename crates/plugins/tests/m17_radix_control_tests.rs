@@ -2776,3 +2776,172 @@ async fn zero_compactions_before_yield_disables_clean_epoch_yield_and_mapper_str
         "prose suffix must be stripped; got: {surfaces:?}"
     );
 }
+
+#[tokio::test]
+async fn reread_churn_passive_validation_pivot_and_compaction_m16_sync_work() {
+    use qioqio_plugins::m17_radix_control::{IdentityScope, ObjectiveMode};
+    use qioqio_plugins::state_bridge::{
+        AssetSyncProvider, BridgeAssetInput, BridgeAssetSyncReport, DigestAnchorProvider,
+    };
+    use std::sync::Mutex as StdMutex;
+
+    struct RecordingAssetSync(StdMutex<Vec<BridgeAssetInput>>);
+    #[async_trait::async_trait]
+    impl AssetSyncProvider for RecordingAssetSync {
+        async fn pull_startup_context(
+            &self,
+            _ctx: &PluginContext,
+            _max_items: usize,
+        ) -> qioqio_core::CoreResult<Vec<BridgeAssetInput>> {
+            Ok(Vec::new())
+        }
+        async fn sync_frontier_assets(
+            &self,
+            _ctx: &PluginContext,
+            items: &[BridgeAssetInput],
+        ) -> qioqio_core::CoreResult<BridgeAssetSyncReport> {
+            let mut g = self.0.lock().unwrap();
+            g.extend(items.iter().cloned());
+            Ok(BridgeAssetSyncReport {
+                upserted_ids: items.iter().map(|i| i.title.clone()).collect(),
+                skipped: 0,
+            })
+        }
+        async fn render_compact_asset_index(
+            &self,
+            _ctx: &PluginContext,
+            _max_chars: usize,
+        ) -> qioqio_core::CoreResult<Option<String>> {
+            Ok(None)
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sync = Arc::new(RecordingAssetSync(StdMutex::new(Vec::new())));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Generic,
+        objective_mode: ObjectiveMode::Reachability,
+        mapper_enabled: false,
+        stagnation_steps_nudge: 99,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    })
+    .with_asset_sync(sync.clone());
+
+    let ctx = make_plugin_ctx(dir.path());
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    // 1. Reading the same unchanged file 4x fires [Radix Focus] once (and backs off on 5th read).
+    for i in 0..4 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "read",
+            json!({"path": "src/Alpha.rs", "offset": i * 100 + 1, "limit": 100}),
+            "fn f() {}",
+            false,
+        )
+        .await;
+    }
+    let mut msgs = vec![ChatMessage::user("audit")];
+    let mut mask = None;
+    let mut mctx = ModelHookContext {
+        step: 4,
+        static_system_prefix: "SYS",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "planner",
+    };
+    plugin.before_model(&ctx, &mut mctx).await.unwrap();
+    assert!(
+        msgs.iter()
+            .any(|m| m.content.contains("[Radix Focus]") && m.content.contains("Alpha.rs")),
+        "expected [Radix Focus] on 4th read of unchanged file; got: {msgs:?}"
+    );
+
+    // 2. Editing Alpha.rs clears its read counter AND resets steps_since_active_validation to 0.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "edit",
+        json!({"path": "src/Alpha.rs"}),
+        "edited",
+        false,
+    )
+    .await;
+    assert_eq!(
+        plugin
+            .shared_state()
+            .steps_since_active_validation
+            .load(Ordering::Acquire),
+        0
+    );
+
+    // 3. 25 passive-read steps across distinct files (so no reread churn) triggers [Radix Validation Pivot].
+    for i in 0..25 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "read",
+            json!({"path": format!("src/Mod{i}.rs")}),
+            "fn m() {}",
+            false,
+        )
+        .await;
+    }
+    let mut msgs2 = vec![ChatMessage::user("keep going")];
+    let mut mask2 = None;
+    let mut mctx2 = ModelHookContext {
+        step: 30,
+        static_system_prefix: "SYS",
+        messages: &mut msgs2,
+        tools: &[],
+        visible_tool_mask: &mut mask2,
+        pinned_constraints: &[],
+        role: "planner",
+    };
+    plugin.before_model(&ctx, &mut mctx2).await.unwrap();
+    assert!(
+        msgs2
+            .iter()
+            .any(|m| m.content.contains("[Radix Validation Pivot]")),
+        "25 passive-read steps without validation must fire [Radix Validation Pivot]; got: {msgs2:?}"
+    );
+
+    // 4. Compaction-time render_digest_anchor syncs non-secret identities into M16 while skipping creds.
+    plugin.shared_state().write_state(|s| {
+        s.identities.push(IdentityScope {
+            id: "0xABCDEF1234567890".to_owned(),
+            label: "CoreModule".to_owned(),
+            kind: "component".to_owned(),
+            discovered_at_step: 1,
+            ephemeral: false,
+            stale: false,
+        });
+        s.identities.push(IdentityScope {
+            id: "cred:token:deadbeef".to_owned(),
+            label: "secret token".to_owned(),
+            kind: "credential".to_owned(),
+            discovered_at_step: 1,
+            ephemeral: true,
+            stale: false,
+        });
+    });
+    let _ = plugin.render_digest_anchor(&ctx).await.unwrap();
+    let synced = sync.0.lock().unwrap();
+    assert!(
+        synced.iter().any(|item| item.title == "0xABCDEF1234567890"),
+        "non-secret identity should sync into M16 during compaction: {synced:?}"
+    );
+    assert!(
+        !synced.iter().any(|item| item.title.contains("cred:token")),
+        "credential/secret identity must never sync into M16: {synced:?}"
+    );
+}

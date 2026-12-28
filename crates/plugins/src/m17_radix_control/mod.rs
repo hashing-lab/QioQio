@@ -803,7 +803,18 @@ impl DigestAnchorProvider for RadixControlPlugin {
         PLUGIN_ID
     }
 
-    async fn render_digest_anchor(&self, _ctx: &PluginContext) -> CoreResult<Option<String>> {
+    async fn render_digest_anchor(&self, ctx: &PluginContext) -> CoreResult<Option<String>> {
+        // Sync high-signal frontier entries, verified assets, and non-secret identities into M16
+        // Asset Space right during compaction so M16's Session Anchor (and optional SemanticSieve
+        // reranker) preserves structured state even when the agent has not called `asset_write`.
+        if !self.config.is_subagent
+            && let Some(provider) = &self.asset_sync
+        {
+            let items = controller::collect_sync_assets(&self.shared);
+            if !items.is_empty() {
+                let _ = provider.sync_frontier_assets(ctx, &items).await;
+            }
+        }
         let rendered = self.shared.read_state(|s| {
             if s.telemetry.total_steps == 0
                 && s.frontier.is_empty()

@@ -32,8 +32,9 @@ use crate::state_bridge::SpillRegistry;
 const MAX_ARG_CHARS: usize = 120;
 const MAX_RESULT_CHARS: usize = 180;
 const MAX_TOOL_LEDGER_ITEMS: usize = 28;
-const MAX_ASSISTANT_FINDINGS: usize = 8;
-const MAX_ASSISTANT_SNIPPET_CHARS: usize = 280;
+const MAX_ASSISTANT_FINDINGS: usize = 10;
+const MAX_ASSISTANT_SNIPPET_CHARS: usize = 360;
+const MAX_INSPECTED_FILES: usize = 16;
 const MAX_SPILL_INDEX_ITEMS: usize = 24;
 const MAX_OBSERVED_ENDPOINTS: usize = 16;
 const MAX_ENDPOINT_CHARS: usize = 96;
@@ -651,6 +652,7 @@ async fn build_compaction_digest_inner(
     let mut seen_endpoints: BTreeSet<String> = BTreeSet::new();
     let mut mutated_files: Vec<String> = Vec::new();
     let mut seen_mutated_files: BTreeSet<String> = BTreeSet::new();
+    let mut inspected_files: BTreeMap<String, (usize, Option<u64>)> = BTreeMap::new();
     let mut assistant_findings: Vec<String> = Vec::new();
 
     // Consecutive empty-poll fold state: (tool_name, arg_hint, count)
@@ -685,6 +687,33 @@ async fn build_compaction_digest_inner(
                         if seen_mutated_files.insert(p.clone()) {
                             mutated_files.push(p);
                         }
+                    } else if tc.name == "read"
+                        && let Some(path) = str_arg(tc, "path").or_else(|| str_arg(tc, "file_path"))
+                    {
+                        let p = head_chars_safe(path, 140);
+                        let off = tc
+                            .arguments
+                            .get("offset")
+                            .and_then(serde_json::Value::as_u64);
+                        let lim = tc
+                            .arguments
+                            .get("limit")
+                            .and_then(serde_json::Value::as_u64);
+                        let end_hint = match (off, lim) {
+                            (Some(o), Some(l)) => Some(o.saturating_add(l)),
+                            (Some(o), None) => Some(o),
+                            (None, Some(l)) => Some(l),
+                            (None, None) => None,
+                        };
+                        inspected_files
+                            .entry(p)
+                            .and_modify(|(cnt, max_end)| {
+                                *cnt = cnt.saturating_add(1);
+                                if let Some(eh) = end_hint {
+                                    *max_end = Some(max_end.map_or(eh, |cur| cur.max(eh)));
+                                }
+                            })
+                            .or_insert((1, end_hint));
                     }
                     call_meta.insert(tc.call_id.as_str().to_owned(), (tc.name.clone(), arg));
                 }
@@ -886,6 +915,24 @@ async fn build_compaction_digest_inner(
             .collect::<Vec<_>>()
             .join("\n");
         sections.push(format!("[Workspace Modified Files]\n{files_body}"));
+    }
+    if !inspected_files.is_empty() {
+        let mut ranked: Vec<(String, usize, Option<u64>)> = inspected_files
+            .into_iter()
+            .map(|(p, (cnt, end_hint))| (p, cnt, end_hint))
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        ranked.truncate(MAX_INSPECTED_FILES);
+        let mut lines = vec![
+            "(Avoid re-reading unchanged files from line 1; persist key notes via `asset_write` or read only specific untested line ranges.)".to_owned(),
+        ];
+        for (path, cnt, end_hint) in ranked {
+            match end_hint {
+                Some(eh) => lines.push(format!("- {path} (read {cnt}x, up to line ~{eh})")),
+                None => lines.push(format!("- {path} (read {cnt}x)")),
+            }
+        }
+        sections.push(format!("[Already Inspected Files]\n{}", lines.join("\n")));
     }
     sections.push(format!(
         "[Executed Tools & Offloaded Paths]\n{tools_section}"

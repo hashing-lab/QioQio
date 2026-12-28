@@ -1028,3 +1028,55 @@ async fn compaction_digest_tracks_workspace_modified_files_and_preserves_tail_un
         "latest assistant findings at tail must survive tight budget clipping:\n{summary}"
     );
 }
+
+#[tokio::test]
+async fn compaction_digest_tracks_already_inspected_files_with_counts_and_line_hints() {
+    let dir = TempDir::new().unwrap();
+    let plugin = ContextHygienePlugin::new(ContextHygieneConfig::default());
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = make_plugin_ctx(dir.path(), session);
+
+    let mut msgs = vec![ChatMessage::user("Inspect core modules and fix bug")];
+    for (idx, (path, off, lim)) in [
+        ("src/core/engine.rs", 1u64, 150u64),
+        ("src/core/engine.rs", 151u64, 150u64),
+        ("src/core/engine.rs", 301u64, 120u64),
+        ("src/net/router.rs", 1u64, 80u64),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cid = ToolCallId::from(format!("r_{idx}"));
+        msgs.push(ChatMessage::assistant_tool_calls(
+            "",
+            vec![ToolCallSpec::new(
+                cid.clone(),
+                "read",
+                json!({"path": path, "offset": off, "limit": lim}),
+            )],
+        ));
+        msgs.push(ChatMessage::tool_result(cid, "read", "ok"));
+    }
+
+    let mut compact_ctx = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: msgs,
+        target_token_budget: 2_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+    };
+    plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("summary");
+    assert!(
+        summary.contains("[Already Inspected Files]")
+            && summary.contains("src/core/engine.rs (read 3x, up to line ~421)")
+            && summary.contains("src/net/router.rs (read 1x, up to line ~81)"),
+        "compaction digest must preserve already inspected files ledger:\n{summary}"
+    );
+}

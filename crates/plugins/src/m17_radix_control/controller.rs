@@ -93,6 +93,43 @@ pub(crate) fn collect_sync_assets(shared: &RadixSharedState) -> Vec<BridgeAssetI
                 source_unit_id: None,
             });
         }
+        // Also bridge non-secret, non-ephemeral identities/entities (e.g. discovered contract
+        // addresses, named services, or roles) so they survive compaction in M16 Asset Space.
+        let mut synced_identities = 0usize;
+        for ident in &state.identities {
+            if synced_identities >= 12 {
+                break;
+            }
+            let id_l = ident.id.trim().to_ascii_lowercase();
+            let kind_l = ident.kind.trim().to_ascii_lowercase();
+            if ident.stale
+                || ident.ephemeral
+                || id_l.is_empty()
+                || id_l == "anonymous"
+                || id_l.starts_with("cred:")
+                || kind_l.contains("secret")
+                || kind_l.contains("cred")
+                || kind_l.contains("token")
+                || kind_l.contains("password")
+                || kind_l.contains("key")
+            {
+                continue;
+            }
+            let summary = (!ident.label.trim().is_empty() && ident.label != ident.id)
+                .then(|| format!("kind={}; label={}", ident.kind, ident.label));
+            items.push(BridgeAssetInput {
+                title: ident.id.clone(),
+                kind: "entity".to_owned(),
+                status: "discovered".to_owned(),
+                vantage: String::new(),
+                scope_dims: vec![ident.kind.clone()],
+                summary,
+                location: None,
+                evidence_event_id: None,
+                source_unit_id: None,
+            });
+            synced_identities += 1;
+        }
         items
     })
 }
@@ -527,6 +564,66 @@ pub async fn handle_before_model(
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
         return Ok(HookDecision::Continue);
+    }
+
+    // Priority 2.5a: Repeated unchanged-file re-read churn -> nudge to persist verified notes
+    // in M16 Asset Space so they survive compaction instead of re-reading the same files.
+    let (max_single_reads, total_excess_rereads, top_rereads) = shared.reread_churn_summary();
+    let last_reread_excess = shared.last_reread_nudge_excess.load(Ordering::Acquire);
+    let reread_due = if last_reread_excess == 0 {
+        max_single_reads >= 4 || total_excess_rereads >= 6
+    } else {
+        total_excess_rereads >= last_reread_excess.saturating_add(6)
+    };
+    if reread_due {
+        shared
+            .last_reread_nudge_excess
+            .store(total_excess_rereads, Ordering::Release);
+        let top_disp = top_rereads
+            .iter()
+            .map(|(name, cnt)| format!("'{name}' ×{cnt}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let msg = format!(
+            "[Radix Focus] Repeated re-reading of unchanged files detected ({top_disp}). Persist verified component maps, key addresses/symbols, and active hypotheses to M16 (`asset_write`, scope=\"session\") so they survive context compaction instead of re-reading from line 1, and transition to targeted verification."
+        );
+        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        model_ctx
+            .messages
+            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+        return Ok(HookDecision::Continue);
+    }
+
+    // Priority 2.5b: Prolonged passive read-only inspection without authoring/running a concrete
+    // validation script/test (Reachability mode only) -> break analysis paralysis even when
+    // passive file reads keep discovering new surfaces/identities.
+    if config.objective_mode == super::state::ObjectiveMode::Reachability {
+        let steps_since_val = shared
+            .steps_since_active_validation
+            .load(Ordering::Acquire);
+        let last_pivot = shared.last_validation_pivot_step.load(Ordering::Acquire);
+        let (win_len, passive_pct) = shared.passive_read_window_ratio_pct();
+        let is_inspecting_phase = shared.read_state(|s| {
+            s.telemetry.work_phase == Some(WorkPhase::InspectingCode)
+        });
+        let passive_dominated = (win_len >= 12 && passive_pct >= 60) || is_inspecting_phase;
+        if passive_dominated
+            && steps_since_val >= 25
+            && steps_since_val >= last_pivot.saturating_add(25)
+        {
+            shared
+                .last_validation_pivot_step
+                .store(steps_since_val, Ordering::Release);
+            maybe_spawn_advisor(config, shared, advisor_llm, advisor_model, false);
+            let msg = format!(
+                "[Radix Validation Pivot] {steps_since_val} steps spent in passive inspection without authoring or running a concrete verification script/test (recent passive-read ratio: {passive_pct}%). Stop broad code browsing; pick your single highest-confidence hypothesis, persist key working state to M16 (`asset_write`) if needed, and run a minimal executable test/script to verify or falsify it now."
+            );
+            let clipped = clip_chars(&msg, config.max_nudge_chars);
+            model_ctx
+                .messages
+                .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+            return Ok(HookDecision::Continue);
+        }
     }
 
     // Priority 3: Step-based stagnation damping nudge with exponential backoff when the

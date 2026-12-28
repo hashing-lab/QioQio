@@ -1,6 +1,6 @@
 //! Thread-safe shared runtime state wrapper (`RadixSharedState`) for `m17_radix_control`.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
@@ -35,6 +35,11 @@ pub struct RadixSharedState {
     pub last_alerted_goal_rejection_streak: AtomicUsize,
     pub last_alerted_transient_streak: AtomicUsize,
     pub last_alerted_error_streak: AtomicUsize,
+    file_read_counts: StdMutex<HashMap<String, usize>>,
+    pub last_reread_nudge_excess: AtomicUsize,
+    pub steps_since_active_validation: AtomicUsize,
+    pub last_validation_pivot_step: AtomicUsize,
+    recent_passive_window: StdMutex<VecDeque<bool>>,
     consecutive_error_tracker: StdMutex<(Option<String>, usize)>,
     last_action_fingerprint: StdMutex<Option<(String, String)>>,
     last_delivered_hint_hash: StdMutex<Option<String>>,
@@ -71,6 +76,11 @@ impl RadixSharedState {
             last_alerted_goal_rejection_streak: AtomicUsize::new(0),
             last_alerted_transient_streak: AtomicUsize::new(0),
             last_alerted_error_streak: AtomicUsize::new(0),
+            file_read_counts: StdMutex::new(HashMap::new()),
+            last_reread_nudge_excess: AtomicUsize::new(0),
+            steps_since_active_validation: AtomicUsize::new(0),
+            last_validation_pivot_step: AtomicUsize::new(0),
+            recent_passive_window: StdMutex::new(VecDeque::with_capacity(20)),
             consecutive_error_tracker: StdMutex::new((None, 0)),
             last_action_fingerprint: StdMutex::new(None),
             last_delivered_hint_hash: StdMutex::new(None),
@@ -222,10 +232,105 @@ impl RadixSharedState {
         self.last_alerted_transient_streak
             .store(0, Ordering::Release);
         self.last_alerted_error_streak.store(0, Ordering::Release);
+        self.last_reread_nudge_excess.store(0, Ordering::Release);
+        self.steps_since_active_validation
+            .store(0, Ordering::Release);
+        self.last_validation_pivot_step.store(0, Ordering::Release);
         self.reset_nudge_backoff();
         if let Ok(mut g) = self.consecutive_error_tracker.lock() {
             *g = (None, 0);
         }
+        if let Ok(mut g) = self.file_read_counts.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.recent_passive_window.lock() {
+            g.clear();
+        }
+    }
+
+    pub fn record_file_read(&self, raw_path: &str) {
+        let norm = raw_path.trim().replace('\\', "/");
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.file_read_counts.lock() {
+            let entry = g.entry(norm).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
+    }
+
+    pub fn clear_file_read(&self, raw_path: &str) {
+        let norm = raw_path.trim().replace('\\', "/");
+        if norm.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.file_read_counts.lock() {
+            g.remove(&norm);
+        }
+    }
+
+    /// Returns `(max_single_file_reads, total_excess_rereads, top_reread_files)` for files read
+    /// more than once without being modified in between.
+    pub fn reread_churn_summary(&self) -> (usize, usize, Vec<(String, usize)>) {
+        let Ok(g) = self.file_read_counts.lock() else {
+            return (0, 0, Vec::new());
+        };
+        let mut max_single = 0usize;
+        let mut total_excess = 0usize;
+        let mut repeated: Vec<(String, usize)> = Vec::new();
+        for (path, &cnt) in g.iter() {
+            if cnt > max_single {
+                max_single = cnt;
+            }
+            if cnt > 1 {
+                total_excess = total_excess.saturating_add(cnt - 1);
+                let short = path
+                    .rsplit('/')
+                    .next()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(path.as_str())
+                    .to_owned();
+                repeated.push((short, cnt));
+            }
+        }
+        repeated.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        repeated.truncate(4);
+        (max_single, total_excess, repeated)
+    }
+
+    pub fn record_step_activity(&self, is_passive_read: bool, is_active_validation: bool) {
+        const WINDOW: usize = 20;
+        if let Ok(mut g) = self.recent_passive_window.lock() {
+            if g.len() >= WINDOW {
+                g.pop_front();
+            }
+            g.push_back(is_passive_read);
+        }
+        if is_active_validation {
+            self.mark_active_validation();
+        } else {
+            self.steps_since_active_validation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn mark_active_validation(&self) {
+        self.steps_since_active_validation
+            .store(0, Ordering::Release);
+        self.last_validation_pivot_step.store(0, Ordering::Release);
+    }
+
+    /// Returns `(window_len, passive_read_pct)` over the recent sliding step window (`<= 20`).
+    pub fn passive_read_window_ratio_pct(&self) -> (usize, usize) {
+        let Ok(g) = self.recent_passive_window.lock() else {
+            return (0, 0);
+        };
+        let total = g.len();
+        if total == 0 {
+            return (0, 0);
+        }
+        let passive = g.iter().filter(|&&b| b).count();
+        (total, (passive * 100) / total)
     }
 
     pub fn reset_nudge_backoff(&self) {

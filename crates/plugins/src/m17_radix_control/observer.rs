@@ -242,6 +242,8 @@ pub fn observe_tool_call(
     if !is_subagent {
         let _ = shared.update_action_fingerprint(&call.name, &args_hash);
         let _ = shared.record_tool_error_fingerprint(&call.name, output.is_error, snippet);
+        let (is_passive_read, is_active_validation) = classify_step_activity(shared, call, output);
+        shared.record_step_activity(is_passive_read, is_active_validation);
     }
 
     let mut signals = ExtractedSignals::default();
@@ -373,6 +375,7 @@ pub fn observe_tool_call(
             shared
                 .last_alerted_goal_rejection_streak
                 .store(0, std::sync::atomic::Ordering::Release);
+            shared.mark_active_validation();
         } else if !is_subagent && signals.goal_rejected_count > 0 {
             state.record_goal_rejection(signals.goal_rejected_count);
         }
@@ -412,6 +415,105 @@ pub fn observe_tool_call(
         call.name, output.is_error, args_preview, out_preview
     ));
     shared.persist();
+}
+
+fn is_pure_read_only_shell_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() || trimmed.contains('>') || trimmed.contains("<<") {
+        return false;
+    }
+    let mut saw_segment = false;
+    for raw_seg in trimmed.split([';', '|', '\n']) {
+        for sub in raw_seg.split("&&") {
+            let seg = sub.trim();
+            if seg.is_empty() {
+                continue;
+            }
+            let mut words = seg.split_whitespace().peekable();
+            // Skip leading VAR=val env assignments and transparent wrappers (`cd`, `env`, `timeout <n>`).
+            while let Some(&w) = words.peek() {
+                if w.contains('=') && !w.starts_with('-') {
+                    words.next();
+                    continue;
+                }
+                if w == "env" {
+                    words.next();
+                    continue;
+                }
+                if w == "timeout" {
+                    words.next();
+                    let _ = words.next();
+                    continue;
+                }
+                break;
+            }
+            let Some(head) = words.next() else {
+                continue;
+            };
+            saw_segment = true;
+            let bin = head.rsplit('/').next().unwrap_or(head);
+            let allowed = match bin {
+                "cat" | "sed" | "head" | "tail" | "ls" | "find" | "grep" | "rg" | "wc"
+                | "file" | "stat" | "tree" | "pwd" | "echo" | "cd" | "sort" | "uniq" | "cut"
+                | "awk" | "nl" | "basename" | "dirname" | "realpath" | "readlink" | "which"
+                | "true" => true,
+                "git" => matches!(
+                    words.next(),
+                    Some("status" | "log" | "diff" | "show" | "branch" | "ls-files" | "rev-parse")
+                ),
+                _ => false,
+            };
+            if !allowed {
+                return false;
+            }
+        }
+    }
+    saw_segment
+}
+
+fn classify_step_activity(
+    shared: &RadixSharedState,
+    call: &ToolCallSpec,
+    output: &ToolOutput,
+) -> (bool, bool) {
+    match call.name.as_str() {
+        "read" => {
+            if let Some(path) = call
+                .arguments
+                .get("path")
+                .or_else(|| call.arguments.get("file_path"))
+                .and_then(Value::as_str)
+            {
+                shared.record_file_read(path);
+            }
+            (true, false)
+        }
+        "ls" | "glob" | "audited_rg" | "ast_grep_wrapper" | "grep" | "fact_search"
+        | "fact_get" | "fact_graph" | "asset_search" | "web_search" | "web_fetch"
+        | "skill_load" | "tool_search" => (true, false),
+        "write" | "edit" | "apply_patch" | "hashline_edit" => {
+            if let Some(path) = call
+                .arguments
+                .get("path")
+                .or_else(|| call.arguments.get("file_path"))
+                .and_then(Value::as_str)
+            {
+                shared.clear_file_read(path);
+            }
+            (false, !output.is_error)
+        }
+        "python_repl" | "code_mode" | "mux_session" | "spawn_subagent" => (false, !output.is_error),
+        "asset_write" | "fact_record" | "fact_revise" | "fact_feedback" => (false, false),
+        "bash_pty" | "bash" | "shell" => {
+            let cmd = call
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            (is_pure_read_only_shell_command(cmd), false)
+        }
+        _ => (false, false),
+    }
 }
 
 fn extract_generic_tool_signals(call: &ToolCallSpec, output: &ToolOutput, signals: &mut ExtractedSignals) {
