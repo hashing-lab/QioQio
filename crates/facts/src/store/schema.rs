@@ -394,9 +394,37 @@ pub(crate) fn map_fact_row(row: &Row<'_>) -> rusqlite::Result<FactRecord> {
 }
 
 pub(crate) fn load_fact_by_id(conn: &Connection, id: &str) -> FactResult<Option<FactRecord>> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
     let sql = format!("SELECT {FACT_SELECT_COLS} FROM facts WHERE id = ?1");
-    let rec = conn.query_row(&sql, params![id], map_fact_row).optional()?;
-    Ok(rec)
+    if let Some(rec) = conn.query_row(&sql, params![trimmed], map_fact_row).optional()? {
+        return Ok(Some(rec));
+    }
+    // Support unambiguous short-ID prefix lookup (e.g. 8-char compact display prefixes like
+    // `60550c33` emitted by M15 recall) without ever matching LIKE wildcards or guessing on
+    // collisions.
+    if (6..36).contains(&trimmed.len())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        let prefix_sql = format!("SELECT {FACT_SELECT_COLS} FROM facts WHERE id LIKE ?1 LIMIT 2");
+        let pattern = format!("{trimmed}%");
+        let mut stmt = conn.prepare(&prefix_sql)?;
+        let mut matches = stmt
+            .query_map(params![pattern], map_fact_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        return match matches.len() {
+            0 => Ok(None),
+            1 => Ok(Some(matches.remove(0))),
+            _ => Err(crate::FactError::Validation(format!(
+                "ambiguous fact_id prefix '{trimmed}': matches multiple facts; pass a longer prefix or full UUID"
+            ))),
+        };
+    }
+    Ok(None)
 }
 
 pub(crate) fn load_all_facts(conn: &Connection) -> FactResult<Vec<FactRecord>> {

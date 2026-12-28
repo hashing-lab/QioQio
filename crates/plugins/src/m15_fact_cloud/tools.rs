@@ -194,7 +194,7 @@ impl FactGetTool {
 impl Tool for FactGetTool {
     fn spec(&self) -> ToolSpec {
         let mut params = BTreeMap::new();
-        params.insert("fact_id".to_owned(), json!({"type": "string", "description": "UUID of the fact to inspect"}));
+        params.insert("fact_id".to_owned(), json!({"type": "string", "description": "Full UUID or unique >=6-char prefix (e.g. 8-char short ID from recall) of the fact to inspect"}));
         params.insert("include_history".to_owned(), json!({"type": "boolean"}));
         params.insert("include_evidence".to_owned(), json!({"type": "boolean"}));
         ToolSpec::new(

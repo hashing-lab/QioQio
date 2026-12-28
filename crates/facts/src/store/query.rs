@@ -557,7 +557,8 @@ pub(crate) fn get_fact_detail(
 ) -> FactResult<FactDetail> {
     let fact = load_fact_by_id(conn, fact_id)?
         .ok_or_else(|| FactError::NotFound(fact_id.to_owned()))?;
-    let all_ev = load_evidence_for_fact(conn, fact_id)?;
+    let canonical_id = fact.id.as_str();
+    let all_ev = load_evidence_for_fact(conn, canonical_id)?;
     let independent_lineages = count_independent_lineages(&all_ev);
     let evidence = if include_evidence { all_ev } else { Vec::new() };
 
@@ -568,7 +569,7 @@ pub(crate) fn get_fact_detail(
          FROM relation_edges WHERE from_id = ?1 OR to_id = ?1 ORDER BY updated_at DESC",
     )?;
     let edges = edge_stmt
-        .query_map(params![fact_id], map_edge_row)?
+        .query_map(params![canonical_id], map_edge_row)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     let history = if include_history {
@@ -577,7 +578,7 @@ pub(crate) fn get_fact_detail(
              FROM curation_log WHERE fact_id = ?1 ORDER BY recorded_at ASC, id ASC",
         )?;
         h_stmt
-            .query_map(params![fact_id], map_curation_row)?
+            .query_map(params![canonical_id], map_curation_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
     } else {
         Vec::new()

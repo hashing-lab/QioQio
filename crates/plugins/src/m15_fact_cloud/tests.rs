@@ -1461,3 +1461,133 @@ async fn semantic_sieve_dedups_session_injections_skips_pass4_and_rejects_harnes
             .collect::<Vec<_>>()
     );
 }
+
+#[tokio::test]
+async fn fact_get_resolves_short_id_prefix_and_sieve_caps_zero_fts_catalog_rescans() {
+    use crate::semantic_sieve::SemanticSieveHandle;
+    use crate::state_bridge::FactRecallProvider;
+    use qioqio_core::{FinishReason, LlmProvider, LlmRequest, LlmResponse, TokenUsage};
+    use qioqio_facts::{
+        EvidenceKind, FactKind, FactStore, LifecycleState, NewEvidenceInput, NewFactInput,
+        OriginRef, ScopeSpec, VerificationStatus, Visibility,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct EmptySieveLlm {
+        calls: AtomicUsize,
+    }
+    #[async_trait::async_trait]
+    impl LlmProvider for EmptySieveLlm {
+        fn provider_id(&self) -> &str {
+            "empty-sieve"
+        }
+        async fn complete(&self, req: LlmRequest) -> qioqio_core::CoreResult<LlmResponse> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(LlmResponse {
+                model: req.model,
+                content: r#"{"selected_ids":[]}"#.to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let facts_dir = dir.path().join("facts");
+    let work_dir = dir.path().join("ws");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    let seeded = store
+        .record_fact(NewFactInput {
+            vault: "engagement/prefix-test".to_owned(),
+            visibility: Visibility::Private,
+            kind: FactKind::Mechanism,
+            title: "Quartz scheduler misfire threshold".to_owned(),
+            claim: "Quartz marks jobs as misfired when fire time lags beyond misfireThreshold milliseconds.".to_owned(),
+            excerpt: None,
+            surface: "runtime://quartz_misfire".to_owned(),
+            dimension: Default::default(),
+            sub_anchors: Vec::new(),
+            scope: ScopeSpec {
+                subject: "scheduler".to_owned(),
+                component: "quartz".to_owned(),
+                ..Default::default()
+            },
+            testability: Default::default(),
+            requested_status: Some(VerificationStatus::Observed),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: Default::default(),
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: Vec::new(),
+            origin: OriginRef::default(),
+            evidence: vec![NewEvidenceInput {
+                relation: Default::default(),
+                evidence_kind: EvidenceKind::RuntimeTrace,
+                locator: "session:prev#event:42".to_owned(),
+                content_sha256: None,
+                summary: "quartz trace".to_owned(),
+                upstream_lineage_key: None,
+                ext: Default::default(),
+            }],
+            host_verified_evidence: false,
+            source_bundle_id: None,
+            ext: Default::default(),
+        })
+        .unwrap();
+
+    // 1. Short 8-char prefix resolves full detail + evidence cleanly via store & FactGetTool.
+    let short_prefix: String = seeded.0.id.chars().take(8).collect();
+    let detail = store.get_detail(&short_prefix, true, true).unwrap();
+    assert_eq!(detail.fact.id, seeded.0.id);
+    assert_eq!(detail.evidence.len(), 1);
+    assert_eq!(detail.evidence[0].locator, "session:prev#event:42");
+
+    // 2. Repeated zero-FTS5 cue batches cap full-catalog Sieve rescans at 2, while an FTS5 hit
+    //    ("quartz") still triggers Sieve immediately!
+    let llm = Arc::new(EmptySieveLlm {
+        calls: AtomicUsize::new(0),
+    });
+    let pctx = test_plugin_ctx(&work_dir);
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["engagement/prefix-test".to_owned()],
+        write_vault: "engagement/prefix-test".to_owned(),
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    })
+    .with_semantic_sieve(
+        SemanticSieveHandle::new(llm.clone(), "flash-sieve", 5_000),
+        false,
+        true,
+    );
+
+    // Three distinct zero-FTS5 cue batches -> only first 2 invoke aux LLM.
+    for cue in ["alpha-unrelated", "beta-unrelated", "gamma-unrelated"] {
+        let _ = plugin
+            .select_facts_for_context(&pctx, "context", &[cue.to_owned()], 3, 900)
+            .await;
+    }
+    assert_eq!(
+        llm.calls.load(Ordering::Acquire),
+        2,
+        "zero-FTS5 full-catalog rescans must be capped at 2 per session"
+    );
+
+    // An actual FTS5-matching cue ("quartz") bypasses the zero-FTS5 cap and invokes Sieve.
+    let _ = plugin
+        .select_facts_for_context(&pctx, "context", &["quartz".to_owned()], 3, 900)
+        .await;
+    assert_eq!(
+        llm.calls.load(Ordering::Acquire),
+        3,
+        "FTS5-matched cue must still reach SemanticSieve"
+    );
+}

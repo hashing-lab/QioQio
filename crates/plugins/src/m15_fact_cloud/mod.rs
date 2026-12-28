@@ -44,6 +44,9 @@ use crate::state_bridge::{
 };
 
 pub const PLUGIN_ID: &str = "m15_fact_cloud";
+/// Maximum number of full-catalog `SemanticSieve` fallback scans per session when mid-session
+/// cues produce zero local FTS5 hits (Turn-1 catalog scan is counted separately).
+const MAX_SIEVE_ZERO_FTS_CATALOG_SCANS_PER_SESSION: usize = 2;
 
 fn default_curator_timeout_ms() -> u64 {
     15_000
@@ -100,6 +103,7 @@ pub struct FactCloudPlugin {
     curated_sessions: Arc<StdMutex<BTreeSet<String>>>,
     injected_fact_ids: Arc<StdMutex<HashMap<SessionId, BTreeSet<String>>>>,
     evaluated_cue_tokens: Arc<StdMutex<HashMap<SessionId, BTreeSet<String>>>>,
+    sieve_zero_fts_scans: Arc<StdMutex<HashMap<SessionId, usize>>>,
 }
 
 impl FactCloudPlugin {
@@ -123,6 +127,7 @@ impl FactCloudPlugin {
             curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
             injected_fact_ids: Arc::new(StdMutex::new(HashMap::new())),
             evaluated_cue_tokens: Arc::new(StdMutex::new(HashMap::new())),
+            sieve_zero_fts_scans: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -148,6 +153,7 @@ impl FactCloudPlugin {
             curated_sessions: Arc::new(StdMutex::new(BTreeSet::new())),
             injected_fact_ids: Arc::new(StdMutex::new(HashMap::new())),
             evaluated_cue_tokens: Arc::new(StdMutex::new(HashMap::new())),
+            sieve_zero_fts_scans: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -308,6 +314,21 @@ impl FactCloudPlugin {
         if let Ok(mut guard) = self.evaluated_cue_tokens.lock() {
             guard.remove(session_id);
         }
+        if let Ok(mut guard) = self.sieve_zero_fts_scans.lock() {
+            guard.remove(session_id);
+        }
+    }
+
+    fn try_consume_zero_fts_catalog_scan(&self, session_id: &SessionId) -> bool {
+        let Ok(mut guard) = self.sieve_zero_fts_scans.lock() else {
+            return true;
+        };
+        let count = guard.entry(session_id.clone()).or_insert(0);
+        if *count >= MAX_SIEVE_ZERO_FTS_CATALOG_SCANS_PER_SESSION {
+            return false;
+        }
+        *count += 1;
+        true
     }
 
     pub fn config(&self) -> &FactCloudPluginConfig {
@@ -1315,6 +1336,15 @@ impl FactRecallProvider for FactCloudPlugin {
                 collect_resp(resp, &mut candidates_by_id);
             }
         }
+        let fts_hits_found = !candidates_by_id.is_empty();
+        // When mid-session cues (`!cues.is_empty()`) yield zero local FTS5 hits, cap repeated
+        // full-catalog semantic scans per session so long runs never burn dozens of empty aux-LLM
+        // calls rescanning the same catalog. Turn-1 catalog selection (`cues.is_empty()`) and
+        // FTS5-matched cues are never capped here.
+        if !cues.is_empty() && !fts_hits_found && !self.try_consume_zero_fts_catalog_scan(&ctx.session_id)
+        {
+            return None;
+        }
         if candidates_by_id.len() < 12
             && let Ok(resp) = store.search(&FactQuery {
                 query: String::new(),
@@ -1361,7 +1391,7 @@ impl FactRecallProvider for FactCloudPlugin {
         }
 
         let Some(selected) = sieve
-            .complete_json::<SieveSelectedFacts>(SIEVE_FACT_SELECT_SYSTEM_PROMPT, &prompt, 256)
+            .complete_json::<SieveSelectedFacts>(SIEVE_FACT_SELECT_SYSTEM_PROMPT, &prompt, 512)
             .await
         else {
             // Fail-open to deterministic cue recall on aux LLM timeout/error.
