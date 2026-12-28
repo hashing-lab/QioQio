@@ -320,11 +320,20 @@ const SCENES: &[Scene] = &[
         &[],
     ),
     (
-        "integrations_caps",
+        "settings_skills",
         PresetId::IdleWorkspace,
         |s| {
-            s.primary_mode = PrimaryMode::Integrations;
-            s.integrations_tab = IntegrationsTab::Capabilities;
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::Skills;
+        },
+        &[],
+    ),
+    (
+        "settings_mcp",
+        PresetId::IdleWorkspace,
+        |s| {
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::Mcp;
         },
         &[],
     ),
@@ -623,7 +632,7 @@ fn qa_review_component_pages() {
             }
             if tab == SettingsTab::Extensions {
                 let title = t(locale, UiText::ModeIntegrations);
-                for sub in [IntegrationsTab::Agents, IntegrationsTab::Capabilities, IntegrationsTab::Browser, IntegrationsTab::Endpoints] {
+                for sub in [IntegrationsTab::Agents, IntegrationsTab::Browser, IntegrationsTab::Endpoints] {
                     h.click(named(format!("subnav-{title}-{}", sub.label_for(locale))));
                     assert_eq!(read(&mut h).4, sub);
                     if sub != IntegrationsTab::Agents {

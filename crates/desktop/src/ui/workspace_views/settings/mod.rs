@@ -6,6 +6,7 @@ mod asset_space_inspector;
 mod environment_and_models;
 mod fact_cloud_inspector;
 mod font_picker;
+mod mcp;
 pub(crate) mod modules;
 mod modules_inspector;
 mod modules_pickers;
@@ -14,6 +15,7 @@ mod remote_hub_panel;
 pub use remote_hub_panel::render_remote_access_modal;
 mod remote_hub_sections;
 mod scenario_capabilities;
+mod skills;
 mod speech;
 mod typography_panel;
 mod web_viewer;
@@ -24,14 +26,16 @@ use appearance::render_settings_appearance_tab;
 use environment_and_models::{
     render_settings_environment_tab, render_settings_gateway_tab, render_settings_models_tab,
 };
+use mcp::render_settings_mcp_tab;
 use modules::render_settings_modules_tab;
+use skills::render_settings_skills_tab;
 use typography_panel::render_ui_typography_section;
 use workspace_and_storage::{
     render_settings_git_worktrees_tab, render_settings_storage_toml_tab,
 };
 
-/// Primary `Settings` surface (Preferences, Capabilities [Models / Extensions / Modules],
-/// Runtime, Workspace, System). General & Appearance auto-save immediately; side-effectful
+/// Primary `Settings` surface (Preferences, Capabilities [Models / Skill / MCP / Extensions /
+/// Modules], Runtime, Workspace, System). General & Appearance auto-save immediately; side-effectful
 /// Network & Diagnostics stay explicit.
 pub fn render_settings_view(
     app_state: &Entity<AppState>,
@@ -100,6 +104,12 @@ pub fn render_settings_view(
                     SettingsTab::ModelProviders
                     | SettingsTab::Extensions
                     | SettingsTab::Modules => unreachable!(),
+                    SettingsTab::Skills => {
+                        render_settings_skills_tab(app_state, inputs.skills_search, palette, cx)
+                    }
+                    SettingsTab::Mcp => {
+                        render_settings_mcp_tab(app_state, inputs.mcp_search, palette, cx)
+                    }
                     SettingsTab::Environment => {
                         render_settings_environment_tab(app_state, palette, cx)
                     }

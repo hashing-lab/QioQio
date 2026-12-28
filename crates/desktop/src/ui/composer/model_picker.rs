@@ -185,6 +185,7 @@ pub(super) fn build_model_popover(
             };
             let external_rail_agents: Vec<AgentBackend> = [
                 AgentBackend::AcpZcode,
+                AgentBackend::AcpCodeBuddy,
                 AgentBackend::AcpClaudeCode,
                 AgentBackend::AcpCodex,
                 AgentBackend::AcpPi,

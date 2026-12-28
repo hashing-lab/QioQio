@@ -1,25 +1,34 @@
-//! Pure-Rust GPUI native 3-layer Asset Space Explorer (`PrimaryMode::Assets`).
+//! Pure-Rust GPUI native 3-column Asset Space Explorer (`PrimaryMode::Assets`).
 //!
-//! Zero WebView/HTML: reads live local `Global`, `Project`, and `Session` `assets.db`
-//! SQLite WAL + FTS5 stores directly via `qioqio-assets`, supports Card/List dual view,
-//! native image/Markdown/attrs/link preview, drag-and-drop & file dialog import
-//! (`ManagedBlob` copy or `ExternalRef` link), Composer chip insertion, and a strict
-//! UI + Rust-enforced promotion gate blocking `Sensitivity::Secret` assets.
+//! Zero WebView/HTML: combines a collapsible internal left facet & M16 linkage rail, a compact
+//! single-row toolbar (search, sort, Card/List/Table/Graph switcher, explicit multi-select,
+//! unified Editor Modal trigger, and Import menu), a dynamic multi-column Table view over
+//! `attrs_json`, differentiated media/entity cards, root-entity N-hop subgraph focusing, and a
+//! pinned rich preview Detail Drawer.
 
-mod create_form;
 mod detail_drawer;
-mod edit_form;
+mod editor_modal;
 mod graph_view;
+mod import_wizard_modal;
+mod left_rail;
 mod link_form;
 mod list_and_cards;
+mod table_view;
 
-use gpui_kit::{ExternalPaths, Hsla, PathPromptOptions};
-use qioqio_assets::{AssetKind, AssetScope, Sensitivity, StorageMode};
+pub use editor_modal::render_asset_editor_modal;
+pub use import_wizard_modal::render_structured_import_modal;
+
+use gpui_kit::{ClipboardEntry, ExternalPaths, FontWeight, Hsla, ImageFormat, PathPromptOptions};
+use qioqio_assets::{AssetKind, AssetScope, AssetSortOrder, Sensitivity, StorageMode};
 
 use super::*;
-use crate::state::AssetViewMode;
 use crate::state::app_state::assets::PendingLargeAssetImport;
+use crate::state::{AssetScopeFilter, AssetViewMode};
 use crate::ui::composer::attachments::format_file_size;
+use crate::ui::controls::{
+    ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, action_button, bubble_divider,
+    bubble_menu_row, bubble_section_heading, icon_button, style_floating_bubble,
+};
 use crate::ui::motion;
 
 pub(super) fn kind_icon(kind: AssetKind) -> LucideIcon {
@@ -60,6 +69,15 @@ pub(super) fn storage_mode_label(mode: StorageMode, locale: Locale) -> &'static 
     }
 }
 
+fn sort_label(sort: AssetSortOrder, locale: Locale) -> &'static str {
+    match sort {
+        AssetSortOrder::UpdatedDesc => tr(locale, "Recently Updated", "最近更新"),
+        AssetSortOrder::TitleAsc => tr(locale, "Name A–Z", "名称 A–Z"),
+        AssetSortOrder::SizeDesc => tr(locale, "Largest First", "大小降序"),
+        AssetSortOrder::KindAsc => tr(locale, "By Type", "按类型"),
+    }
+}
+
 pub(super) fn badge_pill(text: &str, fg: Hsla, bg: Hsla, pal: &DesktopPalette) -> AnyElement {
     div()
         .px_1p5()
@@ -75,6 +93,166 @@ pub(super) fn badge_pill(text: &str, fg: Hsla, bg: Hsla, pal: &DesktopPalette) -
         .into_any_element()
 }
 
+/// Reads the OS clipboard (image, file paths, or plain text) and ingests it directly into Assets.
+pub fn trigger_assets_clipboard_paste(app_state: &Entity<AppState>, cx: &mut App) {
+    let Some(item) = cx.read_from_clipboard() else {
+        app_state.update(cx, |s, cx| {
+            let loc = s.store.active_locale();
+            s.store.push_toast(
+                ToastLevel::Info,
+                tr(loc, "Clipboard is empty", "剪贴板为空"),
+                None,
+            );
+            cx.notify();
+        });
+        return;
+    };
+
+    for entry in item.entries() {
+        match entry {
+            ClipboardEntry::Image(image) if !image.bytes.is_empty() => {
+                let (ext, mime) = match image.format {
+                    ImageFormat::Png => ("png", "image/png"),
+                    ImageFormat::Jpeg => ("jpg", "image/jpeg"),
+                    ImageFormat::Webp => ("webp", "image/webp"),
+                    ImageFormat::Gif => ("gif", "image/gif"),
+                    ImageFormat::Bmp => ("bmp", "image/bmp"),
+                    ImageFormat::Tiff => ("tiff", "image/tiff"),
+                    ImageFormat::Svg => ("svg", "image/svg+xml"),
+                    _ => ("png", "image/png"),
+                };
+                let bytes = image.bytes.clone();
+                app_state.update(cx, |s, cx| {
+                    let _ = s.store.import_clipboard_image_bytes(&bytes, ext, mime);
+                    cx.notify();
+                });
+                return;
+            }
+            ClipboardEntry::ExternalPaths(ext_paths) if !ext_paths.paths().is_empty() => {
+                let files: Vec<_> = ext_paths
+                    .paths()
+                    .iter()
+                    .filter(|p| p.is_file())
+                    .cloned()
+                    .collect();
+                if !files.is_empty() {
+                    app_state.update(cx, |s, cx| {
+                        s.store.import_local_assets_with_large_file_guard(files);
+                        cx.notify();
+                    });
+                    return;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(text) = item.text()
+        && !text.trim().is_empty()
+    {
+        let first_line: String = text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(str::trim)
+            .unwrap_or("Clipboard Note")
+            .chars()
+            .take(48)
+            .collect();
+        let kind = if text.contains('\n') && (text.contains('{') || text.contains("fn ") || text.contains("def ") || text.contains("import ")) {
+            AssetKind::Snippet
+        } else {
+            AssetKind::Note
+        };
+        app_state.update(cx, |s, cx| {
+            s.store
+                .open_create_asset_modal_with_prefill(kind, first_line, text);
+            cx.notify();
+        });
+        return;
+    }
+
+    app_state.update(cx, |s, cx| {
+        let loc = s.store.active_locale();
+        s.store.push_toast(
+            ToastLevel::Info,
+            tr(
+                loc,
+                "Nothing importable found on clipboard",
+                "剪贴板中未检测到可导入的图片、文件或文本",
+            ),
+            None,
+        );
+        cx.notify();
+    });
+}
+
+fn spawn_file_import_picker(
+    app_state: Entity<AppState>,
+    storage_mode: StorageMode,
+    locale: Locale,
+    cx: &mut App,
+) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: true,
+        prompt: Some(
+            match storage_mode {
+                StorageMode::ExternalRef => tr(
+                    locale,
+                    "Select local files to link in place (ExternalRef)",
+                    "选择要原地引用的本地文件（不复制副本）",
+                ),
+                _ => tr(
+                    locale,
+                    "Select files or images to import as assets",
+                    "选择要导入为资产的文件或图片",
+                ),
+            }
+            .into(),
+        ),
+    });
+    let weak = app_state.downgrade();
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = rx.await {
+            let _ = weak.update(cx, |s, cx| {
+                s.store.import_local_assets_with_mode(paths, storage_mode);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
+fn spawn_folder_import_picker(app_state: Entity<AppState>, locale: Locale, cx: &mut App) {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(
+            tr(
+                locale,
+                "Select a folder to batch-import its files into Assets",
+                "选择要递归批量导入文件的文件夹",
+            )
+            .into(),
+        ),
+    });
+    let weak = app_state.downgrade();
+    cx.spawn(async move |cx| {
+        if let Ok(Ok(Some(paths))) = rx.await
+            && let Some(dir) = paths.first()
+        {
+            let dir = dir.clone();
+            let _ = weak.update(cx, |s, cx| {
+                s.store.import_local_folder(&dir, StorageMode::ManagedBlob);
+                cx.notify();
+            });
+        }
+    })
+    .detach();
+}
+
 pub fn render_assets_explorer_view(
     app_state: &Entity<AppState>,
     search_input: &Entity<InputState>,
@@ -86,13 +264,30 @@ pub fn render_assets_explorer_view(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let assets_state = &store.assets;
+    let active_scope_filter = assets_state.scope_filter;
     let active_scope = assets_state.scope;
-    let kind_filter = assets_state.kind_filter;
     let view_mode = assets_state.view_mode;
+    let sort_order = assets_state.sort_order;
+    let left_rail_open = assets_state.left_rail_open;
+    let multi_select_mode = assets_state.multi_select_mode;
     let last_error = assets_state.last_error.clone();
     let has_detail = assets_state.selected_detail.is_some();
-    let creating_open = assets_state.creating_asset_open;
-    let multi_selected = if view_mode != AssetViewMode::Graph && store.is_asset_multi_select_active()
+    let focus_root_title = assets_state.focus_root_title.clone();
+    let focus_max_depth = assets_state.focus_max_depth;
+    let active_attr_filters: Vec<(String, String)> = assets_state
+        .attr_filters
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let has_active_filters = !assets_state.search_query.trim().is_empty()
+        || assets_state.kind_filter.is_some()
+        || assets_state.entity_subtype_filter.is_some()
+        || assets_state.tag_filter.is_some()
+        || !assets_state.attr_filters.is_empty()
+        || assets_state.only_secret
+        || assets_state.include_archived;
+    let multi_selected = if view_mode != AssetViewMode::Graph
+        && store.is_asset_multi_select_active()
     {
         store.selected_visible_assets()
     } else {
@@ -100,43 +295,253 @@ pub fn render_assets_explorer_view(
     };
     let total_visible_items = assets_state.items.len();
     let is_dev_showcase = store.is_asset_showcase_active();
-    let st_exit_demo = app_state.clone();
-    let st_new = app_state.clone();
-    let scope_dir = store.resolved_asset_dir(active_scope);
-    let session_unavailable = active_scope == AssetScope::Session && scope_dir.is_none();
-    let scope_dir_disp = scope_dir
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| tr(locale, "Unavailable for current thread/project", "当前会话或项目不可用").to_owned());
+    let write_scope = store.default_write_asset_scope();
+    let write_scope_unavailable = store.resolved_asset_dir(write_scope).is_none();
+    let session_unavailable = active_scope_filter == AssetScopeFilter::Scoped(AssetScope::Session)
+        && store.resolved_asset_dir(AssetScope::Session).is_none();
 
-    let scope_selected_idx = match active_scope {
-        AssetScope::Global => 0,
-        AssetScope::Project => 1,
-        AssetScope::Session => 2,
-    };
     let view_selected_idx = match view_mode {
         AssetViewMode::Card => 0,
         AssetViewMode::List => 1,
-        AssetViewMode::Graph => 2,
+        AssetViewMode::Table => 2,
+        AssetViewMode::Graph => 3,
     };
 
-    let st_scope = app_state.clone();
+    let st_rail = app_state.clone();
     let st_view = app_state.clone();
+    let st_multi = app_state.clone();
+    let st_new = app_state.clone();
     let st_refresh = app_state.clone();
-    let st_import = app_state.clone();
     let st_drop = app_state.clone();
-    let st_reset = app_state.clone();
-    let search_for_reset = search_input.clone();
+    let st_exit_demo = app_state.clone();
+    let st_sort = app_state.clone();
+    let st_import_menu = app_state.clone();
+    let st_focus_clear = app_state.clone();
+    let st_reset_filters = app_state.clone();
     let drop_accent = pal.accent;
 
-    let kind_pills: [(Option<AssetKind>, &'static str, &'static str); 7] = [
-        (None, "assets-kind-all", tr(locale, "All", "全部")),
-        (Some(AssetKind::Image), "assets-kind-image", kind_label(AssetKind::Image, locale)),
-        (Some(AssetKind::Document), "assets-kind-document", kind_label(AssetKind::Document, locale)),
-        (Some(AssetKind::Entity), "assets-kind-entity", kind_label(AssetKind::Entity, locale)),
-        (Some(AssetKind::Snippet), "assets-kind-snippet", kind_label(AssetKind::Snippet, locale)),
-        (Some(AssetKind::Note), "assets-kind-note", kind_label(AssetKind::Note, locale)),
-        (Some(AssetKind::File), "assets-kind-file", kind_label(AssetKind::File, locale)),
-    ];
+    let sort_popover = FloatingPopover::new("assets-sort-popover")
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .trigger(
+            action_button(
+                "assets-sort-btn",
+                sort_label(sort_order, locale),
+                ControlTone::Ghost,
+                ControlSize::Compact,
+                palette,
+            )
+            .icon(Icon::new(LucideIcon::ArrowUpDown)),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let st_s = st_sort.clone();
+            motion::animate_popover_for(
+                style_floating_bubble(
+                    v_flex()
+                        .id("assets-sort-menu")
+                        .w(px(176.0))
+                        .p(px(FLOATING_BUBBLE_PADDING))
+                        .gap(px(2.0))
+                        .child(bubble_section_heading(
+                            tr(locale, "Sort By", "排序方式"),
+                            &pal,
+                        ))
+                        .children(
+                            [
+                                AssetSortOrder::UpdatedDesc,
+                                AssetSortOrder::TitleAsc,
+                                AssetSortOrder::SizeDesc,
+                                AssetSortOrder::KindAsc,
+                            ]
+                            .into_iter()
+                            .map(|opt| {
+                                let p_c = pop.clone();
+                                let st_o = st_s.clone();
+                                bubble_menu_row(
+                                    ElementId::Name(format!("assets-sort-{}", opt.as_str()).into()),
+                                    None,
+                                    sort_label(opt, locale),
+                                    None,
+                                    None,
+                                    sort_order == opt,
+                                    None,
+                                    &pal,
+                                    move |window, cx| {
+                                        p_c.update(cx, |p, cx| p.dismiss(window, cx));
+                                        st_o.update(cx, |s, cx| {
+                                            s.store.set_assets_sort_order(opt);
+                                            cx.notify();
+                                        });
+                                    },
+                                )
+                            }),
+                        ),
+                    &pal,
+                ),
+                "anim-assets-sort-menu",
+                Placement::Bottom,
+            )
+        });
+
+    let import_popover = FloatingPopover::new("assets-import-popover")
+        .placement(Placement::Bottom)
+        .align(Align::End)
+        .offset(px(4.0))
+        .trigger(
+            action_button(
+                "assets-import-btn",
+                tr(locale, "Import", "导入"),
+                ControlTone::Primary,
+                ControlSize::Compact,
+                palette,
+            )
+            .icon(Icon::new(LucideIcon::Upload))
+            .disabled(write_scope_unavailable),
+        )
+        .content(move |_, _, cx| {
+            let pop = cx.entity();
+            let st_copy = st_import_menu.clone();
+            let st_ref = st_import_menu.clone();
+            let st_dir = st_import_menu.clone();
+            let st_wiz = st_import_menu.clone();
+            let st_paste = st_import_menu.clone();
+            let p1 = pop.clone();
+            let p2 = pop.clone();
+            let p3 = pop.clone();
+            let p4 = pop.clone();
+            let p5 = pop;
+            motion::animate_popover_for(
+                style_floating_bubble(
+                    v_flex()
+                        .id("assets-import-menu")
+                        .w(px(248.0))
+                        .p(px(FLOATING_BUBBLE_PADDING))
+                        .gap(px(2.0))
+                        .child(bubble_section_heading(
+                            tr(locale, "Files & Folders", "文件与文件夹"),
+                            &pal,
+                        ))
+                        .child(bubble_menu_row(
+                            "assets-imp-managed",
+                            Some(
+                                Icon::new(LucideIcon::Upload)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.text_secondary)
+                                    .into_any_element(),
+                            ),
+                            tr(locale, "Import files (managed copy)", "导入文件（托管副本）"),
+                            None,
+                            None,
+                            false,
+                            None,
+                            &pal,
+                            move |window, cx| {
+                                p1.update(cx, |p, cx| p.dismiss(window, cx));
+                                spawn_file_import_picker(
+                                    st_copy.clone(),
+                                    StorageMode::ManagedBlob,
+                                    locale,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(bubble_menu_row(
+                            "assets-imp-extref",
+                            Some(
+                                Icon::new(LucideIcon::Link)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.text_secondary)
+                                    .into_any_element(),
+                            ),
+                            tr(locale, "Link original files (no copy)", "引用原文件（不复制）"),
+                            None,
+                            None,
+                            false,
+                            None,
+                            &pal,
+                            move |window, cx| {
+                                p2.update(cx, |p, cx| p.dismiss(window, cx));
+                                spawn_file_import_picker(
+                                    st_ref.clone(),
+                                    StorageMode::ExternalRef,
+                                    locale,
+                                    cx,
+                                );
+                            },
+                        ))
+                        .child(bubble_menu_row(
+                            "assets-imp-folder",
+                            Some(
+                                Icon::new(LucideIcon::FolderOpen)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.text_secondary)
+                                    .into_any_element(),
+                            ),
+                            tr(locale, "Import folder recursively…", "批量导入文件夹…"),
+                            None,
+                            None,
+                            false,
+                            None,
+                            &pal,
+                            move |window, cx| {
+                                p3.update(cx, |p, cx| p.dismiss(window, cx));
+                                spawn_folder_import_picker(st_dir.clone(), locale, cx);
+                            },
+                        ))
+                        .child(bubble_divider(&pal))
+                        .child(bubble_section_heading(
+                            tr(locale, "Structured Data & Clipboard", "结构化数据与剪贴板"),
+                            &pal,
+                        ))
+                        .child(bubble_menu_row(
+                            "assets-imp-structured",
+                            Some(
+                                Icon::new(LucideIcon::Database)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.accent)
+                                    .into_any_element(),
+                            ),
+                            tr(locale, "Import CSV / JSON / JSONL table…", "导入 CSV / JSON / JSONL 数据表…"),
+                            None,
+                            None,
+                            false,
+                            None,
+                            &pal,
+                            move |window, cx| {
+                                p4.update(cx, |p, cx| p.dismiss(window, cx));
+                                st_wiz.update(cx, |s, cx| {
+                                    s.store.open_structured_import_wizard(None);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .child(bubble_menu_row(
+                            "assets-imp-paste",
+                            Some(
+                                Icon::new(LucideIcon::Clipboard)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.text_secondary)
+                                    .into_any_element(),
+                            ),
+                            tr(locale, "Paste from clipboard", "粘贴剪贴板（截图/文件/文本）"),
+                            Some("Ctrl+V".into()),
+                            None,
+                            false,
+                            None,
+                            &pal,
+                            move |window, cx| {
+                                p5.update(cx, |p, cx| p.dismiss(window, cx));
+                                trigger_assets_clipboard_paste(&st_paste, cx);
+                            },
+                        )),
+                    &pal,
+                ),
+                "anim-assets-import-menu",
+                Placement::Bottom,
+            )
+        });
 
     v_flex()
         .id("assets-explorer-root")
@@ -156,9 +561,8 @@ pub fn render_assets_explorer_view(
             }
             st_drop.update(cx, |s, cx| {
                 let loc = s.store.active_locale();
-                if s.store.assets.scope == AssetScope::Session
-                    && s.store.resolved_asset_dir(AssetScope::Session).is_none()
-                {
+                let target_scope = s.store.default_write_asset_scope();
+                if s.store.resolved_asset_dir(target_scope).is_none() {
                     s.store.push_toast(
                         ToastLevel::Warning,
                         tr(
@@ -171,318 +575,196 @@ pub fn render_assets_explorer_view(
                     cx.notify();
                     return;
                 }
+                let dirs: Vec<_> = dropped.iter().filter(|p| p.is_dir()).cloned().collect();
                 let files: Vec<_> = dropped.into_iter().filter(|p| p.is_file()).collect();
-                if files.is_empty() {
-                    s.store.push_toast(
-                        ToastLevel::Warning,
-                        tr(
-                            loc,
-                            "Only files can be imported as assets (folders were skipped).",
-                            "仅支持导入单个或多个文件（已忽略文件夹）。",
-                        ),
-                        None,
-                    );
-                    cx.notify();
-                    return;
+                for dir in dirs {
+                    s.store.import_local_folder(&dir, StorageMode::ManagedBlob);
                 }
-                s.store.import_local_assets_with_large_file_guard(files);
+                if !files.is_empty() {
+                    s.store.import_local_assets_with_large_file_guard(files);
+                }
                 cx.notify();
             });
         })
-        // 1. Top Bar (Navigation, Scope Switcher, Kind Filters, Search, View Toggle, Import)
+        // 1. Compact Single-Row Top Toolbar
         .child(
-            v_flex()
+            h_flex()
                 .w_full()
-                .when(view_mode == AssetViewMode::Graph, |b| b.px_4().py_2().gap_1p5())
-                .when(view_mode != AssetViewMode::Graph, |b| b.px_5().py_3().gap_2p5())
+                .px_3()
+                .py_2()
+                .gap_2()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
                 .bg(pal.bg_surface)
                 .border_b_1()
                 .border_color(pal.border_subtle)
-                // Row 1: Scope, view, actions (and inline compact search in Graph mode to maximize canvas height)
+                // Left: Rail toggle + Search
                 .child(
                     h_flex()
-                        .w_full()
+                        .flex_1()
+                        .min_w(px(220.0))
                         .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .flex_wrap()
+                        .gap_1p5()
                         .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(segmented_control(
-                                    "assets-scope-switcher",
-                                    vec![
-                                        SegmentedOption {
-                                            id: "assets-scope-global".into(),
-                                            label: scope_label(AssetScope::Global, locale).into(),
-                                            icon: Some(LucideIcon::Globe),
-                                        },
-                                        SegmentedOption {
-                                            id: "assets-scope-project".into(),
-                                            label: scope_label(AssetScope::Project, locale).into(),
-                                            icon: Some(LucideIcon::Folder),
-                                        },
-                                        SegmentedOption {
-                                            id: "assets-scope-session".into(),
-                                            label: scope_label(AssetScope::Session, locale).into(),
-                                            icon: Some(LucideIcon::MessageSquare),
-                                        },
-                                    ],
-                                    scope_selected_idx,
-                                    ControlSize::Compact,
-                                    palette,
-                                    move |idx, _, cx| {
-                                        let next = match idx {
-                                            0 => AssetScope::Global,
-                                            1 => AssetScope::Project,
-                                            _ => AssetScope::Session,
-                                        };
-                                        st_scope.update(cx, |s, cx| {
-                                            s.store.set_assets_scope(next);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(segmented_control(
-                                    "assets-view-toggle",
-                                    vec![
-                                        SegmentedOption {
-                                            id: "assets-view-card".into(),
-                                            label: AssetViewMode::Card.label_for(locale).into(),
-                                            icon: Some(LucideIcon::LayoutGrid),
-                                        },
-                                        SegmentedOption {
-                                            id: "assets-view-list".into(),
-                                            label: AssetViewMode::List.label_for(locale).into(),
-                                            icon: Some(LucideIcon::List),
-                                        },
-                                        SegmentedOption {
-                                            id: "assets-view-graph".into(),
-                                            label: AssetViewMode::Graph.label_for(locale).into(),
-                                            icon: Some(LucideIcon::GitFork),
-                                        },
-                                    ],
-                                    view_selected_idx,
-                                    ControlSize::Compact,
-                                    palette,
-                                    move |idx, _, cx| {
-                                        let mode = match idx {
-                                            0 => AssetViewMode::Card,
-                                            1 => AssetViewMode::List,
-                                            _ => AssetViewMode::Graph,
-                                        };
-                                        st_view.update(cx, |s, cx| {
-                                            s.store.set_assets_view_mode(mode);
-                                            cx.notify();
-                                        });
-                                    },
-                                ))
-                                .child(
-                                    action_button(
-                                        "assets-new-btn",
-                                        tr(locale, "New", "新建"),
-                                        if creating_open {
-                                            ControlTone::Secondary
-                                        } else {
-                                            ControlTone::Ghost
-                                        },
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::Plus))
-                                    .disabled(session_unavailable)
-                                    .tooltip(tr(
-                                        locale,
-                                        "Create a structured Entity, Note, Snippet, or Document in this scope",
-                                        "在当前作用域新建实体、笔记、代码片段或文档资产",
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        st_new.update(cx, |s, cx| {
-                                            s.store.assets.creating_asset_open =
-                                                !s.store.assets.creating_asset_open;
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    action_button(
-                                        "assets-import-btn",
-                                        tr(locale, "Import File", "导入文件"),
-                                        ControlTone::Primary,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::Upload))
-                                    .disabled(session_unavailable)
-                                    .tooltip(tr(
-                                        locale,
-                                        "Import local files or images into the active scope (or drag & drop anywhere here)",
-                                        "导入本地文件或图片到当前作用域（也支持直接拖入页面）",
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        let rx = cx.prompt_for_paths(PathPromptOptions {
-                                            files: true,
-                                            directories: false,
-                                            multiple: true,
-                                            prompt: Some(
-                                                tr(
-                                                    locale,
-                                                    "Select files or images to import as assets",
-                                                    "选择要导入为资产的文件或图片",
-                                                )
-                                                .into(),
-                                            ),
-                                        });
-                                        let weak = st_import.downgrade();
-                                        cx.spawn(async move |cx| {
-                                            if let Ok(Ok(Some(paths))) = rx.await {
-                                                let _ = weak.update(cx, |s, cx| {
-                                                    s.store.import_local_assets_with_large_file_guard(paths);
-                                                    cx.notify();
-                                                });
-                                            }
-                                        })
-                                        .detach();
-                                    }),
-                                )
-                                .child(
-                                    icon_button(
-                                        "assets-refresh-btn",
-                                        LucideIcon::RotateCcw,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .tooltip(format!(
-                                        "{} · {scope_dir_disp}",
-                                        tr(locale, "Refresh", "刷新"),
-                                    ))
-                                    .on_click(move |_, _, cx| {
-                                        st_refresh.update(cx, |s, cx| {
-                                            s.store.refresh_assets_snapshot();
-                                            cx.notify();
-                                        });
-                                    }),
-                                ),
+                            icon_button(
+                                "assets-rail-toggle",
+                                LucideIcon::PanelLeft,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(if left_rail_open {
+                                tr(locale, "Hide filters sidebar", "收起左侧筛选栏")
+                            } else {
+                                tr(locale, "Show filters sidebar", "展开左侧筛选栏")
+                            })
+                            .on_click(move |_, _, cx| {
+                                st_rail.update(cx, |s, cx| {
+                                    s.store.assets.left_rail_open = !s.store.assets.left_rail_open;
+                                    cx.notify();
+                                });
+                            }),
                         )
-                        .when(view_mode == AssetViewMode::Graph, |row| {
-                            let search_for_reset_g = search_for_reset.clone();
-                            let st_reset_g = st_reset.clone();
+                        .child(
+                            div()
+                                .id("assets-search-input")
+                                .flex_1()
+                                .min_w(px(160.0))
+                                .child(with_input_edit_context_menu(
+                                    Input::new(search_input).cleanable(true),
+                                    search_input,
+                                    app_state,
+                                ))
+                                .test_support(),
+                        )
+                        .when(has_active_filters, |row| {
                             row.child(
-                                h_flex()
-                                    .flex_1()
-                                    .min_w(px(160.0))
-                                    .max_w(px(280.0))
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .id("assets-search-input")
-                                            .flex_1()
-                                            .min_w(px(120.0))
-                                            .child(with_input_edit_context_menu(
-                                                Input::new(search_input).cleanable(true),
-                                                search_input,
-                                                app_state,
-                                            ))
-                                            .test_support(),
-                                    )
-                                    .child(
-                                        action_button(
-                                            "assets-reset-filters",
-                                            tr(locale, "Reset", "重置"),
-                                            ControlTone::Ghost,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .on_click(move |_, window, cx| {
-                                            search_for_reset_g
-                                                .update(cx, |i, cx| i.set_value("", window, cx));
-                                            st_reset_g.update(cx, |s, cx| {
-                                                s.store.set_assets_kind_filter(None);
-                                                s.store.set_assets_search_query("");
-                                                s.store.set_assets_graph_state_filter(None);
-                                                s.store.set_assets_graph_rel_filter(None);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    ),
-                            )
-                        }),
-                )
-                // Row 2: Live FTS5 search input + Kind filter pills (Card & List views only)
-                .when(view_mode != AssetViewMode::Graph, |bar| {
-                    bar.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                div()
-                                    .id("assets-search-input")
-                                    .flex_1()
-                                    .min_w(px(220.0))
-                                    .child(with_input_edit_context_menu(
-                                        Input::new(search_input).cleanable(true),
-                                        search_input,
-                                        app_state,
-                                    ))
-                                    .test_support(),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .flex_wrap()
-                                    .children(kind_pills.into_iter().map(|(kind_opt, id, label)| {
-                                        let is_active = kind_filter == kind_opt;
-                                        let st_kind = app_state.clone();
-                                        action_button(
-                                            id,
-                                            label,
-                                            if is_active {
-                                                ControlTone::Primary
-                                            } else {
-                                                ControlTone::Ghost
-                                            },
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .when_some(kind_opt, |btn, k| btn.icon(Icon::new(kind_icon(k))))
-                                        .on_click(move |_, _, cx| {
-                                            st_kind.update(cx, |s, cx| {
-                                                s.store.set_assets_kind_filter(kind_opt);
-                                                cx.notify();
-                                            });
-                                        })
-                                    })),
-                            )
-                            .child(
                                 action_button(
                                     "assets-reset-filters",
-                                    tr(locale, "Reset", "重置"),
+                                    tr(locale, "Reset", "重置筛选"),
                                     ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
-                                .on_click(move |_, window, cx| {
-                                    search_for_reset.update(cx, |i, cx| i.set_value("", window, cx));
-                                    st_reset.update(cx, |s, cx| {
-                                        s.store.set_assets_kind_filter(None);
-                                        s.store.set_assets_search_query("");
-                                        s.store.set_assets_graph_state_filter(None);
-                                        s.store.set_assets_graph_rel_filter(None);
+                                .icon(Icon::new(LucideIcon::X))
+                                .on_click(move |_, _, cx| {
+                                    st_reset_filters.update(cx, |s, cx| {
+                                        s.store.reset_all_assets_filters();
                                         cx.notify();
                                     });
                                 }),
-                            ),
-                    )
-                })
-
+                            )
+                        }),
+                )
+                // Right: Sort, View Switcher (Card|List|Table|Graph), Multi-select, New, Import ▾, Refresh
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_wrap()
+                        .child(sort_popover)
+                        .child(segmented_control(
+                            "assets-view-toggle",
+                            vec![
+                                SegmentedOption {
+                                    id: "assets-view-card".into(),
+                                    label: AssetViewMode::Card.label_for(locale).into(),
+                                    icon: Some(LucideIcon::LayoutGrid),
+                                },
+                                SegmentedOption {
+                                    id: "assets-view-list".into(),
+                                    label: AssetViewMode::List.label_for(locale).into(),
+                                    icon: Some(LucideIcon::List),
+                                },
+                                SegmentedOption {
+                                    id: "assets-view-table".into(),
+                                    label: AssetViewMode::Table.label_for(locale).into(),
+                                    icon: Some(LucideIcon::Database),
+                                },
+                                SegmentedOption {
+                                    id: "assets-view-graph".into(),
+                                    label: AssetViewMode::Graph.label_for(locale).into(),
+                                    icon: Some(LucideIcon::GitFork),
+                                },
+                            ],
+                            view_selected_idx,
+                            ControlSize::Compact,
+                            palette,
+                            move |idx, _, cx| {
+                                let mode = match idx {
+                                    0 => AssetViewMode::Card,
+                                    1 => AssetViewMode::List,
+                                    2 => AssetViewMode::Table,
+                                    _ => AssetViewMode::Graph,
+                                };
+                                st_view.update(cx, |s, cx| {
+                                    s.store.set_assets_view_mode(mode);
+                                    cx.notify();
+                                });
+                            },
+                        ))
+                        .when(view_mode != AssetViewMode::Graph, |row| {
+                            row.child(
+                                action_button(
+                                    "assets-multiselect-toggle",
+                                    tr(locale, "Select", "多选"),
+                                    if multi_select_mode {
+                                        ControlTone::Secondary
+                                    } else {
+                                        ControlTone::Ghost
+                                    },
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Check))
+                                .on_click(move |_, _, cx| {
+                                    st_multi.update(cx, |s, cx| {
+                                        s.store.assets.multi_select_mode =
+                                            !s.store.assets.multi_select_mode;
+                                        if !s.store.assets.multi_select_mode {
+                                            s.store.clear_asset_multi_selection();
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        })
+                        .child(
+                            action_button(
+                                "assets-new-btn",
+                                tr(locale, "New", "新建"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Plus))
+                            .disabled(write_scope_unavailable)
+                            .on_click(move |_, _, cx| {
+                                st_new.update(cx, |s, cx| {
+                                    s.store.open_create_asset_modal();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(import_popover)
+                        .child(
+                            icon_button(
+                                "assets-refresh-btn",
+                                LucideIcon::RotateCcw,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Refresh", "刷新"))
+                            .on_click(move |_, _, cx| {
+                                st_refresh.update(cx, |s, cx| {
+                                    s.store.refresh_assets_snapshot();
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                ),
         )
-        // Optional Dev Panel sandbox banner (keeps live user stores untouched)
+        // Optional Dev Panel sandbox banner
         .when(is_dev_showcase, |col| {
             col.child(
                 h_flex()
@@ -529,23 +811,144 @@ pub fn render_assets_explorer_view(
                     .test_support(),
             )
         })
-        // Optional inline asset creator card
-        .when(creating_open && !session_unavailable, |col| {
-            col.child(create_form::render_asset_create_form(
-                app_state,
-                active_scope,
-                locale,
-                palette,
-                window,
-                cx,
-            ))
+        // Optional active attribute filter chip strip
+        .when(!active_attr_filters.is_empty(), |col| {
+            col.child(
+                h_flex()
+                    .id("assets-attr-filter-strip")
+                    .mx_3()
+                    .mt_1p5()
+                    .gap_1p5()
+                    .items_center()
+                    .flex_wrap()
+                    .children(active_attr_filters.into_iter().map(|(k, v)| {
+                        let k_rm = k.clone();
+                        let st_rm = app_state.clone();
+                        h_flex()
+                            .id(ElementId::Name(format!("assets-attr-chip-{k}").into()))
+                            .px_2()
+                            .py_0p5()
+                            .gap_1()
+                            .items_center()
+                            .rounded_full()
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.accent.opacity(0.35))
+                            .cursor_pointer()
+                            .on_click(move |_, _, cx| {
+                                let key = k_rm.clone();
+                                st_rm.update(cx, |s, cx| {
+                                    s.store.remove_assets_attr_filter(&key);
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .font_family(pal.mono_font_family)
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.accent)
+                                    .child(format!("attr:{k}={v}")),
+                            )
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(pal.icon(10.0))
+                                    .text_color(pal.accent),
+                            )
+                            .test_support()
+                    }))
+                    .test_support(),
+            )
+        })
+        // Optional Root-Entity Subgraph Focus Banner (applies across Table, List, Card, AND Graph!)
+        .when_some(focus_root_title, |col, root_title| {
+            col.child(
+                h_flex()
+                    .id("assets-focus-banner")
+                    .mx_3()
+                    .mt_2()
+                    .px_3()
+                    .py_1p5()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .flex_wrap()
+                    .rounded_lg()
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent.opacity(0.45))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(
+                                Icon::new(LucideIcon::GitFork)
+                                    .size(pal.icon(13.5))
+                                    .text_color(pal.accent),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal.fonts.xs)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(match locale {
+                                        Locale::ZhCn => format!("子图聚焦：{root_title}"),
+                                        Locale::EnUs => format!("Subgraph Focus: {root_title}"),
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .children((1usize..=6).map(|d| {
+                                        let st_d = app_state.clone();
+                                        action_button(
+                                            ElementId::Name(format!("assets-focus-depth-{d}").into()),
+                                            match locale {
+                                                Locale::ZhCn => format!("{d}跳"),
+                                                Locale::EnUs => format!("{d}h"),
+                                            },
+                                            if focus_max_depth == d {
+                                                ControlTone::Primary
+                                            } else {
+                                                ControlTone::Ghost
+                                            },
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_d.update(cx, |s, cx| {
+                                                s.store.set_assets_focus_max_depth(d);
+                                                cx.notify();
+                                            });
+                                        })
+                                    })),
+                            ),
+                    )
+                    .child(
+                        action_button(
+                            "assets-focus-clear-btn",
+                            tr(locale, "Clear Focus", "退出子图聚焦"),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            st_focus_clear.update(cx, |s, cx| {
+                                s.store.clear_assets_focus_root();
+                                cx.notify();
+                            });
+                        }),
+                    )
+                    .test_support(),
+            )
         })
         // Optional subtle notice when Session scope has no active thread directory
         .when(session_unavailable, |col| {
             col.child(
                 div()
-                    .mx_5()
-                    .mt_3()
+                    .mx_4()
+                    .mt_2()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -565,8 +968,8 @@ pub fn render_assets_explorer_view(
         .when_some(last_error, |col, err| {
             col.child(
                 div()
-                    .mx_5()
-                    .mt_3()
+                    .mx_4()
+                    .mt_2()
                     .px_3()
                     .py_2()
                     .rounded_lg()
@@ -578,7 +981,7 @@ pub fn render_assets_explorer_view(
                     .child(err),
             )
         })
-        // Multi-selection bulk action bar (appears when 2+ assets are selected via Ctrl/Shift click)
+        // Multi-selection bulk action bar
         .when(multi_selected.len() > 1, |col| {
             let count = multi_selected.len();
             let ids: Vec<String> = multi_selected.iter().map(|r| r.id.clone()).collect();
@@ -586,11 +989,15 @@ pub fn render_assets_explorer_view(
                 .iter()
                 .filter(|r| r.sensitivity != Sensitivity::Secret)
                 .count();
-            let target_promote_scope = match active_scope {
+            let same_scope = multi_selected
+                .first()
+                .map(|f| f.scope)
+                .filter(|&sc| multi_selected.iter().all(|r| r.scope == sc));
+            let target_promote_scope = same_scope.and_then(|sc| match sc {
                 AssetScope::Session => Some(AssetScope::Project),
                 AssetScope::Project => Some(AssetScope::Global),
                 AssetScope::Global => None,
-            };
+            });
             let st_sel_all = app_state.clone();
             let st_clear = app_state.clone();
             let st_bulk_insert = app_state.clone();
@@ -622,7 +1029,7 @@ pub fn render_assets_explorer_view(
             col.child(
                 h_flex()
                     .id("assets-bulk-action-bar")
-                    .mx_4()
+                    .mx_3()
                     .mt_2()
                     .px_3()
                     .py_1p5()
@@ -647,19 +1054,9 @@ pub fn render_assets_explorer_view(
                             .child(
                                 div()
                                     .text_size(pal.fonts.xs)
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(pal.text_primary)
                                     .child(count_label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .child(tr(
-                                        locale,
-                                        "Ctrl/Cmd toggle · Shift range · Esc clear",
-                                        "Ctrl 切换 · Shift 连选 · Esc 取消",
-                                    )),
                             )
                             .when(count < total_visible_items, |row| {
                                 row.child(
@@ -689,6 +1086,7 @@ pub fn render_assets_explorer_view(
                                 .on_click(move |_, _, cx| {
                                     st_clear.update(cx, |s, cx| {
                                         s.store.clear_asset_multi_selection();
+                                        s.store.assets.multi_select_mode = false;
                                         cx.notify();
                                     });
                                 }),
@@ -717,6 +1115,7 @@ pub fn render_assets_explorer_view(
                                 }),
                             )
                             .when_some(target_promote_scope, |row, target_scope| {
+                                let src_sc = same_scope.unwrap_or(active_scope);
                                 let disabled = promotable_count == 0;
                                 row.child(
                                     action_button(
@@ -732,21 +1131,12 @@ pub fn render_assets_explorer_view(
                                         LucideIcon::ArrowUp
                                     }))
                                     .disabled(disabled)
-                                    .tooltip(if disabled {
-                                        tr(
-                                            locale,
-                                            "Secret assets stay in their current scope",
-                                            "机密资产仅保留在当前作用域",
-                                        )
-                                    } else {
-                                        promote_label
-                                    })
                                     .when(!disabled, |btn| {
                                         btn.on_click(move |_, _, cx| {
                                             let ids = ids_promote.clone();
                                             st_bulk_promote.update(cx, |s, cx| {
                                                 let _ = s.store.promote_assets_batch(
-                                                    active_scope,
+                                                    src_sc,
                                                     &ids,
                                                     target_scope,
                                                 );
@@ -781,7 +1171,7 @@ pub fn render_assets_explorer_view(
                     .test_support(),
             )
         })
-        // 2. Main Master-Detail Body
+        // 2. Main 3-Column Body (Collapsible Left Rail | Center Content | Right Detail Drawer)
         .child(
             h_flex()
                 .flex_1()
@@ -789,10 +1179,19 @@ pub fn render_assets_explorer_view(
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
-                .child(if view_mode == AssetViewMode::Graph {
-                    graph_view::render_assets_graph_view(app_state, palette, window, cx)
-                } else {
-                    list_and_cards::render_assets_collection(app_state, palette, window, cx)
+                .when(left_rail_open, |row| {
+                    row.child(left_rail::render_assets_left_rail(app_state, palette, cx))
+                })
+                .child(match view_mode {
+                    AssetViewMode::Graph => {
+                        graph_view::render_assets_graph_view(app_state, palette, window, cx)
+                    }
+                    AssetViewMode::Table => {
+                        table_view::render_assets_table_view(app_state, palette, cx)
+                    }
+                    AssetViewMode::Card | AssetViewMode::List => {
+                        list_and_cards::render_assets_collection(app_state, palette, window, cx)
+                    }
                 })
                 .when(has_detail, |row| {
                     row.child(detail_drawer::render_asset_detail_drawer(
@@ -885,7 +1284,7 @@ pub fn render_large_asset_import_modal(
                                             .min_w_0()
                                             .truncate()
                                             .text_size(pal.fonts.lg)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_primary)
                                             .child(heading),
                                     ),

@@ -520,12 +520,13 @@ fn ui_assets_delete_edit_and_copy_operations(cx: &mut TestAppContext) {
         .expect("managed blob path");
     assert!(blob_local_path.is_file());
 
-    // 1. Edit button on card opens inline edit form in detail drawer; saving persists to SQLite.
+    // 1. Edit button on card opens centered Asset Editor Modal; Cancel closes cleanly.
     ui.click(cx, ElementId::Name(format!("asset-edit-{}", ext_rec.id).into()));
+    ui.assert_visible(cx, "assets-editor-modal");
+    ui.click(cx, "assets-editor-cancel");
+    ui.assert_absent(cx, "assets-editor-modal");
+    ui.click(cx, ElementId::Name(format!("asset-card-{}", ext_rec.id).into()));
     ui.assert_visible(cx, "assets-detail-drawer");
-    ui.assert_visible(cx, "assets-drawer-edit-form");
-    ui.click(cx, "assets-edit-cancel");
-    ui.assert_absent(cx, "assets-drawer-edit-form");
 
     let updated = ui
         .store_update(cx, |s| {
@@ -737,14 +738,14 @@ fn ui_assets_inline_creator_link_editor_edge_inspector_and_m16_settings(cx: &mut
     let ui = UiDriver::launch_empty_thread(cx);
     let _dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
 
-    // 1. Open Asset Explorer -> toggle "+ New" inline creator form -> create two entities
+    // 1. Open Asset Explorer -> click "+ New" -> opens centered Asset Editor Modal
     ui.click(cx, "sb-assets");
     ui.click(cx, "assets-scope-session");
     ui.assert_visible(cx, "assets-new-btn");
     ui.click(cx, "assets-new-btn");
-    ui.assert_visible(cx, "assets-create-form");
-    ui.click(cx, "assets-create-cancel");
-    ui.assert_absent(cx, "assets-create-form");
+    ui.assert_visible(cx, "assets-editor-modal");
+    ui.click(cx, "assets-editor-cancel");
+    ui.assert_absent(cx, "assets-editor-modal");
 
     let n1 = ui
         .store_update(cx, |s| {
@@ -776,6 +777,7 @@ fn ui_assets_inline_creator_link_editor_edge_inspector_and_m16_settings(cx: &mut
     ui.scroll(cx, "assets-detail-drawer", -400.0);
     ui.assert_visible(cx, "assets-drawer-add-link-btn");
     ui.click(cx, "assets-drawer-add-link-btn");
+    ui.scroll(cx, "assets-detail-drawer", -500.0);
     ui.assert_visible(cx, "assets-link-create-form");
     ui.click(cx, "assets-link-create-submit");
     ui.assert_absent(cx, "assets-link-create-form");
@@ -1135,4 +1137,161 @@ fn ui_assets_default_copy_and_large_file_over_10mb_prompt(cx: &mut TestAppContex
     ui.press(cx, "escape");
     ui.assert_absent(cx, "assets-large-import-modal");
     assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 3);
+}
+
+#[gpui_kit::test]
+fn ui_assets_3col_rail_all_scope_subtypes_tags_and_m16_toggle(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let mut org_in = NewAssetInput::inline(AssetKind::Entity, "Org One", "");
+    org_in.attrs_json.insert("type".to_owned(), json!("org"));
+    org_in.tags = vec!["core".to_owned()];
+    let org_rec = AssetStore::open(&dirs.global_dir, AssetScope::Global)
+        .unwrap()
+        .put(org_in)
+        .unwrap();
+
+    let mut host_in = NewAssetInput::inline(AssetKind::Entity, "Host Alpha", "");
+    host_in.attrs_json.insert("type".to_owned(), json!("host"));
+    host_in.tags = vec!["edge".to_owned()];
+    let host_rec = AssetStore::open(&dirs.project_dir, AssetScope::Project)
+        .unwrap()
+        .put(host_in)
+        .unwrap();
+
+    let sess_rec = AssetStore::open(&dirs.session_dir, AssetScope::Session)
+        .unwrap()
+        .put(NewAssetInput::inline(AssetKind::Note, "Scratch", "tmp"))
+        .unwrap();
+
+    ui.click(cx, "sb-assets");
+    // Default landing is All scope showing items from all 3 layers!
+    ui.assert_visible(cx, "assets-left-rail");
+    ui.assert_visible(cx, "assets-scope-all");
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", org_rec.id).into()));
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", host_rec.id).into()));
+    ui.assert_visible(cx, ElementId::Name(format!("asset-card-{}", sess_rec.id).into()));
+
+    // Dynamic Entity subtype filter & clickable #tag filter in left rail
+    ui.click(cx, "assets-subtype-host");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    assert_eq!(ui.store_read(cx, |s| s.assets.items[0].id.clone()), host_rec.id);
+    ui.click(cx, "assets-reset-filters");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 3);
+
+    ui.scroll(cx, "assets-left-rail", -400.0);
+    ui.click(cx, "assets-tag-core");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    assert_eq!(ui.store_read(cx, |s| s.assets.items[0].id.clone()), org_rec.id);
+    ui.click(cx, "assets-reset-filters");
+
+    // Collapsible left rail toggle hides & restores rail
+    ui.click(cx, "assets-rail-toggle");
+    ui.assert_absent(cx, "assets-left-rail");
+    ui.click(cx, "assets-rail-toggle");
+    ui.assert_visible(cx, "assets-left-rail");
+
+    // Pinned bottom M16 linkage card: default OFF -> 1-click ON -> toggle Read-Only -> jump to Settings
+    ui.assert_visible(cx, "assets-m16-card");
+    assert!(!ui.store_read(cx, |s| s.m16_asset_space_status().enabled));
+    ui.click(cx, "assets-m16-toggle");
+    assert!(ui.store_read(cx, |s| s.m16_asset_space_status().enabled));
+    ui.click(cx, "assets-m16-writes-toggle");
+    assert!(!ui.store_read(cx, |s| s.m16_asset_space_status().allow_agent_writes));
+    ui.click(cx, "assets-m16-settings-btn");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+}
+
+#[gpui_kit::test]
+fn ui_assets_table_view_attr_filter_subgraph_focus_and_single_delete_key(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let p_store = AssetStore::open(&dirs.project_dir, AssetScope::Project).unwrap();
+    let mut n1_in = NewAssetInput::inline(AssetKind::Entity, "Org Root", "");
+    n1_in.attrs_json.insert("type".to_owned(), json!("org"));
+    n1_in.attrs_json.insert("region".to_owned(), json!("us-west"));
+    let n1 = p_store.put(n1_in).unwrap();
+
+    let mut n2_in = NewAssetInput::inline(AssetKind::Entity, "Cluster A", "");
+    n2_in.attrs_json.insert("type".to_owned(), json!("cluster"));
+    n2_in.attrs_json.insert("region".to_owned(), json!("us-west"));
+    let n2 = p_store.put(n2_in).unwrap();
+
+    let mut n3_in = NewAssetInput::inline(AssetKind::Entity, "Unrelated Node", "");
+    n3_in.attrs_json.insert("type".to_owned(), json!("cluster"));
+    n3_in.attrs_json.insert("region".to_owned(), json!("eu-central"));
+    let n3 = p_store.put(n3_in).unwrap();
+
+    p_store
+        .link(LinkAssetInput {
+            src_id: n1.id.clone(),
+            rel: "owns".to_owned(),
+            dst_id: n2.id.clone(),
+            state: LinkState::Verified,
+            evidence_asset_id: None,
+            note: String::new(),
+        })
+        .unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-project");
+    ui.click(cx, "assets-view-table");
+    assert_eq!(ui.store_read(cx, |s| s.assets.view_mode), AssetViewMode::Table);
+    ui.assert_visible(cx, "assets-table-view");
+    ui.assert_visible(cx, ElementId::Name(format!("asset-tbl-row-{}", n1.id).into()));
+
+    // Select n1 -> Focus Subgraph -> filters Table down to {n1, n2}, hiding n3
+    ui.click(cx, ElementId::Name(format!("asset-tbl-title-{}", n1.id).into()));
+    ui.assert_visible(cx, "assets-detail-drawer");
+    ui.click(cx, "assets-drawer-focus-btn");
+    ui.assert_visible(cx, "assets-focus-banner");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 2);
+    ui.assert_absent(cx, ElementId::Name(format!("asset-tbl-row-{}", n3.id).into()));
+
+    // Change hop depth pill & clear focus
+    ui.click(cx, "assets-focus-depth-2");
+    assert_eq!(ui.store_read(cx, |s| s.assets.focus_max_depth), 2);
+    ui.click(cx, "assets-focus-clear-btn");
+    ui.assert_absent(cx, "assets-focus-banner");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 3);
+
+    // Clicking a dynamic attribute pill filters by attr:key=value, and clicking Reset clears it
+    ui.click(cx, ElementId::Name(format!("tbl-cell-{}-0", n3.id).into()));
+    ui.assert_visible(cx, "assets-attr-filter-strip");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 1);
+    ui.click(cx, "assets-reset-filters");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 3);
+
+    // Single-item Delete keyboard shortcut opens DeleteConfirmModal directly
+    ui.click(cx, ElementId::Name(format!("asset-tbl-title-{}", n3.id).into()));
+    ui.press(cx, "delete");
+    ui.assert_visible(cx, "delete-confirm-modal");
+    ui.click(cx, "delete-confirm-ok");
+    ui.assert_absent(cx, "delete-confirm-modal");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 2);
+}
+
+#[gpui_kit::test]
+fn ui_assets_structured_import_wizard_modal_flow(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ui = UiDriver::launch_empty_thread(cx);
+    let _dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+
+    let csv_path = tmp.path().join("records.csv");
+    std::fs::write(&csv_path, "name,role,tier\nAlpha,web,1\nBeta,db,2\n").unwrap();
+
+    ui.click(cx, "sb-assets");
+    ui.click(cx, "assets-scope-project");
+    ui.store_update(cx, |s| {
+        s.open_structured_import_wizard(Some(csv_path.clone()));
+    });
+    ui.assert_visible(cx, "assets-import-wizard-modal");
+    ui.click(cx, "assets-import-wizard-run");
+    assert_eq!(ui.store_read(cx, |s| s.assets.items.len()), 2);
+    ui.click(cx, "assets-import-wizard-close");
+    ui.assert_absent(cx, "assets-import-wizard-modal");
 }

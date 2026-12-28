@@ -564,8 +564,8 @@ fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> Built
             "/agent",
             tr(
                 locale,
-                "Switch execution agent (native | claude | codex | antigravity | zcode | pi)",
-                "切换执行智能体（native | claude | codex | antigravity | zcode | pi）",
+                "Switch execution agent (native | claude | codex | antigravity | zcode | codebuddy | pi)",
+                "切换执行智能体（native | claude | codex | antigravity | zcode | codebuddy | pi）",
             ),
             None,
         ),

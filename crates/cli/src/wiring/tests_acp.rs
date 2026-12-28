@@ -869,3 +869,468 @@ fn harness_control_mcp_tools_identified_validated_and_allowed_without_smuggling(
         AcpPermissionDecision::Deny { .. }
     ));
 }
+
+#[tokio::test]
+async fn acp_policy_guard_allows_guard_mode_public_webfetch_and_external_reads_while_blocking_metadata_and_sensitive() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use qioqio_core::{CoreResult, SessionId};
+    use qioqio_plugins::m10_safety_guard::{
+        ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
+    };
+    use qioqio_profiles::NetworkPolicy;
+
+    struct CountingHitl(Arc<AtomicUsize>);
+    #[async_trait::async_trait]
+    impl HitlApprover for CountingHitl {
+        async fn request_approval(&self, _req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ApprovalResponse {
+                approved: true,
+                note: None,
+            })
+        }
+        async fn ask_user(&self, _req: AskUserRequest) -> CoreResult<AskUserResponse> {
+            Ok(AskUserResponse {
+                answered: true,
+                answer: "ok".to_owned(),
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("acp_guard_webfetch_relax");
+    let ws = tmp.path().join("ws");
+    let outside_dir = tmp.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let outside_doc = outside_dir.join("notes.md");
+    let outside_env = outside_dir.join(".env");
+    std::fs::write(&outside_doc, "safe notes\n").unwrap();
+    std::fs::write(&outside_env, "SECRET=1\n").unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    // 1. Hosted Guard-mode profile with `network_allowed = true`, `network_mode = Unrestricted`,
+    //    `fail_closed = true`, `allow_external_reads = true`, AND `read_only_rootfs = true` (audit)
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.mode = "guard".to_owned();
+    profile.sandbox.read_only_rootfs = true;
+    profile.sandbox.network_allowed = true;
+    profile.sandbox.allow_external_reads = true;
+    profile.safety.fail_closed = true;
+    profile.safety.network_mode = NetworkPolicy::Unrestricted;
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+    let hitl_calls = Arc::new(AtomicUsize::new(0));
+    let hitl: Arc<dyn HitlApprover> = Arc::new(CountingHitl(Arc::clone(&hitl_calls)));
+    let sid = SessionId::from_string("s-webfetch");
+
+    // Public WebFetch with query params (`&`) and words like `remove` in URL/title
+    let wf_public = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "wf-1".to_owned(),
+        title: "Fetch https://api.etherscan.io/api?module=contract&action=getabi&tag=remove".to_owned(),
+        tool_name: Some("WebFetch".to_owned()),
+        tool_kind: Some("fetch".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({
+            "url": "https://api.etherscan.io/api?module=contract&action=getabi&tag=remove",
+            "prompt": "Read ABI"
+        })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&wf_public),
+        AcpPermissionDecision::Approve { .. }
+    ));
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&wf_public),
+        AcpPermissionDecision::Approve { .. }
+    ));
+    assert!(matches!(
+        guard.evaluate_delegate_hitl(wf_public, "worker", &sid, &hitl).await,
+        AcpPermissionDecision::Approve { .. }
+    ));
+    assert_eq!(hitl_calls.load(Ordering::SeqCst), 0, "public WebFetch must not trigger HITL");
+
+    // Cloud metadata endpoint MUST remain hard-blocked
+    let wf_meta = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "wf-meta".to_owned(),
+        title: "Fetch http://169.254.169.254/latest/meta-data/".to_owned(),
+        tool_name: Some("WebFetch".to_owned()),
+        tool_kind: Some("fetch".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"url": "http://169.254.169.254/latest/meta-data/"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&wf_meta),
+        AcpPermissionDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        guard.evaluate_delegate_hitl(wf_meta, "worker", &sid, &hitl).await,
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    // External read allowed when `allow_external_reads = true`, sensitive `.env` still blocked
+    let ext_read = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "r-ext".to_owned(),
+        title: format!("Read {}", outside_doc.display()),
+        tool_name: Some("Read".to_owned()),
+        tool_kind: Some("read".to_owned()),
+        locations: vec![outside_doc.clone()],
+        raw_input: Some(json!({"path": outside_doc.display().to_string()})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&ext_read),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    let ext_env = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "r-env".to_owned(),
+        title: format!("Read {}", outside_env.display()),
+        tool_name: Some("Read".to_owned()),
+        tool_kind: Some("read".to_owned()),
+        locations: vec![outside_env.clone()],
+        raw_input: Some(json!({"path": outside_env.display().to_string()})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&ext_env),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    // 2. Explicitly disabled network (`ScopedWhitelist` + empty allowlists) MUST still deny WebFetch
+    let mut offline_profile = profile.clone();
+    offline_profile.sandbox.network_allowed = false;
+    offline_profile.safety.network_mode = NetworkPolicy::ScopedWhitelist;
+    let offline_guard = AcpPolicyGuard::from_profile(&offline_profile, &canon_ws).unwrap();
+    let wf_odaily = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "wf-off".to_owned(),
+        title: "Fetch https://www.odaily.com.cn/en/newsflash/551643".to_owned(),
+        tool_name: Some("WebFetch".to_owned()),
+        tool_kind: Some("fetch".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"url": "https://www.odaily.com.cn/en/newsflash/551643"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        offline_guard.evaluate_safe_only(&wf_odaily),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    // 3. `strict_untrusted` (`--untrusted-repo`) MUST still deny WebFetch and external reads
+    let mut strict_profile = profile.clone();
+    strict_profile.sandbox.mode = "strict_untrusted".to_owned();
+    let strict_guard = AcpPolicyGuard::from_profile(&strict_profile, &canon_ws).unwrap();
+    assert!(matches!(
+        strict_guard.evaluate_safe_only(&wf_odaily),
+        AcpPermissionDecision::Deny { .. }
+    ));
+    assert!(matches!(
+        strict_guard.evaluate_safe_only(&ext_read),
+        AcpPermissionDecision::Deny { .. }
+    ));
+}
+
+#[tokio::test]
+async fn execute_external_with_guards_recovers_after_acp_permission_deny_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+    use qioqio_core::{
+        AgentCapabilities, AgentExecutor, AgentId, AgentRunOutcome, AgentTask, BudgetLimits,
+        CoreResult, DefaultSessionState, ExecutionContext, ExecutorKind, InMemoryBlackboardStore,
+        InMemoryEventLog, RunTermination, SessionId, TokenUsage,
+    };
+
+    struct PermCancelThenRecoverExecutor {
+        caps: AgentCapabilities,
+        calls: Arc<AtomicUsize>,
+        seen_second_prompt: Arc<std::sync::Mutex<Option<String>>>,
+        seen_second_persistent: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    #[async_trait]
+    impl AgentExecutor for PermCancelThenRecoverExecutor {
+        fn id(&self) -> &str {
+            "stub-acp-perm-recover"
+        }
+        fn kind(&self) -> ExecutorKind {
+            ExecutorKind::Acp {
+                adapter: "codebuddy-acp".to_owned(),
+            }
+        }
+        fn capabilities(&self) -> &AgentCapabilities {
+            &self.caps
+        }
+        async fn execute(
+            &self,
+            task: AgentTask,
+            ctx: &ExecutionContext,
+        ) -> CoreResult<AgentRunOutcome> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                return Ok(AgentRunOutcome {
+                    task_id: task.task_id,
+                    agent_id: ctx.agent_id.clone(),
+                    executor_kind: self.kind(),
+                    final_output: String::new(),
+                    steps: 1,
+                    usage: TokenUsage::default(),
+                    head_event_id: None,
+                    verified: false,
+                    termination: RunTermination::Blocked {
+                        reason: "ACP agent cancelled turn after permission denial: blocked host"
+                            .to_owned(),
+                    },
+                });
+            }
+            *self.seen_second_prompt.lock().unwrap() = Some(task.prompt.clone());
+            *self.seen_second_persistent.lock().unwrap() = task
+                .metadata
+                .get("persistent_session")
+                .and_then(serde_json::Value::as_bool);
+            Ok(AgentRunOutcome {
+                task_id: task.task_id,
+                agent_id: ctx.agent_id.clone(),
+                executor_kind: self.kind(),
+                final_output: "Recovered summary without blocked tool.".to_owned(),
+                steps: 1,
+                usage: TokenUsage::default(),
+                head_event_id: None,
+                verified: true,
+                termination: RunTermination::Completed,
+            })
+        }
+        async fn cancel(&self, _task_id: &qioqio_core::TaskId) -> CoreResult<()> {
+            Ok(())
+        }
+    }
+
+    let tmp = TestTempDir::new("acp_perm_recover");
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.plugins.enabled.clear();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen_second_prompt = Arc::new(std::sync::Mutex::new(None));
+    let seen_second_persistent = Arc::new(std::sync::Mutex::new(None));
+    let exec = PermCancelThenRecoverExecutor {
+        caps: AgentCapabilities {
+            executor_kind: ExecutorKind::Acp {
+                adapter: "codebuddy-acp".to_owned(),
+            },
+            supports_mcp: false,
+            supports_streaming: false,
+            supports_blackboard: false,
+            supports_cancel: false,
+            declared_tools: Vec::new(),
+            supported_roles: vec!["worker".to_owned()],
+        },
+        calls: Arc::clone(&calls),
+        seen_second_prompt: Arc::clone(&seen_second_prompt),
+        seen_second_persistent: Arc::clone(&seen_second_persistent),
+    };
+
+    let event_log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::from_string("s-perm-recover"),
+        event_log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+    let ctx = ExecutionContext {
+        session_id: SessionId::from_string("s-perm-recover"),
+        agent_id: AgentId::from_string("worker"),
+        workspace_root: tmp.path().to_path_buf(),
+        work_dir: tmp.path().to_path_buf(),
+        session,
+        event_log,
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        sandbox: None,
+        sandbox_handle: None,
+        plugin_manager: None,
+        tool_registry: None,
+        blackboard_path: None,
+        env: BTreeMap::new(),
+        cancel_rx: Some(cancel_rx),
+    };
+    let task = AgentTask {
+        task_id: qioqio_core::TaskId::new(),
+        prompt: "Analyze incident".to_owned(),
+        role: "worker".to_owned(),
+        static_system_prefix: String::new(),
+        model: "hy4.1-flash".to_owned(),
+        budget: BudgetLimits::default(),
+        metadata: BTreeMap::new(),
+    };
+
+    let outcome = super::external_exec::execute_external_with_guards(
+        &profile,
+        &exec,
+        task,
+        &ctx,
+        None,
+        false,
+    )
+    .await
+    .expect("recover after perm deny");
+
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(outcome.verified);
+    assert_eq!(outcome.final_output, "Recovered summary without blocked tool.");
+    assert_eq!(*seen_second_persistent.lock().unwrap(), Some(true));
+    let second_prompt = seen_second_prompt.lock().unwrap().clone().unwrap();
+    assert!(second_prompt.contains("[Policy Recovery 1/2]"));
+    assert!(second_prompt.contains("blocked host"));
+}
+
+#[test]
+fn m10_relaxation_allows_acp_scratch_roots_benign_env_launch_and_web_prose_while_blocking_secrets() {
+    use qioqio_core::ExecutorKindTag;
+
+    let tmp = TestTempDir::new("acp_m10_relax");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    // 1. All built-in ACP templates resolve non-credential scratch roots (never security/auth)
+    let fake_home = tmp.path().join("fake_home");
+    for (tpl, expected_sub, forbidden_sub) in [
+        ("codebuddy", ".codebuddy/projects", ".codebuddy/security"),
+        ("claude_code", ".claude/projects", ".claude/settings.json"),
+        ("codex", ".codex/sessions", ".codex/auth.json"),
+        ("antigravity", ".gemini/antigravity/brain", ".gemini/gemini-credentials.json"),
+        ("gemini_cli", ".gemini/tmp", ".gemini/google_accounts.json"),
+        ("zcode", ".zcode/tmp", ".zcode/tasks.db"),
+        ("opencode", ".local/share/opencode/tool-output", ".local/share/opencode/opencode.db"),
+        ("pi_agent", ".pi/agent/sessions", ".pi/agent/auth.json"),
+    ] {
+        let mut p = ProfileConfig::default();
+        let rb = p.roles.entry("worker".to_owned()).or_default();
+        rb.executor = ExecutorKindTag::Acp;
+        rb.acp_template = Some(tpl.to_owned());
+        let roots = crate::interactive::hosted_state::acp_runtime_scratch_roots(&p, &fake_home);
+        assert!(
+            roots.iter().any(|r| r.ends_with(expected_sub)),
+            "expected {expected_sub} in scratch roots for {tpl}, got {roots:?}"
+        );
+        assert!(
+            !roots.iter().any(|r| r.ends_with(forbidden_sub)),
+            "must NOT include credential/config {forbidden_sub} for {tpl}"
+        );
+    }
+
+    // 2. Guard-mode profile with `allow_external_reads = true` + `network_allowed = true`
+    let mut profile = ProfileConfig::default();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.mode = "guard".to_owned();
+    profile.sandbox.writable_paths = vec![".".to_owned()];
+    profile.sandbox.network_allowed = true;
+    profile.sandbox.allow_external_reads = true;
+    profile.safety.network_mode = qioqio_profiles::NetworkPolicy::Unrestricted;
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+
+    // `env FOO=bar cmd` and `/usr/bin/env python3` are allowed; bare `env` / `printenv` remain blocked
+    let env_launcher = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "e1".to_owned(),
+        title: "Bash".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"command": "/usr/bin/env python3 -c 'print(1)'"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&env_launcher),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    let env_dump = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "e2".to_owned(),
+        title: "Bash".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"command": "env | grep SECRET"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&env_dump),
+        AcpPermissionDecision::Deny { .. }
+    ));
+
+    // WebSearch containing security keywords like "rm -rf" or "dd if=" must NOT trip high_risk_regexes
+    let web_prose = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "w1".to_owned(),
+        title: "WebSearch".to_owned(),
+        tool_name: Some("WebSearch".to_owned()),
+        tool_kind: Some("fetch".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"query": "linux rm -rf safeguard vs dd if= recovery"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&web_prose),
+        AcpPermissionDecision::Approve { .. }
+    ));
+
+    // Reading `secrets.rs` (code file) is allowed, while `secrets.json` / `.env` / `/etc/passwd` remain blocked
+    std::fs::write(ws.join("secrets.rs"), "pub fn mask() {}\n").unwrap();
+    std::fs::write(ws.join("secrets.json"), "{\"api_key\":\"x\"}\n").unwrap();
+    let read_code = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "r1".to_owned(),
+        title: "Read secrets.rs".to_owned(),
+        tool_name: Some("Read".to_owned()),
+        tool_kind: Some("read".to_owned()),
+        locations: vec![ws.join("secrets.rs")],
+        raw_input: Some(json!({"path": "secrets.rs"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&read_code),
+        AcpPermissionDecision::Approve { .. }
+    ));
+    let read_secret_json = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "r2".to_owned(),
+        title: "Read secrets.json".to_owned(),
+        tool_name: Some("Read".to_owned()),
+        tool_kind: Some("read".to_owned()),
+        locations: vec![ws.join("secrets.json")],
+        raw_input: Some(json!({"path": "secrets.json"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_safe_only(&read_secret_json),
+        AcpPermissionDecision::Deny { .. }
+    ));
+    let cat_passwd = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "r3".to_owned(),
+        title: "Bash".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({"command": "cat /etc/passwd"})),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_blackboard_and_workspace(&cat_passwd),
+        AcpPermissionDecision::Deny { .. }
+    ));
+}

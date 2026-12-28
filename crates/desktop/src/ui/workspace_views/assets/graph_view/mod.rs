@@ -353,6 +353,9 @@ pub(super) fn render_assets_graph_view(
         .filter(|p| p.found && !p.steps.is_empty())
         .map(|p| p.dst_id.clone());
 
+    let st_focus = app_state.clone();
+    let focus_target = selected_id.clone();
+    let focus_scope = app_state.read(cx).store.assets.scope;
     let st_subview = app_state.clone();
     let st_pin = app_state.clone();
     let st_clear = app_state.clone();
@@ -459,6 +462,25 @@ pub(super) fn render_assets_graph_view(
                         .flex_shrink_0()
                         .items_center()
                         .gap_1()
+                        .child(
+                            action_button(
+                                "assets-graph-focus-node",
+                                tr(locale, "Focus Subgraph", "聚焦子图"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::GitFork))
+                            .disabled(focus_target.is_none())
+                            .on_click(move |_, _, cx| {
+                                if let Some(id) = focus_target.clone() {
+                                    st_focus.update(cx, |s, cx| {
+                                        s.store.set_assets_focus_root(focus_scope, id);
+                                        cx.notify();
+                                    });
+                                }
+                            }),
+                        )
                         .child(
                             action_button(
                                 "assets-graph-pin-source",

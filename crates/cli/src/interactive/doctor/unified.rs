@@ -49,6 +49,7 @@ pub const UNIFIED_ACP_ADAPTER_BINS: &[&str] = &[
     "codex-acp",
     "agy",
     "zcode-acp-server",
+    "codebuddy",
 ];
 
 /// Structured v0.8 diagnostics covering credential authority, the unified

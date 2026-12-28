@@ -482,6 +482,7 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
     let mut total_usage = qioqio_core::TokenUsage::default();
     let mut attempt = 0usize;
     let mut outer_interventions = 0usize;
+    let mut perm_deny_retries = 0usize;
 
     let mut outcome = loop {
         let exec_res = exec.execute(current_task.clone(), &exec_ctx).await;
@@ -567,6 +568,58 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
                     continue;
                 }
             }
+        }
+
+        let untrusted_task = current_task
+            .metadata
+            .get("untrusted_repo")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
+            || matches!(
+                super::plugin_configs::resolve_sandbox_mode(profile),
+                qioqio_sandbox::SandboxMode::StrictUntrusted
+            );
+        let user_cancelled = exec_ctx.cancel_rx.as_ref().is_some_and(|rx| *rx.borrow());
+        if is_acp
+            && !attempt_outcome.verified
+            && !untrusted_task
+            && !user_cancelled
+            && perm_deny_retries < 2
+            && let RunTermination::Blocked { ref reason } = attempt_outcome.termination
+            && reason.contains("cancelled turn after permission denial")
+        {
+            perm_deny_retries = perm_deny_retries.saturating_add(1);
+            let _ = exec_ctx
+                .session
+                .append_event(EventEnvelope::new(
+                    None,
+                    attempt_outcome.agent_id.clone(),
+                    attempt_outcome.executor_kind.clone(),
+                    EventPayload::HookDecision {
+                        stage: HookStage::BeforeModel,
+                        plugin_id: "acp_outer_loop".to_owned(),
+                        decision: "recover_permission_deny".to_owned(),
+                        reason: Some(reason.clone()),
+                    },
+                ))
+                .await;
+            if let Some(bridge) = outer_bridge {
+                bridge.begin_next_turn(&exec_ctx, false);
+            }
+            let recovery_prompt = format!(
+                "[Policy Recovery {perm_deny_retries}/2]\n\
+                 Your previous tool call was blocked by QioQio sandbox/permission policy ({reason}), which caused the turn to cancel.\n\
+                 Do NOT repeat that blocked call. Continue completing the user's request using allowed tools or summarize your verified findings so far."
+            );
+            current_task
+                .metadata
+                .insert("persistent_session".to_owned(), json!(true));
+            current_task.metadata.remove("acp_force_new_session");
+            current_task.prompt = recovery_prompt.clone();
+            current_task
+                .metadata
+                .insert("raw_user_prompt".to_owned(), json!(recovery_prompt));
+            continue;
         }
 
         if attempt_outcome.verified && attempt_outcome.final_output.trim().is_empty() {

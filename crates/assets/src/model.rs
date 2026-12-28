@@ -632,6 +632,7 @@ impl NewAssetInput {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct UpdateAssetInput {
     pub id: String,
+    pub kind: Option<AssetKind>,
     pub title: Option<String>,
     pub summary: Option<String>,
     pub inline_text: Option<Option<String>>,
@@ -640,6 +641,64 @@ pub struct UpdateAssetInput {
     pub tags: Option<Vec<String>>,
     pub status: Option<String>,
     pub sensitivity: Option<Sensitivity>,
+}
+
+/// Deterministic deduplication policy for `AssetStore::upsert`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum UpsertMatchPolicy {
+    /// Match existing asset by `(kind, lower(title))`.
+    #[default]
+    ByKindAndTitle,
+    /// Match existing asset by `(kind, attrs_json[key])` (falling back to `(kind, title)` when absent).
+    ByKindAndAttr { key: String },
+}
+
+/// Outcome of an idempotent `AssetStore::upsert` operation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpsertResult {
+    pub record: AssetRecord,
+    pub created: bool,
+}
+
+/// Sort ordering for paginated asset queries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetSortOrder {
+    #[default]
+    UpdatedDesc,
+    TitleAsc,
+    SizeDesc,
+    KindAsc,
+}
+
+impl AssetSortOrder {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UpdatedDesc => "updated_desc",
+            Self::TitleAsc => "title_asc",
+            Self::SizeDesc => "size_desc",
+            Self::KindAsc => "kind_asc",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> AssetResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "updated" | "updated_desc" | "recent" => Ok(Self::UpdatedDesc),
+            "title" | "title_asc" | "name" => Ok(Self::TitleAsc),
+            "size" | "size_desc" => Ok(Self::SizeDesc),
+            "kind" | "kind_asc" => Ok(Self::KindAsc),
+            other => Err(AssetError::Validation(format!(
+                "unknown sort order '{other}' (expected updated_desc, title_asc, size_desc, or kind_asc)"
+            ))),
+        }
+    }
+}
+
+impl std::fmt::Display for AssetSortOrder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// Upsert payload for `AssetStore::link`.
@@ -663,11 +722,37 @@ pub struct AssetQuery {
     #[serde(default)]
     pub status: Option<String>,
     #[serde(default)]
+    pub exclude_status: Vec<String>,
+    #[serde(default)]
     pub tags: Vec<String>,
+    #[serde(default)]
+    pub attr_filters: BTreeMap<String, String>,
     #[serde(default)]
     pub sensitivity: Option<Sensitivity>,
     #[serde(default)]
+    pub sort: AssetSortOrder,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
     pub limit: usize,
+}
+
+/// Dynamic facet counts discovered from a scope store (tags, entity subtypes, and common attr keys).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetScopeFacets {
+    pub total_assets: usize,
+    pub kind_counts: BTreeMap<AssetKind, usize>,
+    pub tag_counts: BTreeMap<String, usize>,
+    pub entity_subtype_counts: BTreeMap<String, usize>,
+    pub top_attr_keys: Vec<String>,
+}
+
+/// Paginated search/browse result paired with total matching count.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetPageResult {
+    pub items: Vec<AssetRecord>,
+    pub total_count: usize,
+    pub top_attr_keys: Vec<String>,
 }
 
 /// Search hit pairing an `AssetRecord` with an optional BM25 rank score.

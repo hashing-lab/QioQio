@@ -55,6 +55,8 @@ enum QuickSearchAction {
     OpenFeedbackModal,
     CloneGitRepo(String),
     OpenModels,
+    OpenSkills,
+    OpenMcp,
     OpenExtensions,
     OpenSettings,
     OpenModulesSettings,
@@ -269,6 +271,32 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         ),
         (
             QuickSearchEntry {
+                id: "act-skills".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Sparkles),
+                title: t(locale, UiText::TabSkills).into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenSkills,
+            },
+            "skill skills skill.md playbook local gateway 技能",
+            false,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-mcp".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Puzzle),
+                title: t(locale, UiText::TabMcp).into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::OpenMcp,
+            },
+            "mcp server servers model context protocol 服务器",
+            false,
+        ),
+        (
+            QuickSearchEntry {
                 id: "act-extensions".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::Blocks),
@@ -277,7 +305,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 trailing_is_shortcut: false,
                 action: QuickSearchAction::OpenExtensions,
             },
-            "extensions agents skills mcp acp 扩展 技能",
+            "extensions agents acp browser endpoints 扩展 智能体 浏览器 端点",
             false,
         ),
         (
@@ -706,6 +734,29 @@ fn execute_quick_search_action(
                 if s.store.http_client.gateway_config().is_some() {
                     s.refresh_gateway_providers(cx);
                     s.refresh_gateway_control(cx);
+                }
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenSkills => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store
+                    .navigate_to_settings_tab(SettingsTab::Skills, timeline_scroll_y, false);
+                s.store.refresh_local_skills();
+                if s.store.http_client.gateway_config().is_some() {
+                    s.refresh_gateway_integrations(cx);
+                }
+                cx.notify();
+            });
+        }
+        QuickSearchAction::OpenMcp => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store
+                    .navigate_to_settings_tab(SettingsTab::Mcp, timeline_scroll_y, false);
+                if s.store.http_client.gateway_config().is_some() {
+                    s.refresh_gateway_integrations(cx);
                 }
                 cx.notify();
             });

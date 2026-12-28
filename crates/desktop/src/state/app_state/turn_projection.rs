@@ -62,11 +62,21 @@ pub(crate) fn merge_work_log_entry(existing: &mut WorkLogEntry, incoming: WorkLo
     } else if existing.target.trim().is_empty() && incoming.kind != ToolKind::Mcp {
         existing.kind = incoming.kind;
     }
-    if !incoming.title.trim().is_empty()
+    let incoming_title_trimmed = incoming.title.trim();
+    let incoming_title_unquoted = incoming_title_trimmed.trim_matches('"').trim();
+    let incoming_is_placeholder = incoming_title_unquoted.is_empty()
+        || incoming_title_unquoted.eq_ignore_ascii_case("undefined")
+        || incoming_title_unquoted.eq_ignore_ascii_case("null");
+    if !incoming_is_placeholder
         && (existing.title.trim().is_empty()
             || incoming.status == ToolStatus::Running
             || existing.title.eq_ignore_ascii_case("acp_tool")
-            || existing.title.eq_ignore_ascii_case("tool"))
+            || existing.title.eq_ignore_ascii_case("tool")
+            || existing
+                .title
+                .trim()
+                .trim_matches('"')
+                .eq_ignore_ascii_case("undefined"))
     {
         existing.title = incoming.title;
     }

@@ -298,7 +298,7 @@ impl DesktopStore {
 
     pub fn delete_assets_batch_with_options(
         &mut self,
-        scope: AssetScope,
+        fallback_scope: AssetScope,
         asset_ids: &[String],
         delete_source_files: bool,
     ) -> Result<usize, String> {
@@ -306,87 +306,89 @@ impl DesktopStore {
         if asset_ids.is_empty() {
             return Ok(0);
         }
-        let Some(dir) = self.resolved_asset_dir(scope) else {
-            let msg = format!("no asset directory available for scope '{scope}'");
-            self.assets.last_error = Some(msg.clone());
-            self.push_toast(
-                ToastLevel::Error,
-                tr(locale, "Failed to delete assets", "批量删除资产失败"),
-                Some(msg.clone()),
-            );
-            return Err(msg);
-        };
-        if !AssetSpacePaths::db_path(&dir).exists() {
-            let msg = format!("asset store not initialized for scope '{scope}'");
-            self.assets.last_error = Some(msg.clone());
-            self.push_toast(
-                ToastLevel::Error,
-                tr(locale, "Failed to delete assets", "批量删除资产失败"),
-                Some(msg.clone()),
-            );
-            return Err(msg);
+
+        // Group IDs by their real owning scope so batch delete works across `All` view too.
+        let mut by_scope: std::collections::BTreeMap<AssetScope, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for id in asset_ids {
+            let sc = self
+                .assets
+                .items
+                .iter()
+                .find(|r| &r.id == id)
+                .map(|r| r.scope)
+                .unwrap_or(fallback_scope);
+            by_scope.entry(sc).or_default().push(id.clone());
         }
-        let store = match AssetStore::open(&dir, scope) {
-            Ok(s) => s,
-            Err(err) => {
-                let msg = err.to_string();
-                self.assets.last_error = Some(msg.clone());
-                self.push_toast(
-                    ToastLevel::Error,
-                    tr(locale, "Failed to delete assets", "批量删除资产失败"),
-                    Some(msg.clone()),
-                );
-                return Err(msg);
-            }
-        };
 
         let mut deleted = 0usize;
         let mut ext_ref_removed = 0usize;
         let mut source_files_trashed = 0usize;
         let mut source_files_deleted = 0usize;
         let mut last_err: Option<String> = None;
-        for id in asset_ids {
-            let existing = store.get(id).ok();
-            let is_ext_ref = existing
-                .as_ref()
-                .is_some_and(|r| r.storage_mode == StorageMode::ExternalRef);
-            let ext_path = existing
-                .as_ref()
-                .filter(|r| r.storage_mode == StorageMode::ExternalRef)
-                .and_then(|r| r.external_path.as_deref())
-                .map(std::path::PathBuf::from);
-            match store.delete(id) {
-                Ok(()) => {
-                    deleted += 1;
-                    if is_ext_ref {
-                        ext_ref_removed += 1;
-                    }
-                    if delete_source_files
-                        && let Some(ref p) = ext_path
-                    {
-                        match remove_external_source_file(p) {
-                            Ok(ExternalFileRemoval::MovedToTrash) => source_files_trashed += 1,
-                            Ok(ExternalFileRemoval::DeletedPermanently) => {
-                                source_files_deleted += 1
-                            }
-                            Ok(ExternalFileRemoval::AlreadyMissing) => {}
-                            Err(err) => last_err = Some(err),
-                        }
-                    }
-                    self.assets.selected_asset_ids.remove(id);
-                    if self.assets.selected_asset_id.as_deref() == Some(id.as_str()) {
-                        self.assets.selected_asset_id = None;
-                        self.assets.selected_detail = None;
-                    }
-                    if self.assets.editing_asset_id.as_deref() == Some(id.as_str()) {
-                        self.assets.editing_asset_id = None;
-                    }
-                    if self.assets.selection_anchor_id.as_deref() == Some(id.as_str()) {
-                        self.assets.selection_anchor_id = None;
-                    }
-                }
+
+        for (scope, scoped_ids) in by_scope {
+            let Some(dir) = self.resolved_asset_dir(scope) else {
+                last_err = Some(format!("no asset directory available for scope '{scope}'"));
+                continue;
+            };
+            if !AssetSpacePaths::db_path(&dir).exists() {
+                last_err = Some(format!("asset store not initialized for scope '{scope}'"));
+                continue;
+            }
+            let store = match AssetStore::open(&dir, scope) {
+                Ok(s) => s,
                 Err(err) => {
                     last_err = Some(err.to_string());
+                    continue;
+                }
+            };
+
+            for id in &scoped_ids {
+                let existing = store.get(id).ok();
+                let is_ext_ref = existing
+                    .as_ref()
+                    .is_some_and(|r| r.storage_mode == StorageMode::ExternalRef);
+                let ext_path = existing
+                    .as_ref()
+                    .filter(|r| r.storage_mode == StorageMode::ExternalRef)
+                    .and_then(|r| r.external_path.as_deref())
+                    .map(std::path::PathBuf::from);
+                match store.delete(id) {
+                    Ok(()) => {
+                        deleted += 1;
+                        if is_ext_ref {
+                            ext_ref_removed += 1;
+                        }
+                        if delete_source_files
+                            && let Some(ref p) = ext_path
+                        {
+                            match remove_external_source_file(p) {
+                                Ok(ExternalFileRemoval::MovedToTrash) => source_files_trashed += 1,
+                                Ok(ExternalFileRemoval::DeletedPermanently) => {
+                                    source_files_deleted += 1
+                                }
+                                Ok(ExternalFileRemoval::AlreadyMissing) => {}
+                                Err(err) => last_err = Some(err),
+                            }
+                        }
+                        self.assets.selected_asset_ids.remove(id);
+                        if self.assets.selected_asset_id.as_deref() == Some(id.as_str()) {
+                            self.assets.selected_asset_id = None;
+                            self.assets.selected_asset_scope = None;
+                            self.assets.selected_detail = None;
+                        }
+                        if self.assets.editing_asset_id.as_deref() == Some(id.as_str()) {
+                            self.assets.editing_asset_id = None;
+                            self.assets.editor_modal = None;
+                        }
+                        if self.assets.selection_anchor_id.as_deref() == Some(id.as_str()) {
+                            self.assets.selection_anchor_id = None;
+                        }
+                    }
+                    Err(err) => {
+                        last_err = Some(err.to_string());
+                    }
                 }
             }
         }
@@ -516,6 +518,7 @@ impl DesktopStore {
         }
 
         self.assets.last_error = None;
+        self.refresh_assets_snapshot();
         let title = match locale {
             Locale::ZhCn => format!("已晋升 {promoted} 项资产至 {target_scope}"),
             Locale::EnUs => format!("Promoted {promoted} asset(s) to {target_scope}"),
@@ -531,7 +534,6 @@ impl DesktopStore {
     pub fn insert_assets_into_chat_batch(&mut self, asset_ids: &[String]) -> usize {
         let locale = self.active_locale();
         let wanted: HashSet<&str> = asset_ids.iter().map(String::as_str).collect();
-        let scope_root = self.resolved_asset_dir(self.assets.scope);
         let records: Vec<AssetRecord> = self
             .assets
             .items
@@ -543,6 +545,7 @@ impl DesktopStore {
             return 0;
         }
         for rec in &records {
+            let scope_root = self.resolved_asset_dir(rec.scope);
             let local_path = scope_root
                 .as_deref()
                 .and_then(|root| rec.resolved_local_path(root));

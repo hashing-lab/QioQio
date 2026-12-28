@@ -425,7 +425,7 @@ fn classify_tool_kind(tool_name: &str) -> ToolKind {
         || lower.contains("agent")
     {
         ToolKind::SubAgent
-    } else if lower.contains("mcp") {
+    } else if lower.contains("mcp") || lower.contains("fetch") {
         ToolKind::Mcp
     } else {
         ToolKind::Bash
@@ -435,6 +435,18 @@ fn classify_tool_kind(tool_name: &str) -> ToolKind {
 fn extract_bridge_tool_target(kind: ToolKind, arguments: &serde_json::Value) -> String {
     if kind == ToolKind::Blackboard {
         for field in ["key", "prefix", "id", "name", "target"] {
+            if let Some(val) = arguments
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return val.to_owned();
+            }
+        }
+    }
+    if matches!(kind, ToolKind::Search | ToolKind::Mcp) {
+        for field in ["query", "Query", "task", "url", "URL", "pattern", "path"] {
             if let Some(val) = arguments
                 .get(field)
                 .and_then(serde_json::Value::as_str)

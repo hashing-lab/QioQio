@@ -7,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use qioqio_assets::{
     AssetError, AssetGraphDirection, AssetGraphQuery, AssetKind, AssetMatrixQuery,
     AssetMatrixSummary, AssetPathQuery, AssetQuery, AssetRecord, AssetScope, AssetSpacePaths,
-    AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity, UpdateAssetInput,
+    AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity, StructuredFormat,
+    StructuredImportSpec, UpdateAssetInput, UpsertMatchPolicy, export_records_csv,
+    export_records_jsonl, parse_structured_file,
 };
 use qioqio_facts::{
     AnalysisAspect, EvidenceKind, EvidenceRelation, FactKind, FactStore, NewEvidenceInput,
@@ -15,7 +17,9 @@ use qioqio_facts::{
 };
 use serde_json::{Value, json};
 
-use crate::commands::{AssetArgs, AssetCommand, AssetPutArgs, AssetUpdateArgs};
+use crate::commands::{
+    AssetArgs, AssetCommand, AssetExportArgs, AssetImportArgs, AssetPutArgs, AssetUpdateArgs,
+};
 
 fn resolve_paths(args: &AssetArgs) -> Result<AssetSpacePaths> {
     let workdir = if args.workdir.as_os_str().is_empty() {
@@ -121,6 +125,8 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 tags,
                 status,
                 sensitivity: sens_raw,
+                upsert,
+                upsert_attr,
             } = *boxed;
 
             let scope = AssetScope::parse_strict(&scope_raw)?;
@@ -172,16 +178,32 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
 
             let dir = dir_for_scope(&paths, scope)?;
             let store = AssetStore::open(&dir, scope)?;
-            let created = store.put(input)?;
-            Ok(json!({
-                "asset": asset_json_with_path(&created, &store),
-                "store_dir": dir,
-            }))
+            if upsert || upsert_attr.is_some() {
+                let policy = match upsert_attr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(key) => UpsertMatchPolicy::ByKindAndAttr {
+                        key: key.to_owned(),
+                    },
+                    None => UpsertMatchPolicy::ByKindAndTitle,
+                };
+                let res = store.upsert(input, &policy)?;
+                Ok(json!({
+                    "asset": asset_json_with_path(&res.record, &store),
+                    "created": res.created,
+                    "store_dir": dir,
+                }))
+            } else {
+                let created = store.put(input)?;
+                Ok(json!({
+                    "asset": asset_json_with_path(&created, &store),
+                    "store_dir": dir,
+                }))
+            }
         }
         AssetCommand::Update(boxed) => {
             let AssetUpdateArgs {
                 asset_id,
                 scope: scope_raw,
+                kind: kind_raw,
                 title,
                 summary,
                 content,
@@ -192,6 +214,10 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 sensitivity: sens_raw,
             } = *boxed;
             let scope = AssetScope::parse_strict(&scope_raw)?;
+            let kind = kind_raw
+                .as_deref()
+                .map(AssetKind::parse_strict)
+                .transpose()?;
             let sensitivity = sens_raw
                 .as_deref()
                 .map(Sensitivity::parse_strict)
@@ -219,6 +245,7 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
             let store = AssetStore::open(&dir, scope)?;
             let updated = store.update(UpdateAssetInput {
                 id: asset_id,
+                kind,
                 title,
                 summary,
                 inline_text: content.map(Some),
@@ -286,6 +313,7 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 tags,
                 sensitivity: sens_filter,
                 limit,
+                ..Default::default()
             };
             let mut merged: Vec<(Option<f64>, AssetRecord, Value)> = Vec::new();
             for (_sc, store) in &stores {
@@ -645,6 +673,133 @@ pub async fn exec_asset(args: AssetArgs) -> Result<Value> {
                 "deleted": true,
                 "asset_id": asset_id,
                 "scope": sc,
+            }))
+        }
+        AssetCommand::Import(boxed) => {
+            let AssetImportArgs {
+                file,
+                scope: scope_raw,
+                format: fmt_raw,
+                template,
+                kind: kind_raw,
+                title_col,
+                subtype,
+                dedup_attr,
+                tags,
+            } = *boxed;
+            let scope = AssetScope::parse_strict(&scope_raw)?;
+            let fmt = StructuredFormat::parse_strict(&fmt_raw)?;
+            let resolved_file = resolve_input_file_path(&file, &workdir);
+            let table = parse_structured_file(&resolved_file, fmt)
+                .with_context(|| format!("parse structured file '{}'", resolved_file.display()))?;
+
+            let spec = if let Some(tpl_path) = template {
+                let resolved_tpl = resolve_input_file_path(&tpl_path, &workdir);
+                let raw_tpl = std::fs::read_to_string(&resolved_tpl)
+                    .with_context(|| format!("read template '{}'", resolved_tpl.display()))?;
+                serde_json::from_str::<StructuredImportSpec>(&raw_tpl)
+                    .with_context(|| format!("parse template '{}'", resolved_tpl.display()))?
+            } else {
+                let kind = AssetKind::parse_strict(&kind_raw)?;
+                let col = title_col
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| table.columns.first().cloned())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("structured input has no columns; pass --title-col or --template")
+                    })?;
+                StructuredImportSpec::simple_table(kind, col, subtype, dedup_attr, Vec::new(), tags)
+            };
+
+            let dir = dir_for_scope(&paths, scope)?;
+            let store = AssetStore::open(&dir, scope)?;
+            let report = store.import_structured_table(&table, &spec)?;
+            Ok(json!({
+                "scope": scope,
+                "store_dir": dir,
+                "columns": table.columns,
+                "report": report,
+            }))
+        }
+        AssetCommand::Export(boxed) => {
+            let AssetExportArgs {
+                out,
+                scope: scope_raw,
+                format: fmt_raw,
+                kind: kind_raw,
+                attrs,
+                tags,
+                root,
+                max_depth,
+                columns,
+                include_secrets,
+            } = *boxed;
+            let kind_filter = kind_raw
+                .as_deref()
+                .map(AssetKind::parse_strict)
+                .transpose()?;
+            let mut attr_filters = BTreeMap::new();
+            for pair in attrs {
+                let Some((k, v)) = pair.split_once('=') else {
+                    bail!("--attr must be formatted as key=value (got '{pair}')");
+                };
+                attr_filters.insert(k.trim().to_owned(), v.trim().to_owned());
+            }
+            let stores = open_target_scopes(&paths, &scope_raw)?;
+            let mut records: Vec<AssetRecord> = Vec::new();
+            let q = AssetQuery {
+                kind: kind_filter,
+                tags,
+                attr_filters,
+                limit: 5000,
+                ..Default::default()
+            };
+            for (_sc, store) in &stores {
+                let mut matched = store.search(&q)?;
+                if let Some(root_id) = root.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    match store.graph(&AssetGraphQuery {
+                        root_id: Some(root_id.to_owned()),
+                        direction: AssetGraphDirection::Both,
+                        max_depth,
+                        max_nodes: 512,
+                        ..Default::default()
+                    }) {
+                        Ok(g) => {
+                            let ids: std::collections::HashSet<String> =
+                                g.nodes.into_iter().map(|n| n.id).collect();
+                            matched.retain(|r| ids.contains(&r.id));
+                        }
+                        Err(AssetError::NotFound(_)) => continue,
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                records.extend(matched);
+            }
+            let fmt_lower = fmt_raw.trim().to_ascii_lowercase();
+            let (payload, skipped_secrets) = match fmt_lower.as_str() {
+                "csv" => export_records_csv(&records, &columns, include_secrets),
+                "jsonl" | "ndjson" => export_records_jsonl(&records, include_secrets),
+                other => bail!("unsupported export format '{other}' (expected csv or jsonl)"),
+            };
+            let dest = if out.is_absolute() {
+                out
+            } else {
+                workdir.join(out)
+            };
+            if let Some(parent) = dest.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dest, payload)?;
+            let exported_count = records.len().saturating_sub(skipped_secrets);
+            Ok(json!({
+                "out": dest,
+                "format": fmt_lower,
+                "exported": exported_count,
+                "skipped_secrets": skipped_secrets,
             }))
         }
     }

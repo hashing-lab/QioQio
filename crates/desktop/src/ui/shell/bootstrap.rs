@@ -252,6 +252,20 @@ impl DesktopShell {
                 "搜索模块 M01–M16…",
             ))
         });
+        let skills_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search skills by name, description, or source...",
+                "按名称、描述或来源搜索 Skill…",
+            ))
+        });
+        let mcp_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                initial_locale,
+                "Search MCP servers by name, transport, or endpoint...",
+                "按名称、传输方式或地址搜索 MCP 服务器…",
+            ))
+        });
         let file_tree_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(initial_locale, UiText::FileTreeSearchPlaceholder))
@@ -292,8 +306,8 @@ impl DesktopShell {
         let assets_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Search assets by title, summary, tags, or attributes...",
-                "按标题、摘要、标签或属性搜索资产…",
+                "Search title, tags, or attr:key=value...",
+                "搜索标题、标签，或输入 attr:key=value…",
             ))
         });
         let summary_quick_add_input = cx.new(|cx| {
@@ -436,6 +450,36 @@ impl DesktopShell {
                     let val = input.read(cx).value().to_string();
                     st_mod_search.update(cx, |s, cx| {
                         s.store.modules_search_query = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_skills_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &skills_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_skills_search.update(cx, |s, cx| {
+                        s.store.skills_search_query = val;
+                        cx.notify();
+                    });
+                }
+            },
+        ));
+
+        let st_mcp_search = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &mcp_search_input,
+            window,
+            move |_, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    let val = input.read(cx).value().to_string();
+                    st_mcp_search.update(cx, |s, cx| {
+                        s.store.mcp_search_query = val;
                         cx.notify();
                     });
                 }
@@ -1004,6 +1048,8 @@ impl DesktopShell {
             new_branch_input,
             ui_font_search_input,
             modules_search_input,
+            skills_search_input,
+            mcp_search_input,
             file_tree_search_input,
             diff_filter_input,
             diff_review_note_input,

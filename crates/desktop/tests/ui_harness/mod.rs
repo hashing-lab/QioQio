@@ -545,6 +545,8 @@ impl UiDriver {
                 if matches!(
                     cur_tab,
                     qioqio_desktop::state::SettingsTab::ModelProviders
+                        | qioqio_desktop::state::SettingsTab::Skills
+                        | qioqio_desktop::state::SettingsTab::Mcp
                         | qioqio_desktop::state::SettingsTab::Extensions
                 ) {
                     let lbl = qioqio_desktop::state::SettingsTab::General.label_for(locale);

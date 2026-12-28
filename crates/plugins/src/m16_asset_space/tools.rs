@@ -828,6 +828,7 @@ impl AssetWriteTool {
 
         let input = UpdateAssetInput {
             id: asset_id,
+            kind: None,
             title,
             summary,
             inline_text,
@@ -1287,6 +1288,7 @@ impl AssetSearchTool {
             tags: opt_str_vec(args, "tags"),
             sensitivity,
             limit,
+            ..Default::default()
         };
 
         let mut merged: Vec<(Option<f64>, String, String, Value)> = Vec::new();

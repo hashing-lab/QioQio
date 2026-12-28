@@ -207,6 +207,7 @@ impl AcpAgentAdapter {
                 let mut accumulated = String::new();
                 let mut total_usage = TokenUsage::default();
                 let mut last_cumulative = TokenUsage::default();
+                let mut last_non_cum: Option<(TokenUsage, std::time::Instant)> = None;
                 let mut tool_steps: usize = 0;
                 let mut last_permission_denial: Option<String> = None;
                 let mut supervisor_triggered = false;
@@ -297,11 +298,41 @@ impl AcpAgentAdapter {
                         context_size,
                         is_provider_usage,
                     } => {
+                        let now = std::time::Instant::now();
                         let delta = if cumulative {
                             let d = usage_delta(&usage, &last_cumulative);
                             merge_usage_max(&mut last_cumulative, &usage);
                             d
+                        } else if let Some((prev, prev_at)) = last_non_cum
+                            && now.duration_since(prev_at) <= std::time::Duration::from_secs(3)
+                            && usage.input_tokens == prev.input_tokens
+                            && usage.output_tokens == prev.output_tokens
+                            && (usage == prev
+                                || usage.cached_tokens > prev.cached_tokens
+                                || usage.reasoning_tokens > prev.reasoning_tokens
+                                || usage.cache_creation_tokens > prev.cache_creation_tokens)
+                        {
+                            // Many ACP adapters emit an immediate per-step `UsageUpdate` with
+                            // `cached_tokens=0` followed shortly by an enriched revision for the
+                            // exact same model call. Merge only the newly reported cache/reasoning
+                            // breakdown instead of double-counting `input_tokens`/`output_tokens`.
+                            let enriched = TokenUsage {
+                                input_tokens: 0,
+                                output_tokens: 0,
+                                cached_tokens: usage.cached_tokens.saturating_sub(prev.cached_tokens),
+                                cache_creation_tokens: usage
+                                    .cache_creation_tokens
+                                    .saturating_sub(prev.cache_creation_tokens),
+                                reasoning_tokens: usage
+                                    .reasoning_tokens
+                                    .saturating_sub(prev.reasoning_tokens),
+                            };
+                            last_non_cum = Some((usage, now));
+                            enriched
                         } else {
+                            if usage != TokenUsage::default() {
+                                last_non_cum = Some((usage, now));
+                            }
                             usage
                         };
                         if delta != TokenUsage::default() {
@@ -315,10 +346,13 @@ impl AcpAgentAdapter {
                             is_provider_usage,
                         })
                         .await;
-                        let used = total_usage.total_tokens();
+                        // Align with Native `DefaultSessionState::record_usage`: count
+                        // cache-discounted effective budget tokens so high-cache multi-step ACP
+                        // turns are not killed prematurely by raw repeated prompt tokens.
+                        let used = total_usage.effective_budget_tokens();
                         if max_tokens > 0 && used >= max_tokens {
                             let _ = budget_tx.send(Some(format!(
-                                "max_tokens ({max_tokens}) exceeded: {used} tokens used"
+                                "max_tokens ({max_tokens}) exceeded: {used} effective tokens used"
                             )));
                         }
                     }
@@ -491,14 +525,14 @@ impl AcpAgentAdapter {
             });
         }
 
-        let used_total = used_tokens.total_tokens();
+        let used_total = used_tokens.effective_budget_tokens();
         let token_budget_reason = slot
             .token_budget_reason
             .or_else(|| budget_rx.borrow().clone())
             .or_else(|| {
                 if max_tokens > 0 && used_total >= max_tokens {
                     Some(format!(
-                        "max_tokens ({max_tokens}) exceeded: {used_total} tokens used"
+                        "max_tokens ({max_tokens}) exceeded: {used_total} effective tokens used"
                     ))
                 } else {
                     None
@@ -552,7 +586,7 @@ impl AcpAgentAdapter {
         }
 
         let stop_reason = slot.stop_reason.unwrap_or(StopReason::EndTurn);
-        if matches!(stop_reason, StopReason::Cancelled) {
+        if matches!(stop_reason, StopReason::Cancelled) && last_permission_denial.is_none() {
             let _ = ctx.session.set_status(SessionStatus::Cancelled).await;
             return Err(CoreError::Cancelled);
         }
@@ -592,7 +626,20 @@ impl AcpAgentAdapter {
                     reason: "ACP agent refused task".to_owned(),
                 },
             ),
-            StopReason::Cancelled => (false, RunTermination::Cancelled),
+            StopReason::Cancelled => {
+                if let Some(deny_reason) = last_permission_denial {
+                    (
+                        false,
+                        RunTermination::Blocked {
+                            reason: format!(
+                                "ACP agent cancelled turn after permission denial: {deny_reason}"
+                            ),
+                        },
+                    )
+                } else {
+                    (false, RunTermination::Cancelled)
+                }
+            }
             other => (
                 false,
                 RunTermination::Blocked {

@@ -386,4 +386,19 @@ fn role_binding_accepts_acp_template_shorthand_and_preserves_explicit_override()
     let mut cli_bad = CliOverrides::default();
     cli_bad.apply_expr("roles.reviewer.executor=acp:").unwrap();
     assert!(ProfileLoader::load(None, None, None, Some(&cli_bad)).is_err());
+
+    // 4. `acp:codebuddy` resolves cleanly to official `codebuddy --acp`.
+    let mut cli_cb = CliOverrides::default();
+    cli_cb
+        .apply_expr("roles.worker.executor=acp:codebuddy")
+        .expect("acp:codebuddy shorthand must parse");
+    let loaded_cb = ProfileLoader::load(None, None, None, Some(&cli_cb))
+        .expect("acp:codebuddy must deserialize and validate");
+    let worker_cb = &loaded_cb.roles["worker"];
+    assert_eq!(worker_cb.executor, qioqio_core::ExecutorKindTag::Acp);
+    assert_eq!(worker_cb.acp_template.as_deref(), Some("codebuddy"));
+    let resolved_cb = worker_cb.resolve_acp(&loaded_cb.acp_templates).unwrap();
+    assert_eq!(resolved_cb.adapter_name.as_deref(), Some("codebuddy-acp"));
+    assert_eq!(resolved_cb.acp_command.as_deref(), Some("codebuddy"));
+    assert_eq!(resolved_cb.effective_acp_args(), &["--acp".to_owned()]);
 }

@@ -323,7 +323,9 @@ impl DesktopStore {
                         ],
                     };
                 }
-                AgentBackend::Native | AgentBackend::AcpAntigravity => {}
+                AgentBackend::Native
+                | AgentBackend::AcpAntigravity
+                | AgentBackend::AcpCodeBuddy => {}
             }
         }
 

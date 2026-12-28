@@ -58,6 +58,7 @@ pub const fn default_handle_for_backend(backend: AgentBackend) -> &'static str {
         AgentBackend::AcpCodex => "codex",
         AgentBackend::AcpAntigravity => "antigravity",
         AgentBackend::AcpZcode => "zcode",
+        AgentBackend::AcpCodeBuddy => "codebuddy",
         AgentBackend::AcpPi => "pi",
     }
 }
@@ -472,6 +473,7 @@ fn backend_from_executor_str(executor: &str) -> AgentBackend {
         "acp:codex" => AgentBackend::AcpCodex,
         "acp:antigravity" => AgentBackend::AcpAntigravity,
         "acp:zcode" => AgentBackend::AcpZcode,
+        "acp:codebuddy" => AgentBackend::AcpCodeBuddy,
         "acp:pi" => AgentBackend::AcpPi,
         _ => AgentBackend::Native,
     }

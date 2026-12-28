@@ -333,9 +333,10 @@ impl AcpPolicyGuard {
                 ),
             };
         }
+        let is_pure_web = Self::is_pure_web_fetch_or_search(view);
         if is_cmd
             || Self::raw_input_has_command_payload(view.raw_input.as_ref())
-            || Self::has_shell_metacharacters(&view.title)
+            || (!is_pure_web && Self::has_shell_metacharacters(&view.title))
             || view
                 .tool_name
                 .as_deref()
@@ -348,7 +349,7 @@ impl AcpPolicyGuard {
                 ),
             };
         }
-        if self.matches_regexes(&self.high_risk_regexes, view) {
+        if !is_pure_web && self.matches_regexes(&self.high_risk_regexes, view) {
             return AcpPermissionDecision::Deny {
                 reason: format!(
                     "fail-closed policy ApproveSafeOnly denied high-risk command '{}'",
@@ -356,10 +357,10 @@ impl AcpPolicyGuard {
                 ),
             };
         }
-        if let Err(reason) = self.check_m10_hard_blocks(view, is_cmd, is_bb) {
+        if let Err(reason) = self.check_m10_hard_blocks_for(view, is_cmd, is_write, is_bb) {
             return AcpPermissionDecision::Deny { reason };
         }
-        if is_safe_permission_request(view) {
+        if is_safe_permission_request(view) || self.is_safe_web_fetch(view) {
             AcpPermissionDecision::Approve {
                 prefer_always: false,
             }
@@ -430,12 +431,14 @@ impl AcpPolicyGuard {
                 ),
             };
         }
-        let paths = match self.check_m10_hard_blocks(view, is_cmd, is_bb) {
+        let paths = match self.check_m10_hard_blocks_for(view, is_cmd, is_write, is_bb) {
             Ok(p) => p,
             Err(reason) => return AcpPermissionDecision::Deny { reason },
         };
 
-        if self.matches_regexes(&self.high_risk_regexes, view) {
+        if !Self::is_pure_web_fetch_or_search(view)
+            && self.matches_regexes(&self.high_risk_regexes, view)
+        {
             return AcpPermissionDecision::Deny {
                 reason: format!(
                     "fail-closed ApproveBlackboardAndWorkspace denied high-risk command '{}'",
@@ -487,7 +490,7 @@ impl AcpPolicyGuard {
             };
         }
 
-        if is_read {
+        if is_read || self.is_safe_web_fetch(view) {
             return AcpPermissionDecision::Approve {
                 prefer_always: false,
             };
@@ -526,7 +529,9 @@ impl AcpPolicyGuard {
                 };
             }
         } else {
-            if self.matches_regexes(&self.high_risk_regexes, &view) {
+            if !Self::is_pure_web_fetch_or_search(&view)
+                && self.matches_regexes(&self.high_risk_regexes, &view)
+            {
                 return AcpPermissionDecision::Deny {
                     reason: format!(
                         "fail-closed DelegateHitl blocked high-risk command '{}'",
@@ -552,7 +557,7 @@ impl AcpPolicyGuard {
 
             let (is_bb, is_bb_read_only, is_cmd, is_write, is_read) =
                 self.classify_request(&view);
-            let paths = match self.check_m10_hard_blocks(&view, is_cmd, is_bb) {
+            let paths = match self.check_m10_hard_blocks_for(&view, is_cmd, is_write, is_bb) {
                 Ok(p) => p,
                 Err(reason) => return AcpPermissionDecision::Deny { reason },
             };
@@ -593,7 +598,7 @@ impl AcpPolicyGuard {
                 }
             }
 
-            if is_read
+            if (is_read
                 && (!is_bb || is_bb_read_only)
                 && !is_cmd
                 && !Self::raw_input_has_command_payload(view.raw_input.as_ref())
@@ -602,7 +607,8 @@ impl AcpPolicyGuard {
                     .tool_name
                     .as_deref()
                     .is_some_and(Self::has_shell_metacharacters)
-                && view.is_safe_read_only()
+                && view.is_safe_read_only())
+                || (!is_bb && self.is_safe_web_fetch(&view))
             {
                 return AcpPermissionDecision::Approve {
                     prefer_always: false,

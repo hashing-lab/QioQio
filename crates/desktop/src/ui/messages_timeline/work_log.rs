@@ -275,6 +275,13 @@ fn strip_leading_action_prefix<'a>(raw: &'a str, prefixes: &[&str]) -> Option<&'
 fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
     let is_running = entry.status == ToolStatus::Running;
     let is_screenshot = entry.title.eq_ignore_ascii_case("screenshot");
+    let is_web_fetch = {
+        let lower = entry.title.trim().to_ascii_lowercase();
+        matches!(lower.as_str(), "webfetch" | "web_fetch" | "fetch")
+            || (entry.kind == ToolKind::Mcp
+                && (entry.target.trim().starts_with("http://")
+                    || entry.target.trim().starts_with("https://")))
+    };
     let verb = if matches!(entry.status, ToolStatus::Cancelled | ToolStatus::Unconfirmed | ToolStatus::Failed) {
         entry.status.label_for(locale)
     } else if is_screenshot {
@@ -283,6 +290,13 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
             (Locale::ZhCn, false) => "已截图",
             (Locale::EnUs, true) => "Capturing",
             (Locale::EnUs, false) => "Captured",
+        }
+    } else if is_web_fetch {
+        match (locale, is_running) {
+            (Locale::ZhCn, true) => "正在抓取",
+            (Locale::ZhCn, false) => "已抓取",
+            (Locale::EnUs, true) => "Fetching",
+            (Locale::EnUs, false) => "Fetched",
         }
     } else { match (locale, entry.kind, is_running) {
         (Locale::ZhCn, ToolKind::Read, true) => "正在读取",
@@ -340,10 +354,21 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
                 | "grep"
                 | "search"
                 | "web_search"
+                | "websearch"
                 | "web_fetch"
+                | "webfetch"
+                | "toolsearch"
+                | "tool_search"
+                | "fetch"
                 | "screenshot"
                 | "acp_tool"
                 | "tool"
+                | "deferexecutetool"
+                | "defer_execute_tool"
+                | "execute_deferred_tool"
+                | "undefined"
+                | "\"undefined\""
+                | "null"
         );
 
     let fallback_target = short_tool_target(
@@ -372,23 +397,72 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
         ToolKind::Blackboard | ToolKind::Mcp => None,
     };
 
+    let raw_title_clean = if entry.kind == ToolKind::Bash {
+        raw_title.trim_matches('`').trim()
+    } else {
+        raw_title
+    };
     let bash_title_is_truncated_target = entry.kind == ToolKind::Bash
         && !entry.target.trim().is_empty()
-        && !raw_title.is_empty()
-        && (raw_title == entry.target.trim() || entry.target.trim().starts_with(raw_title));
+        && !raw_title_clean.is_empty()
+        && (raw_title_clean == entry.target.trim()
+            || entry.target.trim().starts_with(raw_title_clean));
+
+    let single_line = |s: &str, max_chars: usize| -> String {
+        let trimmed = if entry.kind == ToolKind::Bash {
+            s.trim().trim_matches('`').trim()
+        } else {
+            s.trim()
+        };
+        let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+        let first = lines.next().unwrap_or("");
+        let has_more = lines.next().is_some();
+        let clipped = short_str(first, max_chars);
+        if has_more && !clipped.ends_with('…') {
+            format!("{clipped}…")
+        } else {
+            clipped
+        }
+    };
 
     let target = if entry.kind == ToolKind::Bash && entry.target.trim().is_empty() && is_generic_name {
         tr(locale, "Preparing command…", "正在准备命令…").to_owned()
     } else if bash_title_is_truncated_target && !fallback_target.is_empty() {
-        fallback_target
+        single_line(&fallback_target, 160)
     } else if let Some(rest) = stripped_title {
-        short_str(rest, 120)
+        single_line(rest, 120)
     } else if !is_generic_name {
-        short_str(raw_title, 120)
+        let cleaned = if entry.kind == ToolKind::Search || is_web_fetch {
+            raw_title_clean.trim_matches('"').trim()
+        } else {
+            raw_title_clean
+        };
+        single_line(if cleaned.is_empty() { raw_title_clean } else { cleaned }, 120)
     } else if !fallback_target.is_empty() {
-        fallback_target
-    } else if !raw_title.is_empty() {
-        raw_title.to_owned()
+        let cleaned = if entry.kind == ToolKind::Search || is_web_fetch {
+            fallback_target.trim().trim_matches('"').trim().to_owned()
+        } else {
+            fallback_target
+        };
+        if cleaned.is_empty() {
+            tr(locale, "step", "步骤").to_owned()
+        } else {
+            single_line(&cleaned, 160)
+        }
+    } else if !raw_title_clean.is_empty()
+        && !matches!(
+            lower_title.as_str(),
+            "undefined"
+                | "\"undefined\""
+                | "null"
+                | "acp_tool"
+                | "tool"
+                | "deferexecutetool"
+                | "defer_execute_tool"
+                | "execute_deferred_tool"
+        )
+    {
+        single_line(raw_title_clean, 120)
     } else {
         tr(locale, "step", "步骤").to_owned()
     };

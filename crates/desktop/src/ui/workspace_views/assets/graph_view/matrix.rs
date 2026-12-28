@@ -67,6 +67,15 @@ pub(super) fn render_coverage_matrix(
         })
         .collect();
 
+    let show_all_missing = store.assets.matrix_show_all_missing;
+    let total_missing = filtered_missing.len();
+    let visible_missing_cap = if show_all_missing {
+        total_missing
+    } else {
+        48.min(total_missing)
+    };
+    let st_toggle_missing = app_state.clone();
+
     let has_matrix_filter =
         state_filter.is_some() || rel_filter.is_some() || !query_lower.is_empty();
     let st_matrix_reset = app_state.clone();
@@ -366,7 +375,7 @@ pub(super) fn render_coverage_matrix(
                                         filtered_missing.len()
                                     )),
                             )
-                            .children(filtered_missing.into_iter().take(48).enumerate().map(
+                            .children(filtered_missing.into_iter().take(visible_missing_cap).enumerate().map(
                                 |(idx, pair)| {
                                     let src_nav = pair.src_id.clone();
                                     let dst_nav = pair.dst_id.clone();
@@ -469,7 +478,38 @@ pub(super) fn render_coverage_matrix(
                                             }),
                                         )
                                 },
-                            )),
+                            ))
+                            .when(total_missing > 48, |c| {
+                                c.child(
+                                    h_flex().w_full().pt_1().justify_center().child(
+                                        action_button(
+                                            "assets-matrix-toggle-all-missing",
+                                            if show_all_missing {
+                                                tr(locale, "Show fewer", "收起至前 48 条").to_owned()
+                                            } else {
+                                                match locale {
+                                                    Locale::ZhCn => {
+                                                        format!("展开全部 {total_missing} 条候选组合")
+                                                    }
+                                                    Locale::EnUs => {
+                                                        format!("Show all {total_missing} pairs")
+                                                    }
+                                                }
+                                            },
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_toggle_missing.update(cx, |s, cx| {
+                                                s.store.assets.matrix_show_all_missing =
+                                                    !s.store.assets.matrix_show_all_missing;
+                                                cx.notify();
+                                            });
+                                        }),
+                                    ),
+                                )
+                            }),
                     )
                 })
                 .test_support(),

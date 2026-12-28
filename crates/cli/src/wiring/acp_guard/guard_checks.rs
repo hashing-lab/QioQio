@@ -448,10 +448,74 @@ impl AcpPolicyGuard {
             && tokens.windows(kw_toks.len()).any(|w| w == kw_toks.as_slice())
     }
 
+    fn has_non_url_shell_metacharacters(s: &str) -> bool {
+        s.contains("&&")
+            || s.contains("||")
+            || s.contains("$(")
+            || s.contains("${")
+            || s.contains("<(")
+            || s.contains(">(")
+            || s.chars()
+                .any(|c| matches!(c, ';' | '|' | '`' | '>' | '<' | '\n' | '\r'))
+    }
+
+    fn raw_input_has_write_keys(raw_input: Option<&Value>) -> bool {
+        let Some(Value::Object(map)) = raw_input else {
+            return false;
+        };
+        map.keys().any(|k| {
+            matches!(
+                Self::normalize_json_key(k).as_str(),
+                "patch" | "diff" | "edits" | "newtext" | "oldtext" | "content" | "newcontent"
+            )
+        })
+    }
+
+    /// True when the ACP request is a pure read-only web fetch/search tool (such as CodeBuddy's
+    /// `WebFetch` or `WebSearch`) with no command/write payload or filesystem locations.
+    /// Prevents benign search queries or URLs containing words like `"remove"`, `"write"`, or
+    /// query-string `'&'` from being misclassified as shell/file-write mutations.
+    pub(crate) fn is_pure_web_fetch_or_search(view: &AcpPermissionRequest) -> bool {
+        if !view.locations.is_empty() || Self::contains_docker_sock(view) {
+            return false;
+        }
+        if matches!(
+            view.tool_kind.as_deref().map(str::trim),
+            Some("execute" | "edit" | "delete" | "move")
+        ) {
+            return false;
+        }
+        if Self::has_non_url_shell_metacharacters(&view.title)
+            || view
+                .tool_name
+                .as_deref()
+                .is_some_and(Self::has_shell_metacharacters)
+            || Self::raw_input_has_command_payload(view.raw_input.as_ref())
+            || Self::raw_input_has_write_keys(view.raw_input.as_ref())
+        {
+            return false;
+        }
+        let declared_fetch = view
+            .tool_kind
+            .as_deref()
+            .is_some_and(|k| k.trim().eq_ignore_ascii_case("fetch"));
+        let name_web = view.tool_name.as_deref().is_some_and(|n| {
+            matches!(
+                n.trim().to_ascii_lowercase().as_str(),
+                "webfetch" | "web_fetch" | "websearch" | "web_search" | "fetch"
+            )
+        });
+        declared_fetch || name_web
+    }
+
     pub(crate) fn classify_request(&self, view: &AcpPermissionRequest) -> (bool, bool, bool, bool, bool) {
         let bb_ro_opt = Self::bb_tool_identity(view);
         let is_bb = bb_ro_opt.is_some();
         let is_bb_read_only = bb_ro_opt.unwrap_or(false);
+
+        if !is_bb && Self::is_pure_web_fetch_or_search(view) {
+            return (false, false, false, false, false);
+        }
 
         let haystack = format!(
             "{} {}",
@@ -556,10 +620,34 @@ impl AcpPolicyGuard {
             .any(|s| regexes.iter().any(|re| re.is_match(s)))
     }
 
+    /// Returns `true` for read-only web fetch/search ACP calls (e.g. CodeBuddy `WebFetch` /
+    /// `WebSearch`) when network egress is permitted and the request carries no shell/write
+    /// payload or local filesystem locations. Caller MUST run `check_m10_hard_blocks_for` first.
+    pub(crate) fn is_safe_web_fetch(&self, view: &AcpPermissionRequest) -> bool {
+        if self.enforce_network_scope
+            && self.allowed_domains.is_empty()
+            && self.allowed_cidrs.is_empty()
+        {
+            return false;
+        }
+        Self::is_pure_web_fetch_or_search(view)
+    }
+
+    #[cfg(test)]
     pub(crate) fn check_m10_hard_blocks(
         &self,
         view: &AcpPermissionRequest,
         is_cmd: bool,
+        is_bb: bool,
+    ) -> std::result::Result<Vec<String>, String> {
+        self.check_m10_hard_blocks_for(view, is_cmd, false, is_bb)
+    }
+
+    pub(crate) fn check_m10_hard_blocks_for(
+        &self,
+        view: &AcpPermissionRequest,
+        is_cmd: bool,
+        is_write: bool,
         is_bb: bool,
     ) -> std::result::Result<Vec<String>, String> {
         if Self::contains_docker_sock(view) {
@@ -600,6 +688,24 @@ impl AcpPolicyGuard {
             ));
         }
 
+        let is_benign_runtime_path = |canon: &Path| -> bool {
+            if !self.is_permissive_sandbox || !is_cmd || is_write {
+                return false;
+            }
+            let s = canon.to_string_lossy();
+            s == "/dev/null"
+                || s == "/dev/stdin"
+                || s == "/dev/stdout"
+                || s == "/dev/stderr"
+                || s.starts_with("/usr/bin/")
+                || s.starts_with("/usr/local/bin/")
+                || s.starts_with("/bin/")
+                || s.starts_with("/usr/lib/")
+                || s.starts_with("/usr/share/")
+                || s.starts_with("/etc/ssl/")
+                || s.starts_with("/etc/ca-certificates/")
+        };
+        let allow_outside_read = self.allow_external_reads && !is_write;
         let paths = self.extract_candidate_paths(view, is_cmd, is_bb);
         for raw in &paths {
             let canon = self.resolve_candidate_path(raw).map_err(|err| {
@@ -611,9 +717,16 @@ impl AcpPolicyGuard {
                 ));
             }
             if !self.allowed_roots.iter().any(|root| canon.starts_with(root)) {
-                return Err(format!(
-                    "fail-closed M10 blocked out-of-scope path '{raw}'"
-                ));
+                // Even when external reads are enabled, keep core OS identity files blocked.
+                let canon_s = canon.to_string_lossy();
+                let is_core_os_secret = canon_s == "/etc/passwd"
+                    || canon_s == "/etc/master.passwd"
+                    || canon_s == "/etc/gshadow";
+                if is_core_os_secret || (!allow_outside_read && !is_benign_runtime_path(&canon)) {
+                    return Err(format!(
+                        "fail-closed M10 blocked out-of-scope path '{raw}'"
+                    ));
+                }
             }
         }
 

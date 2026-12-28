@@ -93,6 +93,12 @@ acp_command = "zcode-acp-server"
 acp_args = []
 supports_mcp_injection = true
 
+[acp_templates.codebuddy]
+adapter_name = "codebuddy-acp"
+acp_command = "codebuddy"
+acp_args = ["--acp"]
+supports_mcp_injection = true
+
 [acp_templates.gemini_cli]
 adapter_name = "gemini-cli"
 acp_command = "gemini-cli"

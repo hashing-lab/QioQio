@@ -19,7 +19,8 @@ impl DesktopCatalog for ZhCnCatalog {
             UiText::TabUsageCost => "用量",
 
             UiText::TabExternalAgents => "智能体",
-            UiText::TabSkillsMcp => "技能",
+            UiText::TabSkills => "Skill",
+            UiText::TabMcp => "MCP",
             UiText::TabRemoteExtensions => "扩展",
 
             UiText::TabGeneral => "通用",

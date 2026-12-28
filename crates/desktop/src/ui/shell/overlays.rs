@@ -9,6 +9,7 @@ use crate::state::{
 };
 use crate::state::app_state::RoomMemberModalState;
 use crate::state::app_state::assets::PendingLargeAssetImport;
+use crate::state::{AssetEditorModalState, StructuredImportWizardState};
 use crate::theme::DesktopPalette;
 use crate::ui::attachment_preview::render_attachment_preview_modal;
 use crate::ui::command_palette::render_command_palette;
@@ -22,7 +23,10 @@ use crate::ui::provider_modal::{
 use crate::ui::remote_ssh_modal::render_remote_ssh_modal;
 use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::welcome_view::render_welcome_view;
-use crate::ui::workspace_views::{render_large_asset_import_modal, render_remote_access_modal};
+use crate::ui::workspace_views::{
+    render_asset_editor_modal, render_large_asset_import_modal, render_remote_access_modal,
+    render_structured_import_modal,
+};
 
 use super::DesktopShell;
 use super::consistency_banner::render_runtime_consistency_modal;
@@ -41,6 +45,8 @@ pub struct OverlayState {
     credential_scan_modal_open: bool,
     delete_confirm_modal: Option<DeleteConfirmTarget>,
     pending_large_asset_import: Option<PendingLargeAssetImport>,
+    asset_editor_modal: Option<AssetEditorModalState>,
+    asset_import_wizard: Option<StructuredImportWizardState>,
     attachment_preview: Option<AttachmentPreviewTarget>,
     modules_popup_target: Option<ModulesPopupTarget>,
     room_member_modal: Option<RoomMemberModalState>,
@@ -67,6 +73,8 @@ impl OverlayState {
             || self.credential_scan_modal_open
             || self.delete_confirm_modal.is_some()
             || self.pending_large_asset_import.is_some()
+            || self.asset_editor_modal.is_some()
+            || self.asset_import_wizard.is_some()
             || self.attachment_preview.is_some()
             || self.modules_popup_target.is_some()
             || self.room_member_modal.is_some()
@@ -99,6 +107,8 @@ impl OverlayState {
             credential_scan_modal_open: store.credential_scan_modal_open,
             delete_confirm_modal: store.delete_confirm_modal.clone(),
             pending_large_asset_import: store.assets.pending_large_import.clone(),
+            asset_editor_modal: store.assets.editor_modal.clone(),
+            asset_import_wizard: store.assets.import_wizard.clone(),
             attachment_preview: store.attachment_preview.clone(),
             modules_popup_target: store.modules_popup_target.clone(),
             room_member_modal: store.room_member_modal.clone(),
@@ -135,6 +145,8 @@ impl DesktopShell {
             credential_scan_modal_open,
             delete_confirm_modal,
             pending_large_asset_import,
+            asset_editor_modal,
+            asset_import_wizard,
             attachment_preview,
             modules_popup_target,
             room_member_modal,
@@ -258,6 +270,24 @@ impl DesktopShell {
                     &self.app_state,
                     &pending,
                     palette,
+                    cx,
+                ))
+            })
+            .when_some(asset_editor_modal, |this, draft| {
+                this.child(render_asset_editor_modal(
+                    &self.app_state,
+                    &draft,
+                    palette,
+                    window,
+                    cx,
+                ))
+            })
+            .when_some(asset_import_wizard, |this, wiz| {
+                this.child(render_structured_import_modal(
+                    &self.app_state,
+                    &wiz,
+                    palette,
+                    window,
                     cx,
                 ))
             })

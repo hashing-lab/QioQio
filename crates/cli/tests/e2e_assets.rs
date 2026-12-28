@@ -563,3 +563,120 @@ allow_agent_writes = true
             .any(|t| t["name"].as_str() == Some("asset_search"))
     );
 }
+
+#[test]
+fn cli_asset_structured_import_upsert_and_subgraph_export() {
+    let tmp = TestTempDir::new("structured_import");
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    let csv_path = ws.join("records.csv");
+    std::fs::write(
+        &csv_path,
+        "org,host,endpoint,cert\nOrgA,10.1.0.1,10.1.0.1:443,cert-1\nOrgA,10.1.0.2,10.1.0.2:8443,cert-1\nOrgB,10.2.0.1,10.2.0.1:80,\n",
+    )
+    .unwrap();
+    let tpl_path = ws.join("mapping.json");
+    std::fs::write(
+        &tpl_path,
+        r#"{
+  "name": "org-host-endpoint",
+  "nodes": [
+    {"alias": "org", "kind": "entity", "title_template": "{org}", "subtype": "organization", "attr_columns": ["org"]},
+    {"alias": "host", "kind": "entity", "title_template": "{host}", "subtype": "host", "attr_columns": ["host", "org"]},
+    {"alias": "ep", "kind": "entity", "title_template": "{endpoint}", "subtype": "service", "attr_columns": ["endpoint", "host"]}
+  ],
+  "edges": [
+    {"src_alias": "org", "rel": "owns", "dst_alias": "host", "state": "discovered"},
+    {"src_alias": "host", "rel": "exposes", "dst_alias": "ep", "state": "verified"}
+  ]
+}"#,
+    )
+    .unwrap();
+
+    let imp1 = Command::new(harness_bin())
+        .args([
+            "asset",
+            "--workdir",
+            ws.to_str().unwrap(),
+            "--json",
+            "import",
+            "--file",
+            csv_path.to_str().unwrap(),
+            "--scope",
+            "project",
+            "--template",
+            tpl_path.to_str().unwrap(),
+        ])
+        .env("QIOQIO_HOME", &home)
+        .output()
+        .expect("run asset import #1");
+    assert!(imp1.status.success(), "stderr: {}", String::from_utf8_lossy(&imp1.stderr));
+    let j1: Value = serde_json::from_slice(&imp1.stdout).unwrap();
+    assert_eq!(j1["report"]["nodes_created"], 8);
+    assert_eq!(j1["report"]["edges_upserted"], 6);
+
+    // Re-importing the same CSV must be idempotent (0 new nodes).
+    let imp2 = Command::new(harness_bin())
+        .args([
+            "asset",
+            "--workdir",
+            ws.to_str().unwrap(),
+            "--json",
+            "import",
+            "--file",
+            csv_path.to_str().unwrap(),
+            "--scope",
+            "project",
+            "--template",
+            tpl_path.to_str().unwrap(),
+        ])
+        .env("QIOQIO_HOME", &home)
+        .output()
+        .expect("run asset import #2");
+    assert!(imp2.status.success());
+    let j2: Value = serde_json::from_slice(&imp2.stdout).unwrap();
+    assert_eq!(j2["report"]["nodes_created"], 0);
+    assert_eq!(j2["report"]["nodes_updated"], 8);
+
+    // Locate OrgA id and export only OrgA's 2-hop subgraph to CSV (5 nodes: OrgA + 2 hosts + 2 endpoints).
+    let store = AssetStore::open(ws.join(".qioqio/assets"), AssetScope::Project).unwrap();
+    let org_a = store
+        .search(&qioqio_assets::AssetQuery {
+            query: "OrgA".to_owned(),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .find(|r| r.title == "OrgA")
+        .expect("OrgA entity exists");
+
+    let out_csv = ws.join("org_a.csv");
+    let exp = Command::new(harness_bin())
+        .args([
+            "asset",
+            "--workdir",
+            ws.to_str().unwrap(),
+            "--json",
+            "export",
+            "--scope",
+            "project",
+            "--root",
+            &org_a.id,
+            "--max-depth",
+            "2",
+            "--out",
+            out_csv.to_str().unwrap(),
+        ])
+        .env("QIOQIO_HOME", &home)
+        .output()
+        .expect("run asset export");
+    assert!(exp.status.success(), "stderr: {}", String::from_utf8_lossy(&exp.stderr));
+    let je: Value = serde_json::from_slice(&exp.stdout).unwrap();
+    assert_eq!(je["exported"], 5);
+    let exported_text = std::fs::read_to_string(&out_csv).unwrap();
+    assert!(exported_text.contains("10.1.0.1:443"));
+    assert!(!exported_text.contains("10.2.0.1"));
+}

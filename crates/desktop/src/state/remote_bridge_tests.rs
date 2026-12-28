@@ -234,6 +234,18 @@ fn agent_backend_resolution_accepts_slugs_and_display_names() {
         Some(AgentBackend::AcpAntigravity)
     );
     assert_eq!(resolve_agent_backend_input("zcode"), Some(AgentBackend::AcpZcode));
+    assert_eq!(
+        resolve_agent_backend_input("codebuddy"),
+        Some(AgentBackend::AcpCodeBuddy)
+    );
+    assert_eq!(
+        resolve_agent_backend_input("CodeBuddy"),
+        Some(AgentBackend::AcpCodeBuddy)
+    );
+    assert_eq!(
+        resolve_agent_backend_input("cbc"),
+        Some(AgentBackend::AcpCodeBuddy)
+    );
     assert_eq!(resolve_agent_backend_input("pi_agent"), Some(AgentBackend::AcpPi));
     assert_eq!(resolve_agent_backend_input("Pi"), Some(AgentBackend::AcpPi));
     assert_eq!(resolve_agent_backend_input("nonexistent"), None);

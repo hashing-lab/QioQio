@@ -1064,6 +1064,7 @@ impl AssetSyncProvider for AssetSpacePlugin {
             if let Some(existing_id) = existing_by_key.get(&lookup_key) {
                 let res = store.update(UpdateAssetInput {
                     id: existing_id.clone(),
+                    kind: None,
                     title: Some(title),
                     summary: Some(summary),
                     inline_text: None,

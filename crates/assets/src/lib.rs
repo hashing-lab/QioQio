@@ -7,7 +7,10 @@
 pub mod error;
 pub mod model;
 pub mod store;
+pub mod structured;
 
+#[cfg(test)]
+mod structured_tests;
 #[cfg(test)]
 mod tests;
 
@@ -15,10 +18,17 @@ pub use error::{AssetError, AssetResult};
 pub use model::{
     AssetDetail, AssetGraphDirection, AssetGraphNode, AssetGraphQuery, AssetGraphResult,
     AssetKind, AssetLink, AssetMatrixMissingPair, AssetMatrixQuery, AssetMatrixResult,
-    AssetMatrixRow, AssetMatrixSummary, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord,
-    AssetScope, AssetSearchHit, AssetSpacePaths, AssetStoreConfig, DEFAULT_MAX_BLOB_BYTES,
-    FactCloudExportRecord, LinkAssetInput, LinkState, NewAssetInput, Sensitivity, StorageMode,
-    UpdateAssetInput,
+    AssetMatrixRow, AssetMatrixSummary, AssetPageResult, AssetPathQuery, AssetPathResult,
+    AssetQuery, AssetRecord, AssetScope, AssetScopeFacets, AssetSearchHit, AssetSortOrder,
+    AssetSpacePaths, AssetStoreConfig, DEFAULT_MAX_BLOB_BYTES, FactCloudExportRecord,
+    LinkAssetInput, LinkState, NewAssetInput, Sensitivity, StorageMode, UpdateAssetInput,
+    UpsertMatchPolicy, UpsertResult,
 };
 pub use store::schema::{normalize_for_fts, sanitize_fts5_query};
 pub use store::{AssetStore, DB_SCHEMA_VERSION};
+pub use structured::{
+    EdgeMappingSpec, NodeMappingSpec, StructuredFormat, StructuredImportReport,
+    StructuredImportSpec, StructuredTable, export_records_csv, export_records_jsonl,
+    parse_csv_records, parse_json_or_jsonl_records, parse_structured_file,
+    parse_structured_str,
+};

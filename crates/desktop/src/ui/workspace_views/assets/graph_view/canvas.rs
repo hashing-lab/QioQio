@@ -71,6 +71,8 @@ fn build_graph_node_context_menu(
         );
     }
 
+    let st_focus = app_state.clone();
+    let id_focus = node_id.clone();
     let st_link = app_state.clone();
     let id_link = node_id.clone();
     let st_ref = app_state.clone();
@@ -81,6 +83,19 @@ fn build_graph_node_context_menu(
     let id_del = node_id;
 
     menu.item(
+        "graph-ctx-focus-subgraph",
+        tr(locale, "Focus subgraph (1-6 hops)", "聚焦此节点关联子图"),
+        Some(LucideIcon::Layers),
+        move |_, cx| {
+            let id = id_focus.clone();
+            st_focus.update(cx, |s, cx| {
+                let sc = s.store.assets.scope;
+                s.store.set_assets_focus_root(sc, id);
+                cx.notify();
+            });
+        },
+    )
+    .item(
         "graph-ctx-link-from",
         tr(locale, "Add outgoing link…", "从此节点创建关联…"),
         Some(LucideIcon::Plus),
@@ -343,7 +358,6 @@ pub(super) fn render_topology_canvas(
             graph.summary.obsolete,
         ));
     }
-    let extra_rel_count = all_rels.len().saturating_sub(6);
 
     let st_state_all = app_state.clone();
     let st_rel_toggle = app_state.clone();
@@ -517,7 +531,7 @@ pub(super) fn render_topology_canvas(
                                     });
                                 }),
                             )
-                            .children(all_rels.iter().take(6).map(|rel| {
+                            .children(all_rels.iter().map(|rel| {
                                 let active = rel_filter.as_deref() == Some(rel.as_str());
                                 let rel_click = rel.clone();
                                 let st_r = app_state.clone();
@@ -546,15 +560,7 @@ pub(super) fn render_topology_canvas(
                                         cx.notify();
                                     });
                                 })
-                            }))
-                            .when(extra_rel_count > 0, |r| {
-                                r.child(badge_pill(
-                                    &format!("+{extra_rel_count}"),
-                                    pal.text_muted,
-                                    pal.bg_canvas,
-                                    &pal,
-                                ))
-                            }),
+                            })),
                     )
                 }),
         )

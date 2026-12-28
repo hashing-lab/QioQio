@@ -1901,7 +1901,7 @@ fn ui_summary_overview_full_parity_nav_acp_subagents_bg_jobs_and_artifacts(
     use qioqio_daemon::local_session::LocalBackgroundJob;
     use qioqio_desktop::domain::{PlanStatus, PlanStep, ToolKind, ToolStatus, WorkLogEntry};
     use qioqio_desktop::infra::service::{AgentBackend, LocalSkillInfo};
-    use qioqio_desktop::state::{IntegrationsTab, PrimaryMode, SettingsTab};
+    use qioqio_desktop::state::{PrimaryMode, SettingsTab};
 
     let tmp_ws = tempfile::tempdir().expect("temp workspace");
     let report_path = tmp_ws.path().join("AUDIT_REPORT.md");
@@ -2063,17 +2063,23 @@ fn ui_summary_overview_full_parity_nav_acp_subagents_bg_jobs_and_artifacts(
     let reloaded = DesktopConfig::load_or_default(&cfg_path).expect("reload config");
     assert!(!reloaded.summary_sections.subagents);
 
-    // 6. ACP Plugins > opens in-session dialog and links directly to Settings -> Extensions -> Capabilities
+    // 6. ACP Plugins > opens in-session dialog with direct links to standalone Skill & MCP Settings
     ui.click(cx, "summary-overview-plugins");
     ui.assert_visible(cx, "summary-acp-plugins-dialog");
+    ui.assert_visible(cx, "summary-acp-plugins-open-mcp");
     ui.click(cx, "summary-acp-plugins-open-settings");
     ui.assert_absent(cx, "summary-acp-plugins-dialog");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
-    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Extensions);
-    assert_eq!(
-        ui.store_read(cx, |s| s.integrations_tab),
-        IntegrationsTab::Capabilities
-    );
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Skills);
+
+    // Return to Workspace and verify MCP Settings button jumps directly to Settings -> MCP
+    ui.click(cx, "rail-mode-Workspace");
+    ui.click(cx, "summary-overview-plugins");
+    ui.assert_visible(cx, "summary-acp-plugins-dialog");
+    ui.click(cx, "summary-acp-plugins-open-mcp");
+    ui.assert_absent(cx, "summary-acp-plugins-dialog");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Mcp);
 }
 
 #[gpui_kit::test]

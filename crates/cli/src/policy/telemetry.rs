@@ -31,8 +31,12 @@ pub fn default_context_window_for_model(model: &str) -> u64 {
     let lower = model.trim().to_ascii_lowercase();
     if lower.contains("deepseek") || lower.contains("glm") {
         1_024_000
-    } else if lower.contains("gemini") || lower.contains("gpt-4.1") {
+    } else if lower.contains("gemini") || lower.contains("gpt-4.1") || lower.contains("minimax") {
         1_000_000
+    } else if lower.contains("hy4") || lower.contains("hunyuan") {
+        300_000
+    } else if lower.contains("kimi") || lower.contains("moonshot") {
+        256_000
     } else if lower.contains("claude")
         || lower.contains("gpt-5")
         || lower.contains("codex")

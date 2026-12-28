@@ -7,11 +7,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use qioqio_assets::{
-    AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetLink, AssetMatrixQuery,
-    AssetMatrixResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord, AssetScope,
-    AssetSpacePaths, AssetStore, LinkAssetInput, LinkState, NewAssetInput, Sensitivity,
-    StorageMode, UpdateAssetInput,
+    AssetDetail, AssetGraphDirection, AssetGraphQuery, AssetGraphResult, AssetKind, AssetLink,
+    AssetMatrixQuery, AssetMatrixResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord,
+    AssetScope, AssetSortOrder, AssetSpacePaths, AssetStore, LinkAssetInput, LinkState,
+    NewAssetInput, Sensitivity, StorageMode, StructuredImportReport, StructuredImportSpec,
+    StructuredTable, UpdateAssetInput,
 };
+use serde_json::Value;
 
 use crate::domain::{ToastLevel, is_image_path};
 use crate::i18n::{Locale, tr};
@@ -21,10 +23,26 @@ use super::fact_cloud::GraphDragState;
 use super::{DesktopStore, PrimaryMode};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AssetScopeFilter {
+    #[default]
+    All,
+    Scoped(AssetScope),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AssetScopeCounts {
+    pub all: usize,
+    pub global: usize,
+    pub project: usize,
+    pub session: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AssetViewMode {
     #[default]
     Card,
     List,
+    Table,
     Graph,
 }
 
@@ -34,9 +52,54 @@ impl AssetViewMode {
         match self {
             Self::Card => tr(locale, "Card", "卡片"),
             Self::List => tr(locale, "List", "列表"),
+            Self::Table => tr(locale, "Table", "表格"),
             Self::Graph => tr(locale, "Graph", "图谱"),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetEditorModalState {
+    pub editing: Option<(AssetScope, String)>,
+    pub scope: AssetScope,
+    pub kind: AssetKind,
+    pub title: String,
+    pub summary: String,
+    pub inline_text: String,
+    pub is_inline_editable: bool,
+    pub tags_csv: String,
+    pub status: String,
+    pub sensitivity: Sensitivity,
+    pub already_secret: bool,
+    pub attr_rows: Vec<(String, String)>,
+    pub session_gen: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StructuredImportMode {
+    #[default]
+    SimpleTable,
+    MultiNodeGraph,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructuredImportWizardState {
+    pub scope: AssetScope,
+    pub source_path: Option<PathBuf>,
+    pub table: StructuredTable,
+    pub mode: StructuredImportMode,
+    pub simple_kind: AssetKind,
+    pub simple_title_col: String,
+    pub simple_subtype: String,
+    pub simple_dedup_attr: String,
+    pub simple_static_tags: String,
+    pub simple_selected_attrs: Vec<String>,
+    pub template_name: String,
+    pub spec: StructuredImportSpec,
+    pub saved_templates: Vec<String>,
+    pub last_report: Option<StructuredImportReport>,
+    pub last_error: Option<String>,
+    pub session_gen: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,8 +137,32 @@ pub struct PendingLargeAssetImport {
 
 #[derive(Clone, Debug)]
 pub struct AssetSpaceState {
+    pub scope_filter: AssetScopeFilter,
     pub scope: AssetScope,
     pub kind_filter: Option<AssetKind>,
+    pub entity_subtype_filter: Option<String>,
+    pub tag_filter: Option<String>,
+    pub attr_filters: BTreeMap<String, String>,
+    pub only_secret: bool,
+    pub include_archived: bool,
+    pub sort_order: AssetSortOrder,
+    pub page_limit: usize,
+    pub total_matching: usize,
+    pub scope_counts: AssetScopeCounts,
+    pub kind_counts: BTreeMap<AssetKind, usize>,
+    pub tag_counts: BTreeMap<String, usize>,
+    pub entity_subtype_counts: BTreeMap<String, usize>,
+    pub discovered_attr_keys: Vec<String>,
+    pub table_visible_columns: Vec<String>,
+    pub table_columns_customized: bool,
+    pub focus_root_id: Option<String>,
+    pub focus_root_scope: Option<AssetScope>,
+    pub focus_root_title: Option<String>,
+    pub focus_max_depth: usize,
+    pub left_rail_open: bool,
+    pub multi_select_mode: bool,
+    pub drawer_content_expanded: bool,
+    pub matrix_show_all_missing: bool,
     pub view_mode: AssetViewMode,
     pub graph_subview: AssetGraphSubView,
     pub graph_pan: (f32, f32),
@@ -93,6 +180,8 @@ pub struct AssetSpaceState {
     pub search_query: String,
     pub search_sync_gen: u64,
     pub creating_asset_open: bool,
+    pub editor_modal: Option<AssetEditorModalState>,
+    pub import_wizard: Option<StructuredImportWizardState>,
     pub pending_large_import: Option<PendingLargeAssetImport>,
     pub link_draft_open: bool,
     pub link_draft_src_id: Option<String>,
@@ -102,6 +191,7 @@ pub struct AssetSpaceState {
     pub path_source_id: Option<String>,
     pub path_result: Option<AssetPathResult>,
     pub selected_asset_id: Option<String>,
+    pub selected_asset_scope: Option<AssetScope>,
     pub selected_detail: Option<AssetDetail>,
     pub selected_asset_ids: HashSet<String>,
     pub selection_anchor_id: Option<String>,
@@ -115,8 +205,32 @@ pub struct AssetSpaceState {
 impl Default for AssetSpaceState {
     fn default() -> Self {
         Self {
+            scope_filter: AssetScopeFilter::All,
             scope: AssetScope::Global,
             kind_filter: None,
+            entity_subtype_filter: None,
+            tag_filter: None,
+            attr_filters: BTreeMap::new(),
+            only_secret: false,
+            include_archived: false,
+            sort_order: AssetSortOrder::UpdatedDesc,
+            page_limit: 200,
+            total_matching: 0,
+            scope_counts: AssetScopeCounts::default(),
+            kind_counts: BTreeMap::new(),
+            tag_counts: BTreeMap::new(),
+            entity_subtype_counts: BTreeMap::new(),
+            discovered_attr_keys: Vec::new(),
+            table_visible_columns: Vec::new(),
+            table_columns_customized: false,
+            focus_root_id: None,
+            focus_root_scope: None,
+            focus_root_title: None,
+            focus_max_depth: 3,
+            left_rail_open: true,
+            multi_select_mode: false,
+            drawer_content_expanded: false,
+            matrix_show_all_missing: false,
             view_mode: AssetViewMode::Card,
             graph_subview: AssetGraphSubView::Topology,
             graph_pan: (32.0, 36.0),
@@ -134,6 +248,8 @@ impl Default for AssetSpaceState {
             search_query: String::new(),
             search_sync_gen: 0,
             creating_asset_open: false,
+            editor_modal: None,
+            import_wizard: None,
             pending_large_import: None,
             link_draft_open: false,
             link_draft_src_id: None,
@@ -143,6 +259,7 @@ impl Default for AssetSpaceState {
             path_source_id: None,
             path_result: None,
             selected_asset_id: None,
+            selected_asset_scope: None,
             selected_detail: None,
             selected_asset_ids: HashSet::new(),
             selection_anchor_id: None,
@@ -350,11 +467,13 @@ impl DesktopStore {
 
     pub fn reset_assets_transient_selection(&mut self) {
         self.assets.selected_asset_id = None;
+        self.assets.selected_asset_scope = None;
         self.assets.selected_detail = None;
         self.assets.selected_asset_ids.clear();
         self.assets.selection_anchor_id = None;
         self.assets.editing_asset_id = None;
         self.assets.creating_asset_open = false;
+        self.assets.editor_modal = None;
         self.assets.pending_large_import = None;
         self.assets.link_draft_open = false;
         self.assets.link_draft_src_id = None;
@@ -364,12 +483,64 @@ impl DesktopStore {
         self.assets.graph_selected_link_id = None;
         self.assets.graph_drag = GraphDragState::Idle;
         self.assets.graph_node_offsets.clear();
+        self.assets.drawer_content_expanded = false;
         self.assets.last_error = None;
     }
 
-    pub fn set_assets_scope(&mut self, scope: AssetScope) {
-        if self.assets.scope != scope {
-            self.assets.scope = scope;
+    #[must_use]
+    pub fn default_write_asset_scope(&self) -> AssetScope {
+        match self.assets.scope_filter {
+            AssetScopeFilter::Scoped(sc) => sc,
+            AssetScopeFilter::All => {
+                if self.resolved_asset_dir(AssetScope::Project).is_some() {
+                    AssetScope::Project
+                } else {
+                    AssetScope::Global
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn default_chat_capture_asset_scope(&self) -> AssetScope {
+        if self.resolved_asset_dir(AssetScope::Session).is_some() {
+            AssetScope::Session
+        } else if self.resolved_asset_dir(AssetScope::Project).is_some() {
+            AssetScope::Project
+        } else {
+            AssetScope::Global
+        }
+    }
+
+    #[must_use]
+    pub fn asset_scope_for_id(&self, asset_id: &str) -> AssetScope {
+        if let Some(detail) = self.assets.selected_detail.as_ref()
+            && detail.asset.id == asset_id
+        {
+            return detail.asset.scope;
+        }
+        if let Some(rec) = self.assets.items.iter().find(|i| i.id == asset_id) {
+            return rec.scope;
+        }
+        self.assets.selected_asset_scope.unwrap_or(self.assets.scope)
+    }
+
+    pub fn set_assets_scope_filter(&mut self, filter: AssetScopeFilter) {
+        if self.assets.scope_filter != filter {
+            self.assets.scope_filter = filter;
+            self.assets.scope = match filter {
+                AssetScopeFilter::Scoped(s) => s,
+                AssetScopeFilter::All => self.default_write_asset_scope(),
+            };
+            self.assets.page_limit = 200;
+            self.assets.table_columns_customized = false;
+            if let Some(fscope) = self.assets.focus_root_scope
+                && matches!(filter, AssetScopeFilter::Scoped(s) if s != fscope)
+            {
+                self.assets.focus_root_id = None;
+                self.assets.focus_root_scope = None;
+                self.assets.focus_root_title = None;
+            }
             self.reset_assets_transient_selection();
             self.assets.graph_state_filter = None;
             self.assets.graph_rel_filter = None;
@@ -379,15 +550,169 @@ impl DesktopStore {
         self.refresh_assets_snapshot();
     }
 
+    pub fn set_assets_scope(&mut self, scope: AssetScope) {
+        self.set_assets_scope_filter(AssetScopeFilter::Scoped(scope));
+    }
+
     pub fn set_assets_kind_filter(&mut self, kind: Option<AssetKind>) {
         self.assets.kind_filter = kind;
+        if kind != Some(AssetKind::Entity) {
+            self.assets.entity_subtype_filter = None;
+        }
+        self.assets.page_limit = 200;
         self.refresh_assets_snapshot();
     }
 
+    pub fn set_assets_entity_subtype_filter(&mut self, subtype: Option<String>) {
+        let next = subtype.filter(|s| !s.trim().is_empty());
+        if next.is_some() {
+            self.assets.kind_filter = Some(AssetKind::Entity);
+        }
+        self.assets.entity_subtype_filter = next;
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_tag_filter(&mut self, tag: Option<String>) {
+        self.assets.tag_filter = tag.filter(|s| !s.trim().is_empty());
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn toggle_assets_attr_filter(&mut self, key: String, value: String) {
+        let k = key.trim().to_owned();
+        let v = value.trim().to_owned();
+        if k.is_empty() || v.is_empty() {
+            return;
+        }
+        if self
+            .assets
+            .attr_filters
+            .get(&k)
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(&v))
+        {
+            self.assets.attr_filters.remove(&k);
+        } else {
+            self.assets.attr_filters.insert(k, v);
+        }
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn remove_assets_attr_filter(&mut self, key: &str) {
+        self.assets.attr_filters.remove(key);
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_sort_order(&mut self, sort: AssetSortOrder) {
+        self.assets.sort_order = sort;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_only_secret(&mut self, only_secret: bool) {
+        self.assets.only_secret = only_secret;
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_include_archived(&mut self, include_archived: bool) {
+        self.assets.include_archived = include_archived;
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn load_more_assets(&mut self) {
+        self.assets.page_limit = (self.assets.page_limit + 200).min(5000);
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn reset_all_assets_filters(&mut self) {
+        self.assets.kind_filter = None;
+        self.assets.entity_subtype_filter = None;
+        self.assets.tag_filter = None;
+        self.assets.attr_filters.clear();
+        self.assets.only_secret = false;
+        self.assets.include_archived = false;
+        self.assets.search_query.clear();
+        self.assets.search_sync_gen = self.assets.search_sync_gen.wrapping_add(1);
+        self.assets.graph_state_filter = None;
+        self.assets.graph_rel_filter = None;
+        self.assets.page_limit = 200;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_focus_root(&mut self, scope: AssetScope, asset_id: String) {
+        let title = self
+            .asset_title_by_id(&asset_id)
+            .unwrap_or_else(|| asset_id.clone());
+        self.assets.focus_root_id = Some(asset_id);
+        self.assets.focus_root_scope = Some(scope);
+        self.assets.focus_root_title = Some(title);
+        self.assets.scope_filter = AssetScopeFilter::Scoped(scope);
+        self.assets.scope = scope;
+        self.assets.graph_node_offsets.clear();
+        self.assets.graph_auto_fit_pending = true;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn set_assets_focus_max_depth(&mut self, depth: usize) {
+        self.assets.focus_max_depth = depth.clamp(1, 6);
+        self.assets.graph_auto_fit_pending = true;
+        self.refresh_assets_snapshot();
+    }
+
+    pub fn clear_assets_focus_root(&mut self) {
+        self.assets.focus_root_id = None;
+        self.assets.focus_root_scope = None;
+        self.assets.focus_root_title = None;
+        self.assets.graph_auto_fit_pending = true;
+        self.refresh_assets_snapshot();
+    }
+
+    #[must_use]
+    pub fn effective_table_attr_columns(&self) -> Vec<String> {
+        if self.assets.table_columns_customized {
+            return self.assets.table_visible_columns.clone();
+        }
+        self.assets
+            .discovered_attr_keys
+            .iter()
+            .take(5)
+            .cloned()
+            .collect()
+    }
+
+    pub fn toggle_table_attr_column(&mut self, key: &str) {
+        if !self.assets.table_columns_customized {
+            self.assets.table_visible_columns = self.effective_table_attr_columns();
+            self.assets.table_columns_customized = true;
+        }
+        if let Some(pos) = self.assets.table_visible_columns.iter().position(|k| k == key) {
+            self.assets.table_visible_columns.remove(pos);
+        } else {
+            self.assets.table_visible_columns.push(key.to_owned());
+        }
+    }
+
     pub fn set_assets_view_mode(&mut self, mode: AssetViewMode) {
-        let entering_graph = self.assets.view_mode != AssetViewMode::Graph && mode == AssetViewMode::Graph;
+        let entering_graph =
+            self.assets.view_mode != AssetViewMode::Graph && mode == AssetViewMode::Graph;
         self.assets.view_mode = mode;
-        if mode == AssetViewMode::Graph && self.assets.graph_snapshot.is_none() {
+        if mode == AssetViewMode::Graph && self.assets.scope_filter == AssetScopeFilter::All {
+            let target = if self.assets.scope_counts.project > 0 {
+                AssetScope::Project
+            } else if self.assets.scope_counts.session > 0 {
+                AssetScope::Session
+            } else if self.assets.scope_counts.global > 0 {
+                AssetScope::Global
+            } else {
+                self.default_write_asset_scope()
+            };
+            self.assets.scope_filter = AssetScopeFilter::Scoped(target);
+            self.assets.scope = target;
+            self.refresh_assets_snapshot();
+        } else if mode == AssetViewMode::Graph && self.assets.graph_snapshot.is_none() {
             self.refresh_assets_snapshot();
         }
         if entering_graph && self.assets.graph_node_offsets.is_empty() {
@@ -479,6 +804,33 @@ impl DesktopStore {
         tags: Vec<String>,
         sensitivity: Sensitivity,
     ) -> Result<AssetRecord, String> {
+        let scope = self.default_write_asset_scope();
+        self.create_asset_full(
+            scope,
+            kind,
+            title,
+            summary,
+            content,
+            tags,
+            BTreeMap::new(),
+            "active".to_owned(),
+            sensitivity,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_asset_full(
+        &mut self,
+        scope: AssetScope,
+        kind: AssetKind,
+        title: String,
+        summary: String,
+        content: String,
+        tags: Vec<String>,
+        attrs_json: BTreeMap<String, Value>,
+        status: String,
+        sensitivity: Sensitivity,
+    ) -> Result<AssetRecord, String> {
         let locale = self.active_locale();
         let trimmed_title = title.trim().to_owned();
         if trimmed_title.is_empty() {
@@ -491,7 +843,6 @@ impl DesktopStore {
             );
             return Err(msg);
         }
-        let scope = self.assets.scope;
         let Some(dir) = self.resolved_asset_dir(scope) else {
             let msg = format!("no asset directory available for scope '{scope}'");
             self.assets.last_error = Some(msg.clone());
@@ -505,14 +856,21 @@ impl DesktopStore {
         let mut input = NewAssetInput::inline(kind, &trimmed_title, content);
         input.summary = summary.trim().to_owned();
         input.tags = tags;
+        input.attrs_json = attrs_json;
+        let clean_status = status.trim();
+        if !clean_status.is_empty() {
+            input.status = Some(clean_status.to_owned());
+        }
         input.sensitivity = sensitivity;
         match AssetStore::open(&dir, scope).and_then(|store| store.put(input)) {
             Ok(record) => {
                 self.assets.last_error = None;
                 self.assets.creating_asset_open = false;
+                self.assets.editor_modal = None;
                 self.assets.selected_asset_id = Some(record.id.clone());
+                self.assets.selected_asset_scope = Some(scope);
                 self.refresh_assets_snapshot();
-                self.select_asset(Some(record.id.clone()));
+                self.select_asset_in_scope(scope, Some(record.id.clone()));
                 self.push_toast(
                     ToastLevel::Success,
                     tr(locale, "Asset created", "资产已创建"),
@@ -533,6 +891,47 @@ impl DesktopStore {
         }
     }
 
+    pub fn open_create_asset_modal(&mut self) {
+        self.open_create_asset_modal_with_prefill(AssetKind::Entity, String::new(), String::new());
+    }
+
+    pub fn open_create_asset_modal_with_prefill(
+        &mut self,
+        kind: AssetKind,
+        title: String,
+        content: String,
+    ) {
+        let scope = self.default_write_asset_scope();
+        let next_gen = self
+            .assets
+            .editor_modal
+            .as_ref()
+            .map_or(1, |m| m.session_gen.wrapping_add(1));
+        self.assets.creating_asset_open = true;
+        self.assets.editing_asset_id = None;
+        self.assets.editor_modal = Some(AssetEditorModalState {
+            editing: None,
+            scope,
+            kind,
+            title,
+            summary: String::new(),
+            inline_text: content,
+            is_inline_editable: true,
+            tags_csv: String::new(),
+            status: "active".to_owned(),
+            sensitivity: Sensitivity::Normal,
+            already_secret: false,
+            attr_rows: vec![(String::new(), String::new())],
+            session_gen: next_gen,
+        });
+    }
+
+    pub fn close_asset_editor_modal(&mut self) {
+        self.assets.editor_modal = None;
+        self.assets.creating_asset_open = false;
+        self.assets.editing_asset_id = None;
+    }
+
     pub fn upsert_asset_link(
         &mut self,
         src_id: &str,
@@ -548,7 +947,7 @@ impl DesktopStore {
             self.assets.last_error = Some(msg.clone());
             return Err(msg);
         }
-        let scope = self.assets.scope;
+        let scope = self.asset_scope_for_id(src_id);
         let Some(dir) = self.resolved_asset_dir(scope) else {
             let msg = format!("no asset directory available for scope '{scope}'");
             self.assets.last_error = Some(msg.clone());
@@ -623,7 +1022,12 @@ impl DesktopStore {
 
     pub fn delete_asset_link(&mut self, link_id: &str) -> Result<(), String> {
         let locale = self.active_locale();
-        let scope = self.assets.scope;
+        let scope = self
+            .assets
+            .selected_detail
+            .as_ref()
+            .map(|d| d.asset.scope)
+            .unwrap_or(self.assets.scope);
         let Some(dir) = self.resolved_asset_dir(scope) else {
             let msg = format!("no asset directory available for scope '{scope}'");
             self.assets.last_error = Some(msg.clone());
@@ -758,118 +1162,328 @@ impl DesktopStore {
     }
 
     pub fn refresh_assets_snapshot(&mut self) {
-        let scope = self.assets.scope;
-        let Some(dir) = self.resolved_asset_dir(scope) else {
-            self.assets.items.clear();
-            self.assets.graph_snapshot = None;
-            self.assets.matrix_snapshot = None;
-            self.reset_assets_transient_selection();
-            return;
-        };
-        if !AssetSpacePaths::db_path(&dir).exists() {
-            self.assets.items.clear();
-            self.assets.graph_snapshot = None;
-            self.assets.matrix_snapshot = None;
-            self.reset_assets_transient_selection();
-            return;
+        let include_archived = self.assets.include_archived;
+        let mut counts = AssetScopeCounts::default();
+        for sc in [AssetScope::Global, AssetScope::Project, AssetScope::Session] {
+            let n = self
+                .resolved_asset_dir(sc)
+                .filter(|d| AssetSpacePaths::db_path(d).exists())
+                .and_then(|d| AssetStore::open(&d, sc).ok())
+                .and_then(|st| st.count(include_archived).ok())
+                .unwrap_or(0);
+            match sc {
+                AssetScope::Global => counts.global = n,
+                AssetScope::Project => counts.project = n,
+                AssetScope::Session => counts.session = n,
+            }
         }
+        counts.all = counts.global + counts.project + counts.session;
+        self.assets.scope_counts = counts;
+
+        let active_scopes: Vec<AssetScope> = match self.assets.scope_filter {
+            AssetScopeFilter::All => {
+                vec![AssetScope::Session, AssetScope::Project, AssetScope::Global]
+            }
+            AssetScopeFilter::Scoped(sc) => vec![sc],
+        };
+
+        let (text_query, inline_attrs) = io::split_inline_attr_tokens(&self.assets.search_query);
+        let mut effective_attrs = self.assets.attr_filters.clone();
+        for (k, v) in inline_attrs {
+            effective_attrs.insert(k, v);
+        }
+        if let Some(sub) = self
+            .assets
+            .entity_subtype_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            effective_attrs.insert("type".to_owned(), sub.to_owned());
+        }
+        let tags: Vec<String> = self
+            .assets
+            .tag_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|t| vec![t.to_owned()])
+            .unwrap_or_default();
+        let exclude_status = if include_archived {
+            Vec::new()
+        } else {
+            vec!["archived".to_owned(), "obsolete".to_owned()]
+        };
+
+        let mut kind_counts: BTreeMap<AssetKind, usize> = BTreeMap::new();
+        let mut tag_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut subtype_counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut attr_key_freq: BTreeMap<String, usize> = BTreeMap::new();
+        let mut merged_items: Vec<AssetRecord> = Vec::new();
+        let mut total_matching = 0usize;
+        let mut last_err: Option<String> = None;
+
+        // Optional root-entity N-hop subgraph membership set.
+        let mut focused_node_ids: Option<HashSet<String>> = None;
+        let mut graph_snapshot: Option<AssetGraphResult> = None;
+        let mut matrix_snapshot: Option<AssetMatrixResult> = None;
+
+        let graph_scope = self
+            .assets
+            .focus_root_scope
+            .unwrap_or(match self.assets.scope_filter {
+                AssetScopeFilter::Scoped(sc) => sc,
+                AssetScopeFilter::All => self.assets.scope,
+            });
+
+        if let Some(gdir) = self.resolved_asset_dir(graph_scope)
+            && AssetSpacePaths::db_path(&gdir).exists()
+        {
+            let graph_query = AssetGraphQuery {
+                root_id: self.assets.focus_root_id.clone(),
+                direction: AssetGraphDirection::Both,
+                max_depth: self.assets.focus_max_depth.clamp(1, 6),
+                max_nodes: 512,
+                kind: self.assets.kind_filter,
+                ..Default::default()
+            };
+            let matrix_query = AssetMatrixQuery {
+                src_kind: self.assets.kind_filter,
+                dst_kind: self.assets.kind_filter,
+                rel: None,
+                state: None,
+                include_unlinked_pairs: true,
+            };
+            match AssetStore::open(&gdir, graph_scope).and_then(|store| {
+                let graph = store.graph(&graph_query)?;
+                let matrix = store.matrix(&matrix_query)?;
+                Ok((graph, matrix))
+            }) {
+                Ok((graph, matrix)) => {
+                    if self.assets.focus_root_id.is_some() {
+                        focused_node_ids = Some(graph.nodes.iter().map(|n| n.id.clone()).collect());
+                    }
+                    graph_snapshot = Some(graph);
+                    matrix_snapshot = Some(matrix);
+                }
+                Err(err) => {
+                    if self.assets.focus_root_id.is_some() {
+                        self.assets.focus_root_id = None;
+                        self.assets.focus_root_scope = None;
+                        self.assets.focus_root_title = None;
+                    } else {
+                        last_err = Some(err.to_string());
+                    }
+                }
+            }
+        }
+
+        let per_scope_limit = if active_scopes.len() > 1 || focused_node_ids.is_some() {
+            5000
+        } else {
+            self.assets.page_limit.clamp(50, 5000)
+        };
         let query = AssetQuery {
-            query: self.assets.search_query.clone(),
+            query: text_query,
             kind: self.assets.kind_filter,
             status: None,
-            tags: Vec::new(),
-            sensitivity: None,
-            limit: 250,
+            exclude_status,
+            tags,
+            attr_filters: effective_attrs,
+            sensitivity: self.assets.only_secret.then_some(Sensitivity::Secret),
+            sort: self.assets.sort_order,
+            offset: 0,
+            limit: per_scope_limit,
         };
-        let graph_query = AssetGraphQuery {
-            kind: self.assets.kind_filter,
-            ..Default::default()
-        };
-        let matrix_query = AssetMatrixQuery {
-            src_kind: self.assets.kind_filter,
-            dst_kind: self.assets.kind_filter,
-            rel: None,
-            state: None,
-            include_unlinked_pairs: true,
-        };
-        match AssetStore::open(&dir, scope).and_then(|store| {
-            let items = store.search(&query)?;
-            let graph = store.graph(&graph_query)?;
-            let matrix = store.matrix(&matrix_query)?;
-            Ok((items, graph, matrix))
-        }) {
-            Ok((items, graph, matrix)) => {
-                let valid_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
-                let valid_edge_ids: HashSet<&str> =
-                    graph.edges.iter().map(|e| e.id.as_str()).collect();
-                if self
-                    .assets
-                    .graph_selected_link_id
-                    .as_deref()
-                    .is_some_and(|lid| !valid_edge_ids.contains(lid))
-                {
-                    self.assets.graph_selected_link_id = None;
-                }
-                if self
-                    .assets
-                    .path_source_id
-                    .as_deref()
-                    .is_some_and(|src| !valid_ids.contains(src))
-                {
-                    self.assets.path_source_id = None;
-                    self.assets.path_result = None;
-                }
-                let valid_item_ids: HashSet<&str> =
-                    items.iter().map(|i| i.id.as_str()).collect();
-                self.assets
-                    .selected_asset_ids
-                    .retain(|id| valid_item_ids.contains(id.as_str()));
-                if self
-                    .assets
-                    .selection_anchor_id
-                    .as_deref()
-                    .is_some_and(|id| !valid_item_ids.contains(id))
-                {
-                    self.assets.selection_anchor_id = None;
-                }
-                let keep_id = self
-                    .assets
-                    .selected_asset_id
-                    .clone()
-                    .filter(|id| valid_ids.contains(id.as_str()));
-                self.assets.items = items;
-                self.assets.graph_snapshot = Some(graph);
-                self.assets.matrix_snapshot = Some(matrix);
-                self.assets.last_error = None;
-                if self.assets.selected_asset_ids.len() > 1 {
-                    self.assets.selected_asset_id = None;
-                    self.assets.selected_detail = None;
-                    self.assets.editing_asset_id = None;
-                } else if let Some(id) = keep_id {
-                    self.select_asset(Some(id));
-                } else {
-                    self.assets.selected_asset_id = None;
-                    self.assets.selected_detail = None;
-                    self.assets.editing_asset_id = None;
-                    self.assets.path_result = None;
-                }
+
+        let mut seen_dirs: HashSet<PathBuf> = HashSet::new();
+        for sc in active_scopes {
+            let Some(dir) = self.resolved_asset_dir(sc) else {
+                continue;
+            };
+            let canon = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+            if !seen_dirs.insert(canon) {
+                continue;
             }
-            Err(err) => {
-                self.assets.items.clear();
-                self.assets.graph_snapshot = None;
-                self.assets.matrix_snapshot = None;
-                self.assets.path_result = None;
-                self.assets.selected_detail = None;
-                self.assets.last_error = Some(err.to_string());
+            if !AssetSpacePaths::db_path(&dir).exists() {
+                continue;
             }
+            match AssetStore::open(&dir, sc) {
+                Ok(store) => {
+                    if let Ok(facets) = store.scope_facets(include_archived) {
+                        for (k, c) in facets.kind_counts {
+                            *kind_counts.entry(k).or_insert(0) += c;
+                        }
+                        for (t, c) in facets.tag_counts {
+                            *tag_counts.entry(t).or_insert(0) += c;
+                        }
+                        for (sub, c) in facets.entity_subtype_counts {
+                            *subtype_counts.entry(sub).or_insert(0) += c;
+                        }
+                        for (rank, key) in facets.top_attr_keys.iter().enumerate() {
+                            *attr_key_freq.entry(key.clone()).or_insert(0) +=
+                                100usize.saturating_sub(rank);
+                        }
+                    }
+                    match store.query_page(&query) {
+                        Ok(page) => {
+                            if let Some(ref focus_ids) = focused_node_ids {
+                                let filtered: Vec<AssetRecord> = page
+                                    .items
+                                    .into_iter()
+                                    .filter(|r| focus_ids.contains(&r.id))
+                                    .collect();
+                                total_matching += filtered.len();
+                                merged_items.extend(filtered);
+                            } else {
+                                total_matching += page.total_count;
+                                merged_items.extend(page.items);
+                            }
+                        }
+                        Err(err) => last_err = Some(err.to_string()),
+                    }
+                }
+                Err(err) => last_err = Some(err.to_string()),
+            }
+        }
+
+        // Unified sort across merged scopes + page_limit truncation.
+        let sort_order = self.assets.sort_order;
+        merged_items.sort_by(|a, b| match sort_order {
+            AssetSortOrder::UpdatedDesc => b
+                .updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.seq.cmp(&a.seq))
+                .then_with(|| a.id.cmp(&b.id)),
+            AssetSortOrder::TitleAsc => a
+                .title
+                .to_ascii_lowercase()
+                .cmp(&b.title.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id)),
+            AssetSortOrder::SizeDesc => b
+                .size_bytes
+                .cmp(&a.size_bytes)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id)),
+            AssetSortOrder::KindAsc => a
+                .kind
+                .as_str()
+                .cmp(b.kind.as_str())
+                .then_with(|| {
+                    a.title
+                        .to_ascii_lowercase()
+                        .cmp(&b.title.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id)),
+        });
+        let page_cap = self.assets.page_limit.clamp(50, 5000);
+        if merged_items.len() > page_cap {
+            merged_items.truncate(page_cap);
+        }
+
+        // Also incorporate attr keys observed directly on currently visible items.
+        for rec in &merged_items {
+            for k in rec.attrs_json.keys() {
+                *attr_key_freq.entry(k.clone()).or_insert(0) += 2;
+            }
+        }
+        let mut attr_pairs: Vec<(String, usize)> = attr_key_freq.into_iter().collect();
+        attr_pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let discovered_attr_keys: Vec<String> =
+            attr_pairs.into_iter().take(24).map(|(k, _)| k).collect();
+
+        let valid_graph_ids: HashSet<String> = graph_snapshot
+            .as_ref()
+            .map(|g| g.nodes.iter().map(|n| n.id.clone()).collect())
+            .unwrap_or_default();
+        let valid_edge_ids: HashSet<String> = graph_snapshot
+            .as_ref()
+            .map(|g| g.edges.iter().map(|e| e.id.clone()).collect())
+            .unwrap_or_default();
+        if self
+            .assets
+            .graph_selected_link_id
+            .as_deref()
+            .is_some_and(|lid| !valid_edge_ids.contains(lid))
+        {
+            self.assets.graph_selected_link_id = None;
+        }
+        if self
+            .assets
+            .path_source_id
+            .as_deref()
+            .is_some_and(|src| !valid_graph_ids.contains(src))
+        {
+            self.assets.path_source_id = None;
+            self.assets.path_result = None;
+        }
+
+        let valid_item_ids: HashSet<&str> = merged_items.iter().map(|i| i.id.as_str()).collect();
+        self.assets
+            .selected_asset_ids
+            .retain(|id| valid_item_ids.contains(id.as_str()));
+        if self
+            .assets
+            .selection_anchor_id
+            .as_deref()
+            .is_some_and(|id| !valid_item_ids.contains(id))
+        {
+            self.assets.selection_anchor_id = None;
+        }
+        let keep_sel = self.assets.selected_asset_id.clone().filter(|id| {
+            valid_item_ids.contains(id.as_str()) || valid_graph_ids.contains(id.as_str())
+        });
+        let keep_scope = keep_sel
+            .as_deref()
+            .and_then(|id| {
+                merged_items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .map(|i| i.scope)
+                    .or(self.assets.selected_asset_scope)
+            })
+            .unwrap_or(self.assets.scope);
+
+        self.assets.items = merged_items;
+        self.assets.total_matching = total_matching;
+        self.assets.kind_counts = kind_counts;
+        self.assets.tag_counts = tag_counts;
+        self.assets.entity_subtype_counts = subtype_counts;
+        self.assets.discovered_attr_keys = discovered_attr_keys;
+        self.assets.graph_snapshot = graph_snapshot;
+        self.assets.matrix_snapshot = matrix_snapshot;
+        self.assets.last_error = last_err;
+
+        if self.assets.selected_asset_ids.len() > 1 {
+            self.assets.selected_asset_id = None;
+            self.assets.selected_asset_scope = None;
+            self.assets.selected_detail = None;
+            self.assets.editing_asset_id = None;
+        } else if let Some(id) = keep_sel {
+            self.select_asset_in_scope(keep_scope, Some(id));
+        } else {
+            self.assets.selected_asset_id = None;
+            self.assets.selected_asset_scope = None;
+            self.assets.selected_detail = None;
+            self.assets.editing_asset_id = None;
+            self.assets.path_result = None;
         }
     }
 
     pub fn select_asset(&mut self, asset_id: Option<String>) {
+        let scope = asset_id
+            .as_deref()
+            .map(|id| self.asset_scope_for_id(id))
+            .unwrap_or(self.assets.scope);
+        self.select_asset_in_scope(scope, asset_id);
+    }
+
+    pub fn select_asset_in_scope(&mut self, scope: AssetScope, asset_id: Option<String>) {
         if self.assets.selected_asset_id != asset_id {
             self.assets.editing_asset_id = None;
             self.assets.link_draft_open = false;
             self.assets.link_draft_src_id = None;
+            self.assets.drawer_content_expanded = false;
         }
         self.assets.selected_asset_ids.clear();
         if let Some(ref id) = asset_id {
@@ -878,6 +1492,7 @@ impl DesktopStore {
             self.assets.selection_anchor_id = None;
         }
         self.assets.selected_asset_id = asset_id.clone();
+        self.assets.selected_asset_scope = asset_id.as_ref().map(|_| scope);
         let Some(id) = asset_id else {
             self.assets.selected_detail = None;
             self.assets.editing_asset_id = None;
@@ -886,7 +1501,6 @@ impl DesktopStore {
             self.assets.path_result = None;
             return;
         };
-        let scope = self.assets.scope;
         let Some(dir) = self.resolved_asset_dir(scope) else {
             self.assets.selected_detail = None;
             return;
@@ -915,7 +1529,8 @@ impl DesktopStore {
         storage_mode: StorageMode,
         sensitivity: Sensitivity,
     ) -> Result<AssetRecord, String> {
-        self.import_local_asset_in_scope(self.assets.scope, path, storage_mode, sensitivity)
+        let scope = self.default_write_asset_scope();
+        self.import_local_asset_in_scope(scope, path, storage_mode, sensitivity)
     }
 
     pub fn import_local_asset_in_scope(
@@ -968,10 +1583,15 @@ impl DesktopStore {
         match AssetStore::open(&dir, scope).and_then(|store| store.put(input)) {
             Ok(record) => {
                 self.assets.last_error = None;
-                if self.assets.scope == scope {
+                if self.assets.scope_filter == AssetScopeFilter::All
+                    || self.assets.scope == scope
+                {
                     self.assets.selected_asset_id = Some(record.id.clone());
+                    self.assets.selected_asset_scope = Some(scope);
                     self.refresh_assets_snapshot();
-                    self.select_asset(Some(record.id.clone()));
+                    self.select_asset_in_scope(scope, Some(record.id.clone()));
+                } else {
+                    self.refresh_assets_snapshot();
                 }
                 self.push_toast(
                     ToastLevel::Success,
@@ -998,7 +1618,7 @@ impl DesktopStore {
     /// - Files `> 10 MiB` pause in `pending_large_import` so the user can choose Link (`ExternalRef`)
     ///   or Copy (`ManagedBlob`).
     pub fn import_local_assets_with_large_file_guard(&mut self, paths: Vec<PathBuf>) {
-        let scope = self.assets.scope;
+        let scope = self.default_write_asset_scope();
         let mut small_files = Vec::new();
         let mut large_files = Vec::new();
         for path in paths {
@@ -1063,13 +1683,51 @@ impl DesktopStore {
         if self.assets.selected_asset_id.as_deref() != Some(asset_id) {
             self.select_asset(Some(asset_id.to_owned()));
         }
-        if self.assets.selected_detail.is_some() {
-            self.assets.editing_asset_id = Some(asset_id.to_owned());
+        if let Some(detail) = self.assets.selected_detail.clone() {
+            let rec = detail.asset;
+            let mut attr_rows: Vec<(String, String)> = rec
+                .attrs_json
+                .iter()
+                .map(|(k, v)| {
+                    let val_str = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    (k.clone(), val_str)
+                })
+                .collect();
+            if attr_rows.is_empty() {
+                attr_rows.push((String::new(), String::new()));
+            }
+            let next_gen = self
+                .assets
+                .editor_modal
+                .as_ref()
+                .map_or(1, |m| m.session_gen.wrapping_add(1));
+            self.assets.editing_asset_id = Some(rec.id.clone());
+            self.assets.creating_asset_open = false;
+            self.assets.editor_modal = Some(AssetEditorModalState {
+                editing: Some((rec.scope, rec.id)),
+                scope: rec.scope,
+                kind: rec.kind,
+                title: rec.title,
+                summary: rec.summary,
+                inline_text: rec.inline_text.unwrap_or_default(),
+                is_inline_editable: rec.storage_mode == StorageMode::Inline,
+                tags_csv: rec.tags.join(", "),
+                status: rec.status,
+                sensitivity: rec.sensitivity,
+                already_secret: rec.sensitivity == Sensitivity::Secret,
+                attr_rows,
+                session_gen: next_gen,
+            });
         }
     }
 
     pub fn cancel_editing_asset(&mut self) {
         self.assets.editing_asset_id = None;
+        self.assets.editor_modal = None;
+        self.assets.creating_asset_open = false;
     }
 
     pub fn delete_asset(&mut self, scope: AssetScope, asset_id: &str) -> Result<(), String> {
@@ -1211,6 +1869,34 @@ impl DesktopStore {
         inline_text: Option<String>,
         mark_secret: bool,
     ) -> Result<AssetRecord, String> {
+        self.update_asset_full(
+            scope,
+            asset_id,
+            None,
+            title,
+            summary,
+            tags,
+            inline_text,
+            None,
+            None,
+            mark_secret,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_asset_full(
+        &mut self,
+        scope: AssetScope,
+        asset_id: &str,
+        kind: Option<AssetKind>,
+        title: String,
+        summary: String,
+        tags: Vec<String>,
+        inline_text: Option<String>,
+        attrs_json: Option<BTreeMap<String, Value>>,
+        status: Option<String>,
+        mark_secret: bool,
+    ) -> Result<AssetRecord, String> {
         let locale = self.active_locale();
         let trimmed_title = title.trim().to_owned();
         if trimmed_title.is_empty() {
@@ -1235,22 +1921,26 @@ impl DesktopStore {
         };
         let input = UpdateAssetInput {
             id: asset_id.to_owned(),
+            kind,
             title: Some(trimmed_title),
             summary: Some(summary),
             inline_text: inline_text.map(Some),
             mime_type: None,
-            attrs_json: None,
+            attrs_json,
             tags: Some(tags),
-            status: None,
+            status: status.filter(|s| !s.trim().is_empty()),
             sensitivity: mark_secret.then_some(Sensitivity::Secret),
         };
         match AssetStore::open(&dir, scope).and_then(|store| store.update(input)) {
             Ok(updated) => {
                 self.assets.last_error = None;
                 self.assets.editing_asset_id = None;
+                self.assets.editor_modal = None;
                 self.refresh_assets_snapshot();
-                if self.assets.scope == scope {
-                    self.select_asset(Some(updated.id.clone()));
+                if self.assets.scope_filter == AssetScopeFilter::All
+                    || self.assets.scope == scope
+                {
+                    self.select_asset_in_scope(scope, Some(updated.id.clone()));
                 }
                 self.push_toast(
                     ToastLevel::Success,
@@ -1338,7 +2028,6 @@ impl DesktopStore {
 
     pub fn promote_selected_asset(&mut self, target_scope: AssetScope) -> Result<AssetRecord, String> {
         let locale = self.active_locale();
-        let source_scope = self.assets.scope;
         let Some(asset_id) = self.assets.selected_asset_id.clone() else {
             let msg = "no asset selected for promotion".to_owned();
             self.assets.last_error = Some(msg.clone());
@@ -1349,7 +2038,12 @@ impl DesktopStore {
             );
             return Err(msg);
         };
-        self.promote_asset_by_id(source_scope, &asset_id, target_scope)
+        let source_scope = self.asset_scope_for_id(&asset_id);
+        let res = self.promote_asset_by_id(source_scope, &asset_id, target_scope);
+        if res.is_ok() {
+            self.refresh_assets_snapshot();
+        }
+        res
     }
 
     pub fn promote_asset_by_id(
@@ -1568,8 +2262,16 @@ impl DesktopStore {
     }
 }
 
+#[path = "assets_io.rs"]
+mod io;
+
+#[path = "assets_m16.rs"]
+mod m16_link;
+
 #[path = "assets_selection.rs"]
 mod selection;
+
+pub use m16_link::M16LiveStatus;
 
 #[cfg(test)]
 #[path = "assets_tests.rs"]

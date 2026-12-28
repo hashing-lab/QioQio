@@ -14,10 +14,12 @@ use rusqlite::Connection;
 use crate::error::{AssetError, AssetResult};
 use crate::model::{
     AssetDetail, AssetGraphQuery, AssetGraphResult, AssetKind, AssetLink, AssetMatrixQuery,
-    AssetMatrixResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord, AssetScope,
-    AssetSearchHit, AssetSpacePaths, AssetStoreConfig, FactCloudExportRecord, LinkAssetInput,
-    NewAssetInput, UpdateAssetInput,
+    AssetMatrixResult, AssetPageResult, AssetPathQuery, AssetPathResult, AssetQuery, AssetRecord,
+    AssetScope, AssetScopeFacets, AssetSearchHit, AssetSpacePaths, AssetStoreConfig,
+    FactCloudExportRecord, LinkAssetInput, NewAssetInput, UpdateAssetInput, UpsertMatchPolicy,
+    UpsertResult,
 };
+use crate::structured::{StructuredImportReport, StructuredImportSpec, StructuredTable};
 
 pub use schema::DB_SCHEMA_VERSION;
 
@@ -125,7 +127,25 @@ impl AssetStore {
         )
     }
 
-    /// Updates mutable metadata / inline text / tags / attrs / status / sensitivity and FTS5 index.
+    /// Idempotently inserts or merges an asset according to `policy` (merging `attrs_json`,
+    /// unioning `tags`, and never downgrading `Sensitivity::Secret`).
+    pub fn upsert(
+        &self,
+        input: NewAssetInput,
+        policy: &UpsertMatchPolicy,
+    ) -> AssetResult<UpsertResult> {
+        let mut conn = self.lock_conn()?;
+        write::upsert_asset(
+            &mut conn,
+            self.scope,
+            self.root_dir.as_deref(),
+            &self.config,
+            input,
+            policy,
+        )
+    }
+
+    /// Updates mutable metadata / kind / inline text / tags / attrs / status / sensitivity and FTS5 index.
     pub fn update(&self, input: UpdateAssetInput) -> AssetResult<AssetRecord> {
         let mut conn = self.lock_conn()?;
         write::update_asset(&mut conn, input)
@@ -195,6 +215,34 @@ impl AssetStore {
     pub fn search_hits(&self, query_spec: &AssetQuery) -> AssetResult<Vec<AssetSearchHit>> {
         let conn = self.lock_conn()?;
         query::search_asset_hits(&conn, query_spec)
+    }
+
+    /// Runs a paginated query returning matched records, total matching count, and top attribute keys.
+    pub fn query_page(&self, query_spec: &AssetQuery) -> AssetResult<AssetPageResult> {
+        let conn = self.lock_conn()?;
+        query::query_page(&conn, query_spec)
+    }
+
+    /// Computes live scope facets (counts by kind, tags, entity subtypes, and top attribute keys).
+    pub fn scope_facets(&self, include_archived: bool) -> AssetResult<AssetScopeFacets> {
+        let conn = self.lock_conn()?;
+        query::collect_scope_facets(&conn, include_archived)
+    }
+
+    /// Returns total asset count in this store (optionally excluding archived/obsolete rows).
+    pub fn count(&self, include_archived: bool) -> AssetResult<usize> {
+        let conn = self.lock_conn()?;
+        query::count_assets(&conn, include_archived)
+    }
+
+    /// Batch-imports rows from a parsed CSV / JSON / JSONL table using declarative node & edge
+    /// mapping rules with deterministic upsert deduplication.
+    pub fn import_structured_table(
+        &self,
+        table: &StructuredTable,
+        spec: &StructuredImportSpec,
+    ) -> AssetResult<StructuredImportReport> {
+        crate::structured::import_structured_table(self, table, spec)
     }
 
     /// Lists all outbound and inbound links involving `asset_id`.

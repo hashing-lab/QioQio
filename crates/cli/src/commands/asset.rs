@@ -171,6 +171,74 @@ pub enum AssetCommand {
         #[arg(long, default_value = "session")]
         scope: String,
     },
+    /// Batch-import structured CSV / JSON / JSONL records into Asset Space with upsert & graph links
+    Import(Box<AssetImportArgs>),
+    /// Export matching assets (or a rooted N-hop subgraph) as CSV or JSONL
+    Export(Box<AssetExportArgs>),
+}
+
+#[derive(Debug, Args)]
+pub struct AssetImportArgs {
+    /// Source CSV, JSON, or JSONL file path
+    #[arg(long)]
+    pub file: PathBuf,
+    /// Target scope: global | project | session
+    #[arg(long, default_value = "project")]
+    pub scope: String,
+    /// Input format: auto | csv | json | jsonl
+    #[arg(long, default_value = "auto")]
+    pub format: String,
+    /// Optional JSON StructuredImportSpec mapping template file for multi-node/edge extraction
+    #[arg(long)]
+    pub template: Option<PathBuf>,
+    /// Asset kind for simple single-node import (default: entity)
+    #[arg(long, default_value = "entity")]
+    pub kind: String,
+    /// Title column name for simple single-node import (defaults to first column)
+    #[arg(long = "title-col")]
+    pub title_col: Option<String>,
+    /// Optional subtype written into attrs_json["type"]
+    #[arg(long = "type")]
+    pub subtype: Option<String>,
+    /// Optional attrs_json key used for deterministic upsert deduplication
+    #[arg(long = "dedup-attr")]
+    pub dedup_attr: Option<String>,
+    /// Static tags applied to every imported node (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AssetExportArgs {
+    /// Destination output file path
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Scope to export: all | session | project | global
+    #[arg(long, default_value = "project")]
+    pub scope: String,
+    /// Output format: csv | jsonl
+    #[arg(long, default_value = "csv")]
+    pub format: String,
+    #[arg(long)]
+    pub kind: Option<String>,
+    /// Filter by attrs_json key=value (repeatable)
+    #[arg(long = "attr")]
+    pub attrs: Vec<String>,
+    /// Filter by tag (repeatable)
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    /// Optional root asset ID to export only its N-hop connected subgraph
+    #[arg(long)]
+    pub root: Option<String>,
+    /// Max traversal hops when --root is set
+    #[arg(long = "max-depth", default_value_t = 3)]
+    pub max_depth: usize,
+    /// Explicit CSV attribute columns to include (defaults to all discovered attrs)
+    #[arg(long = "col")]
+    pub columns: Vec<String>,
+    /// Explicitly include Sensitivity::Secret assets (excluded by default)
+    #[arg(long = "include-secrets")]
+    pub include_secrets: bool,
 }
 
 #[derive(Debug, Args)]
@@ -179,6 +247,9 @@ pub struct AssetUpdateArgs {
     /// Scope containing the asset: session | project | global
     #[arg(long, default_value = "session")]
     pub scope: String,
+    /// Optional new asset kind: file | image | document | snippet | note | entity
+    #[arg(long)]
+    pub kind: Option<String>,
     #[arg(long)]
     pub title: Option<String>,
     #[arg(long)]
@@ -233,4 +304,10 @@ pub struct AssetPutArgs {
     /// Sensitivity boundary: normal (default) | secret (session-only)
     #[arg(long, default_value = "normal")]
     pub sensitivity: String,
+    /// Idempotently upsert/merge into an existing matching asset instead of creating a duplicate
+    #[arg(long)]
+    pub upsert: bool,
+    /// Attribute key used for --upsert matching (defaults to kind + title)
+    #[arg(long = "upsert-attr")]
+    pub upsert_attr: Option<String>,
 }

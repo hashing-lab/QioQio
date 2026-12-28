@@ -6,16 +6,21 @@ use uuid::Uuid;
 
 use crate::error::{AssetError, AssetResult};
 use crate::model::{
-    AssetLink, AssetRecord, AssetScope, AssetStoreConfig, FactCloudExportRecord, LinkAssetInput,
-    NewAssetInput, Sensitivity, StorageMode, UpdateAssetInput,
+    AssetKind, AssetLink, AssetRecord, AssetScope, AssetStoreConfig, FactCloudExportRecord,
+    LinkAssetInput, NewAssetInput, Sensitivity, StorageMode, UpdateAssetInput, UpsertMatchPolicy,
+    UpsertResult,
 };
+use serde_json::Value;
 
 use super::AssetStore;
 use super::blobs::{
     delete_blob_if_unreferenced, validate_external_path, write_blob_from_bytes,
     write_blob_from_path,
 };
-use super::schema::{delete_fts_row, load_asset_by_id, map_link_row, upsert_fts_row};
+use super::schema::{
+    ASSET_SELECT_COLS, delete_fts_row, load_asset_by_id, map_asset_row, map_link_row,
+    upsert_fts_row,
+};
 
 pub(crate) fn put_asset(
     conn: &mut Connection,
@@ -146,6 +151,7 @@ pub(crate) fn update_asset(
     let existing = load_asset_by_id(&tx, input.id.trim())?
         .ok_or_else(|| AssetError::NotFound(input.id.clone()))?;
 
+    let kind = input.kind.unwrap_or(existing.kind);
     let title = match input.title {
         Some(t) => {
             let trimmed = t.trim().to_owned();
@@ -209,18 +215,20 @@ pub(crate) fn update_asset(
 
     tx.execute(
         "UPDATE assets SET
-            title = ?1,
-            summary = ?2,
-            inline_text = ?3,
-            mime_type = ?4,
-            size_bytes = ?5,
-            attrs_json = ?6,
-            tags_json = ?7,
-            status = ?8,
-            sensitivity = ?9,
-            updated_at = ?10
-         WHERE id = ?11",
+            kind = ?1,
+            title = ?2,
+            summary = ?3,
+            inline_text = ?4,
+            mime_type = ?5,
+            size_bytes = ?6,
+            attrs_json = ?7,
+            tags_json = ?8,
+            status = ?9,
+            sensitivity = ?10,
+            updated_at = ?11
+         WHERE id = ?12",
         params![
+            kind.as_str(),
             title,
             summary,
             inline_text,
@@ -240,6 +248,145 @@ pub(crate) fn update_asset(
     upsert_fts_row(&tx, &updated)?;
     tx.commit()?;
     Ok(updated)
+}
+
+fn scalar_attr_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn find_upsert_target(
+    conn: &Connection,
+    kind: AssetKind,
+    title: &str,
+    attrs: &std::collections::BTreeMap<String, Value>,
+    policy: &UpsertMatchPolicy,
+) -> AssetResult<Option<AssetRecord>> {
+    if let UpsertMatchPolicy::ByKindAndAttr { key } = policy {
+        let attr_key = key.trim();
+        if !attr_key.is_empty()
+            && let Some(expected) = attrs.get(attr_key).and_then(scalar_attr_string)
+        {
+            let sql = format!(
+                "SELECT {ASSET_SELECT_COLS} FROM assets WHERE kind = ?1 ORDER BY updated_at DESC, seq DESC"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params![kind.as_str()], map_asset_row)?;
+            for row in rows {
+                let rec = row?;
+                if rec
+                    .attrs_json
+                    .get(attr_key)
+                    .and_then(scalar_attr_string)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(&expected))
+                {
+                    return Ok(Some(rec));
+                }
+            }
+            return Ok(None);
+        }
+    }
+
+    let sql = format!(
+        "SELECT {ASSET_SELECT_COLS} FROM assets WHERE kind = ?1 AND lower(title) = lower(?2) ORDER BY updated_at DESC, seq DESC LIMIT 1"
+    );
+    conn.query_row(&sql, params![kind.as_str(), title.trim()], map_asset_row)
+        .optional()
+        .map_err(AssetError::from)
+}
+
+pub(crate) fn upsert_asset(
+    conn: &mut Connection,
+    scope: AssetScope,
+    store_root: Option<&Path>,
+    config: &AssetStoreConfig,
+    input: NewAssetInput,
+    policy: &UpsertMatchPolicy,
+) -> AssetResult<UpsertResult> {
+    let trimmed_title = input.title.trim().to_owned();
+    if trimmed_title.is_empty() {
+        return Err(AssetError::Validation(
+            "asset title must not be empty".to_owned(),
+        ));
+    }
+
+    if let Some(existing) =
+        find_upsert_target(conn, input.kind, &trimmed_title, &input.attrs_json, policy)?
+    {
+        let mut merged_attrs = existing.attrs_json.clone();
+        for (k, v) in input.attrs_json {
+            let skip_empty = match &v {
+                Value::Null => true,
+                Value::String(s) => s.trim().is_empty(),
+                _ => false,
+            };
+            if !skip_empty || !merged_attrs.contains_key(&k) {
+                merged_attrs.insert(k, v);
+            }
+        }
+        let mut merged_tags = existing.tags.clone();
+        merged_tags.extend(input.tags);
+        let merged_tags = normalize_tags(merged_tags);
+
+        let next_summary = if input.summary.trim().is_empty() {
+            None
+        } else {
+            Some(input.summary)
+        };
+        let next_inline = if existing.storage_mode == StorageMode::Inline {
+            input
+                .inline_text
+                .filter(|s| !s.trim().is_empty())
+                .map(Some)
+        } else {
+            None
+        };
+        let next_sensitivity = if existing.sensitivity == Sensitivity::Secret
+            || input.sensitivity == Sensitivity::Secret
+        {
+            Some(Sensitivity::Secret)
+        } else {
+            None
+        };
+        let next_title = if matches!(policy, UpsertMatchPolicy::ByKindAndAttr { .. }) {
+            Some(trimmed_title)
+        } else {
+            None
+        };
+
+        let updated = update_asset(
+            conn,
+            UpdateAssetInput {
+                id: existing.id,
+                kind: None,
+                title: next_title,
+                summary: next_summary,
+                inline_text: next_inline,
+                mime_type: input.mime_type.map(Some),
+                attrs_json: Some(merged_attrs),
+                tags: Some(merged_tags),
+                status: input.status,
+                sensitivity: next_sensitivity,
+            },
+        )?;
+        return Ok(UpsertResult {
+            record: updated,
+            created: false,
+        });
+    }
+
+    let record = put_asset(conn, scope, store_root, config, input)?;
+    Ok(UpsertResult {
+        record,
+        created: true,
+    })
 }
 
 pub(crate) fn delete_asset(

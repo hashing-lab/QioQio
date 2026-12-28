@@ -9099,3 +9099,154 @@ fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relay
         "OpenRouter rail must exclude direct BigModel glm-5.3"
     );
 }
+
+#[gpui_kit::test]
+fn ui_settings_split_skill_and_mcp_standalone_pages_with_search_and_uncapped_list(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::i18n::LanguagePreference;
+    use qioqio_desktop::infra::http_client::{
+        GatewayCapabilitiesSummary, GatewayMcpSummary, GatewaySkillSummary,
+    };
+    use qioqio_desktop::state::{PrimaryMode, SettingsTab};
+
+    let tmp_ws = tempfile::tempdir().expect("temp workspace");
+    let skill_dir = tmp_ws.path().join("skills/audit-playbook");
+    std::fs::create_dir_all(&skill_dir).expect("create local skill dir");
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: audit-playbook\ndescription: Local smart-contract audit workflow\n---\n# Playbook\n",
+    )
+    .expect("write local SKILL.md");
+
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // Seed workspace root with a real SKILL.md, 25 Gateway skills (> old 20-item cap), and 2 MCP servers.
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        if let Some(pid) = s.active_thread().map(|t| t.project_id.clone())
+            && let Some(proj) = s.projects.iter_mut().find(|p| p.id == pid)
+        {
+            proj.root_path = tmp_ws.path().to_string_lossy().into_owned();
+        }
+        s.refresh_local_skills();
+        let mut gw_skills = Vec::new();
+        for i in 1..=25 {
+            gw_skills.push(GatewaySkillSummary {
+                id: format!("gw-skill-{i:02}"),
+                name: format!("gateway-skill-{i:02}"),
+                description: format!("Gateway discovered skill number {i}"),
+                source_label: "gateway".into(),
+                read_only: true,
+            });
+        }
+        s.live_capabilities = Some(GatewayCapabilitiesSummary {
+            last_scanned_at: 1_700_000_000,
+            skills: gw_skills,
+            mcp_servers: vec![
+                GatewayMcpSummary {
+                    id: "mcp-context7".into(),
+                    name: "context7".into(),
+                    source_label: "claude".into(),
+                    transport: "stdio".into(),
+                    command_or_url: "npx @upstash/context7-mcp".into(),
+                    connection_status: "connected".into(),
+                    config_enabled: true,
+                },
+                GatewayMcpSummary {
+                    id: "mcp-github".into(),
+                    name: "github-remote".into(),
+                    source_label: "qioqio".into(),
+                    transport: "http".into(),
+                    command_or_url: "https://api.githubcopilot.com/mcp/".into(),
+                    connection_status: "disconnected".into(),
+                    config_enabled: false,
+                },
+            ],
+        });
+    });
+
+    // 1. In zh-CN Settings sidebar, `Skill` and `MCP` appear as standalone items under Capabilities.
+    ui.click(cx, "rail-mode-Settings");
+    ui.assert_visible(cx, "subnav-设置-Skill");
+    ui.assert_visible(cx, "subnav-设置-MCP");
+    assert!(
+        !ui.exists(cx, "subnav-设置-技能"),
+        "zh-CN sidebar must use `Skill`, not `技能`"
+    );
+
+    // 2. Settings sidebar search finds standalone Skill and MCP cleanly.
+    ui.click(cx, "settings-nav-search");
+    ui.input(cx, "mcp");
+    ui.assert_visible(cx, "subnav-设置-MCP");
+    ui.assert_absent(cx, "subnav-设置-扩展");
+    ui.click(cx, "subnav-设置-MCP");
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Mcp);
+    ui.assert_visible(cx, "set-mcp-scan");
+    ui.assert_visible(cx, "set-mcp-row-mcp-context7");
+    ui.assert_visible(cx, "set-mcp-row-mcp-github");
+
+    // 3. In-page MCP search filters down to matching server only.
+    ui.click(cx, "set-mcp-search");
+    ui.input(cx, "context7");
+    ui.assert_visible(cx, "set-mcp-row-mcp-context7");
+    ui.assert_absent(cx, "set-mcp-row-mcp-github");
+
+    // 4. Switch to standalone Skill page: all 25 Gateway skills (past old 20 cap) render & filter works.
+    ui.store_update(cx, |s| s.settings_search_query.clear());
+    ui.render(cx);
+    ui.click(cx, "subnav-设置-Skill");
+    assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::Skills);
+    ui.assert_visible(cx, "int-local-skills-rescan");
+    ui.assert_visible(cx, "set-skills-scan");
+    ui.assert_visible(cx, "int-attach-sk-audit-playbook");
+    assert!(
+        ui.exists(cx, "set-gw-skill-gw-skill-25"),
+        "25th Gateway skill must render without 20-item truncation"
+    );
+
+    ui.click(cx, "set-skills-search");
+    ui.input(cx, "skill-25");
+    ui.assert_visible(cx, "set-gw-skill-gw-skill-25");
+    ui.assert_absent(cx, "set-gw-skill-gw-skill-01");
+    ui.assert_absent(cx, "int-attach-sk-audit-playbook");
+
+    // Clear search and verify `$skill` attachment still works and jumps back to Workspace.
+    ui.store_update(cx, |s| s.skills_search_query.clear());
+    ui.render(cx);
+    ui.click(cx, "int-attach-sk-audit-playbook");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    assert!(
+        ui.store_read(cx, |s| s.composer_chips.iter().any(|c| c.label == "$audit-playbook")),
+        "Attach $skill must insert a Skill chip into the Composer"
+    );
+
+    // 5. English locale uses `Skills` and `MCP` cleanly.
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    ui.click(cx, "rail-mode-Settings");
+    ui.assert_visible(cx, "subnav-Settings-Skills");
+    ui.assert_visible(cx, "subnav-Settings-MCP");
+
+    // 6. Command Palette search routes `act-skills` and `act-mcp` directly to their standalone Settings pages.
+    ui.store_update(cx, |s| {
+        s.open_quick_search();
+        s.command_palette_query = "mcp".into();
+    });
+    ui.render(cx);
+    ui.click(cx, "act-mcp");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::Mcp)
+    );
+
+    ui.store_update(cx, |s| {
+        s.open_quick_search();
+        s.command_palette_query = "skill".into();
+    });
+    ui.render(cx);
+    ui.click(cx, "act-skills");
+    assert_eq!(
+        ui.store_read(cx, |s| (s.primary_mode, s.settings_tab)),
+        (PrimaryMode::Settings, SettingsTab::Skills)
+    );
+}

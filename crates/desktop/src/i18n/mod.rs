@@ -208,9 +208,10 @@ pub enum UiText {
     TabModelsRouting,
     TabUsageCost,
 
-    // Integrations sub-tabs
+    // Integrations & standalone Capability tabs
     TabExternalAgents,
-    TabSkillsMcp,
+    TabSkills,
+    TabMcp,
     TabRemoteExtensions,
 
     // Settings sub-tabs

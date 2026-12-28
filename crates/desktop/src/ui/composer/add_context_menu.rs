@@ -288,7 +288,7 @@ pub(super) fn build_add_context_popover(
                         .child(bubble_menu_row(
                             "cmp-add-skill",
                             Some(menu_icon(LucideIcon::Sparkles, false, &palette)),
-                            tr(locale, "Skills", "调用技能"),
+                            tr(locale, "Skills", "调用 Skill"),
                             Some(skills_meta),
                             None,
                             false,
@@ -440,7 +440,7 @@ pub(super) fn build_add_context_popover(
                             &palette,
                             move |window, cx| {
                                 st_ext.update(cx, |s, cx| {
-                                    s.store.integrations_tab = IntegrationsTab::Capabilities;
+                                    s.store.integrations_tab = IntegrationsTab::Agents;
                                     s.store.navigate_to_settings_tab(
                                         crate::state::SettingsTab::Extensions,
                                         0.0,

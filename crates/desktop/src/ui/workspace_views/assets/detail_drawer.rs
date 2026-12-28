@@ -1,21 +1,22 @@
 //! Native pinned right-hand Master-Detail Asset Preview Drawer (`"assets-detail-drawer"`).
 //!
-//! Renders native images (`gpui_kit::img` + `ObjectFit::Contain` guarded by dimension sniffing),
-//! Markdown summaries via `pulldown_cmark` / `infra::markdown`, bounded monospace file/inline
-//! excerpts, structured `attrs_json` key/value tables, clickable `AssetLink` relations,
-//! `Insert Reference into Chat`, and `Promote` (strictly disabled on `Sensitivity::Secret`).
+//! Pure preview & fast-action inspector: renders native images (click to open lightbox),
+//! Markdown summaries & notes/documents, Tree-sitter syntax-highlighted snippets/code,
+//! clickable `#tags`, timestamps, status, missing ExternalRef warnings, clickable `attrs_json`
+//! facet filters, inline 1-click `LinkState` cycling, searchable `+ Add Link`, multi-target
+//! promotion (`Session -> Project` & `Session -> Global`), single-asset export, and subgraph focus.
 
 use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use gpui_kit::{ClipboardItem, MouseButton, ObjectFit, StyledImage as _, img};
-use qioqio_assets::{AssetKind, AssetLink, AssetScope, LinkState, Sensitivity};
+use gpui_kit::{ClipboardItem, FontWeight, MouseButton, ObjectFit, StyledImage as _, img};
+use qioqio_assets::{AssetKind, AssetLink, AssetRecord, AssetScope, LinkState, Sensitivity, StorageMode};
 
 use super::super::*;
-use super::edit_form::render_asset_edit_form;
 use super::link_form::render_add_link_form;
 use super::{badge_pill, kind_label, scope_label, storage_mode_label};
+use crate::domain::{ContextChip, ContextChipKind};
 use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::state::DeleteConfirmTarget;
 use crate::ui::composer::attachments::{format_file_size, sniff_image_dimensions};
@@ -23,20 +24,25 @@ use crate::ui::messages_timeline::code_block::render_selectable_markdown_chunk;
 
 const MAX_EXCERPT_BYTES: usize = 16 * 1024;
 const MAX_EXCERPT_LINES: usize = 80;
+const MAX_EXPANDED_BYTES: usize = 128 * 1024;
 
-fn read_bounded_text_excerpt(path: &Path) -> Option<(String, bool)> {
+fn read_text_excerpt(path: &Path, expanded: bool) -> Option<(String, bool)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
+    let byte_cap = if expanded {
+        MAX_EXPANDED_BYTES
+    } else {
+        MAX_EXCERPT_BYTES
+    };
     let file = File::open(path).ok()?;
-    let mut raw = Vec::with_capacity((MAX_EXCERPT_BYTES + 1).min(meta.len() as usize));
-    file.take((MAX_EXCERPT_BYTES + 1) as u64)
+    let mut raw = Vec::with_capacity((byte_cap + 1).min(meta.len() as usize));
+    file.take((byte_cap + 1) as u64)
         .read_to_end(&mut raw)
         .ok()?;
-    let truncated_bytes = raw.len() > MAX_EXCERPT_BYTES;
-    raw.truncate(MAX_EXCERPT_BYTES);
-    // Reject binary files cleanly without dumping garbage.
+    let truncated_bytes = raw.len() > byte_cap;
+    raw.truncate(byte_cap);
     if raw.iter().any(|&b| matches!(b, 0..=8 | 14..=31 | 127)) || raw.starts_with(b"%PDF-") {
         return None;
     }
@@ -47,6 +53,9 @@ fn read_bounded_text_excerpt(path: &Path) -> Option<(String, bool)> {
         }
         Err(_) => return None,
     };
+    if expanded {
+        return Some((valid_slice.to_owned(), truncated_bytes));
+    }
     let lines: Vec<&str> = valid_slice.lines().collect();
     let truncated_lines = lines.len() > MAX_EXCERPT_LINES;
     let body = if truncated_lines {
@@ -57,7 +66,10 @@ fn read_bounded_text_excerpt(path: &Path) -> Option<(String, bool)> {
     Some((body, truncated_bytes || truncated_lines))
 }
 
-fn clamp_inline_text(raw: &str) -> (String, bool) {
+fn clamp_inline_text(raw: &str, expanded: bool) -> (String, bool) {
+    if expanded {
+        return (raw.to_owned(), false);
+    }
     let lines: Vec<&str> = raw.lines().collect();
     let truncated_lines = lines.len() > MAX_EXCERPT_LINES;
     let joined = if truncated_lines {
@@ -75,6 +87,62 @@ fn clamp_inline_text(raw: &str) -> (String, bool) {
     }
 }
 
+fn infer_code_language(asset: &AssetRecord, local_path: Option<&Path>) -> Option<String> {
+    if let Some(lang) = asset
+        .attrs_json
+        .get("language")
+        .or_else(|| asset.attrs_json.get("lang"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(lang.to_owned());
+    }
+    if let Some(ext) = local_path
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+    {
+        match ext.as_str() {
+            "rs" | "py" | "js" | "jsx" | "ts" | "tsx" | "go" | "c" | "h" | "cpp" | "cc"
+            | "hpp" | "java" | "sol" | "json" | "toml" | "yaml" | "yml" | "sh" | "bash"
+            | "sql" | "html" | "css" | "xml" => return Some(ext),
+            _ => {}
+        }
+    }
+    if asset.kind == AssetKind::Snippet {
+        return Some("text".to_owned());
+    }
+    None
+}
+
+fn is_markdown_content(asset: &AssetRecord, local_path: Option<&Path>) -> bool {
+    matches!(asset.kind, AssetKind::Note | AssetKind::Document)
+        || local_path
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "md" | "markdown"))
+}
+
+fn short_ts(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 19 {
+        t[..19].replace('T', " ")
+    } else {
+        t.to_owned()
+    }
+}
+
+fn next_link_state(state: LinkState) -> LinkState {
+    match state {
+        LinkState::Discovered => LinkState::Untested,
+        LinkState::Untested => LinkState::Verified,
+        LinkState::Verified => LinkState::Failed,
+        LinkState::Failed => LinkState::Obsolete,
+        LinkState::Obsolete => LinkState::Discovered,
+    }
+}
+
 fn link_state_colors(state: LinkState, pal: &DesktopPalette) -> (gpui_kit::Hsla, gpui_kit::Hsla) {
     match state {
         LinkState::Verified => (pal.success, pal.success_soft),
@@ -83,6 +151,106 @@ fn link_state_colors(state: LinkState, pal: &DesktopPalette) -> (gpui_kit::Hsla,
         LinkState::Discovered => (pal.accent, pal.accent_soft),
         LinkState::Obsolete => (pal.text_muted, pal.bg_canvas),
     }
+}
+
+fn render_markdown_box(
+    app_state: &Entity<AppState>,
+    id_base: &str,
+    markdown_text: &str,
+    highlighter: &crate::infra::syntax::SyntaxHighlighter,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    let pal = *palette;
+    let segments = split_markdown_preserving_tables(markdown_text);
+    v_flex()
+        .id(ElementId::Name(id_base.to_owned().into()))
+        .w_full()
+        .p_2p5()
+        .gap_1p5()
+        .rounded_lg()
+        .bg(pal.bg_canvas)
+        .border_1()
+        .border_color(pal.border_subtle)
+        .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
+            MarkdownSegment::Prose(chunk) => div()
+                .id(ElementId::Name(format!("{id_base}-p-{idx}").into()))
+                .w_full()
+                .min_w_0()
+                .child(render_selectable_markdown_chunk(
+                    app_state,
+                    &format!("{id_base}-prose-{idx}"),
+                    chunk,
+                    pal.fonts.xs,
+                    pal.text_primary,
+                    gpui_kit::relative(1.5),
+                    palette,
+                    locale,
+                ))
+                .into_any_element(),
+            MarkdownSegment::CodeBlock { language, code } => {
+                crate::ui::code_view::render_treesitter_code_card(
+                    app_state,
+                    &format!("{id_base}-code-{idx}"),
+                    &language,
+                    &code,
+                    highlighter,
+                    palette,
+                    locale,
+                )
+            }
+            MarkdownSegment::Image { alt, src } => {
+                crate::ui::messages_timeline::inline_image::render_inline_image_card(
+                    app_state,
+                    format!("{id_base}-img-{idx}"),
+                    &alt,
+                    &src,
+                    None,
+                    380.0,
+                    240.0,
+                    palette,
+                    locale,
+                )
+            }
+            MarkdownSegment::Table { headers, rows } => {
+                let mut md = String::new();
+                if !headers.is_empty() {
+                    md.push_str("| ");
+                    md.push_str(&headers.join(" | "));
+                    md.push_str(" |\n| ");
+                    md.push_str(
+                        &headers
+                            .iter()
+                            .map(|_| "---")
+                            .collect::<Vec<_>>()
+                            .join(" | "),
+                    );
+                    md.push_str(" |\n");
+                }
+                for row in rows {
+                    md.push_str("| ");
+                    md.push_str(&row.join(" | "));
+                    md.push_str(" |\n");
+                }
+                div()
+                    .id(ElementId::Name(format!("{id_base}-t-{idx}").into()))
+                    .w_full()
+                    .min_w_0()
+                    .child(render_selectable_markdown_chunk(
+                        app_state,
+                        &format!("{id_base}-tbl-{idx}"),
+                        md,
+                        pal.fonts.xs,
+                        pal.text_primary,
+                        gpui_kit::relative(1.5),
+                        palette,
+                        locale,
+                    ))
+                    .into_any_element()
+            }
+        }))
+        .test_support()
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -102,7 +270,10 @@ fn render_link_row(
     };
     let target_click = target_id.clone();
     let st_nav = app_state.clone();
+    let st_cycle = app_state.clone();
     let st_unlink = app_state.clone();
+    let link_id_cycle = link.id.clone();
+    let next_st = next_link_state(link.state);
     let link_id_del = link.id.clone();
     let (state_fg, state_bg) = link_state_colors(link.state, pal);
     let direction_label = if outbound {
@@ -110,6 +281,11 @@ fn render_link_row(
     } else {
         format!("{} --({})-->", peer_title, link.rel)
     };
+    let state_tip = tr(
+        locale,
+        "Click to cycle link state (Discovered -> Untested -> Verified -> Failed -> Obsolete)",
+        "点击就地切换关联状态（已发现 → 未测 → 已验证 → 失败 → 已废弃）",
+    );
 
     v_flex()
         .id(ElementId::Name(format!("{id_prefix}-{}", link.id).into()))
@@ -153,12 +329,31 @@ fn render_link_row(
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
-                        .child(badge_pill(
-                            super::graph_view::link_state_label(link.state, locale),
-                            state_fg,
-                            state_bg,
-                            pal,
-                        ))
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("{id_prefix}-state-{}", link.id).into(),
+                                ))
+                                .cursor_pointer()
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(state_tip).build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let id = link_id_cycle.clone();
+                                    st_cycle.update(cx, |s, cx| {
+                                        let _ = s.store.update_asset_link_state(&id, next_st);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(badge_pill(
+                                    super::graph_view::link_state_label(link.state, locale),
+                                    state_fg,
+                                    state_bg,
+                                    pal,
+                                ))
+                                .test_support(),
+                        )
                         .child(
                             icon_button(
                                 ElementId::Name(format!("{id_prefix}-del-{}", link.id).into()),
@@ -202,9 +397,9 @@ pub(super) fn detail_drawer_width(win_w: f32, in_graph_mode: bool) -> f32 {
     } else if win_w < 1260.0 {
         340.0
     } else if win_w < 1480.0 {
-        372.0
+        376.0
     } else {
-        416.0
+        420.0
     }
 }
 
@@ -219,12 +414,13 @@ pub(super) fn render_asset_detail_drawer(
         locale,
         detail,
         local_path,
-        is_editing,
         link_draft_open,
+        content_expanded,
         highlighter,
         outbound_titled,
         inbound_titled,
         link_candidates,
+        in_graph_mode,
     ) = {
         let store = &app_state.read(cx).store;
         let locale = store.active_locale();
@@ -232,8 +428,8 @@ pub(super) fn render_asset_detail_drawer(
             return div().into_any_element();
         };
         let local_path = store.selected_asset_local_path();
-        let is_editing = store.assets.editing_asset_id.as_deref() == Some(detail.asset.id.as_str());
         let link_draft_open = store.assets.link_draft_open;
+        let content_expanded = store.assets.drawer_content_expanded;
         let outbound_titled: Vec<(AssetLink, String)> = detail
             .outbound_links
             .iter()
@@ -254,40 +450,42 @@ pub(super) fn render_asset_detail_drawer(
                 (lnk.clone(), title)
             })
             .collect();
-        let link_candidates: Vec<(String, String)> = store
-            .assets
-            .graph_snapshot
-            .as_ref()
-            .map(|g| {
-                g.nodes
-                    .iter()
-                    .filter(|n| n.id != detail.asset.id)
-                    .map(|n| (n.id.clone(), n.title.clone()))
-                    .collect()
-            })
-            .unwrap_or_else(|| {
-                store
-                    .assets
-                    .items
-                    .iter()
-                    .filter(|r| r.id != detail.asset.id)
-                    .map(|r| (r.id.clone(), r.title.clone()))
-                    .collect()
-            });
+        // Only offer link candidates within the SAME scope DB as `detail.asset.scope`.
+        let asset_scope = detail.asset.scope;
+        let link_candidates: Vec<(String, String)> = if store.assets.scope == asset_scope
+            && let Some(ref g) = store.assets.graph_snapshot
+        {
+            g.nodes
+                .iter()
+                .filter(|n| n.id != detail.asset.id)
+                .map(|n| (n.id.clone(), n.title.clone()))
+                .collect()
+        } else {
+            store
+                .assets
+                .items
+                .iter()
+                .filter(|r| r.scope == asset_scope && r.id != detail.asset.id)
+                .map(|r| (r.id.clone(), r.title.clone()))
+                .collect()
+        };
         (
             locale,
             detail,
             local_path,
-            is_editing,
             link_draft_open,
+            content_expanded,
             store.highlighter.clone(),
             outbound_titled,
             inbound_titled,
             link_candidates,
+            store.assets.view_mode == crate::state::AssetViewMode::Graph,
         )
     };
     let asset = detail.asset.clone();
     let is_secret = asset.sensitivity == Sensitivity::Secret;
+    let is_ext_ref = asset.storage_mode == StorageMode::ExternalRef;
+    let ext_file_missing = is_ext_ref && local_path.as_ref().is_none_or(|p| !p.exists());
 
     let is_image_asset = asset.kind == AssetKind::Image
         || asset
@@ -314,44 +512,42 @@ pub(super) fn render_asset_detail_drawer(
         if let Some(ref inline) = asset.inline_text
             && !inline.trim().is_empty()
         {
-            Some(clamp_inline_text(inline))
+            Some(clamp_inline_text(inline, content_expanded))
         } else {
-            local_path.as_deref().and_then(read_bounded_text_excerpt)
+            local_path
+                .as_deref()
+                .and_then(|p| read_text_excerpt(p, content_expanded))
         }
     } else {
         None
     };
 
-    let target_promote_scope = match asset.scope {
-        AssetScope::Session => Some(AssetScope::Project),
-        AssetScope::Project => Some(AssetScope::Global),
-        AssetScope::Global => None,
-    };
-    let promote_disabled = is_secret || target_promote_scope.is_none();
-    let promote_label = match target_promote_scope {
-        Some(AssetScope::Project) => tr(locale, "Promote to project", "提升至项目"),
-        Some(AssetScope::Global) => tr(locale, "Promote to global", "提升至全局"),
-        _ => tr(locale, "Promote", "提升"),
-    };
-    let promote_tooltip = if is_secret {
-        tr(locale, "Secret assets stay in their current scope", "机密资产仅保留在当前作用域")
-    } else {
-        promote_label
+    let code_lang = infer_code_language(&asset, local_path.as_deref());
+    let render_as_markdown = is_markdown_content(&asset, local_path.as_deref());
+
+    let promote_targets: Vec<AssetScope> = match asset.scope {
+        AssetScope::Session => vec![AssetScope::Project, AssetScope::Global],
+        AssetScope::Project => vec![AssetScope::Global],
+        AssetScope::Global => Vec::new(),
     };
 
     let st_close = app_state.clone();
-    let st_edit_toggle = app_state.clone();
+    let st_edit = app_state.clone();
+    let st_focus = app_state.clone();
+    let st_export = app_state.clone();
     let st_copy = app_state.clone();
     let st_open = app_state.clone();
     let st_reveal = app_state.clone();
     let st_insert = app_state.clone();
-    let st_promote = app_state.clone();
     let st_delete = app_state.clone();
+    let st_expand = app_state.clone();
     let asset_for_insert = asset.clone();
+    let asset_for_export = asset.clone();
     let local_for_insert = local_path.clone();
     let asset_id_for_edit = asset.id.clone();
+    let asset_id_for_focus = asset.id.clone();
+    let asset_scope_for_focus = asset.scope;
     let del_target = DeleteConfirmTarget::for_asset(&asset);
-    let is_ext_ref = asset.storage_mode == qioqio_assets::StorageMode::ExternalRef;
 
     let copy_payload: Option<(String, &'static str, &'static str)> = if let Some(ref p) = local_path {
         Some((
@@ -377,8 +573,6 @@ pub(super) fn render_asset_detail_drawer(
         None
     };
 
-    let edit_form: Option<AnyElement> = is_editing
-        .then(|| render_asset_edit_form(app_state, &asset, locale, palette, window, cx));
     let add_link_form: Option<AnyElement> = link_draft_open.then(|| {
         render_add_link_form(
             app_state,
@@ -399,8 +593,6 @@ pub(super) fn render_asset_detail_drawer(
     let vp = window.viewport_size();
     let win_w = f32::from(vp.width);
     let win_h = f32::from(vp.height);
-    let in_graph_mode =
-        app_state.read(cx).store.assets.view_mode == crate::state::AssetViewMode::Graph;
     let drawer_w = px(detail_drawer_width(win_w, in_graph_mode));
     let img_preview_h = if win_h < 820.0 { px(176.0) } else { px(216.0) };
 
@@ -429,7 +621,7 @@ pub(super) fn render_asset_detail_drawer(
                         .min_w_0()
                         .truncate()
                         .text_size(pal.fonts.sm)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(pal.text_primary)
                         .child(asset.title.clone()),
                 )
@@ -437,7 +629,7 @@ pub(super) fn render_asset_detail_drawer(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap_1()
+                        .gap_0p5()
                         .child(
                             icon_button(
                                 "assets-drawer-edit-btn",
@@ -445,17 +637,65 @@ pub(super) fn render_asset_detail_drawer(
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .tooltip(tr(locale, "Edit / Rename", "编辑 / 重命名"))
+                            .tooltip(tr(locale, "Edit Asset", "编辑资产"))
                             .on_click(move |_, _, cx| {
                                 let id = asset_id_for_edit.clone();
-                                st_edit_toggle.update(cx, |s, cx| {
-                                    if s.store.assets.editing_asset_id.as_deref() == Some(id.as_str()) {
-                                        s.store.cancel_editing_asset();
-                                    } else {
-                                        s.store.start_editing_asset(&id);
-                                    }
+                                st_edit.update(cx, |s, cx| {
+                                    s.store.start_editing_asset(&id);
                                     cx.notify();
                                 });
+                            }),
+                        )
+                        .child(
+                            icon_button(
+                                "assets-drawer-focus-btn",
+                                LucideIcon::GitFork,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(
+                                locale,
+                                "Focus related subgraph (1-6 hops)",
+                                "聚焦此实体的关联子树",
+                            ))
+                            .on_click(move |_, _, cx| {
+                                let id = asset_id_for_focus.clone();
+                                st_focus.update(cx, |s, cx| {
+                                    s.store.set_assets_focus_root(asset_scope_for_focus, id);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            icon_button(
+                                "assets-drawer-export-btn",
+                                LucideIcon::Download,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Export / Save as…", "导出 / 另存为…"))
+                            .on_click(move |_, _, cx| {
+                                let dir = st_export
+                                    .read(cx)
+                                    .store
+                                    .active_workdir()
+                                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                                let fname = crate::state::DesktopStore::suggested_export_filename(
+                                    &asset_for_export,
+                                );
+                                let rx = cx.prompt_for_new_path(&dir, Some(&fname));
+                                let weak = st_export.downgrade();
+                                let sc = asset_for_export.scope;
+                                let id = asset_for_export.id.clone();
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(dest))) = rx.await {
+                                        let _ = weak.update(cx, |s, cx| {
+                                            let _ = s.store.export_asset_to_path(sc, &id, &dest);
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
                             }),
                         )
                         .when_some(copy_payload, |row, (payload, tip, toast_title)| {
@@ -468,13 +708,11 @@ pub(super) fn render_asset_detail_drawer(
                                 )
                                 .tooltip(tip)
                                 .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        payload.clone(),
+                                    ));
                                     st_copy.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            toast_title,
-                                            None,
-                                        );
+                                        s.store.push_toast(ToastLevel::Info, toast_title, None);
                                         cx.notify();
                                     });
                                 }),
@@ -545,17 +783,33 @@ pub(super) fn render_asset_detail_drawer(
                     v_flex()
                         .w_full()
                         .gap_3()
-                        .when_some(edit_form, gpui_kit::ParentElement::child)
+                        // Metadata badges: Scope, Kind, Storage, Status, Secret
                         .child(
                             h_flex()
                                 .flex_wrap()
-                                .gap_2()
+                                .items_center()
+                                .gap_1p5()
                                 .text_size(pal.fonts.micro)
                                 .text_color(pal.text_muted)
-                                .child(format!("{} · {} · {}",
+                                .child(format!(
+                                    "{} · {} · {}",
                                     scope_label(asset.scope, locale),
                                     kind_label(asset.kind, locale),
                                     storage_mode_label(asset.storage_mode, locale),
+                                ))
+                                .child(badge_pill(
+                                    &asset.status,
+                                    if asset.status.eq_ignore_ascii_case("active") {
+                                        pal.success
+                                    } else {
+                                        pal.text_muted
+                                    },
+                                    if asset.status.eq_ignore_ascii_case("active") {
+                                        pal.success_soft
+                                    } else {
+                                        pal.bg_canvas
+                                    },
+                                    &pal,
                                 ))
                                 .when(is_secret, |row| {
                                     row.child(badge_pill(
@@ -566,11 +820,91 @@ pub(super) fn render_asset_detail_drawer(
                                     ))
                                 }),
                         )
-                        // Native image rendering
+                        // Clickable #tags strip
+                        .when(!asset.tags.is_empty(), |col| {
+                            col.child(
+                                h_flex()
+                                    .id("assets-drawer-tags")
+                                    .w_full()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(asset.tags.iter().map(|tag| {
+                                        let t_click = tag.clone();
+                                        let st_t = app_state.clone();
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("assets-drawer-tag-{tag}").into(),
+                                            ))
+                                            .cursor_pointer()
+                                            .on_click(move |_, _, cx| {
+                                                let t = t_click.clone();
+                                                st_t.update(cx, |s, cx| {
+                                                    let cur = s.store.assets.tag_filter.as_deref();
+                                                    let next = (!cur.is_some_and(|c| {
+                                                        c.eq_ignore_ascii_case(&t)
+                                                    }))
+                                                    .then_some(t);
+                                                    s.store.set_assets_tag_filter(next);
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .child(badge_pill(
+                                                &format!("#{tag}"),
+                                                pal.accent,
+                                                pal.accent_soft,
+                                                &pal,
+                                            ))
+                                            .test_support()
+                                    }))
+                                    .test_support(),
+                            )
+                        })
+                        // Missing external file warning
+                        .when(ext_file_missing, |col| {
+                            col.child(
+                                h_flex()
+                                    .id("assets-drawer-missing-file")
+                                    .w_full()
+                                    .px_2p5()
+                                    .py_1p5()
+                                    .gap_1p5()
+                                    .items_center()
+                                    .rounded_md()
+                                    .bg(pal.warning_soft)
+                                    .border_1()
+                                    .border_color(pal.warning.opacity(0.4))
+                                    .child(
+                                        Icon::new(LucideIcon::TriangleAlert)
+                                            .size(pal.icon(13.0))
+                                            .text_color(pal.warning),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(pal.fonts.micro)
+                                            .text_color(pal.warning)
+                                            .child(tr(
+                                                locale,
+                                                "External linked file was moved or deleted from disk.",
+                                                "外部引用的原文件已移动或从磁盘删除。",
+                                            )),
+                                    )
+                                    .test_support(),
+                            )
+                        })
+                        // Native image rendering (click for fullscreen lightbox!)
                         .when_some(image_preview, |col, (img_path, (w, h), bytes)| {
                             let fb_bg = pal.bg_canvas;
                             let fb_fg = pal.text_muted;
                             let fb_sz = pal.icon(24.0);
+                            let chip = ContextChip {
+                                id: format!("asset-lightbox-{}", asset.id),
+                                kind: ContextChipKind::Image,
+                                label: asset.title.clone(),
+                                detail: img_path.to_string_lossy().into_owned(),
+                            };
+                            let st_lb = app_state.clone();
                             col.child(
                                 v_flex()
                                     .w_full()
@@ -578,11 +912,12 @@ pub(super) fn render_asset_detail_drawer(
                                     .child(
                                         div()
                                             .text_size(pal.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_muted)
                                             .child(format!(
-                                                "{w} × {h} · {}",
-                                                format_file_size(bytes)
+                                                "{w} × {h} · {} · {}",
+                                                format_file_size(bytes),
+                                                tr(locale, "Click to zoom", "点击查看大图")
                                             )),
                                     )
                                     .child(
@@ -592,12 +927,21 @@ pub(super) fn render_asset_detail_drawer(
                                             .h(img_preview_h)
                                             .overflow_hidden()
                                             .rounded_lg()
+                                            .cursor_pointer()
                                             .bg(pal.bg_canvas)
                                             .border_1()
                                             .border_color(pal.border_subtle)
+                                            .hover(|s| s.border_color(pal.accent))
                                             .flex()
                                             .items_center()
                                             .justify_center()
+                                            .on_click(move |_, _, cx| {
+                                                let target = chip.clone();
+                                                st_lb.update(cx, |s, cx| {
+                                                    s.store.open_attachment_preview(target, None);
+                                                    cx.notify();
+                                                });
+                                            })
                                             .child(
                                                 img(img_path)
                                                     .w_full()
@@ -622,9 +966,8 @@ pub(super) fn render_asset_detail_drawer(
                                     ),
                             )
                         })
-                        // Markdown summary rendered natively via pulldown_cmark / infra::markdown
+                        // Markdown summary
                         .when(!asset.summary.trim().is_empty(), |col| {
-                            let segments = split_markdown_preserving_tables(&asset.summary);
                             col.child(
                                 v_flex()
                                     .w_full()
@@ -632,124 +975,99 @@ pub(super) fn render_asset_detail_drawer(
                                     .child(
                                         div()
                                             .text_size(pal.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_muted)
                                             .child(tr(locale, "Summary", "摘要")),
                                     )
-                                    .child(
-                                        v_flex()
-                                            .id("assets-drawer-summary-md")
-                                            .w_full()
-                                            .p_2p5()
-                                            .gap_1p5()
-                                            .rounded_lg()
-                                            .bg(pal.bg_canvas)
-                                            .border_1()
-                                            .border_color(pal.border_subtle)
-                                            .children(segments.into_iter().enumerate().map(|(idx, seg)| {
-                                                match seg {
-                                                    MarkdownSegment::Prose(chunk) => div()
-                                                        .id(("asset-md-prose", idx))
-                                                        .w_full()
-                                                        .min_w_0()
-                                                        .child(render_selectable_markdown_chunk(
-                                                            app_state,
-                                                            &format!("asset-md-{}-{idx}", asset.id),
-                                                            chunk,
-                                                            pal.fonts.xs,
-                                                            pal.text_primary,
-                                                            gpui_kit::relative(1.5),
-                                                            palette,
-                                                            locale,
-                                                        ))
-                                                        .into_any_element(),
-                                                    MarkdownSegment::CodeBlock { language, code } => {
-                                                        crate::ui::code_view::render_treesitter_code_card(
-                                                            app_state,
-                                                            &format!("asset-code-{}-{idx}", asset.id),
-                                                            &language,
-                                                            &code,
-                                                            &highlighter,
-                                                            palette,
-                                                            locale,
-                                                        )
-                                                    }
-                                                    MarkdownSegment::Image { alt, src } => {
-                                                        crate::ui::messages_timeline::inline_image::render_inline_image_card(
-                                                            app_state,
-                                                            format!("asset-img-{}-{idx}", asset.id),
-                                                            &alt,
-                                                            &src,
-                                                            None,
-                                                            380.0,
-                                                            240.0,
-                                                            palette,
-                                                            locale,
-                                                        )
-                                                    }
-                                                    MarkdownSegment::Table { headers, rows } => {
-                                                        let mut md = String::new();
-                                                        if !headers.is_empty() {
-                                                            md.push_str("| ");
-                                                            md.push_str(&headers.join(" | "));
-                                                            md.push_str(" |\n| ");
-                                                            md.push_str(
-                                                                &headers
-                                                                    .iter()
-                                                                    .map(|_| "---")
-                                                                    .collect::<Vec<_>>()
-                                                                    .join(" | "),
-                                                            );
-                                                            md.push_str(" |\n");
-                                                        }
-                                                        for row in rows {
-                                                            md.push_str("| ");
-                                                            md.push_str(&row.join(" | "));
-                                                            md.push_str(" |\n");
-                                                        }
-                                                        div()
-                                                            .id(("asset-md-tbl", idx))
-                                                            .w_full()
-                                                            .min_w_0()
-                                                            .child(render_selectable_markdown_chunk(
-                                                                app_state,
-                                                                &format!(
-                                                                    "asset-tbl-{}-{idx}",
-                                                                    asset.id
-                                                                ),
-                                                                md,
-                                                                pal.fonts.xs,
-                                                                pal.text_primary,
-                                                                gpui_kit::relative(1.5),
-                                                                palette,
-                                                                locale,
-                                                            ))
-                                                            .into_any_element()
-                                                    }
-                                                }
-                                            }))
-                                            .test_support(),
-                                    ),
+                                    .child(render_markdown_box(
+                                        app_state,
+                                        "assets-drawer-summary-md",
+                                        &asset.summary,
+                                        &highlighter,
+                                        palette,
+                                        locale,
+                                    )),
                             )
                         })
-                        // Bounded monospace preview for inline_text / small text file excerpt
+                        // Rich content preview: Markdown for Note/Document, Tree-sitter for Snippet/Code, selectable text otherwise + Expand Full!
                         .when_some(excerpt_preview, |col, (excerpt, truncated)| {
+                            let show_expand_btn = truncated || content_expanded;
                             col.child(
                                 v_flex()
                                     .w_full()
                                     .gap_1()
                                     .child(
-                                        div()
-                                            .text_size(pal.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(pal.text_muted)
-                                            .child(if truncated {
-                                                tr(locale, "Content Preview (Truncated)", "内容预览（已截断）")
-                                            } else {
-                                                tr(locale, "Content Preview", "内容预览")
+                                        h_flex()
+                                            .w_full()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(pal.fonts.micro)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(pal.text_muted)
+                                                    .child(if truncated {
+                                                        tr(
+                                                            locale,
+                                                            "Content Preview (Truncated)",
+                                                            "内容预览（已截断）",
+                                                        )
+                                                    } else {
+                                                        tr(locale, "Content", "正文内容")
+                                                    }),
+                                            )
+                                            .when(show_expand_btn, |r| {
+                                                r.child(
+                                                    action_button(
+                                                        "assets-drawer-expand-content",
+                                                        if content_expanded {
+                                                            tr(locale, "Collapse", "收起")
+                                                        } else {
+                                                            tr(locale, "Expand full", "展开全文")
+                                                        },
+                                                        ControlTone::Ghost,
+                                                        ControlSize::Compact,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        st_expand.update(cx, |s, cx| {
+                                                            s.store.assets.drawer_content_expanded =
+                                                                !s.store
+                                                                    .assets
+                                                                    .drawer_content_expanded;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
                                             }),
                                     )
-                                    .child(
+                                    .child(if let Some(ref lang) = code_lang {
+                                        div()
+                                            .id("assets-drawer-excerpt")
+                                            .w_full()
+                                            .child(
+                                                crate::ui::code_view::render_treesitter_code_card(
+                                                    app_state,
+                                                    &format!("asset-snip-{}", asset.id),
+                                                    lang,
+                                                    &excerpt,
+                                                    &highlighter,
+                                                    palette,
+                                                    locale,
+                                                ),
+                                            )
+                                            .test_support()
+                                            .into_any_element()
+                                    } else if render_as_markdown {
+                                        render_markdown_box(
+                                            app_state,
+                                            "assets-drawer-excerpt",
+                                            &excerpt,
+                                            &highlighter,
+                                            palette,
+                                            locale,
+                                        )
+                                    } else {
                                         div()
                                             .id("assets-drawer-excerpt")
                                             .w_full()
@@ -758,16 +1076,22 @@ pub(super) fn render_asset_detail_drawer(
                                             .bg(pal.bg_canvas)
                                             .border_1()
                                             .border_color(pal.border_subtle)
-                                            .font_family(pal.mono_font_family)
-                                            .text_size(pal.fonts.micro)
-                                            .line_height(gpui_kit::relative(1.45))
-                                            .text_color(pal.text_primary)
-                                            .child(excerpt)
-                                            .test_support(),
-                                    ),
+                                            .child(render_selectable_markdown_chunk(
+                                                app_state,
+                                                &format!("asset-txt-{}", asset.id),
+                                                excerpt,
+                                                pal.fonts.micro,
+                                                pal.text_primary,
+                                                gpui_kit::relative(1.45),
+                                                palette,
+                                                locale,
+                                            ))
+                                            .test_support()
+                                            .into_any_element()
+                                    }),
                             )
                         })
-                        // Structured attrs_json key/value table
+                        // Structured attrs_json key/value table (click any value to filter!)
                         .when(!asset.attrs_json.is_empty(), |col| {
                             col.child(
                                 v_flex()
@@ -776,9 +1100,13 @@ pub(super) fn render_asset_detail_drawer(
                                     .child(
                                         div()
                                             .text_size(pal.fonts.micro)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_muted)
-                                            .child(tr(locale, "Attributes", "结构化属性")),
+                                            .child(tr(
+                                                locale,
+                                                "Attributes (click value to filter)",
+                                                "结构化属性（点击值可一键筛选）",
+                                            )),
                                     )
                                     .child(
                                         v_flex()
@@ -788,44 +1116,64 @@ pub(super) fn render_asset_detail_drawer(
                                             .bg(pal.bg_canvas)
                                             .border_1()
                                             .border_color(pal.border_subtle)
-                                            .children(asset.attrs_json.iter().enumerate().map(|(idx, (k, v))| {
-                                                let val_str = match v {
-                                                    serde_json::Value::String(s) => s.clone(),
-                                                    other => other.to_string(),
-                                                };
-                                                h_flex()
-                                                    .w_full()
-                                                    .px_2p5()
-                                                    .py_1p5()
-                                                    .gap_2()
-                                                    .when(idx > 0, |row| {
-                                                        row.border_t_1().border_color(pal.border_subtle)
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .w(px(120.0))
-                                                            .flex_shrink_0()
-                                                            .font_family(pal.mono_font_family)
-                                                            .text_size(pal.fonts.micro)
-                                                            .text_color(pal.text_muted)
-                                                            .truncate()
-                                                            .child(k.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .font_family(pal.mono_font_family)
-                                                            .text_size(pal.fonts.micro)
-                                                            .text_color(pal.text_primary)
-                                                            .child(val_str),
-                                                    )
-                                            }))
+                                            .children(asset.attrs_json.iter().enumerate().map(
+                                                |(idx, (k, v))| {
+                                                    let val_str = match v {
+                                                        serde_json::Value::String(s) => s.clone(),
+                                                        other => other.to_string(),
+                                                    };
+                                                    let k_f = k.clone();
+                                                    let v_f = val_str.clone();
+                                                    let st_af = app_state.clone();
+                                                    h_flex()
+                                                        .id(("assets-drawer-attr-row", idx))
+                                                        .w_full()
+                                                        .px_2p5()
+                                                        .py_1p5()
+                                                        .gap_2()
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(pal.bg_row_hover))
+                                                        .when(idx > 0, |row| {
+                                                            row.border_t_1()
+                                                                .border_color(pal.border_subtle)
+                                                        })
+                                                        .on_click(move |_, _, cx| {
+                                                            let kf = k_f.clone();
+                                                            let vf = v_f.clone();
+                                                            st_af.update(cx, |s, cx| {
+                                                                s.store
+                                                                    .toggle_assets_attr_filter(
+                                                                        kf, vf,
+                                                                    );
+                                                                cx.notify();
+                                                            });
+                                                        })
+                                                        .child(
+                                                            div()
+                                                                .w(px(116.0))
+                                                                .flex_shrink_0()
+                                                                .font_family(pal.mono_font_family)
+                                                                .text_size(pal.fonts.micro)
+                                                                .text_color(pal.text_muted)
+                                                                .truncate()
+                                                                .child(k.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .font_family(pal.mono_font_family)
+                                                                .text_size(pal.fonts.micro)
+                                                                .text_color(pal.text_primary)
+                                                                .child(val_str),
+                                                        )
+                                                },
+                                            ))
                                             .test_support(),
                                     ),
                             )
                         })
-                        // Secondary metadata stays available without competing with the preview.
+                        // Technical details & Timestamps
                         .child(
                             v_flex()
                                 .id("assets-drawer-technical-details")
@@ -836,19 +1184,37 @@ pub(super) fn render_asset_detail_drawer(
                                 .border_color(pal.border_subtle)
                                 .text_size(pal.fonts.micro)
                                 .text_color(pal.text_muted)
-                                .child(tr(locale, "File details", "文件详情"))
+                                .child(tr(locale, "Details", "元信息"))
                                 .child(format!("ID: {}", asset.id))
+                                .child(format!(
+                                    "{}: {}",
+                                    tr(locale, "Created", "创建于"),
+                                    short_ts(&asset.created_at)
+                                ))
+                                .child(format!(
+                                    "{}: {}",
+                                    tr(locale, "Updated", "更新于"),
+                                    short_ts(&asset.updated_at)
+                                ))
                                 .when_some(asset.mime_type.clone(), |col, mime| {
                                     col.child(format!("{}: {mime}", tr(locale, "Type", "类型")))
                                 })
                                 .when(asset.size_bytes > 0, |col| {
-                                    col.child(format!("{}: {}", tr(locale, "Size", "大小"), format_file_size(asset.size_bytes)))
+                                    col.child(format!(
+                                        "{}: {}",
+                                        tr(locale, "Size", "大小"),
+                                        format_file_size(asset.size_bytes)
+                                    ))
                                 })
                                 .when_some(local_path, |col, path| {
-                                    col.child(format!("{}: {}", tr(locale, "Path", "路径"), path.display()))
+                                    col.child(format!(
+                                        "{}: {}",
+                                        tr(locale, "Path", "路径"),
+                                        path.display()
+                                    ))
                                 }),
                         )
-                        // Links section with human-readable titles, unlink actions, and inline + Add Link form
+                        // Links section with inline state cycling + searchable + Add Link form
                         .child(
                             v_flex()
                                 .id("assets-drawer-links")
@@ -863,7 +1229,7 @@ pub(super) fn render_asset_detail_drawer(
                                         .child(
                                             div()
                                                 .text_size(pal.fonts.micro)
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(pal.text_muted)
                                                 .child(format!(
                                                     "{} ({})",
@@ -888,8 +1254,11 @@ pub(super) fn render_asset_detail_drawer(
                                                 st_add_link_toggle.update(cx, |s, cx| {
                                                     s.store.assets.link_draft_open =
                                                         !s.store.assets.link_draft_open;
-                                                    s.store.assets.link_draft_src_id =
-                                                        s.store.assets.link_draft_open.then_some(src);
+                                                    s.store.assets.link_draft_src_id = s
+                                                        .store
+                                                        .assets
+                                                        .link_draft_open
+                                                        .then_some(src);
                                                     cx.notify();
                                                 });
                                             }),
@@ -949,7 +1318,11 @@ pub(super) fn render_asset_detail_drawer(
                             let loc = s.store.active_locale();
                             s.store.push_toast(
                                 ToastLevel::Success,
-                                tr(loc, "Attached asset reference to composer", "已将资产引用添加到输入框"),
+                                tr(
+                                    loc,
+                                    "Attached asset reference to composer",
+                                    "已将资产引用添加到输入框",
+                                ),
                                 Some(rec.title),
                             );
                             cx.notify();
@@ -960,42 +1333,55 @@ pub(super) fn render_asset_detail_drawer(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap_2()
-                        .when(target_promote_scope.is_some(), |row| {
-                            row.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(
-                                        action_button(
-                                            "assets-drawer-promote",
-                                            promote_label,
-                                            ControlTone::Secondary,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .w_full()
-                                        .icon(Icon::new(if is_secret {
-                                            LucideIcon::Lock
-                                        } else {
-                                            LucideIcon::ArrowUp
-                                        }))
-                                        .disabled(promote_disabled)
-                                        .tooltip(promote_tooltip)
-                                        .when(!promote_disabled, |btn| {
-                                            btn.on_click(move |_, _, cx| {
-                                                let Some(target) = target_promote_scope else {
-                                                    return;
-                                                };
-                                                st_promote.update(cx, |s, cx| {
-                                                    let _ = s.store.promote_selected_asset(target);
-                                                    cx.notify();
-                                                });
-                                            })
-                                        }),
-                                    ),
+                        .gap_1p5()
+                        .flex_wrap()
+                        .children(promote_targets.iter().enumerate().map(|(pidx, &target)| {
+                            let st_p = app_state.clone();
+                            let btn_id = if pidx == 0 {
+                                "assets-drawer-promote"
+                            } else {
+                                "assets-drawer-promote-global"
+                            };
+                            let label = match target {
+                                AssetScope::Project => tr(locale, "To project", "提升至项目"),
+                                AssetScope::Global => tr(locale, "To global", "提升至全局"),
+                                AssetScope::Session => tr(locale, "Promote", "提升"),
+                            };
+                            let tip = if is_secret {
+                                tr(
+                                    locale,
+                                    "Secret assets stay in their current scope",
+                                    "机密资产仅保留在当前作用域",
+                                )
+                            } else {
+                                label
+                            };
+                            div().flex_1().min_w_0().child(
+                                action_button(
+                                    btn_id,
+                                    label,
+                                    ControlTone::Secondary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .w_full()
+                                .icon(Icon::new(if is_secret {
+                                    LucideIcon::Lock
+                                } else {
+                                    LucideIcon::ArrowUp
+                                }))
+                                .disabled(is_secret)
+                                .tooltip(tip)
+                                .when(!is_secret, |btn| {
+                                    btn.on_click(move |_, _, cx| {
+                                        st_p.update(cx, |s, cx| {
+                                            let _ = s.store.promote_selected_asset(target);
+                                            cx.notify();
+                                        });
+                                    })
+                                }),
                             )
-                        })
+                        }))
                         .child(
                             action_button(
                                 "assets-drawer-delete",
@@ -1008,7 +1394,7 @@ pub(super) fn render_asset_detail_drawer(
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .when(target_promote_scope.is_none(), gpui_kit::Styled::w_full)
+                            .when(promote_targets.is_empty(), gpui_kit::Styled::w_full)
                             .icon(Icon::new(LucideIcon::Trash))
                             .on_click(move |_, _, cx| {
                                 let target = del_target.clone();

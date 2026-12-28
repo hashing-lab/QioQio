@@ -814,16 +814,18 @@ pub enum AgentBackend {
     AcpCodex,
     AcpAntigravity,
     AcpZcode,
+    AcpCodeBuddy,
     AcpPi,
 }
 
 impl AgentBackend {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Native,
         Self::AcpClaudeCode,
         Self::AcpCodex,
         Self::AcpAntigravity,
         Self::AcpZcode,
+        Self::AcpCodeBuddy,
         Self::AcpPi,
     ];
 
@@ -835,6 +837,7 @@ impl AgentBackend {
             Self::AcpCodex => "Codex",
             Self::AcpAntigravity => "Antigravity",
             Self::AcpZcode => "ZCode",
+            Self::AcpCodeBuddy => "CodeBuddy",
             Self::AcpPi => "Pi",
         }
     }
@@ -853,6 +856,7 @@ impl AgentBackend {
             Self::AcpCodex => Some("acp:codex"),
             Self::AcpAntigravity => Some("acp:antigravity"),
             Self::AcpZcode => Some("acp:zcode"),
+            Self::AcpCodeBuddy => Some("acp:codebuddy"),
             Self::AcpPi => Some("acp:pi_agent"),
         }
     }
@@ -871,6 +875,7 @@ impl AgentBackend {
             Self::AcpCodex => "codex-acp",
             Self::AcpAntigravity => "agy",
             Self::AcpZcode => "zcode-acp-server",
+            Self::AcpCodeBuddy => "codebuddy",
             Self::AcpPi => "pi-acp",
         }
     }
@@ -883,6 +888,7 @@ impl AgentBackend {
             Self::AcpCodex => "codex-acp / npx -y @agentclientprotocol/codex-acp",
             Self::AcpAntigravity => "agy acp",
             Self::AcpZcode => "zcode-acp-server",
+            Self::AcpCodeBuddy => "codebuddy --acp",
             Self::AcpPi => "pi-acp",
         }
     }
@@ -895,6 +901,7 @@ impl AgentBackend {
             Self::AcpCodex => "npm install -g @agentclientprotocol/codex-acp",
             Self::AcpAntigravity => "Install google-antigravity/antigravity-cli (`agy`)",
             Self::AcpZcode => "npm install -g zcode-acp-server",
+            Self::AcpCodeBuddy => "npm install -g @tencent-ai/codebuddy-code",
             Self::AcpPi => "npm install -g pi-acp",
         }
     }
@@ -918,6 +925,8 @@ impl AgentBackend {
                 Some(Self::AcpAntigravity)
             }
             "zcode" | "zcode-acp" | "zcode-acp-server" => Some(Self::AcpZcode),
+            "codebuddy" | "code-buddy" | "code_buddy" | "codebuddy-acp" | "codebuddy_acp"
+            | "cbc" => Some(Self::AcpCodeBuddy),
             "pi" | "pi_agent" | "pi-acp" => Some(Self::AcpPi),
             _ => None,
         }
@@ -977,6 +986,8 @@ pub fn find_tool_binary(bin: &str) -> Option<PathBuf> {
                 }
             }
         }
+        extra_dirs.push(home_path.join(".bun/bin"));
+        extra_dirs.push(home_path.join(".codebuddy/bin"));
         extra_dirs.push(home_path.join(".local/bin"));
         extra_dirs.push(home_path.join(".cargo/bin"));
     }

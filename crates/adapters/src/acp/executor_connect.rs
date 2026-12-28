@@ -32,23 +32,96 @@ use super::policy::{
 };
 use super::types::{AcpPermissionDecision, AcpPermissionPolicy, AcpSupervisorAction};
 
+fn extract_acp_meta_tool_name(
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
+) -> Option<String> {
+    let map = meta?;
+    map.get("codebuddy.ai/toolName")
+        .or_else(|| map.get("toolName"))
+        .or_else(|| map.get("tool_name"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_acp_title(s))
+        .map(str::to_owned)
+}
+
+fn is_placeholder_acp_title(raw: &str) -> bool {
+    let inner = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    inner.is_empty()
+        || matches!(
+            inner.to_ascii_lowercase().as_str(),
+            "undefined" | "null" | "none" | "[object object]"
+        )
+}
+
+fn sanitize_acp_title(title: Option<&str>) -> Option<&str> {
+    title
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_acp_title(s))
+}
+
+fn is_quoted_acp_display_title(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
+}
+
+fn is_generic_acp_tool_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || is_placeholder_acp_title(trimmed)
+        || matches!(
+            trimmed.to_ascii_lowercase().as_str(),
+            "acp_tool"
+                | "tool"
+                | "deferexecutetool"
+                | "defer_execute_tool"
+                | "execute_deferred_tool"
+        )
+}
+
+fn acp_args_only_metadata(args: &serde_json::Value) -> bool {
+    match args {
+        serde_json::Value::Object(map) => map.keys().all(|k| k.starts_with("_acp_")),
+        serde_json::Value::Null => true,
+        _ => false,
+    }
+}
+
 fn unwrap_acp_tool_name(
     raw_name: Option<&str>,
+    meta: Option<&serde_json::Map<String, serde_json::Value>>,
     raw_title: Option<&str>,
     raw_input: Option<&serde_json::Value>,
+    tracked_name: Option<&str>,
 ) -> Option<String> {
-    let base = raw_name
+    let clean_name = raw_name
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| raw_title.map(str::trim).filter(|s| !s.is_empty()))?;
-    if (base.eq_ignore_ascii_case("DeferExecuteTool")
-        || base.eq_ignore_ascii_case("defer_execute_tool"))
-        && let Some(inner) = raw_input
-            .and_then(serde_json::Value::as_object)
-            .and_then(|m| m.get("toolName").or_else(|| m.get("tool_name")))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !is_placeholder_acp_title(s));
+    let meta_name = extract_acp_meta_tool_name(meta);
+    let clean_tracked = tracked_name
+        .map(str::trim)
+        .filter(|s| !is_generic_acp_tool_name(s) && !is_quoted_acp_display_title(s));
+    let clean_title = sanitize_acp_title(raw_title);
+
+    // Prefer protocol `name`, then provider `_meta["codebuddy.ai/toolName"]` / `toolName`,
+    // then an already-tracked canonical name (so mutated display titles like `"\"query\""` or
+    // `"\"undefined\""` never clobber `"WebSearch"`), and finally a sanitized `title`.
+    let base = clean_name
+        .or(meta_name.as_deref())
+        .or(clean_tracked)
+        .or(clean_title)?;
+    if matches!(
+        base.to_ascii_lowercase().as_str(),
+        "deferexecutetool" | "defer_execute_tool" | "execute_deferred_tool"
+    ) && let Some(inner) = raw_input
+        .and_then(serde_json::Value::as_object)
+        .and_then(|m| m.get("toolName").or_else(|| m.get("tool_name")))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_placeholder_acp_title(s))
     {
         return Some(inner.to_owned());
     }
@@ -628,13 +701,15 @@ pub(super) fn dispatch_session_notification(
             let call_id_str = tc.tool_call_id.to_string();
             let tool_name = unwrap_acp_tool_name(
                 tc.name.as_deref(),
+                tc.meta.as_ref(),
                 Some(tc.title.as_str()),
                 tc.raw_input.as_ref(),
+                None,
             )
             .unwrap_or_else(|| "acp_tool".to_owned());
             let args = build_acp_tool_arguments(
                 tc.raw_input.as_ref(),
-                (!tc.title.trim().is_empty()).then_some(tc.title.as_str()),
+                sanitize_acp_title(Some(tc.title.as_str())),
                 Some(tc.kind),
                 (!tc.locations.is_empty()).then_some(tc.locations.as_slice()),
             );
@@ -656,23 +731,29 @@ pub(super) fn dispatch_session_notification(
                 status,
                 Some(ToolCallStatus::Completed | ToolCallStatus::Failed)
             );
+            let args_complete = tcu
+                .meta
+                .as_ref()
+                .and_then(|m| m.get("codebuddy.ai/toolArgumentsComplete"))
+                .and_then(serde_json::Value::as_bool);
             if let Some(meta_out) = extract_acp_meta_tool_output(tcu.meta.as_ref())
                 && let Ok(mut active) = notif_active_tools.lock()
             {
                 let entry = active.entry(call_id_str.clone()).or_insert_with(|| {
-                    let fallback_name = tcu
-                        .fields
-                        .name
-                        .clone()
-                        .filter(|n| !n.trim().is_empty())
-                        .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
-                        .unwrap_or_else(|| "acp_tool".to_owned());
+                    let fallback_name = unwrap_acp_tool_name(
+                        tcu.fields.name.as_deref(),
+                        tcu.meta.as_ref(),
+                        tcu.fields.title.as_deref(),
+                        tcu.fields.raw_input.as_ref(),
+                        None,
+                    )
+                    .unwrap_or_else(|| "acp_tool".to_owned());
                     ActiveToolState::new(fallback_name)
                 });
                 entry.append_output(&meta_out);
             }
             let has_call_meta = tcu.fields.raw_input.is_some()
-                || tcu.fields.title.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || sanitize_acp_title(tcu.fields.title.as_deref()).is_some()
                 || tcu.fields.kind.is_some()
                 || tcu.fields.locations.as_ref().is_some_and(|l| !l.is_empty());
             if has_call_meta {
@@ -691,8 +772,10 @@ pub(super) fn dispatch_session_notification(
                     .unwrap_or((None, None, false));
                 let tool_name = unwrap_acp_tool_name(
                     tcu.fields.name.as_deref(),
+                    tcu.meta.as_ref(),
                     tcu.fields.title.as_deref(),
                     tcu.fields.raw_input.as_ref(),
+                    tracked_name.as_deref(),
                 )
                 .filter(|n| !n.eq_ignore_ascii_case("DeferExecuteTool"))
                 .or(tracked_name)
@@ -700,22 +783,42 @@ pub(super) fn dispatch_session_notification(
                     tcu.fields
                         .name
                         .clone()
-                        .filter(|n| !n.trim().is_empty())
+                        .filter(|n| !n.trim().is_empty() && !is_placeholder_acp_title(n))
                 })
-                .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
+                .or_else(|| {
+                    sanitize_acp_title(tcu.fields.title.as_deref()).map(str::to_owned)
+                })
                 .unwrap_or_else(|| "acp_tool".to_owned());
                 let args = build_acp_tool_arguments(
                     tcu.fields.raw_input.as_ref(),
-                    tcu.fields.title.as_deref(),
+                    sanitize_acp_title(tcu.fields.title.as_deref()),
                     tcu.fields.kind,
                     tcu.fields.locations.as_deref(),
                 );
+                let is_partial_arg_stream = !is_terminal
+                    && (args_complete == Some(false)
+                        || (already_emitted_any
+                            && status.is_none()
+                            && tcu.fields.kind.is_none()
+                            && tcu.fields.title.is_none()
+                            && tcu.fields.locations.is_none()
+                            && tcu.fields.raw_output.is_none()));
                 let unchanged = already_emitted_same
                     .as_ref()
                     .is_some_and(|(prev_name, prev_args)| {
                         prev_name == &tool_name && prev_args == &args
                     });
-                let should_emit = !already_emitted_any || (!is_terminal && !unchanged);
+                let terminal_fills_missing_args = is_terminal
+                    && !unchanged
+                    && !acp_args_only_metadata(&args)
+                    && already_emitted_same
+                        .as_ref()
+                        .is_none_or(|(_, prev_args)| acp_args_only_metadata(prev_args));
+                let should_emit = if is_partial_arg_stream && already_emitted_any {
+                    false
+                } else {
+                    !already_emitted_any || (!is_terminal && !unchanged) || terminal_fills_missing_args
+                };
                 if should_emit {
                     if let Ok(mut active) = notif_active_tools.lock() {
                         let entry = active
@@ -729,6 +832,12 @@ pub(super) fn dispatch_session_notification(
                         tool_name,
                         arguments: args,
                     }));
+                } else if !is_generic_acp_tool_name(&tool_name)
+                    && let Ok(mut active) = notif_active_tools.lock()
+                    && let Some(entry) = active.get_mut(&call_id_str)
+                    && is_generic_acp_tool_name(&entry.name)
+                {
+                    entry.name = tool_name;
                 }
             }
             if is_terminal || tcu.fields.raw_output.is_some() {
@@ -746,8 +855,10 @@ pub(super) fn dispatch_session_notification(
                 };
                 let tool_name = unwrap_acp_tool_name(
                     tcu.fields.name.as_deref(),
+                    tcu.meta.as_ref(),
                     tcu.fields.title.as_deref(),
                     tcu.fields.raw_input.as_ref(),
+                    tracked_name.as_deref(),
                 )
                 .filter(|n| !n.eq_ignore_ascii_case("DeferExecuteTool"))
                 .or(tracked_name)
@@ -755,9 +866,11 @@ pub(super) fn dispatch_session_notification(
                     tcu.fields
                         .name
                         .clone()
-                        .filter(|n| !n.trim().is_empty())
+                        .filter(|n| !n.trim().is_empty() && !is_placeholder_acp_title(n))
                 })
-                .or_else(|| tcu.fields.title.clone().filter(|t| !t.trim().is_empty()))
+                .or_else(|| {
+                    sanitize_acp_title(tcu.fields.title.as_deref()).map(str::to_owned)
+                })
                 .unwrap_or_else(|| "acp_tool".to_owned());
                 let content = extract_acp_tool_result_text_with_buffered(
                     tcu.fields.raw_output.as_ref(),
@@ -1246,7 +1359,7 @@ fn build_acp_tool_arguments(
         }
         _ => serde_json::Map::new(),
     };
-    if let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) {
+    if let Some(t) = sanitize_acp_title(title) {
         map.entry("_acp_title".to_owned())
             .or_insert_with(|| serde_json::Value::String(t.to_owned()));
     }
@@ -1787,5 +1900,183 @@ mod auth_error_tests {
         }
         assert_eq!(tool_calls, 1, "redundant ToolCallUpdate must not duplicate ToolCall");
         assert_eq!(tool_results, 1, "completed ToolCallUpdate must emit one ToolResult");
+    }
+
+    #[test]
+    fn dispatch_session_notification_preserves_codebuddy_tool_name_and_suppresses_partial_arg_stream() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        use agent_client_protocol::v1::schema::SessionNotification;
+        use qioqio_core::EventPayload;
+        use tokio::sync::mpsc;
+
+        use super::super::adapter::StreamItem;
+        use super::{ActiveToolMap, dispatch_session_notification};
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let active: ActiveToolMap = Arc::new(Mutex::new(HashMap::new()));
+
+        // 1. Initial CodeBuddy ToolCall for WebSearch (mode=deep, no query param -> later title becomes "\"undefined\"")
+        let init_deep: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-deep",
+                "title": "WebSearch",
+                "kind": "fetch",
+                "status": "pending",
+                "_meta": { "codebuddy.ai/toolName": "WebSearch" }
+            }
+        }))
+        .unwrap();
+        // 2. Partial streamed rawInput update (CodeBuddy sends rawInput-only deltas with no
+        //    status/kind/title while tokens stream, as well as toolArgumentsComplete=false)
+        let partial_raw_only: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-deep",
+                "rawInput": { "mode": "deep", "task": "Curve StableSwap precision" }
+            }
+        }))
+        .unwrap();
+        let partial_deep: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-deep",
+                "title": "\"undefined\"",
+                "kind": "fetch",
+                "status": "in_progress",
+                "rawInput": { "mode": "deep", "task": "Curve StableSwap precision loss remove_" },
+                "_meta": {
+                    "codebuddy.ai/toolName": "WebSearch",
+                    "codebuddy.ai/toolArgumentsComplete": false
+                }
+            }
+        }))
+        .unwrap();
+        // 3. Complete args update with toolArgumentsComplete=true and quoted title="\"undefined\""
+        let ready_deep: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-deep",
+                "title": "\"undefined\"",
+                "kind": "fetch",
+                "status": "pending",
+                "rawInput": {
+                    "mode": "deep",
+                    "task": "Curve StableSwap precision loss remove_liquidity_imbalance"
+                },
+                "_meta": {
+                    "codebuddy.ai/toolName": "WebSearch",
+                    "codebuddy.ai/toolArgumentsComplete": true
+                }
+            }
+        }))
+        .unwrap();
+        // 4. Completed result with mutated title="\"undefined\""
+        let done_deep: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-deep",
+                "title": "\"undefined\"",
+                "status": "completed",
+                "rawOutput": "search results ok",
+                "_meta": { "codebuddy.ai/toolName": "WebSearch" }
+            }
+        }))
+        .unwrap();
+
+        // 5. Quoted query title update without _meta must still keep tracked canonical name `WebSearch`
+        let init_query: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call-q",
+                "title": "WebSearch",
+                "kind": "search",
+                "status": "pending"
+            }
+        }))
+        .unwrap();
+        let ready_query: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call-q",
+                "title": "\"Swerve.fi swUSD pool drained 2026\"",
+                "kind": "search",
+                "status": "pending",
+                "rawInput": { "query": "Swerve.fi swUSD pool drained 2026" }
+            }
+        }))
+        .unwrap();
+
+        for notif in [
+            init_deep,
+            partial_raw_only,
+            partial_deep,
+            ready_deep,
+            done_deep,
+            init_query,
+            ready_query,
+        ] {
+            dispatch_session_notification(notif, &tx, "acp-worker", &active);
+        }
+
+        let mut deep_calls = Vec::new();
+        let mut deep_results = Vec::new();
+        let mut query_calls = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            if let StreamItem::Event(payload) = item {
+                match payload {
+                    EventPayload::ToolCall {
+                        call_id,
+                        tool_name,
+                        arguments,
+                    } if call_id.as_str() == "call-deep" => {
+                        deep_calls.push((tool_name, arguments));
+                    }
+                    EventPayload::ToolResult {
+                        call_id,
+                        tool_name,
+                        ..
+                    } if call_id.as_str() == "call-deep" => {
+                        deep_results.push(tool_name);
+                    }
+                    EventPayload::ToolCall {
+                        call_id,
+                        tool_name,
+                        arguments,
+                    } if call_id.as_str() == "call-q" => {
+                        query_calls.push((tool_name, arguments));
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Initial ToolCall + completed-args ToolCall only (partial stream frame suppressed!)
+        assert_eq!(deep_calls.len(), 2, "partial arg stream must be suppressed: {deep_calls:?}");
+        assert_eq!(deep_calls[0].0, "WebSearch");
+        assert_eq!(deep_calls[1].0, "WebSearch");
+        assert_eq!(
+            deep_calls[1].1["task"],
+            "Curve StableSwap precision loss remove_liquidity_imbalance"
+        );
+        assert!(
+            deep_calls[1].1.get("_acp_title").is_none(),
+            "\"undefined\" placeholder title must be stripped from _acp_title: {:?}",
+            deep_calls[1].1
+        );
+        assert_eq!(deep_results, vec!["WebSearch".to_owned()]);
+
+        // Tracked canonical tool_name preserved over quoted query title
+        assert_eq!(query_calls.len(), 2);
+        assert_eq!(query_calls[1].0, "WebSearch");
     }
 }

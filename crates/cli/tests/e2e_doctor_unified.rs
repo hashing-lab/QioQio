@@ -350,7 +350,14 @@ async fn doctor_json_and_text_cover_the_three_unified_surfaces_secret_free() {
         .collect();
     assert_eq!(
         bins,
-        vec!["claude-agent-acp", "pi-acp", "codex-acp", "agy", "zcode-acp-server"]
+        vec![
+            "claude-agent-acp",
+            "pi-acp",
+            "codex-acp",
+            "agy",
+            "zcode-acp-server",
+            "codebuddy"
+        ]
     );
     for adapter in &adapters {
         assert!(

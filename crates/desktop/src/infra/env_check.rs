@@ -390,6 +390,11 @@ pub fn run_env_self_check_blocking(
             None,
             "Install official ZCode CLI so `zcode-acp-server` is on PATH",
         ),
+        (
+            AgentBackend::AcpCodeBuddy,
+            Some("@tencent-ai/codebuddy-code"),
+            "npm install -g @tencent-ai/codebuddy-code",
+        ),
     ];
 
     for &(backend, npm_pkg, manual_cmd) in acp_specs {

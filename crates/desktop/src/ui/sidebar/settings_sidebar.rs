@@ -41,9 +41,19 @@ const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[
         keywords: "models providers api key routing usage cost openai anthropic claude gemini deepseek ollama token 模型 供应商 密钥 路由 用量 费用",
     },
     SettingsNavEntry {
+        tab: SettingsTab::Skills,
+        icon: LucideIcon::Sparkles,
+        keywords: "skill skills skill.md playbook local workspace gateway $skill 技能 剧本 提示词 本地 网关",
+    },
+    SettingsNavEntry {
+        tab: SettingsTab::Mcp,
+        icon: LucideIcon::Puzzle,
+        keywords: "mcp server servers model context protocol stdio sse http tools 服务器 协议 工具",
+    },
+    SettingsNavEntry {
         tab: SettingsTab::Extensions,
         icon: LucideIcon::Blocks,
-        keywords: "extensions integrations agents acp claude codex skills mcp browser endpoints bypass 扩展 智能体 技能 浏览器 端点 旁路",
+        keywords: "extensions integrations agents acp claude codex browser endpoints bypass 扩展 智能体 浏览器 端点 旁路",
     },
     SettingsNavEntry {
         tab: SettingsTab::Modules,
@@ -117,9 +127,30 @@ const SETTINGS_GROUPS: &[SettingsNavGroup] = &[
     },
 ];
 
-/// Reused 264px left sidebar for unified Settings (Preferences, Capabilities [Models / Extensions /
-/// Modules], Runtime, Workspace, System) with `← Back`, live search, active accent bar, and
-/// restrained live status indicators.
+/// Reused 264px left sidebar for unified Settings (Preferences, Capabilities [Models / Skill /
+/// MCP / Extensions / Modules], Runtime, Workspace, System) with `← Back`, live search, active
+/// accent bar, and restrained live status indicators.
+fn sidebar_count_pill(count: usize, selected: bool, palette: &DesktopPalette) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .px_1p5()
+        .py(px(1.0))
+        .rounded_full()
+        .bg(if selected {
+            palette.accent_soft
+        } else {
+            palette.bg_surface
+        })
+        .text_size(palette.fonts.micro)
+        .text_color(if selected {
+            palette.accent
+        } else {
+            palette.text_muted
+        })
+        .child(count.to_string())
+        .into_any_element()
+}
+
 pub(super) fn render_settings_sidebar(
     app_state: &Entity<AppState>,
     settings_search_input: &Entity<InputState>,
@@ -139,6 +170,15 @@ pub(super) fn render_settings_sidebar(
     };
     let query = store.settings_search_query.trim().to_ascii_lowercase();
     let provider_count = store.live_providers.iter().filter(|p| p.enabled).count();
+    let skill_count = store.local_skills.len()
+        + store
+            .live_capabilities
+            .as_ref()
+            .map_or(0, |c| c.skills.len());
+    let mcp_count = store
+        .live_capabilities
+        .as_ref()
+        .map_or(0, |c| c.mcp_servers.len());
     let env_blocking = store
         .env_check_report
         .as_ref()
@@ -325,26 +365,15 @@ pub(super) fn render_settings_sidebar(
                             let selected = tab == active_tab;
                             let st_tab = app_state.clone();
                             let trailing_badge: Option<AnyElement> = match tab {
-                                SettingsTab::ModelProviders if provider_count > 0 => Some(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px_1p5()
-                                        .py(px(1.0))
-                                        .rounded_full()
-                                        .bg(if selected {
-                                            palette.accent_soft
-                                        } else {
-                                            palette.bg_surface
-                                        })
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(if selected {
-                                            palette.accent
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .child(provider_count.to_string())
-                                        .into_any_element(),
-                                ),
+                                SettingsTab::ModelProviders if provider_count > 0 => {
+                                    Some(sidebar_count_pill(provider_count, selected, palette))
+                                }
+                                SettingsTab::Skills if skill_count > 0 => {
+                                    Some(sidebar_count_pill(skill_count, selected, palette))
+                                }
+                                SettingsTab::Mcp if mcp_count > 0 => {
+                                    Some(sidebar_count_pill(mcp_count, selected, palette))
+                                }
                                 SettingsTab::Environment if env_blocking > 0 || env_warnings > 0 => {
                                     Some(
                                         div()
@@ -393,7 +422,13 @@ pub(super) fn render_settings_sidebar(
                                                     s.refresh_gateway_control(cx);
                                                 }
                                             }
-                                            SettingsTab::Extensions
+                                            SettingsTab::Skills => {
+                                                s.store.refresh_local_skills();
+                                                if s.store.http_client.gateway_config().is_some() {
+                                                    s.refresh_gateway_integrations(cx);
+                                                }
+                                            }
+                                            SettingsTab::Mcp | SettingsTab::Extensions
                                                 if s.store.http_client.gateway_config().is_some() =>
                                             {
                                                 s.refresh_gateway_integrations(cx);

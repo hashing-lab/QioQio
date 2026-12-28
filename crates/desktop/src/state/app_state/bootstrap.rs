@@ -63,7 +63,6 @@ impl DesktopStore {
             .to_ascii_lowercase()
             .as_str()
         {
-            "capabilities" | "skills" | "mcp" => IntegrationsTab::Capabilities,
             "browser" | "extension" => IntegrationsTab::Browser,
             "endpoints" | "bypass" => IntegrationsTab::Endpoints,
             _ => IntegrationsTab::Agents,
@@ -75,7 +74,9 @@ impl DesktopStore {
             .as_str()
         {
             "models" | "providers" | "resources" => SettingsTab::ModelProviders,
-            "extensions" | "integrations" | "agents" | "skills" => SettingsTab::Extensions,
+            "skill" | "skills" => SettingsTab::Skills,
+            "mcp" | "mcp-servers" | "mcp_servers" => SettingsTab::Mcp,
+            "extensions" | "integrations" | "agents" => SettingsTab::Extensions,
             "env" | "environment" | "check" | "doctor" => SettingsTab::Environment,
             "modules" | "plugins" | "hotplug" => SettingsTab::Modules,
             "security" | "approvals" | "gateway" => SettingsTab::Gateway,
@@ -444,6 +445,8 @@ impl DesktopStore {
             settings_open: false,
             settings_tab: initial_settings_tab,
             settings_search_query: String::new(),
+            skills_search_query: String::new(),
+            mcp_search_query: String::new(),
             modules_scope: ModuleScope::Global,
             modules_selected_project_id: None,
             modules_selected_thread_id: None,

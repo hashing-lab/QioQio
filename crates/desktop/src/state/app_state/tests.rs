@@ -2066,10 +2066,18 @@ fn timeline_override_preserves_user_message() {
 fn settings_hosts_models_and_extensions_with_page_back_restore() {
     use crate::i18n::Locale;
 
+    assert_eq!(SettingsTab::ALL.len(), 12);
     assert!(SettingsTab::ALL.contains(&SettingsTab::ModelProviders));
+    assert!(SettingsTab::ALL.contains(&SettingsTab::Skills));
+    assert!(SettingsTab::ALL.contains(&SettingsTab::Mcp));
     assert!(SettingsTab::ALL.contains(&SettingsTab::Extensions));
+    assert_eq!(IntegrationsTab::ALL.len(), 3);
     assert_eq!(SettingsTab::ModelProviders.label_for(Locale::EnUs), "Models");
     assert_eq!(SettingsTab::ModelProviders.label_for(Locale::ZhCn), "模型");
+    assert_eq!(SettingsTab::Skills.label_for(Locale::EnUs), "Skills");
+    assert_eq!(SettingsTab::Skills.label_for(Locale::ZhCn), "Skill");
+    assert_eq!(SettingsTab::Mcp.label_for(Locale::EnUs), "MCP");
+    assert_eq!(SettingsTab::Mcp.label_for(Locale::ZhCn), "MCP");
     assert_eq!(SettingsTab::Extensions.label_for(Locale::EnUs), "Extensions");
     assert_eq!(SettingsTab::Extensions.label_for(Locale::ZhCn), "扩展");
 

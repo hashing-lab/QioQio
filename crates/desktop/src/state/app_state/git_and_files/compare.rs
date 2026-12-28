@@ -180,6 +180,15 @@ impl AppState {
                     (None, None, None, Vec::new())
                 };
             race_env.extend(self.store.live_turn_env_overrides.iter().cloned());
+            let race_project = self.store.active_project();
+            let asset_proj_root = race_project
+                .filter(|p| !p.is_remote())
+                .and_then(|p| crate::infra::git::resolve_existing_dir(&p.root_path));
+            let asset_proj_id = race_project.map(|p| p.id.as_str());
+            race_env.extend(
+                self.store
+                    .collect_asset_space_env_vars(asset_proj_root.as_deref(), asset_proj_id),
+            );
             let profile_overlays: Vec<PathBuf> = self
                 .store
                 .materialize_thread_module_overlay(&tid)

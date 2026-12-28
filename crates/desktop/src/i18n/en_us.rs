@@ -19,7 +19,8 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::TabUsageCost => "Usage",
 
             UiText::TabExternalAgents => "Agents",
-            UiText::TabSkillsMcp => "Skills",
+            UiText::TabSkills => "Skills",
+            UiText::TabMcp => "MCP",
             UiText::TabRemoteExtensions => "Remote",
 
             UiText::TabGeneral => "General",

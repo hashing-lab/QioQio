@@ -403,6 +403,8 @@ pub(super) fn with_shell_actions(
                     || store.credential_scan_modal_open
                     || store.delete_confirm_modal.is_some()
                     || store.assets.pending_large_import.is_some()
+                    || store.assets.editor_modal.is_some()
+                    || store.assets.import_wizard.is_some()
                     || store.attachment_preview.is_some()
                     || store.modules_popup_target.is_some()
                     || store.modules_active_popover.is_some()
@@ -493,7 +495,15 @@ pub(super) fn with_shell_actions(
                 }
                 if this.app_state.read(cx).store.primary_mode == PrimaryMode::Assets {
                     let handled = this.app_state.update(cx, |s, cx| {
-                        if s.store.assets.creating_asset_open {
+                        if s.store.assets.import_wizard.is_some() {
+                            s.store.close_structured_import_wizard();
+                            cx.notify();
+                            true
+                        } else if s.store.assets.editor_modal.is_some() {
+                            s.store.close_asset_editor_modal();
+                            cx.notify();
+                            true
+                        } else if s.store.assets.creating_asset_open {
                             s.store.assets.creating_asset_open = false;
                             cx.notify();
                             true
@@ -510,8 +520,11 @@ pub(super) fn with_shell_actions(
                             s.store.assets.graph_selected_link_id = None;
                             cx.notify();
                             true
-                        } else if !s.store.assets.selected_asset_ids.is_empty() {
+                        } else if !s.store.assets.selected_asset_ids.is_empty()
+                            || s.store.assets.multi_select_mode
+                        {
                             s.store.clear_asset_multi_selection();
+                            s.store.assets.multi_select_mode = false;
                             cx.notify();
                             true
                         } else if s.store.assets.selected_asset_id.is_some() {
@@ -520,6 +533,10 @@ pub(super) fn with_shell_actions(
                             true
                         } else if s.store.assets.path_source_id.is_some() {
                             s.store.set_assets_path_source(None);
+                            cx.notify();
+                            true
+                        } else if s.store.assets.focus_root_id.is_some() {
+                            s.store.clear_assets_focus_root();
                             cx.notify();
                             true
                         } else {
@@ -562,6 +579,8 @@ pub(super) fn with_shell_actions(
                 s.store.credential_scan_modal_open = false;
                 s.store.delete_confirm_modal = None;
                 s.store.assets.pending_large_import = None;
+                s.store.assets.editor_modal = None;
+                s.store.assets.import_wizard = None;
                 s.store.attachment_preview = None;
                 s.store.modules_popup_target = None;
                 s.store.modules_active_popover = None;
@@ -805,16 +824,19 @@ pub(super) fn with_shell_actions(
                     }
                 }
             }
-            // Assets Space multi-select keyboard shortcuts: Ctrl/Cmd+A selects all visible items,
-            // Delete/Backspace opens batch delete confirmation when 2+ items are selected.
+            // Assets Space keyboard shortcuts:
+            // - Ctrl/Cmd+V: clipboard ingest (image, file paths, or prefilled create modal)
+            // - Ctrl/Cmd+A: select all visible items (Card/List/Table views)
+            // - Delete/Backspace: open delete confirmation for 1+ selected item(s)
             let mods = event.keystroke.modifiers;
             let unmodified = !mods.control && !mods.platform && !mods.alt && !mods.shift;
-            let assets_kb_eligible = {
+            let (assets_base_eligible, assets_list_eligible) = {
                 let store = &this.app_state.read(cx).store;
-                store.primary_mode == PrimaryMode::Assets
-                    && store.assets.view_mode != crate::state::AssetViewMode::Graph
+                let base = store.primary_mode == PrimaryMode::Assets
                     && !store.assets.creating_asset_open
                     && store.assets.editing_asset_id.is_none()
+                    && store.assets.editor_modal.is_none()
+                    && store.assets.import_wizard.is_none()
                     && !store.assets.link_draft_open
                     && store.delete_confirm_modal.is_none()
                     && store.assets.pending_large_import.is_none()
@@ -825,34 +847,50 @@ pub(super) fn with_shell_actions(
                         .assets_search_input
                         .read(cx)
                         .focus_handle(cx)
-                        .is_focused(window)
+                        .is_focused(window);
+                let list_ok = base
+                    && store.assets.view_mode != crate::state::AssetViewMode::Graph;
+                (base, list_ok)
             };
-            if assets_kb_eligible {
+            if assets_base_eligible {
                 let primary_mod =
                     (mods.control || mods.platform) && !mods.alt && !mods.shift;
-                if primary_mod && event.keystroke.key == "a" {
+                if primary_mod && event.keystroke.key == "v" {
+                    crate::ui::workspace_views::trigger_assets_clipboard_paste(
+                        &this.app_state,
+                        cx,
+                    );
+                    cx.stop_propagation();
+                } else if assets_list_eligible && primary_mod && event.keystroke.key == "a" {
                     this.app_state.update(cx, |s, cx| {
                         s.store.select_all_visible_assets();
                         cx.notify();
                     });
                     cx.stop_propagation();
-                } else if unmodified
+                } else if assets_list_eligible
+                    && unmodified
                     && matches!(event.keystroke.key.as_str(), "delete" | "backspace")
-                    && this.app_state.read(cx).store.is_asset_multi_select_active()
                 {
-                    this.app_state.update(cx, |s, cx| {
-                        let ids: Vec<String> = s
-                            .store
-                            .selected_visible_assets()
-                            .into_iter()
-                            .map(|r| r.id)
-                            .collect();
-                        if let Some(target) = s.store.build_assets_delete_confirm_target(&ids) {
-                            s.store.delete_confirm_modal = Some(target);
-                            cx.notify();
+                    let ids: Vec<String> = {
+                        let store = &this.app_state.read(cx).store;
+                        let sel = store.selected_visible_assets();
+                        if !sel.is_empty() {
+                            sel.into_iter().map(|r| r.id).collect()
+                        } else if let Some(ref single) = store.assets.selected_asset_id {
+                            vec![single.clone()]
+                        } else {
+                            Vec::new()
                         }
-                    });
-                    cx.stop_propagation();
+                    };
+                    if !ids.is_empty() {
+                        this.app_state.update(cx, |s, cx| {
+                            if let Some(target) = s.store.build_assets_delete_confirm_target(&ids) {
+                                s.store.delete_confirm_modal = Some(target);
+                                cx.notify();
+                            }
+                        });
+                        cx.stop_propagation();
+                    }
                 }
             }
         }))

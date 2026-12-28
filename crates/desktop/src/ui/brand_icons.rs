@@ -88,6 +88,14 @@ const BRAND_ASSETS: &[(&str, &[u8])] = &[
         "brands/zcode.svg",
         include_bytes!("../../assets/icons/lobehub/zcode.svg"),
     ),
+    (
+        "brands/codebuddy.svg",
+        include_bytes!("../../assets/icons/lobehub/codebuddy.svg"),
+    ),
+    (
+        "brands/pi.svg",
+        include_bytes!("../../assets/icons/lobehub/pi.svg"),
+    ),
 ];
 
 impl AssetSource for QioQioAssets {
@@ -126,6 +134,7 @@ pub enum BrandIcon {
     LmStudio,
     Antigravity,
     Zcode,
+    CodeBuddy,
     Pi,
 }
 
@@ -138,6 +147,7 @@ impl BrandIcon {
             AgentBackend::AcpCodex => Self::OpenAi,
             AgentBackend::AcpAntigravity => Self::Antigravity,
             AgentBackend::AcpZcode => Self::Zcode,
+            AgentBackend::AcpCodeBuddy => Self::CodeBuddy,
             AgentBackend::AcpPi => Self::Pi,
         }
     }
@@ -173,6 +183,8 @@ impl BrandIcon {
             Self::LmStudio
         } else if s.contains("zcode") {
             Self::Zcode
+        } else if s.contains("codebuddy") || s.contains("code-buddy") {
+            Self::CodeBuddy
         } else if s.contains("pi") {
             Self::Pi
         } else {
@@ -198,7 +210,8 @@ impl BrandIcon {
             Self::LmStudio => Some("brands/lmstudio.svg"),
             Self::Antigravity => Some("brands/antigravity.svg"),
             Self::Zcode => Some("brands/zcode.svg"),
-            Self::Pi => None,
+            Self::CodeBuddy => Some("brands/codebuddy.svg"),
+            Self::Pi => Some("brands/pi.svg"),
         }
     }
 
@@ -211,6 +224,7 @@ impl BrandIcon {
             Self::Zhipu => if palette.is_dark { rgb(0x7894FF) } else { rgb(0x3859FF) }.into(),
             Self::MiniMax => if palette.is_dark { rgb(0xFB7185) } else { rgb(0xE11D48) }.into(),
             Self::LmStudio => if palette.is_dark { rgb(0xA78BFA) } else { rgb(0x6D28D9) }.into(),
+            Self::CodeBuddy => if palette.is_dark { rgb(0x817DFF) } else { rgb(0x6157F5) }.into(),
             Self::Antigravity => palette.accent,
             Self::QioQio
             | Self::OpenAi
@@ -218,8 +232,8 @@ impl BrandIcon {
             | Self::Moonshot
             | Self::OpenRouter
             | Self::Ollama
-            | Self::Zcode => palette.text_primary,
-            Self::Pi => palette.accent,
+            | Self::Zcode
+            | Self::Pi => palette.text_primary,
         }
     }
 }
@@ -274,8 +288,6 @@ pub fn render_agent_runtime_icon(
 /// Original left-to-right feathered fade, tinted with the conversation row background.
 const AGENT_SWEEP_FADE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 24"><defs><linearGradient id="f" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="black" stop-opacity="0"/><stop offset="20%" stop-color="black" stop-opacity="0"/><stop offset="42%" stop-color="black" stop-opacity="0.86"/><stop offset="50%" stop-color="black" stop-opacity="0.90"/><stop offset="58%" stop-color="black" stop-opacity="0.86"/><stop offset="80%" stop-color="black" stop-opacity="0"/><stop offset="100%" stop-color="black" stop-opacity="0"/></linearGradient></defs><rect x="0" y="0" width="120" height="24" fill="url(#f)"/></svg>"#;
 
-const PI_SWEEP_TERMINAL_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>"#;
-
 /// A bare question glyph, without the outer circle of the standard help icon.
 pub(crate) const AGENT_WAITING_QUESTION_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.4 3.8C3.6 2.4 4.6 1.7 6 1.7c1.5 0 2.6.9 2.6 2.2C8.6 6 6 6 6 7.7"/><circle cx="6" cy="10" r=".95" fill="currentColor" stroke="none"/></svg>"#;
 
@@ -290,12 +302,7 @@ pub fn render_agent_runtime_icon_with_activity(
     palette: &DesktopPalette,
 ) -> AnyElement {
     let animate_sweep = status.is_active_work() && !reduce_motion;
-    let logo = if animate_sweep && backend == AgentBackend::AcpPi {
-        svg().data(PI_SWEEP_TERMINAL_SVG).size(size_px).flex_shrink_0()
-            .text_color(BrandIcon::Pi.tint(palette)).into_any_element()
-    } else {
-        render_agent_runtime_icon(backend, size_px, palette)
-    };
+    let logo = render_agent_runtime_icon(backend, size_px, palette);
     if matches!(status, SessionStatus::Idle | SessionStatus::Completed) {
         return logo;
     }
@@ -615,6 +622,19 @@ mod tests {
         );
         assert_ne!(BrandIcon::Zcode, BrandIcon::Zhipu);
         assert_eq!(BrandIcon::Zcode.svg_path(), Some("brands/zcode.svg"));
+        assert_eq!(
+            BrandIcon::for_agent_backend(AgentBackend::AcpCodeBuddy),
+            BrandIcon::CodeBuddy
+        );
+        assert_eq!(
+            BrandIcon::CodeBuddy.svg_path(),
+            Some("brands/codebuddy.svg")
+        );
+        assert_eq!(
+            BrandIcon::for_agent_backend(AgentBackend::AcpPi),
+            BrandIcon::Pi
+        );
+        assert_eq!(BrandIcon::Pi.svg_path(), Some("brands/pi.svg"));
         assert_eq!(
             BrandIcon::for_agent_backend(AgentBackend::Native),
             BrandIcon::QioQio

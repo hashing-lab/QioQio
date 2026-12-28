@@ -158,6 +158,7 @@ pub fn build_command_palette_items(
         ("/codex-acp", "worker", "acp:codex", "Worker -> acp:codex (Codex ACP)", "Worker 执行器 -> acp:codex (Codex)"),
         ("/antigravity-acp", "worker", "acp:antigravity", "Worker -> acp:antigravity (Antigravity ACP)", "Worker 执行器 -> acp:antigravity (Antigravity)"),
         ("/zcode-acp", "worker", "acp:zcode", "Worker -> acp:zcode (ZCode ACP)", "Worker 执行器 -> acp:zcode (ZCode)"),
+        ("/codebuddy-acp", "worker", "acp:codebuddy", "Worker -> acp:codebuddy (CodeBuddy ACP)", "Worker 执行器 -> acp:codebuddy (CodeBuddy)"),
         ("/native", "worker", "native", "Worker -> native", "Worker 执行器 -> native 原生"),
     ] {
         items.push(PaletteItem {

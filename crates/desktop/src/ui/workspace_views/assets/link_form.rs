@@ -1,8 +1,19 @@
-//! Collapsible inline AssetLink creator form embedded inside the Asset Detail Drawer.
+//! Collapsible inline AssetLink creator form embedded inside the Asset Detail Drawer,
+//! featuring live target asset search filtering and common relation presets.
 
 use qioqio_assets::LinkState;
 
 use super::super::*;
+
+const RELATION_PRESETS: &[&str] = &[
+    "relates_to",
+    "owns",
+    "contains",
+    "depends_on",
+    "references",
+    "verifies",
+    "derived_from",
+];
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_add_link_form(
@@ -30,6 +41,17 @@ pub(super) fn render_add_link_form(
         cx,
         |_, _| LinkState::Discovered,
     );
+    let dst_search_input = window.use_keyed_state(
+        ElementId::Name(format!("{state_key}-dst-q").into()),
+        cx,
+        |window, cx| {
+            InputState::new(window, cx).placeholder(tr(
+                locale,
+                "Filter target assets…",
+                "搜索目标资产…",
+            ))
+        },
+    );
     let rel_input = window.use_keyed_state(
         ElementId::Name(format!("{state_key}-rel").into()),
         cx,
@@ -45,11 +67,29 @@ pub(super) fn render_add_link_form(
         InputState::new,
     );
 
+    let filter_q = dst_search_input.read(cx).value().trim().to_ascii_lowercase();
+    let filtered_candidates: Vec<(String, String)> = if filter_q.is_empty() {
+        candidates.to_vec()
+    } else {
+        candidates
+            .iter()
+            .filter(|(id, title)| {
+                title.to_ascii_lowercase().contains(&filter_q)
+                    || id.to_ascii_lowercase().contains(&filter_q)
+            })
+            .cloned()
+            .collect()
+    };
+
     let mut chosen_dst = target_state.read(cx).clone();
-    if !candidates.iter().any(|(id, _)| id == &chosen_dst) {
-        chosen_dst = default_target;
+    if !filtered_candidates.iter().any(|(id, _)| id == &chosen_dst) {
+        chosen_dst = filtered_candidates
+            .first()
+            .map(|(id, _)| id.clone())
+            .unwrap_or_default();
     }
     let chosen_state = *link_state_val.read(cx);
+    let cur_rel = rel_input.read(cx).value().trim().to_owned();
 
     let st_cancel = app_state.clone();
     let st_save = app_state.clone();
@@ -87,7 +127,19 @@ pub(super) fn render_add_link_form(
                         div()
                             .text_size(pal.fonts.micro)
                             .text_color(pal.text_muted)
-                            .child(tr(locale, "Target Asset", "目标资产")),
+                            .child(format!(
+                                "{} ({}/{})",
+                                tr(locale, "Target Asset", "目标资产"),
+                                filtered_candidates.len(),
+                                candidates.len()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("assets-link-dst-search")
+                            .w_full()
+                            .child(Input::new(&dst_search_input).cleanable(true))
+                            .test_support(),
                     )
                     .child(
                         div()
@@ -100,7 +152,7 @@ pub(super) fn render_add_link_form(
                                     .w_full()
                                     .gap_1()
                                     .flex_wrap()
-                                    .children(candidates.iter().map(|(cid, ctitle)| {
+                                    .children(filtered_candidates.iter().map(|(cid, ctitle)| {
                                         let active = chosen_dst == *cid;
                                         let cid_click = cid.clone();
                                         let ts = target_state.clone();
@@ -125,6 +177,34 @@ pub(super) fn render_add_link_form(
                                     })),
                             ),
                     ),
+            )
+            // Quick relation presets
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(RELATION_PRESETS.iter().map(|&preset| {
+                        let rel_inp = rel_input.clone();
+                        let active = cur_rel == preset;
+                        action_button(
+                            ElementId::Name(format!("assets-link-rel-preset-{preset}").into()),
+                            preset,
+                            if active {
+                                ControlTone::Secondary
+                            } else {
+                                ControlTone::Ghost
+                            },
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |_, window, cx| {
+                            rel_inp.update(cx, |i, cx| {
+                                i.set_value(preset, window, cx);
+                            });
+                        })
+                    })),
             )
             .child(
                 h_flex()

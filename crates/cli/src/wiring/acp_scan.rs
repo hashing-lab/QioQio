@@ -17,14 +17,30 @@ pub(super) fn acp_is_env_dump(raw: &str) -> bool {
     if lower.contains("/proc/self/environ") || lower.contains("export -p") {
         return true;
     }
-    lower
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '`'))
-        .any(|tok| {
-            matches!(
-                tok.trim_matches(['"', '\'']),
-                "env" | "printenv" | "/usr/bin/env" | "/bin/env" | "/usr/bin/printenv" | "/bin/printenv"
-            )
-        })
+    // Check each shell command segment separated by command chaining operators (`;`, `|`, `&`, `\n`, `` ` ``).
+    for seg in lower.split([';', '|', '&', '\n', '\r', '`', '(', ')']) {
+        let mut tokens = seg
+            .split_whitespace()
+            .map(|t| t.trim_matches(['"', '\'']))
+            .filter(|t| !t.is_empty());
+        let Some(first) = tokens.next() else {
+            continue;
+        };
+        if matches!(first, "printenv" | "/usr/bin/printenv" | "/bin/printenv") {
+            return true;
+        }
+        if matches!(first, "env" | "/usr/bin/env" | "/bin/env") {
+            // Bare `env` / `env -0` / `env -i` dumps the environment, whereas
+            // `env FOO=bar cmd` or `/usr/bin/env python3 script.py` launches a program.
+            let has_launched_command = tokens.any(|tok| {
+                !tok.starts_with('-') && !tok.contains('=') && !tok.starts_with('>') && !tok.starts_with('<')
+            });
+            if !has_launched_command {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn is_command_abs_fs_path_token(c: &str) -> bool {

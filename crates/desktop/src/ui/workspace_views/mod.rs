@@ -82,6 +82,8 @@ pub struct WorkspaceViewInputs<'a> {
     pub code_font_stepper_focus: Option<&'a FocusHandle>,
     pub ui_font_search: Option<&'a Entity<InputState>>,
     pub modules_search: Option<&'a Entity<InputState>>,
+    pub skills_search: Option<&'a Entity<InputState>>,
+    pub mcp_search: Option<&'a Entity<InputState>>,
     pub research_deepseek_url: Option<&'a Entity<InputState>>,
     pub research_searxng_url: Option<&'a Entity<InputState>>,
     pub research_custom_url: Option<&'a Entity<InputState>>,
@@ -207,7 +209,10 @@ use integrations_research::render_web_research_settings_section;
 use provider_inspector::render_provider_inspector;
 use resources_providers::render_providers_tab;
 
-pub use assets::{render_assets_explorer_view, render_large_asset_import_modal};
+pub use assets::{
+    render_asset_editor_modal, render_assets_explorer_view, render_large_asset_import_modal,
+    render_structured_import_modal, trigger_assets_clipboard_paste,
+};
 pub use integrations::{render_integrations_view, render_integrations_view_with_inputs};
 pub use resources::render_resources_view;
 pub use fact_cloud::render_fact_cloud_explorer_view;

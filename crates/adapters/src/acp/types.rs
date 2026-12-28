@@ -396,6 +396,10 @@ impl AcpAgentAdapterConfig {
         Self::new(id, "opencode", "opencode").with_args(["acp"])
     }
 
+    pub fn codebuddy(id: impl Into<String>) -> Self {
+        Self::new(id, "codebuddy-acp", "codebuddy").with_args(["--acp"])
+    }
+
     pub fn with_command(mut self, command: impl Into<PathBuf>) -> Self {
         self.command = command.into();
         self

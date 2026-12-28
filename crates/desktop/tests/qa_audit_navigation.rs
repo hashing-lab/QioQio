@@ -72,9 +72,11 @@ fn qa_nav_settings_six_subtabs_render_and_switch(cx: &mut gpui_kit::TestAppConte
     let ui = launch_en(cx);
     ui.navigate_rail(cx, PrimaryMode::Settings);
 
-    let tabs: [(&str, SettingsTab, Option<&str>); 10] = [
+    let tabs: [(&str, SettingsTab, Option<&str>); 12] = [
         ("General", SettingsTab::General, Some("set-theme-light")),
         ("Models", SettingsTab::ModelProviders, Some("res-prov-refresh")),
+        ("Skills", SettingsTab::Skills, Some("set-skills-scan")),
+        ("MCP", SettingsTab::Mcp, Some("set-mcp-scan")),
         ("Extensions", SettingsTab::Extensions, Some("int-agents-refresh")),
         ("Modules", SettingsTab::Modules, Some("set-modules-scope-seg")),
         ("Environment", SettingsTab::Environment, Some("env-chk-recheck")),
@@ -169,14 +171,13 @@ fn qa_nav_resources_three_subtabs(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn qa_nav_integrations_four_subtabs(cx: &mut gpui_kit::TestAppContext) {
-    let qa = QaCase::start("qa_nav_integrations_four_subtabs");
+fn qa_nav_integrations_three_subtabs(cx: &mut gpui_kit::TestAppContext) {
+    let qa = QaCase::start("qa_nav_integrations_three_subtabs");
     let ui = launch_en(cx);
     ui.navigate_rail(cx, PrimaryMode::Integrations);
 
-    let tabs: [(&str, IntegrationsTab, &str); 4] = [
+    let tabs: [(&str, IntegrationsTab, &str); 3] = [
         ("Agents", IntegrationsTab::Agents, "int-agents-refresh"),
-        ("Skills", IntegrationsTab::Capabilities, "int-caps-scan"),
         ("Browser", IntegrationsTab::Browser, "int-ext-refresh"),
         ("Endpoints", IntegrationsTab::Endpoints, "int-agents-refresh"),
     ];
@@ -189,6 +190,14 @@ fn qa_nav_integrations_four_subtabs(cx: &mut gpui_kit::TestAppContext) {
             ui.assert_visible(cx, anchor);
         }
     }
+    assert!(
+        !ui.exists(cx, subnav("Integrations", "Skills")),
+        "Skills must live under Settings -> Capabilities, not as an Extensions sub-tab"
+    );
+    assert!(
+        !ui.exists(cx, subnav("Integrations", "MCP")),
+        "MCP must live under Settings -> Capabilities, not as an Extensions sub-tab"
+    );
     qa.pass();
 }
 

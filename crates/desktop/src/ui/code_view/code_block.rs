@@ -525,7 +525,15 @@ pub fn render_code_card_with_header(
     locale: Locale,
 ) -> AnyElement {
     let copy_code = copy_payload.unwrap_or_else(|| code.to_owned());
+    let save_code = code.to_owned();
+    let save_lang = language.to_owned();
+    let show_save_asset = !key.starts_with("asset-")
+        && !key.starts_with("settings-")
+        && !key.starts_with("appearance-")
+        && !key.starts_with("theme-")
+        && !key.starts_with("file-preview-");
     let st_cp = app_state.clone();
+    let st_save = app_state.clone();
     let ct = palette.code_theme;
     let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
     let lang_badge = if language.trim().is_empty() {
@@ -595,6 +603,44 @@ pub fn render_code_card_with_header(
                         .items_center()
                         .gap_1p5()
                         .when_some(extra_header_controls, gpui_kit::ParentElement::child)
+                        .when(show_save_asset, |row| {
+                            let code_for_asset = save_code.clone();
+                            let lang_for_asset = save_lang.clone();
+                            let st_asset = st_save.clone();
+                            row.child(
+                                h_flex()
+                                    .id(ElementId::Name(format!("save-asset-code-{key}").into()))
+                                    .cursor_pointer()
+                                    .size(px(24.0))
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_md()
+                                    .hover(|s| s.bg(ct.fg.opacity(0.08)))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tr(
+                                            locale,
+                                            "Save snippet to Assets",
+                                            "保存代码片段到资产",
+                                        ))
+                                        .build(window, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let lang = lang_for_asset.clone();
+                                        let snippet = code_for_asset.clone();
+                                        st_asset.update(cx, |s, cx| {
+                                            let _ = s.store.save_chat_snippet_to_assets(&lang, &snippet);
+                                            cx.notify();
+                                        });
+                                    })
+                                    .child(
+                                        Icon::new(LucideIcon::Layers)
+                                            .size(palette.icon(11.5))
+                                            .text_color(header_muted),
+                                    )
+                                    .test_support(),
+                            )
+                        })
                         .child(
                             h_flex()
                                 .id(ElementId::Name(format!("copy-code-{key}").into()))
@@ -703,7 +749,10 @@ pub(crate) fn render_treesitter_code_card_searchable(
     );
 
     let copy_code = code.to_owned();
+    let save_code = code.to_owned();
+    let save_lang = language.to_owned();
     let st_cp = app_state.clone();
+    let st_save = app_state.clone();
     let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
     let lang_badge = if language.trim().is_empty() {
         "Text"
@@ -745,34 +794,73 @@ pub(crate) fn render_treesitter_code_card_searchable(
                 )
                 .child(
                     h_flex()
-                        .id(ElementId::Name(format!("copy-code-{key}").into()))
-                        .cursor_pointer()
-                        .size(px(24.0))
+                        .flex_shrink_0()
                         .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .hover(|s| s.bg(ct.fg.opacity(0.08)))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
-                            st_cp.update(cx, |s, cx| {
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    tr(locale, "Copied code", "已复制代码"),
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
+                        .gap_1p5()
                         .child(
-                            Icon::new(LucideIcon::Copy)
-                                .size(palette.icon(11.5))
-                                .text_color(header_muted),
+                            h_flex()
+                                .id(ElementId::Name(format!("save-asset-code-{key}").into()))
+                                .cursor_pointer()
+                                .size(px(24.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .hover(|s| s.bg(ct.fg.opacity(0.08)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tr(
+                                        locale,
+                                        "Save snippet to Assets",
+                                        "保存代码片段到资产",
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let lang = save_lang.clone();
+                                    let snippet = save_code.clone();
+                                    st_save.update(cx, |s, cx| {
+                                        let _ = s.store.save_chat_snippet_to_assets(&lang, &snippet);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Layers)
+                                        .size(palette.icon(11.5))
+                                        .text_color(header_muted),
+                                )
+                                .test_support(),
                         )
-                        .test_support(),
+                        .child(
+                            h_flex()
+                                .id(ElementId::Name(format!("copy-code-{key}").into()))
+                                .cursor_pointer()
+                                .size(px(24.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .hover(|s| s.bg(ct.fg.opacity(0.08)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
+                                    st_cp.update(cx, |s, cx| {
+                                        s.store.push_toast(
+                                            ToastLevel::Info,
+                                            tr(locale, "Copied code", "已复制代码"),
+                                            None,
+                                        );
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Copy)
+                                        .size(palette.icon(11.5))
+                                        .text_color(header_muted),
+                                )
+                                .test_support(),
+                        ),
                 ),
         )
         .child(

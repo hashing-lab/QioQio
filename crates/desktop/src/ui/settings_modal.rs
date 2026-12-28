@@ -1151,7 +1151,10 @@ fn render_settings_tab_body(
                 )
                 .into_any_element()
         }
-        target_tab @ (SettingsTab::ModelProviders | SettingsTab::Extensions) => {
+        target_tab @ (SettingsTab::ModelProviders
+        | SettingsTab::Skills
+        | SettingsTab::Mcp
+        | SettingsTab::Extensions) => {
             let st_open = app_state.clone();
             let title = target_tab.label_for(locale);
             v_flex()

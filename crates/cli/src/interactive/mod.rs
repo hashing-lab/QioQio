@@ -317,7 +317,7 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     {
         let Some((kind, tpl)) = settings::resolve_acp_executor_alias(exec_raw, &profile) else {
             anyhow::bail!(
-                "unknown --executor '{exec_raw}' (expected native, acp:claude_code, acp:codex, acp:antigravity, acp:zcode, acp:pi_agent)"
+                "unknown --executor '{exec_raw}' (expected native, acp:claude_code, acp:codex, acp:antigravity, acp:zcode, acp:codebuddy, acp:pi_agent)"
             );
         };
         let binding = profile

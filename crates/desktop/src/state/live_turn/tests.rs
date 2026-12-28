@@ -342,6 +342,16 @@ fn build_enriched_gui_path_places_nvm_before_local_bin() {
     let parts5b: Vec<PathBuf> = std::env::split_paths(&path5b).collect();
     assert_eq!(parts5b.first(), Some(&app_dir));
     let nvm_idx5b = parts5b.iter().position(|p| *p == nvm_bin).expect("nvm in path5b");
+
+    // Case 6: ~/.bun/bin and ~/.codebuddy/bin are discovered when present
+    let bun_bin = home.join(".bun/bin");
+    let cb_bin = home.join(".codebuddy/bin");
+    std::fs::create_dir_all(&bun_bin).expect("mkdir bun/bin");
+    std::fs::create_dir_all(&cb_bin).expect("mkdir codebuddy/bin");
+    let path6 = build_enriched_gui_path(None, Some("/usr/bin:/bin"), Some(home));
+    let parts6: Vec<PathBuf> = std::env::split_paths(&path6).collect();
+    assert!(parts6.contains(&bun_bin), "expected ~/.bun/bin in {parts6:?}");
+    assert!(parts6.contains(&cb_bin), "expected ~/.codebuddy/bin in {parts6:?}");
     let usr_local_idx5b = parts5b
         .iter()
         .position(|p| p.as_path() == Path::new("/usr/local/bin"))
@@ -449,4 +459,156 @@ fn parses_stream_json_scenario_update_and_final_result_scenario() {
         message.contains("permission denial"),
         "expected blocked reason in TurnError, got: {message}"
     );
+}
+
+#[test]
+fn parses_codebuddy_websearch_and_webfetch_without_undefined_or_duplicate_quotes() {
+    // 1. CodeBuddy WebSearch(mode=deep) arrives with `_acp_kind: "fetch"` and `"\"undefined\""` title
+    let deep_call = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "cb-deep-1",
+        "name": "WebSearch",
+        "arguments": {
+            "mode": "deep",
+            "task": "Curve StableSwap precision loss remove_liquidity_imbalance",
+            "_acp_kind": "fetch",
+            "_acp_title": "\"undefined\""
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: deep, .. }) =
+        parse_stream_json_line(&deep_call, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for deep WebSearch");
+    };
+    assert_eq!(deep.kind, ToolKind::Search);
+    assert_eq!(deep.title, "WebSearch");
+    assert_eq!(
+        deep.target,
+        "Curve StableSwap precision loss remove_liquidity_imbalance"
+    );
+
+    // 2. Quoted query `_acp_title` duplicating `query` collapses back to canonical `WebSearch`
+    let query_call = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "cb-q-1",
+        "name": "WebSearch",
+        "arguments": {
+            "query": "Swerve.fi swUSD pool drained 2026-12-28 StableSwap",
+            "_acp_kind": "fetch",
+            "_acp_title": "\"Swerve.fi swUSD pool drained 2026-12-28 StableSwap\""
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: q, .. }) =
+        parse_stream_json_line(&query_call, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for WebSearch");
+    };
+    assert_eq!(q.kind, ToolKind::Search);
+    assert_eq!(q.title, "WebSearch");
+    assert_eq!(q.target, "Swerve.fi swUSD pool drained 2026-12-28 StableSwap");
+
+    // 3. Historical log replay where `name` itself was `"\"undefined\""` never displays `"undefined"`
+    let legacy_undef = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "cb-old-1",
+        "name": "\"undefined\"",
+        "arguments": {
+            "mode": "deep",
+            "task": "Analyze Swerve.fi swUSD exploit",
+            "_acp_kind": "fetch",
+            "_acp_title": "\"undefined\""
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: legacy, .. }) =
+        parse_stream_json_line(&legacy_undef, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for legacy undefined WebSearch");
+    };
+    assert_eq!(legacy.kind, ToolKind::Search);
+    assert_eq!(legacy.title, "WebSearch");
+    assert_eq!(legacy.target, "Analyze Swerve.fi swUSD exploit");
+
+    // 4. WebFetch extracts URL cleanly
+    let fetch_call = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "cb-fetch-1",
+        "name": "WebFetch",
+        "arguments": {
+            "url": "https://etherscan.io/address/0x123",
+            "_acp_kind": "fetch"
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: wf, .. }) =
+        parse_stream_json_line(&fetch_call, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for WebFetch");
+    };
+    assert_eq!(wf.title, "WebFetch");
+    assert_eq!(wf.target, "https://etherscan.io/address/0x123");
+
+    // 5. BudgetExceeded with non-empty partial text MUST still emit TurnError (never silent Completed)
+    let budget_with_prose = serde_json::json!({
+        "type": "final_result",
+        "result": {
+            "final_output": "I'll start by checking the harness state...",
+            "verified": false,
+            "termination": {
+                "kind": "budget_exceeded",
+                "reason": "max_tokens (300000) exceeded: 335693 tokens used"
+            }
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::TurnError { message, .. }) =
+        parse_stream_json_line(&budget_with_prose, "th-1", "turn-1")
+    else {
+        panic!("BudgetExceeded with partial text must emit TurnError");
+    };
+    assert!(message.contains("max_tokens"), "msg={message}");
+
+    // 6. DeferExecuteTool unwrapped MCP call extracts target from `params` and hides wrapper title
+    let deferred_switch = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "cb-def-1",
+        "name": "mcp__qioqio-harness__switch_scenario",
+        "arguments": {
+            "toolName": "mcp__qioqio-harness__switch_scenario",
+            "params": { "scenario": "code-audit", "reason": "post-mortem" },
+            "_acp_title": "DeferExecuteTool",
+            "_acp_kind": "other"
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: sw, .. }) =
+        parse_stream_json_line(&deferred_switch, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for deferred switch_scenario");
+    };
+    assert_eq!(sw.title, "mcp__qioqio-harness__switch_scenario");
+    assert_eq!(sw.target, "code-audit");
+
+    // 7. Multiline backticked Bash _acp_title collapses to a clean single line without backticks
+    let ml_bash = serde_json::json!({
+        "type": "tool_call",
+        "call_id": "cb-bash-1",
+        "name": "Bash",
+        "arguments": {
+            "command": "python3 - <<'EOF'\nimport json\nprint(1)\nEOF",
+            "_acp_title": "`python3 - <<'EOF'\nimport json\nprint(1)\nEOF`",
+            "_acp_kind": "execute"
+        }
+    })
+    .to_string();
+    let Some(LiveTurnEvent::ToolUpdate { entry: bash, .. }) =
+        parse_stream_json_line(&ml_bash, "th-1", "turn-1")
+    else {
+        panic!("expected ToolUpdate for multiline Bash");
+    };
+    assert!(!bash.title.contains('`'), "title must strip backticks: {:?}", bash.title);
+    assert!(!bash.title.contains('\n'), "title must be single line: {:?}", bash.title);
+    assert!(bash.title.starts_with("python3 - <<'EOF'"), "title={:?}", bash.title);
 }

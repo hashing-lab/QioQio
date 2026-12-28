@@ -427,7 +427,13 @@ pub fn build_enriched_gui_path(
         }
     }
     if let Some(h) = home {
-        for rel in [".cargo/bin", ".local/bin", ".npm-global/bin"] {
+        for rel in [
+            ".bun/bin",
+            ".codebuddy/bin",
+            ".cargo/bin",
+            ".local/bin",
+            ".npm-global/bin",
+        ] {
             let p = h.join(rel);
             if p.is_dir() && !dirs.contains(&p) {
                 dirs.push(p);

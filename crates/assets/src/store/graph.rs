@@ -13,7 +13,7 @@ use crate::model::{
 use super::schema::{ASSET_SELECT_COLS, load_asset_by_id, map_asset_row, map_link_row};
 
 const MAX_GRAPH_DEPTH: usize = 8;
-const MAX_GRAPH_NODES: usize = 256;
+const MAX_GRAPH_NODES: usize = 512;
 const MAX_PATH_DEPTH: usize = 12;
 
 fn load_filtered_links(

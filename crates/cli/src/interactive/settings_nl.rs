@@ -274,6 +274,7 @@ fn parse_clause(
             ("pi", "acp:pi_agent"),
             ("claude", "acp:claude_code"),
             ("codex", "acp:codex"),
+            ("codebuddy", "acp:codebuddy"),
             ("gemini", "acp:gemini_cli"),
             ("opencode", "acp:opencode"),
             ("native", "native"),

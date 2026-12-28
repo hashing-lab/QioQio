@@ -19,7 +19,7 @@ use gpui_kit::{
 use crate::domain::ToolStatus;
 use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
-use crate::state::{AppState, IntegrationsTab, PrimaryMode, SettingsTab};
+use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, inline_label};
 
@@ -338,32 +338,57 @@ pub(super) fn open_acp_plugins_dialog(
                                     });
                                 }),
                             )
-                            .child(
-                                action_button(
-                                    "summary-acp-plugins-open-settings",
-                                    tr(
-                                        locale,
-                                        "Open Extensions Settings →",
-                                        "前往扩展设置 →",
-                                    ),
-                                    ControlTone::Secondary,
-                                    ControlSize::Compact,
-                                    &palette,
-                                )
-                                .on_click(move |_, window, cx| {
-                                    window.close_dialog(cx);
-                                    st_settings.update(cx, |s, cx| {
-                                        s.store.summary_expand.narrow_overlay_expanded = false;
-                                        s.store.primary_mode = PrimaryMode::Settings;
-                                        s.store.settings_tab = SettingsTab::Extensions;
-                                        s.store.integrations_tab = IntegrationsTab::Capabilities;
-                                        if s.store.http_client.gateway_config().is_some() {
-                                            s.refresh_gateway_integrations(cx);
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
+                            .child({
+                                let st_mcp = st_settings.clone();
+                                h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        action_button(
+                                            "summary-acp-plugins-open-settings",
+                                            tr(locale, "Skills Settings →", "Skill 设置 →"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            &palette,
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            st_settings.update(cx, |s, cx| {
+                                                s.store.summary_expand.narrow_overlay_expanded =
+                                                    false;
+                                                s.store.primary_mode = PrimaryMode::Settings;
+                                                s.store.settings_tab = SettingsTab::Skills;
+                                                s.store.refresh_local_skills();
+                                                if s.store.http_client.gateway_config().is_some() {
+                                                    s.refresh_gateway_integrations(cx);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                    .child(
+                                        action_button(
+                                            "summary-acp-plugins-open-mcp",
+                                            tr(locale, "MCP Settings →", "MCP 设置 →"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            &palette,
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            window.close_dialog(cx);
+                                            st_mcp.update(cx, |s, cx| {
+                                                s.store.summary_expand.narrow_overlay_expanded =
+                                                    false;
+                                                s.store.primary_mode = PrimaryMode::Settings;
+                                                s.store.settings_tab = SettingsTab::Mcp;
+                                                if s.store.http_client.gateway_config().is_some() {
+                                                    s.refresh_gateway_integrations(cx);
+                                                }
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                            }),
                     ),
             )
     });

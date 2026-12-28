@@ -266,6 +266,10 @@ pub(crate) fn render_inline_image_card(
     let meta_text = meta_parts.join(" · ");
 
     let path_str = path.to_string_lossy().into_owned();
+    let save_path = path.clone();
+    let save_caption = display_caption.clone();
+    let save_btn_id = format!("save-asset-img-{element_id}");
+    let st_save_asset = app_state.clone();
     let chip = ContextChip {
         id: format!("inline-img-{element_id}"),
         kind: ContextChipKind::Image,
@@ -372,6 +376,39 @@ pub(crate) fn render_inline_image_card(
                                     .child(meta_text),
                             )
                         })
+                        .child(
+                            h_flex()
+                                .id(ElementId::Name(save_btn_id.into()))
+                                .cursor_pointer()
+                                .size(px(20.0))
+                                .items_center()
+                                .justify_center()
+                                .rounded_md()
+                                .hover(|s| s.bg(palette.bg_row_hover))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tr(
+                                        locale,
+                                        "Save image to Assets",
+                                        "保存图片到资产",
+                                    ))
+                                    .build(window, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let p = save_path.clone();
+                                    let cap = save_caption.clone();
+                                    st_save_asset.update(cx, |s, cx| {
+                                        let _ = s.store.save_chat_image_to_assets(&p, &cap);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(
+                                    Icon::new(LucideIcon::Layers)
+                                        .size(palette.icon(11.0))
+                                        .text_color(palette.text_muted),
+                                )
+                                .test_support(),
+                        )
                         .child(
                             Icon::new(LucideIcon::Maximize2)
                                 .size(palette.icon(11.0))

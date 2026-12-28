@@ -239,6 +239,7 @@ impl DesktopStore {
         }
         [
             AgentBackend::AcpZcode,
+            AgentBackend::AcpCodeBuddy,
             AgentBackend::AcpClaudeCode,
             AgentBackend::AcpCodex,
             AgentBackend::AcpPi,

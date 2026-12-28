@@ -311,6 +311,7 @@ fn qa_composer_agent_picker_lists_all_backends_and_switches(cx: &mut gpui_kit::T
         "pop-backend-AcpCodex",
         "pop-backend-AcpAntigravity",
         "pop-backend-AcpZcode",
+        "pop-backend-AcpCodeBuddy",
         "pop-backend-AcpPi",
     ] {
         ui.assert_visible(cx, id);

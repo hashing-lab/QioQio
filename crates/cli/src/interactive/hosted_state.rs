@@ -367,6 +367,77 @@ pub(crate) fn hosted_interaction_mode(
     }
 }
 
+/// Returns `true` for security/offensive/zero-day scenarios that maintain dedicated
+/// special-purpose token & compaction budgets (left untouched by non-security ceiling scaling).
+fn is_security_budget_scenario(scenario_id: &str) -> bool {
+    let norm = scenario_id.trim().to_ascii_lowercase();
+    matches!(norm.as_str(), "cyber" | "pentest-ctf" | "zero-day-audit")
+        || norm.starts_with("cyber-")
+}
+
+/// Non-credential runtime scratch / tool-output directories owned by each built-in ACP agent.
+/// Strictly excludes credential, auth, settings, and security subdirectories.
+pub(crate) fn acp_runtime_scratch_roots(profile: &ProfileConfig, home: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    for role in profile.roles.values() {
+        if role.executor != ExecutorKindTag::Acp {
+            continue;
+        }
+        let tpl = role.acp_template.as_deref().unwrap_or("");
+        let adapter = role
+            .resolve_acp(&profile.acp_templates)
+            .ok()
+            .and_then(|r| r.adapter_name)
+            .unwrap_or_default();
+        let tpl_l = tpl.to_ascii_lowercase();
+        let adp_l = adapter.to_ascii_lowercase();
+        if tpl_l == "antigravity" || adp_l.contains("antigravity") {
+            push_unique(home.join(".gemini").join("antigravity-cli").join("brain"));
+            push_unique(home.join(".gemini").join("antigravity").join("brain"));
+        } else if tpl_l == "codebuddy" || adp_l.contains("codebuddy") {
+            push_unique(home.join(".codebuddy").join("projects"));
+            push_unique(home.join(".codebuddy").join("workspace"));
+        } else if tpl_l == "claude_code" || adp_l.contains("claude") {
+            push_unique(home.join(".claude").join("projects"));
+            push_unique(home.join(".claude").join("tasks"));
+            push_unique(home.join(".claude").join("todos"));
+            push_unique(home.join(".claude").join("plans"));
+            push_unique(home.join(".claude").join("file-history"));
+        } else if tpl_l == "codex" || adp_l.contains("codex") {
+            push_unique(home.join(".codex").join("sessions"));
+            push_unique(home.join(".codex").join("attachments"));
+            push_unique(home.join(".codex").join("tmp"));
+        } else if tpl_l == "gemini_cli" || adp_l.contains("gemini") {
+            push_unique(home.join(".gemini").join("tmp"));
+        } else if tpl_l == "zcode" || adp_l.contains("zcode") {
+            push_unique(home.join(".zcode").join("tmp"));
+            push_unique(home.join(".zcode").join("workspace"));
+            push_unique(home.join(".zcode").join("worktrees"));
+        } else if tpl_l == "opencode" || adp_l.contains("opencode") {
+            push_unique(
+                home.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("tool-output"),
+            );
+            push_unique(
+                home.join(".local")
+                    .join("share")
+                    .join("opencode")
+                    .join("storage"),
+            );
+        } else if tpl_l == "pi_agent" || adp_l.contains("pi-acp") {
+            push_unique(home.join(".pi").join("agent").join("sessions"));
+        }
+    }
+    roots
+}
+
 pub(crate) fn constrain_hosted_profile_with_overrides(
     profile: &mut ProfileConfig,
     untrusted: bool,
@@ -374,6 +445,8 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
 ) {
     let cyber = profile.scenario.id == "cyber";
     let isolated = untrusted || is_untrusted_profile(profile);
+    let model_window = crate::policy::telemetry::effective_context_window(profile, None);
+    let non_security_budget = !is_security_budget_scenario(&profile.scenario.id);
     for required in ["m06_sandbox_isolation", "m10_safety_guard"] {
         if !profile.plugins.enabled.iter().any(|id| id == required) {
             profile.plugins.enabled.push(required.to_owned());
@@ -383,6 +456,22 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
     config.m10_safety_guard.enable_ask_user = true;
     config.m10_safety_guard.require_hitl_for_high_risk = true;
     config.m10_safety_guard.redact_secrets_in_output = true;
+    if !untrusted {
+        // Keep test-tamper protection opt-in rather than blocking everyday Desktop test edits.
+        config.m10_safety_guard.protect_existing_tests = false;
+    }
+    // Non-security scenarios scale token budgets to the model's full ceiling (security scenarios
+    // like `cyber*` / `zero-day-audit` preserve their dedicated budget & compaction thresholds).
+    if non_security_budget {
+        config.m05_context_hygiene.compaction_max_tokens = None;
+        let step_budget = model_window.saturating_mul(profile.safety.budget.max_steps.max(64) as u64);
+        profile.safety.budget.max_tokens = profile
+            .safety
+            .budget
+            .max_tokens
+            .max(step_budget)
+            .max(20_000_000);
+    }
     config.m02_progressive_skills.quarantine_workspace_skills |= isolated;
     config.m11_multi_agent_orchestrator.enable_frontier_pump = false;
     config
@@ -443,7 +532,7 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
         profile
             .safety
             .hitl_required_actions
-            .retain(|a| a.trim() != "file_write");
+            .retain(|a| !matches!(a.trim(), "file_write" | "destructive_write"));
         if matches!(profile.scenario.id.as_str(), "cyber" | "code-audit") {
             profile.safety.pinned_constraints.retain(|c| {
                 !c.contains("Keep workspace files read-only")
@@ -521,12 +610,23 @@ pub(crate) fn constrain_hosted_acp_profile(
             if role.executor != ExecutorKindTag::Acp {
                 continue;
             }
-            let resolved_policy = role
-                .resolve_acp(&profile.acp_templates)
-                .ok()
-                .and_then(|resolved| resolved.acp_permission_policy);
+            let resolved = role.resolve_acp(&profile.acp_templates).ok();
+            let resolved_policy = resolved
+                .as_ref()
+                .and_then(|r| r.acp_permission_policy);
             if resolved_policy.is_none() {
                 role.acp_permission_policy = Some(AcpPermissionPolicyConfig::DelegateHitl);
+            }
+            // Enable persistent ACP sessions across all hosted ACP agents (when not untrusted)
+            // so policy recovery, steering, and multi-turn flows retain in-session context.
+            if !explicit_untrusted
+                && role.persistent_session.is_none()
+                && resolved
+                    .as_ref()
+                    .and_then(|r| r.persistent_session)
+                    .is_none()
+            {
+                role.persistent_session = Some(true);
             }
         }
         let isolated = explicit_untrusted;
@@ -543,26 +643,15 @@ pub(crate) fn constrain_hosted_acp_profile(
             {
                 profile.sandbox.network_allowed = true;
             }
-            // Allow standard OS temp dir and each ACP runtime's dedicated scratch directory
-            // (never credential dirs) in writable Guard-mode Desktop sessions so agents can
-            // stage intermediate artifacts without hitting false out-of-scope blocks before HITL.
+            // Allow standard OS temp dir and each active ACP runtime's dedicated non-credential
+            // scratch/tool-output directory in writable Guard-mode Desktop sessions so agents
+            // can read/stage spilled tool results and artifacts without false M10 blocks.
             let mut extra_scratch_roots = vec![std::env::temp_dir()];
-            let has_antigravity_acp = profile.roles.values().any(|role| {
-                role.executor == ExecutorKindTag::Acp
-                    && (role.acp_template.as_deref() == Some("antigravity")
-                        || role
-                            .resolve_acp(&profile.acp_templates)
-                            .ok()
-                            .and_then(|r| r.adapter_name)
-                            .is_some_and(|n| n.eq_ignore_ascii_case("antigravity-acp")))
-            });
-            if has_antigravity_acp
-                && let Some(home) = std::env::var_os("HOME")
-                    .or_else(|| std::env::var_os("USERPROFILE"))
-                    .map(PathBuf::from)
+            if let Some(home) = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
             {
-                extra_scratch_roots.push(home.join(".gemini").join("antigravity-cli").join("brain"));
-                extra_scratch_roots.push(home.join(".gemini").join("antigravity").join("brain"));
+                extra_scratch_roots.extend(acp_runtime_scratch_roots(profile, &home));
             }
             for root in extra_scratch_roots {
                 let s = root.to_string_lossy().into_owned();
@@ -579,6 +668,27 @@ pub(crate) fn constrain_hosted_acp_profile(
 
     profile.sandbox.read_only_rootfs = true;
     profile.sandbox.writable_paths.clear();
+    let sandbox_mode = crate::wiring::plugin_configs::resolve_sandbox_mode(profile);
+    if !explicit_untrusted
+        && matches!(
+            sandbox_mode,
+            qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off
+        )
+    {
+        let mut ro_scratch = vec![std::env::temp_dir()];
+        if let Some(home) = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+        {
+            ro_scratch.extend(acp_runtime_scratch_roots(profile, &home));
+        }
+        for root in ro_scratch {
+            let s = root.to_string_lossy().into_owned();
+            if !profile.safety.allowed_paths.iter().any(|p| p == &s) {
+                profile.safety.allowed_paths.push(s);
+            }
+        }
+    }
     let allow_blackboard = interaction_mode != InteractionMode::PlanMode
         && matches!(
             profile.scenario.id.as_str(),
@@ -588,10 +698,8 @@ pub(crate) fn constrain_hosted_acp_profile(
         if role.executor != ExecutorKindTag::Acp {
             continue;
         }
-        let resolved_policy = role
-            .resolve_acp(&profile.acp_templates)
-            .ok()
-            .and_then(|resolved| resolved.acp_permission_policy);
+        let resolved = role.resolve_acp(&profile.acp_templates).ok();
+        let resolved_policy = resolved.as_ref().and_then(|r| r.acp_permission_policy);
         let clamped = match resolved_policy {
             Some(AcpPermissionPolicyConfig::DenyAll) => AcpPermissionPolicyConfig::DenyAll,
             Some(AcpPermissionPolicyConfig::ApproveSafeOnly) => {
@@ -604,5 +712,14 @@ pub(crate) fn constrain_hosted_acp_profile(
             _ => AcpPermissionPolicyConfig::ApproveSafeOnly,
         };
         role.acp_permission_policy = Some(clamped);
+        if !explicit_untrusted
+            && role.persistent_session.is_none()
+            && resolved
+                .as_ref()
+                .and_then(|r| r.persistent_session)
+                .is_none()
+        {
+            role.persistent_session = Some(true);
+        }
     }
 }

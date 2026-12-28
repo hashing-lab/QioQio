@@ -608,6 +608,19 @@ impl AcpTemplate {
         }
     }
 
+    pub fn codebuddy() -> Self {
+        Self {
+            adapter_name: "codebuddy-acp".to_owned(),
+            acp_command: "codebuddy".to_owned(),
+            acp_args: vec!["--acp".to_owned()],
+            env: BTreeMap::new(),
+            supports_mcp_injection: true,
+            acp_permission_policy: None,
+            mcp_injection_mode: None,
+            persistent_session: None,
+        }
+    }
+
     pub fn gemini_cli() -> Self {
         let mut env = BTreeMap::new();
         env.insert("GEMINI_API_KEY".to_owned(), "${GEMINI_API_KEY:-}".to_owned());
@@ -643,6 +656,7 @@ impl AcpTemplate {
         map.insert("codex".to_owned(), Self::codex());
         map.insert("antigravity".to_owned(), Self::antigravity());
         map.insert("zcode".to_owned(), Self::zcode());
+        map.insert("codebuddy".to_owned(), Self::codebuddy());
         map.insert("gemini_cli".to_owned(), Self::gemini_cli());
         map.insert("opencode".to_owned(), Self::opencode());
         map

@@ -344,6 +344,8 @@ impl DesktopStore {
         let lower = executor_id.to_ascii_lowercase();
         let backend = if lower.contains("zcode") {
             AgentBackend::AcpZcode
+        } else if lower.contains("codebuddy") || lower.contains("code-buddy") || lower == "cbc" {
+            AgentBackend::AcpCodeBuddy
         } else if lower.contains("antigravity") || lower.contains("agy") {
             AgentBackend::AcpAntigravity
         } else if lower.contains("claude") {

@@ -239,6 +239,7 @@ fn format_tooltip_detail(
 pub fn acp_rail_key(backend: AgentBackend) -> &'static str {
     match backend {
         AgentBackend::AcpZcode => "acp:zcode",
+        AgentBackend::AcpCodeBuddy => "acp:codebuddy",
         AgentBackend::AcpClaudeCode => "acp:claude",
         AgentBackend::AcpCodex => "acp:codex",
         AgentBackend::AcpPi => "acp:pi",
@@ -252,6 +253,7 @@ pub fn acp_rail_key(backend: AgentBackend) -> &'static str {
 pub fn parse_acp_rail_key(key: &str) -> Option<AgentBackend> {
     match key {
         "acp:zcode" => Some(AgentBackend::AcpZcode),
+        "acp:codebuddy" => Some(AgentBackend::AcpCodeBuddy),
         "acp:claude" => Some(AgentBackend::AcpClaudeCode),
         "acp:codex" => Some(AgentBackend::AcpCodex),
         "acp:pi" => Some(AgentBackend::AcpPi),
@@ -611,6 +613,7 @@ pub fn assemble_model_picker_catalog(
     let mut external_rows = Vec::new();
     for owner in [
         AgentBackend::AcpZcode,
+        AgentBackend::AcpCodeBuddy,
         AgentBackend::AcpClaudeCode,
         AgentBackend::AcpCodex,
         AgentBackend::AcpPi,

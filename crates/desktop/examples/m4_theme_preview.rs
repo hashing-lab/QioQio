@@ -237,7 +237,7 @@ impl M4PreviewApp {
         match self.mode {
             PrimaryMode::Workspace => "Workspace  /  qioqio-harness  /  统一 GPUI 主题与长文本换行修复",
             PrimaryMode::Resources => "Resources  /  Providers, Models & Routing",
-            PrimaryMode::Integrations => "Integrations  /  External Agents, Skills & MCP",
+            PrimaryMode::Integrations => "Integrations  /  External Agents, Browser & Endpoints",
             PrimaryMode::Settings => "Settings  /  Appearance, Security & System Service",
         }
     }

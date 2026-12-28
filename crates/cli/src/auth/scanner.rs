@@ -281,6 +281,7 @@ pub fn scan_acp_adapters(
         ("codex-acp", "Codex CLI ACP", "openai", true, has_codex_oauth),
         ("pi-acp", "Pi Agent ACP", "openrouter", false, has_pi_cred),
         ("zcode-acp-server", "ZCode ACP", "zhipu", false, has_zcode_cred),
+        ("codebuddy", "CodeBuddy ACP", "codebuddy", false, false),
         ("gemini-cli", "Gemini CLI", "gemini", false, has_gemini_cred),
         ("opencode", "OpenCode CLI", "opencode", false, has_opencode_cred),
     ];

@@ -161,11 +161,10 @@ fn build_web_tools_config(profile: &ProfileConfig) -> WebToolsConfig {
     let sandbox_mode = super::plugin_configs::resolve_sandbox_mode(profile);
     // Align with `build_local_sandbox_config`: Guard (and explicit `--no-sandbox`) profiles
     // whose default `network_mode = "offline"` exists solely because `fail_closed = true`
-    // forbids `unrestricted` still permit public web research under `GuardedPublic` (which
+    // forbids `unrestricted` permit public web research under `GuardedPublic` (which
     // hard-blocks private/RFC1918/loopback/metadata IPs), whereas `--untrusted-repo`
-    // (`StrictUntrusted`) and read-only offline audit profiles stay strictly `Offline`.
+    // (`StrictUntrusted`) and explicitly scoped-offline profiles stay strictly `Offline`.
     let guard_public_default = web.enabled
-        && !profile.sandbox.read_only_rootfs
         && matches!(
             sandbox_mode,
             qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off

@@ -269,18 +269,12 @@ impl ResourcesTab {
 pub enum IntegrationsTab {
     #[default]
     Agents,
-    Capabilities,
     Browser,
     Endpoints,
 }
 
 impl IntegrationsTab {
-    pub const ALL: [Self; 4] = [
-        Self::Agents,
-        Self::Capabilities,
-        Self::Browser,
-        Self::Endpoints,
-    ];
+    pub const ALL: [Self; 3] = [Self::Agents, Self::Browser, Self::Endpoints];
 
     pub fn label(self) -> &'static str {
         self.label_for(Locale::EnUs)
@@ -289,7 +283,6 @@ impl IntegrationsTab {
     pub fn label_for(self, locale: Locale) -> &'static str {
         match (self, locale) {
             (Self::Agents, _) => t(locale, UiText::TabExternalAgents),
-            (Self::Capabilities, _) => t(locale, UiText::TabSkillsMcp),
             (Self::Browser, Locale::ZhCn) => "浏览器",
             (Self::Browser, Locale::EnUs) => "Browser",
             (Self::Endpoints, Locale::ZhCn) => "端点",
@@ -303,6 +296,8 @@ pub enum SettingsTab {
     #[default]
     General,
     ModelProviders,
+    Skills,
+    Mcp,
     Extensions,
     Environment,
     Modules,
@@ -315,9 +310,11 @@ pub enum SettingsTab {
 }
 
 impl SettingsTab {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::General,
         Self::ModelProviders,
+        Self::Skills,
+        Self::Mcp,
         Self::Extensions,
         Self::Modules,
         Self::Environment,
@@ -336,6 +333,8 @@ impl SettingsTab {
         match (self, locale) {
             (Self::General | Self::Appearance, _) => t(locale, UiText::TabGeneral),
             (Self::ModelProviders, _) => t(locale, UiText::SidebarNavProviders),
+            (Self::Skills, _) => t(locale, UiText::TabSkills),
+            (Self::Mcp, _) => t(locale, UiText::TabMcp),
             (Self::Extensions, _) => t(locale, UiText::SidebarNavAgents),
             (Self::Environment, _) => t(locale, UiText::TabEnvironment),
             (Self::Modules, Locale::ZhCn) => "模块",
@@ -694,6 +693,8 @@ pub struct DesktopStore {
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub settings_search_query: String,
+    pub skills_search_query: String,
+    pub mcp_search_query: String,
     pub modules_scope: ModuleScope,
     pub modules_selected_project_id: Option<ProjectId>,
     pub modules_selected_thread_id: Option<ThreadId>,
@@ -1003,7 +1004,10 @@ pub mod web_tabs;
 pub(crate) use turn_projection::*;
 pub use turn_projection::sanitize_thinking_text;
 
-pub use assets::{AssetGraphSubView, AssetSpaceState, AssetViewMode};
+pub use assets::{
+    AssetEditorModalState, AssetGraphSubView, AssetScopeCounts, AssetScopeFilter, AssetSpaceState,
+    AssetViewMode, M16LiveStatus, StructuredImportMode, StructuredImportWizardState,
+};
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::BlackboardUiState;
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};

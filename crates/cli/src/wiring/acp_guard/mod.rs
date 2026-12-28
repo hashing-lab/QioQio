@@ -28,6 +28,8 @@ pub(crate) struct AcpPolicyGuard {
     pub(super) high_risk_regexes: Vec<Regex>,
     pub(super) denied_command_regexes: Vec<Regex>,
     pub(super) enforce_network_scope: bool,
+    pub(super) allow_external_reads: bool,
+    pub(super) is_permissive_sandbox: bool,
     pub(super) allowed_cidrs: Vec<IpNet>,
     pub(super) allowed_domains: Vec<String>,
 }
@@ -238,23 +240,46 @@ impl AcpPolicyGuard {
         }
 
         // Align with Native `build_local_sandbox_config` / `build_web_tools_config`:
-        // writable Guard-mode hosted profiles whose `network_mode = "offline"` exists solely
-        // because `fail_closed = true` forbids `unrestricted` opt in via `sandbox.network_allowed`
-        // with empty allowlists, keeping cloud-metadata endpoints blocked while permitting
-        // HITL-gated outbound requests. Offline/read-only/untrusted/whitelisted profiles stay
-        // strictly scoped.
-        let guard_public_default = !profile.sandbox.read_only_rootfs
+        // in permissive `Guard` / `Off` sandbox modes (never `StrictUntrusted` / `--untrusted-repo`),
+        // when no explicit domain/CIDR allowlist is set, permit public outbound egress both when
+        // `network_mode = "offline"` (TOML default when `fail_closed = true` forbids `unrestricted`)
+        // and when hosted/runtime config explicitly sets `network_allowed = true` + `unrestricted`.
+        // Explicit `ScopedWhitelist` (including empty allowlists when a user disables Network in
+        // Settings) and `StrictUntrusted` stay strictly enforced; cloud metadata endpoints remain
+        // hard-blocked in all modes.
+        let sandbox_mode = crate::wiring::plugin_configs::resolve_sandbox_mode(profile);
+        let is_permissive_sandbox = matches!(
+            sandbox_mode,
+            qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off
+        );
+        if is_permissive_sandbox
+            && let Some(home) = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from)
+        {
+            for root in crate::interactive::hosted_state::acp_runtime_scratch_roots(profile, &home)
+            {
+                let canon = canonicalize_with_nonexistent_tail(&root).unwrap_or(root);
+                if !allowed_roots.contains(&canon) {
+                    allowed_roots.push(canon);
+                }
+            }
+        }
+        let has_explicit_network_allowlist = !profile.safety.allowed_domains.is_empty()
+            || !profile.safety.allowed_cidrs.is_empty();
+        let guard_public_default = is_permissive_sandbox
             && profile.sandbox.network_allowed
+            && !has_explicit_network_allowlist
             && matches!(
-                crate::wiring::plugin_configs::resolve_sandbox_mode(profile),
-                qioqio_sandbox::SandboxMode::Guard | qioqio_sandbox::SandboxMode::Off
-            )
-            && profile.safety.network_mode == NetworkPolicy::Offline
-            && profile.safety.allowed_domains.is_empty()
-            && profile.safety.allowed_cidrs.is_empty();
-        let enforce_network_scope = !guard_public_default
-            && (profile.safety.fail_closed
-                || profile.safety.network_mode != NetworkPolicy::Unrestricted);
+                profile.safety.network_mode,
+                NetworkPolicy::Offline | NetworkPolicy::Unrestricted
+            );
+        let enforce_network_scope = !is_permissive_sandbox
+            || (!guard_public_default
+                && (has_explicit_network_allowlist
+                    || profile.safety.network_mode != NetworkPolicy::Unrestricted
+                    || (profile.safety.fail_closed && !profile.sandbox.network_allowed)));
+        let allow_external_reads = profile.sandbox.allow_external_reads && is_permissive_sandbox;
 
         Ok(Self {
             effective_root,
@@ -265,6 +290,8 @@ impl AcpPolicyGuard {
             high_risk_regexes,
             denied_command_regexes,
             enforce_network_scope,
+            allow_external_reads,
+            is_permissive_sandbox,
             allowed_cidrs,
             allowed_domains: profile.safety.allowed_domains.clone(),
         })

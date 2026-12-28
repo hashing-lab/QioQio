@@ -209,6 +209,11 @@ fn acp_probe_command(backend: AgentBackend) -> Result<(PathBuf, Vec<String>, u64
                 .ok_or_else(|| "zcode-acp-server not found on PATH".to_owned())?;
             Ok((bin, Vec::new(), 12))
         }
+        AgentBackend::AcpCodeBuddy => {
+            let bin = find_tool_binary("codebuddy")
+                .ok_or_else(|| "codebuddy CLI not found on PATH".to_owned())?;
+            Ok((bin, vec!["--acp".to_owned()], 12))
+        }
         AgentBackend::AcpPi => {
             let bin = find_tool_binary("pi-acp")
                 .ok_or_else(|| "pi-acp not found on PATH".to_owned())?;

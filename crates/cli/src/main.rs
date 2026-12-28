@@ -76,7 +76,7 @@ async fn run_chat_or_print(
             }
         } else {
             anyhow::bail!(
-                "unknown --executor '{exec_raw}' (expected native, acp:claude_code, acp:codex, acp:antigravity, acp:zcode, acp:pi_agent)"
+                "unknown --executor '{exec_raw}' (expected native, acp:claude_code, acp:codex, acp:antigravity, acp:zcode, acp:codebuddy, acp:pi_agent)"
             );
         }
     }

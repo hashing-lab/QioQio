@@ -533,3 +533,207 @@ fn assets_ctrl_shift_multi_select_and_batch_operations() {
     assert_eq!(store.assets.items.len(), 2);
     assert!(f2.is_file(), "external ref source file must remain on disk");
 }
+
+#[test]
+fn all_scope_aggregation_facets_write_defaults_and_session_to_global_promotion() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut store = test_store(&temp);
+
+    // Default landing is All scope; default write target resolves to Project when available.
+    assert_eq!(store.assets.scope_filter, AssetScopeFilter::All);
+    assert_eq!(store.default_write_asset_scope(), AssetScope::Project);
+    assert_eq!(store.default_chat_capture_asset_scope(), AssetScope::Session);
+
+    let g_dir = store.resolved_asset_dir(AssetScope::Global).unwrap();
+    let p_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
+    let s_dir = store.resolved_asset_dir(AssetScope::Session).unwrap();
+
+    let mut g_ent = NewAssetInput::inline(AssetKind::Entity, "Org Alpha", "");
+    g_ent.attrs_json.insert("type".to_owned(), serde_json::json!("organization"));
+    g_ent.tags = vec!["tier1".to_owned()];
+    AssetStore::open(&g_dir, AssetScope::Global).unwrap().put(g_ent).unwrap();
+
+    let mut p_ent = NewAssetInput::inline(AssetKind::Entity, "Node 192.0.2.10", "");
+    p_ent.attrs_json.insert("type".to_owned(), serde_json::json!("host"));
+    p_ent.attrs_json.insert("region".to_owned(), serde_json::json!("ap-east"));
+    p_ent.tags = vec!["tier1".to_owned(), "edge".to_owned()];
+    AssetStore::open(&p_dir, AssetScope::Project).unwrap().put(p_ent).unwrap();
+
+    let s_normal = AssetStore::open(&s_dir, AssetScope::Session)
+        .unwrap()
+        .put(NewAssetInput::inline(AssetKind::Note, "Session Note", "shareable"))
+        .unwrap();
+    let mut s_sec_in = NewAssetInput::inline(AssetKind::Note, "Session Secret", "redacted");
+    s_sec_in.sensitivity = Sensitivity::Secret;
+    let s_secret = AssetStore::open(&s_dir, AssetScope::Session)
+        .unwrap()
+        .put(s_sec_in)
+        .unwrap();
+
+    store.refresh_assets_snapshot();
+    assert_eq!(store.assets.items.len(), 4);
+    assert_eq!(store.assets.scope_counts.global, 1);
+    assert_eq!(store.assets.scope_counts.project, 1);
+    assert_eq!(store.assets.scope_counts.session, 2);
+    assert_eq!(store.assets.scope_counts.all, 4);
+    assert_eq!(store.assets.entity_subtype_counts.get("host"), Some(&1));
+    assert_eq!(store.assets.entity_subtype_counts.get("organization"), Some(&1));
+    assert_eq!(store.assets.tag_counts.get("tier1"), Some(&2));
+
+    // Inline attr:key=value search filters across All scopes cleanly.
+    store.set_assets_search_query("attr:region=ap-east");
+    assert_eq!(store.assets.items.len(), 1);
+    assert_eq!(store.assets.items[0].title, "Node 192.0.2.10");
+    store.reset_all_assets_filters();
+    assert_eq!(store.assets.items.len(), 4);
+
+    // Direct Session -> Global promotion: Secret blocked, Normal allowed!
+    store.select_asset_in_scope(AssetScope::Session, Some(s_secret.id.clone()));
+    let err = store
+        .promote_selected_asset(AssetScope::Global)
+        .expect_err("secret session->global must be forbidden");
+    assert!(err.contains("forbidden"));
+
+    store.select_asset_in_scope(AssetScope::Session, Some(s_normal.id.clone()));
+    let promoted = store
+        .promote_selected_asset(AssetScope::Global)
+        .expect("normal session->global promotion succeeds");
+    assert_eq!(promoted.scope, AssetScope::Global);
+    assert_eq!(promoted.title, "Session Note");
+}
+
+#[test]
+fn m16_live_status_defaults_off_and_toggles_cleanly() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut store = test_store(&temp);
+
+    let initial = store.m16_asset_space_status();
+    assert!(!initial.enabled, "M16 must remain OFF by default for KV-cache hygiene");
+
+    store.toggle_m16_asset_space();
+    let enabled_st = store.m16_asset_space_status();
+    assert!(enabled_st.enabled);
+    assert!(enabled_st.allow_agent_writes);
+
+    store.toggle_m16_agent_writes();
+    let ro_st = store.m16_asset_space_status();
+    assert!(ro_st.enabled);
+    assert!(!ro_st.allow_agent_writes);
+
+    store.open_m16_module_settings(0.0);
+    assert_eq!(store.primary_mode, PrimaryMode::Settings);
+    assert_eq!(store.settings_tab, crate::state::SettingsTab::Modules);
+    assert_eq!(store.modules_expanded_id.as_deref(), Some("m16_asset_space"));
+}
+
+#[test]
+fn structured_import_wizard_subgraph_focus_export_and_chat_capture() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let mut store = test_store(&temp);
+    store.set_assets_scope(AssetScope::Project);
+
+    // 1. Parse synthetic CSV into wizard, configure 2-node + 1-edge graph mapping, execute twice (upsert dedup)
+    let csv_path = temp.path().join("inventory.csv");
+    std::fs::write(
+        &csv_path,
+        "org,node,channel,proto\nAcme Corp,node-1,443,https\nAcme Corp,node-2,8443,https\nBeta Ltd,node-3,22,ssh\n",
+    )
+    .unwrap();
+    store.open_structured_import_wizard(Some(csv_path.clone()));
+    {
+        let wiz = store.assets.import_wizard.as_mut().expect("wizard open");
+        wiz.mode = StructuredImportMode::MultiNodeGraph;
+        wiz.spec.nodes = vec![
+            qioqio_assets::NodeMappingSpec {
+                alias: "org".to_owned(),
+                kind: AssetKind::Entity,
+                subtype: Some("org".to_owned()),
+                title_template: "{org}".to_owned(),
+                summary_template: String::new(),
+                tag_columns: vec![],
+                static_tags: vec!["import".to_owned()],
+                attr_columns: vec![],
+                dedup_policy: qioqio_assets::UpsertMatchPolicy::ByKindAndTitle,
+                sensitivity: Sensitivity::Normal,
+            },
+            qioqio_assets::NodeMappingSpec {
+                alias: "node".to_owned(),
+                kind: AssetKind::Entity,
+                subtype: Some("endpoint".to_owned()),
+                title_template: "{node}:{channel}".to_owned(),
+                summary_template: String::new(),
+                tag_columns: vec![],
+                static_tags: vec![],
+                attr_columns: vec!["channel".to_owned(), "proto".to_owned()],
+                dedup_policy: qioqio_assets::UpsertMatchPolicy::ByKindAndTitle,
+                sensitivity: Sensitivity::Normal,
+            },
+        ];
+        wiz.spec.edges = vec![qioqio_assets::EdgeMappingSpec {
+            src_alias: "org".to_owned(),
+            rel: "owns".to_owned(),
+            dst_alias: "node".to_owned(),
+            state: LinkState::Discovered,
+            note_template: String::new(),
+        }];
+    }
+    let r1 = store.execute_structured_import_wizard().expect("first import");
+    assert_eq!(r1.nodes_created, 5); // 2 orgs + 3 endpoints
+    assert_eq!(r1.edges_upserted, 3);
+
+    let r2 = store.execute_structured_import_wizard().expect("second idempotent import");
+    assert_eq!(r2.nodes_created, 0);
+    assert_eq!(r2.nodes_updated, 5);
+    store.close_structured_import_wizard();
+
+    // 2. Focus on "Acme Corp" subgraph -> restricts visible items to Acme Corp + its 2 endpoints (3 total)
+    let acme_id = store
+        .assets
+        .items
+        .iter()
+        .find(|i| i.title == "Acme Corp")
+        .map(|i| i.id.clone())
+        .expect("Acme Corp present");
+    store.set_assets_focus_root(AssetScope::Project, acme_id);
+    assert_eq!(store.assets.items.len(), 3);
+    assert!(store.assets.items.iter().all(|i| i.title != "Beta Ltd"));
+
+    // 3. Export focused view to CSV & JSONL (skipping secrets by default)
+    let mut sec = NewAssetInput::inline(AssetKind::Note, "Secret Note", "top-secret");
+    sec.sensitivity = Sensitivity::Secret;
+    let p_dir = store.resolved_asset_dir(AssetScope::Project).unwrap();
+    AssetStore::open(&p_dir, AssetScope::Project).unwrap().put(sec).unwrap();
+    store.clear_assets_focus_root();
+    assert_eq!(store.assets.items.len(), 6);
+
+    let out_csv = temp.path().join("export.csv");
+    let exported = store
+        .export_visible_assets_structured(&out_csv, false, false)
+        .expect("export csv");
+    assert_eq!(exported, 5);
+    let csv_text = std::fs::read_to_string(&out_csv).unwrap();
+    assert!(!csv_text.contains("Secret Note"));
+    assert!(csv_text.contains("Acme Corp"));
+
+    // 4. Folder recursive import + Chat snippet & image capture
+    let batch_dir = temp.path().join("folder-batch");
+    std::fs::create_dir_all(batch_dir.join("nested")).unwrap();
+    std::fs::write(batch_dir.join("a.txt"), "file a").unwrap();
+    std::fs::write(batch_dir.join("nested/b.md"), "# file b").unwrap();
+    let ok_count = store.import_local_folder(&batch_dir, StorageMode::ManagedBlob);
+    assert_eq!(ok_count, 2);
+
+    let snip = store
+        .save_chat_snippet_to_assets("rust", "fn main() { println!(\"hi\"); }")
+        .expect("save chat snippet");
+    assert_eq!(snip.scope, AssetScope::Session);
+    assert_eq!(snip.kind, AssetKind::Snippet);
+
+    let chat_img = temp.path().join("shot.png");
+    std::fs::write(&chat_img, b"\x89PNG\r\n\x1a\nfake").unwrap();
+    let img_rec = store
+        .save_chat_image_to_assets(&chat_img, "Captured View")
+        .expect("save chat image");
+    assert_eq!(img_rec.scope, AssetScope::Session);
+    assert_eq!(img_rec.kind, AssetKind::Image);
+}

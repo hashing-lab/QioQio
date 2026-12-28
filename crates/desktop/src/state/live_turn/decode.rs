@@ -312,10 +312,12 @@ pub fn parse_stream_json_value(
                         .map(str::to_owned)
                 }
             });
-            if final_text
-                .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
-                && let Some(reason) = blocked_reason
+            let is_verified = res.get("verified").and_then(Value::as_bool).unwrap_or(true);
+            if let Some(reason) = blocked_reason
+                && (!is_verified
+                    || final_text
+                        .as_deref()
+                        .is_none_or(|s| s.trim().is_empty()))
             {
                 return Some(LiveTurnEvent::TurnError {
                     thread_id: thread_id.to_owned(),
@@ -405,6 +407,36 @@ pub(super) fn tool_kind_from_name(name: &str) -> ToolKind {
     }
 }
 
+fn is_placeholder_tool_title(raw: &str) -> bool {
+    let inner = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    inner.is_empty()
+        || matches!(
+            inner.to_ascii_lowercase().as_str(),
+            "undefined"
+                | "null"
+                | "none"
+                | "[object object]"
+                | "deferexecutetool"
+                | "defer_execute_tool"
+                | "execute_deferred_tool"
+        )
+}
+
+fn clean_single_line_bash_label(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim().trim_matches('`').trim();
+    let mut lines = trimmed.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.next().unwrap_or("");
+    let has_more = lines.next().is_some();
+    let mut out: String = first.chars().take(max_chars).collect();
+    if first.chars().count() > max_chars || has_more {
+        out.push('…');
+    }
+    out
+}
+
 fn tool_kind_from_call(name: &str, args: &Value) -> ToolKind {
     let lower = name.to_ascii_lowercase();
     if lower.starts_with("bb_") || lower.contains("blackboard") {
@@ -425,7 +457,15 @@ fn tool_kind_from_call(name: &str, args: &Value) -> ToolKind {
             "edit" | "delete" | "move" => return ToolKind::Edit,
             "search" => return ToolKind::Search,
             "execute" => return ToolKind::Bash,
-            "fetch" => return ToolKind::Mcp,
+            "fetch" => {
+                if lower.contains("search")
+                    || args.get("query").is_some()
+                    || args.get("task").is_some()
+                {
+                    return ToolKind::Search;
+                }
+                return ToolKind::Mcp;
+            }
             _ => {}
         }
     }
@@ -505,10 +545,22 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
                 .map(str::to_owned)
                 .unwrap_or_default()
         }
-        ToolKind::Search => arg_str(args, &["pattern", "query", "Query", "glob", "path"])
+        ToolKind::Search => {
+            let eff = args.get("params").filter(|v| v.is_object()).unwrap_or(args);
+            arg_str(
+                eff,
+                &["pattern", "query", "Query", "task", "prompt", "glob", "url", "URL", "path"],
+            )
+            .or_else(|| {
+                arg_str(
+                    args,
+                    &["pattern", "query", "Query", "task", "prompt", "glob", "url", "URL", "path"],
+                )
+            })
             .map(str::to_owned)
             .or_else(|| first_acp_location(args).map(str::to_owned))
-            .unwrap_or_default(),
+            .unwrap_or_default()
+        }
         ToolKind::SubAgent => {
             let role = arg_str(
                 args,
@@ -539,10 +591,29 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
                     .take(80)
                     .collect();
             }
-            arg_str(args, &["url", "query", "path", "key", "command", "_acp_title"])
-                .map(|s| s.chars().take(80).collect())
-                .or_else(|| first_acp_location(args).map(str::to_owned))
-                .unwrap_or_default()
+            let eff = args.get("params").filter(|v| v.is_object()).unwrap_or(args);
+            arg_str(
+                eff,
+                &[
+                    "scenario", "url", "URL", "query", "Query", "action", "task", "prompt",
+                    "path", "key", "title", "command",
+                ],
+            )
+            .or_else(|| {
+                arg_str(
+                    args,
+                    &[
+                        "scenario", "url", "URL", "query", "Query", "action", "task", "prompt",
+                        "path", "key", "title", "command",
+                    ],
+                )
+            })
+            .or_else(|| {
+                arg_str(args, &["_acp_title"]).filter(|t| !is_placeholder_tool_title(t))
+            })
+            .map(|s| s.chars().take(80).collect())
+            .or_else(|| first_acp_location(args).map(str::to_owned))
+            .unwrap_or_default()
         }
     }
 }
@@ -551,15 +622,44 @@ fn extract_tool_call_title(name: &str, kind: ToolKind, args: &Value, target: &st
     if name == "spawn_subagent" {
         return name.to_owned();
     }
-    if let Some(acp_title) = arg_str(args, &["_acp_title"]) {
-        return acp_title.to_owned();
+    let clean_name = if is_placeholder_tool_title(name) {
+        if kind == ToolKind::Search {
+            "WebSearch"
+        } else if args.get("_acp_kind").and_then(Value::as_str) == Some("fetch") {
+            "WebFetch"
+        } else {
+            "tool"
+        }
+    } else {
+        name
+    };
+    if let Some(acp_title) = arg_str(args, &["_acp_title"])
+        .filter(|t| !is_placeholder_tool_title(t))
+    {
+        if kind == ToolKind::Bash {
+            let cleaned = clean_single_line_bash_label(acp_title, 64);
+            if !cleaned.is_empty() {
+                return cleaned;
+            }
+        }
+        // When an ACP adapter (e.g. CodeBuddy) replaces `title` with a quoted copy of the
+        // query/URL that is already captured in `target`, keep the canonical tool name so the
+        // timeline renders `Searching <query>` instead of `Calling "<query>"` + duplicated body.
+        let unquoted = acp_title.trim().trim_matches('"').trim();
+        let duplicates_target = !target.trim().is_empty()
+            && (unquoted == target.trim()
+                || target.trim().starts_with(unquoted)
+                || unquoted.starts_with(target.trim()));
+        if !duplicates_target {
+            return acp_title.to_owned();
+        }
     }
     if let Some(summary) = arg_str(args, &["toolSummary", "description"]) {
         return summary.to_owned();
     }
     match kind {
-        ToolKind::Bash if !target.is_empty() => target.chars().take(64).collect(),
-        _ => name.to_owned(),
+        ToolKind::Bash if !target.is_empty() => clean_single_line_bash_label(target, 64),
+        _ => clean_name.to_owned(),
     }
 }
 
@@ -678,6 +778,8 @@ fn extract_delegated_agent(name: &str, args: &Value) -> Option<crate::infra::ser
         Some(crate::infra::service::AgentBackend::AcpCodex)
     } else if low.contains("zcode") {
         Some(crate::infra::service::AgentBackend::AcpZcode)
+    } else if low.contains("codebuddy") || low.contains("code-buddy") || low == "cbc" {
+        Some(crate::infra::service::AgentBackend::AcpCodeBuddy)
     } else if low.contains("antigravity") || low == "agy" {
         Some(crate::infra::service::AgentBackend::AcpAntigravity)
     } else if low.contains("pi") {

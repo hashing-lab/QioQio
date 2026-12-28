@@ -1,13 +1,14 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, params, params_from_iter};
+use serde_json::Value;
 
 use crate::error::{AssetError, AssetResult};
 use crate::model::{
     AssetDetail, AssetKind, AssetLink, AssetMatrixMissingPair, AssetMatrixQuery,
-    AssetMatrixResult, AssetMatrixRow, AssetMatrixSummary, AssetQuery, AssetRecord, AssetSearchHit,
-    LinkState,
+    AssetMatrixResult, AssetMatrixRow, AssetMatrixSummary, AssetPageResult, AssetQuery,
+    AssetRecord, AssetScopeFacets, AssetSearchHit, AssetSortOrder, LinkState,
 };
 
 use super::schema::{
@@ -92,17 +93,136 @@ pub(crate) fn search_asset_hits(
     query: &AssetQuery,
 ) -> AssetResult<Vec<AssetSearchHit>> {
     let lim = normalize_limit(query.limit);
+    let mut hits = collect_matching_hits(conn, query)?;
+    if query.offset >= hits.len() {
+        return Ok(Vec::new());
+    }
+    if query.offset > 0 {
+        hits.drain(0..query.offset);
+    }
+    hits.truncate(lim);
+    Ok(hits)
+}
+
+pub(crate) fn query_page(conn: &Connection, query: &AssetQuery) -> AssetResult<AssetPageResult> {
+    let lim = if query.limit == 0 {
+        200
+    } else {
+        query.limit.min(5000)
+    };
+    let mut hits = collect_matching_hits(conn, query)?;
+    let total_count = hits.len();
+    let top_attr_keys = compute_top_attr_keys(hits.iter().map(|h| &h.asset));
+    if query.offset >= hits.len() {
+        return Ok(AssetPageResult {
+            items: Vec::new(),
+            total_count,
+            top_attr_keys,
+        });
+    }
+    if query.offset > 0 {
+        hits.drain(0..query.offset);
+    }
+    hits.truncate(lim);
+    Ok(AssetPageResult {
+        items: hits.into_iter().map(|h| h.asset).collect(),
+        total_count,
+        top_attr_keys,
+    })
+}
+
+pub(crate) fn collect_scope_facets(
+    conn: &Connection,
+    include_archived: bool,
+) -> AssetResult<AssetScopeFacets> {
+    let sql = if include_archived {
+        format!("SELECT {ASSET_SELECT_COLS} FROM assets ORDER BY updated_at DESC, seq DESC")
+    } else {
+        format!(
+            "SELECT {ASSET_SELECT_COLS} FROM assets WHERE lower(status) NOT IN ('archived', 'obsolete') ORDER BY updated_at DESC, seq DESC"
+        )
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map([], map_asset_row)?;
+    let mut records = Vec::new();
+    for r in rows {
+        records.push(r?);
+    }
+    let mut facets = AssetScopeFacets {
+        total_assets: records.len(),
+        ..Default::default()
+    };
+    for rec in &records {
+        *facets.kind_counts.entry(rec.kind).or_insert(0) += 1;
+        for tag in &rec.tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                *facets.tag_counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+            }
+        }
+        if rec.kind == AssetKind::Entity
+            && let Some(sub) = entity_subtype_value(&rec.attrs_json)
+        {
+            *facets.entity_subtype_counts.entry(sub).or_insert(0) += 1;
+        }
+    }
+    facets.top_attr_keys = compute_top_attr_keys(records.iter());
+    Ok(facets)
+}
+
+pub(crate) fn count_assets(conn: &Connection, include_archived: bool) -> AssetResult<usize> {
+    let sql = if include_archived {
+        "SELECT COUNT(*) FROM assets"
+    } else {
+        "SELECT COUNT(*) FROM assets WHERE lower(status) NOT IN ('archived', 'obsolete')"
+    };
+    let count: i64 = conn.query_row(sql, [], |r| r.get(0))?;
+    Ok(count.max(0) as usize)
+}
+
+fn entity_subtype_value(attrs: &BTreeMap<String, Value>) -> Option<String> {
+    let val = attrs.get("type").or_else(|| attrs.get("entity_type"))?;
+    match val {
+        Value::String(s) => {
+            let t = s.trim();
+            (!t.is_empty()).then(|| t.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn compute_top_attr_keys<'a>(records: impl Iterator<Item = &'a AssetRecord>) -> Vec<String> {
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for rec in records {
+        for key in rec.attrs_json.keys() {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                *counts.entry(trimmed.to_owned()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut pairs: Vec<(String, usize)> = counts.into_iter().collect();
+    pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.into_iter().take(24).map(|(k, _)| k).collect()
+}
+
+fn collect_matching_hits(
+    conn: &Connection,
+    query: &AssetQuery,
+) -> AssetResult<Vec<AssetSearchHit>> {
     let raw_q = query.query.trim();
 
     if raw_q.is_empty() {
-        let candidates = load_filtered_assets(conn, query, lim)?;
-        let hits: Vec<AssetSearchHit> = candidates
+        let candidates = load_filtered_assets(conn, query, 5000)?;
+        let mut hits: Vec<AssetSearchHit> = candidates
             .into_iter()
+            .filter(|a| matches_structured_filters(a, query))
             .map(|asset| AssetSearchHit {
                 asset,
                 bm25_rank: None,
             })
             .collect();
+        sort_search_hits(&mut hits, query.sort, false);
         return Ok(hits);
     }
 
@@ -113,7 +233,7 @@ pub(crate) fn search_asset_hits(
             FROM assets_fts
             WHERE assets_fts MATCH ?1
             ORDER BY rank ASC
-            LIMIT 500
+            LIMIT 2000
         ";
         let mut stmt = conn.prepare(fts_sql)?;
         let rows = stmt.query_map(params![fts_expr], |r| {
@@ -132,24 +252,24 @@ pub(crate) fn search_asset_hits(
         }
     } else {
         // Query had only non-token punctuation; fall back to case-insensitive substring scan.
-        let candidates = load_filtered_assets(conn, query, 500)?;
+        let candidates = load_filtered_assets(conn, query, 2000)?;
         let q_low = raw_q.to_ascii_lowercase();
-        let hits = candidates
+        let mut hits: Vec<AssetSearchHit> = candidates
             .into_iter()
             .filter(|a| {
-                matches_tags(&a.tags, &query.tags)
+                matches_structured_filters(a, query)
                     && (a.title.to_ascii_lowercase().contains(&q_low)
                         || a.summary.to_ascii_lowercase().contains(&q_low)
                         || a.inline_text
                             .as_deref()
                             .is_some_and(|t| t.to_ascii_lowercase().contains(&q_low)))
             })
-            .take(lim)
             .map(|asset| AssetSearchHit {
                 asset,
                 bm25_rank: None,
             })
             .collect();
+        sort_search_hits(&mut hits, query.sort, false);
         return Ok(hits);
     }
 
@@ -161,22 +281,7 @@ pub(crate) fn search_asset_hits(
     for (seq, rank) in fts_ranks {
         let sql = format!("SELECT {ASSET_SELECT_COLS} FROM assets WHERE seq = ?1");
         if let Ok(asset) = conn.query_row(&sql, params![seq], map_asset_row) {
-            if let Some(k) = query.kind
-                && asset.kind != k
-            {
-                continue;
-            }
-            if let Some(st) = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                && asset.status != st
-            {
-                continue;
-            }
-            if let Some(sens) = query.sensitivity
-                && asset.sensitivity != sens
-            {
-                continue;
-            }
-            if !matches_tags(&asset.tags, &query.tags) {
+            if !matches_structured_filters(&asset, query) {
                 continue;
             }
             hits.push(AssetSearchHit {
@@ -186,15 +291,117 @@ pub(crate) fn search_asset_hits(
         }
     }
 
-    hits.sort_by(|a, b| {
-        let ra = a.bm25_rank.unwrap_or(0.0);
-        let rb = b.bm25_rank.unwrap_or(0.0);
-        ra.total_cmp(&rb)
-            .then_with(|| b.asset.updated_at.cmp(&a.asset.updated_at))
-            .then_with(|| a.asset.id.cmp(&b.asset.id))
-    });
-    hits.truncate(lim);
+    sort_search_hits(&mut hits, query.sort, true);
     Ok(hits)
+}
+
+fn matches_structured_filters(asset: &AssetRecord, query: &AssetQuery) -> bool {
+    if let Some(k) = query.kind
+        && asset.kind != k
+    {
+        return false;
+    }
+    if let Some(st) = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        && !asset.status.eq_ignore_ascii_case(st)
+    {
+        return false;
+    }
+    if query
+        .exclude_status
+        .iter()
+        .any(|ex| asset.status.eq_ignore_ascii_case(ex.trim()))
+    {
+        return false;
+    }
+    if let Some(sens) = query.sensitivity
+        && asset.sensitivity != sens
+    {
+        return false;
+    }
+    if !matches_tags(&asset.tags, &query.tags) {
+        return false;
+    }
+    matches_attr_filters(&asset.attrs_json, &query.attr_filters)
+}
+
+fn value_matches_filter(v: &Value, expected: &str) -> bool {
+    match v {
+        Value::String(s) => s.trim().eq_ignore_ascii_case(expected),
+        Value::Number(n) => n.to_string().eq_ignore_ascii_case(expected),
+        Value::Bool(b) => b.to_string().eq_ignore_ascii_case(expected),
+        Value::Array(arr) => arr.iter().any(|item| value_matches_filter(item, expected)),
+        _ => false,
+    }
+}
+
+fn matches_attr_filters(
+    attrs: &BTreeMap<String, Value>,
+    filters: &BTreeMap<String, String>,
+) -> bool {
+    for (raw_k, raw_v) in filters {
+        let k = raw_k.trim();
+        let v = raw_v.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        let candidate = attrs.get(k).or_else(|| {
+            attrs
+                .iter()
+                .find(|(ak, _)| ak.eq_ignore_ascii_case(k))
+                .map(|(_, av)| av)
+        });
+        let Some(actual) = candidate else {
+            return false;
+        };
+        if !value_matches_filter(actual, v) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sort_search_hits(hits: &mut [AssetSearchHit], sort: AssetSortOrder, has_fts_rank: bool) {
+    hits.sort_by(|a, b| match sort {
+        AssetSortOrder::UpdatedDesc => {
+            if has_fts_rank {
+                let ra = a.bm25_rank.unwrap_or(0.0);
+                let rb = b.bm25_rank.unwrap_or(0.0);
+                ra.total_cmp(&rb)
+                    .then_with(|| b.asset.updated_at.cmp(&a.asset.updated_at))
+                    .then_with(|| a.asset.id.cmp(&b.asset.id))
+            } else {
+                b.asset
+                    .updated_at
+                    .cmp(&a.asset.updated_at)
+                    .then_with(|| b.asset.seq.cmp(&a.asset.seq))
+                    .then_with(|| a.asset.id.cmp(&b.asset.id))
+            }
+        }
+        AssetSortOrder::TitleAsc => a
+            .asset
+            .title
+            .to_ascii_lowercase()
+            .cmp(&b.asset.title.to_ascii_lowercase())
+            .then_with(|| a.asset.id.cmp(&b.asset.id)),
+        AssetSortOrder::SizeDesc => b
+            .asset
+            .size_bytes
+            .cmp(&a.asset.size_bytes)
+            .then_with(|| b.asset.updated_at.cmp(&a.asset.updated_at))
+            .then_with(|| a.asset.id.cmp(&b.asset.id)),
+        AssetSortOrder::KindAsc => a
+            .asset
+            .kind
+            .as_str()
+            .cmp(b.asset.kind.as_str())
+            .then_with(|| {
+                a.asset
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&b.asset.title.to_ascii_lowercase())
+            })
+            .then_with(|| a.asset.id.cmp(&b.asset.id)),
+    });
 }
 
 pub(crate) fn list_links_for_asset(
@@ -467,6 +674,6 @@ fn normalize_limit(limit: usize) -> usize {
     if limit == 0 {
         20
     } else {
-        limit.min(500)
+        limit.min(5000)
     }
 }

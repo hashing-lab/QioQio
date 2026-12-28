@@ -88,6 +88,9 @@ pub fn resolve_acp_executor_alias(
             Some("antigravity")
         }
         "zcode" | "zcode-acp" | "zcode_acp" | "zcode-acp-server" => Some("zcode"),
+        "codebuddy" | "code-buddy" | "code_buddy" | "codebuddy-acp" | "codebuddy_acp" | "cbc" => {
+            Some("codebuddy")
+        }
         "gemini" | "gemini_cli" | "gemini-cli" => Some("gemini_cli"),
         "opencode" => Some("opencode"),
         other if profile.acp_templates.contains_key(other) => Some(other),

@@ -30,6 +30,7 @@ pub(crate) fn agent_backend_slug(backend: AgentBackend) -> &'static str {
         AgentBackend::AcpCodex => "codex",
         AgentBackend::AcpAntigravity => "antigravity",
         AgentBackend::AcpZcode => "zcode",
+        AgentBackend::AcpCodeBuddy => "codebuddy",
         AgentBackend::AcpPi => "pi_agent",
     }
 }
