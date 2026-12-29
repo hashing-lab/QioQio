@@ -2157,3 +2157,81 @@ fn ui_summary_schedule_click_expands_inline_and_editor_back_returns_to_workspace
     );
     ui.assert_absent(cx, "schedules-page");
 }
+
+#[gpui_kit::test]
+fn ui_summary_subagents_clear_old_finished_entries_when_new_subagents_spawn(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{ToolKind, ToolStatus, WorkLogEntry};
+
+    let make_sub = |id: &str, status: ToolStatus, target: &str| WorkLogEntry {
+        id: id.into(),
+        kind: ToolKind::SubAgent,
+        status,
+        title: format!("Agent: {target}"),
+        target: target.into(),
+        duration_ms: 100,
+        summary: String::new(),
+        detail_output: String::new(),
+        expanded: false,
+        diff_stats: None,
+        delegated_agent: None,
+    };
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let (_, turn1_id) = ui.seed_completed_turn(cx, "First audit round", "Round 1");
+    let _ = ui.seed_completed_turn(cx, "Status?", "Still checking");
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+
+    // Turn 1 spawns two subagents: one already done, one still running.
+    // Turn 2 has no subagents — round 1 entries must remain visible.
+    ui.store_update(cx, |s| {
+        s.config.summary_panel_mode = SummaryPanelMode::Expanded;
+        if let Some(tl) = s.timelines.get_mut(&tid)
+            && let Some(TimelineItem::AssistantTurn { work_log, .. }) =
+                tl.iter_mut().find(|it| it.id() == turn1_id)
+        {
+            work_log.push(make_sub("sub-done", ToolStatus::Success, "Audit Auth"));
+            work_log.push(make_sub("sub-running", ToolStatus::Running, "Audit Payments"));
+        }
+    });
+    ui.render(cx);
+
+    let done_el = ElementId::Name(format!("summary-subagents-{turn1_id}-sub-done").into());
+    let running_el = ElementId::Name(format!("summary-subagents-{turn1_id}-sub-running").into());
+    ui.assert_visible(cx, done_el.clone());
+    ui.assert_visible(cx, running_el.clone());
+
+    // Turn 3 spawns a new subagent: old finished `sub-done` is cleared immediately,
+    // while still-running `sub-running` from Turn 1 stays visible alongside Turn 3's entry.
+    let (_, turn3_id) = ui.seed_completed_turn(cx, "Second audit round", "Round 2");
+    ui.store_update(cx, |s| {
+        if let Some(tl) = s.timelines.get_mut(&tid)
+            && let Some(TimelineItem::AssistantTurn { work_log, .. }) =
+                tl.iter_mut().find(|it| it.id() == turn3_id)
+        {
+            work_log.push(make_sub("sub-new", ToolStatus::Running, "Audit Admin v2"));
+        }
+    });
+    ui.render(cx);
+
+    let new_el = ElementId::Name(format!("summary-subagents-{turn3_id}-sub-new").into());
+    ui.assert_absent(cx, done_el);
+    ui.assert_visible(cx, running_el.clone());
+    ui.assert_visible(cx, new_el.clone());
+
+    // Once Turn 1's lingering `sub-running` finishes, it is also cleared.
+    ui.store_update(cx, |s| {
+        if let Some(tl) = s.timelines.get_mut(&tid)
+            && let Some(TimelineItem::AssistantTurn { work_log, .. }) =
+                tl.iter_mut().find(|it| it.id() == turn1_id)
+            && let Some(entry) = work_log.iter_mut().find(|e| e.id == "sub-running")
+        {
+            entry.status = ToolStatus::Success;
+        }
+    });
+    ui.render(cx);
+
+    ui.assert_absent(cx, running_el);
+    ui.assert_visible(cx, new_el);
+}

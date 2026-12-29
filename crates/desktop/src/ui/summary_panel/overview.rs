@@ -12,6 +12,7 @@ use crate::domain::{
 use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
 use crate::state::DesktopStore;
+use crate::state::app_state::child_transcript::is_async_launch_receipt;
 
 use super::overview_modals::BackgroundInspectInfo;
 pub(super) use super::overview_rows::{render_record_row, render_records, render_top_nav_rows};
@@ -241,6 +242,7 @@ impl SummaryOverview {
 
         // 2. Scan timeline for Subagents (Native + ACP), fallback Background Jobs, and Artifacts
         let mut seen_subagents: HashSet<(&str, &str)> = HashSet::new();
+        let mut latest_subagent_turn: Option<usize> = None;
         let mut seen_files: HashSet<String> = HashSet::new();
         let mut seen_plans: HashSet<String> = HashSet::new();
         let mut has_research_md_artifact = false;
@@ -269,14 +271,31 @@ impl SummaryOverview {
                     }
                 }
                 TimelineItem::AssistantTurn { id, work_log, .. } => {
-                    for entry in work_log.iter().rev() {
-                        // Subagents: collect ALL ToolKind::SubAgent (both Native spawn_subagent and ACP delegations)
+                    let turn_has_subagent = work_log.iter().any(|entry| {
+                        entry.kind == ToolKind::SubAgent
+                            && !entry.id.trim().is_empty()
+                            && !subagent_display_title(entry).is_empty()
+                    });
+                    if turn_has_subagent && latest_subagent_turn.is_none() {
+                        latest_subagent_turn = Some(index);
+                    }
+                    let is_older_subagent_turn =
+                        latest_subagent_turn.is_some_and(|latest| index < latest);
+
+                    for (entry_idx, entry) in work_log.iter().enumerate().rev() {
+                        // Subagents: keep all subagents from the latest turn that spawned any,
+                        // plus any still-running subagents from earlier turns. Already-finished
+                        // subagents from older turns are cleared once newer subagents are created.
                         if entry.kind == ToolKind::SubAgent
                             && !entry.id.trim().is_empty()
                             && seen_subagents.insert((id.as_str(), entry.id.as_str()))
                         {
                             let display_title = subagent_display_title(entry);
                             if !display_title.is_empty() {
+                                let status = effective_subagent_status(entry, entry_idx, work_log);
+                                if is_older_subagent_turn && status != ToolStatus::Running {
+                                    continue;
+                                }
                                 overview.subagents.push(OverviewRecord {
                                     id: format!("{id}-{}", entry.id),
                                     title: display_title,
@@ -285,7 +304,7 @@ impl SummaryOverview {
                                         call: entry.id.clone(),
                                         turn_id: id.clone(),
                                         index,
-                                        status: entry.status,
+                                        status,
                                         tool_title: entry.title.clone(),
                                         target: entry.target.clone(),
                                         summary: entry.summary.clone(),
@@ -392,6 +411,56 @@ fn subagent_display_title(entry: &WorkLogEntry) -> String {
         return title.to_owned();
     }
     String::new()
+}
+
+fn strip_subagent_label_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("Agent:")
+        .or_else(|| trimmed.strip_prefix("Explore:"))
+        .or_else(|| trimmed.strip_prefix("[后台]"))
+        .or_else(|| trimmed.strip_prefix("[Background]"))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+fn normalized_subagent_label(entry: &WorkLogEntry) -> &str {
+    let from_title = strip_subagent_label_prefix(&entry.title);
+    if !from_title.is_empty() {
+        return from_title;
+    }
+    strip_subagent_label_prefix(&entry.target)
+}
+
+/// Resolves the real runtime status for an async-launched ACP subagent (`Agent` returning
+/// `async_launched` immediately as `Success` while its sibling `bg_*` card tracks `Running`,
+/// `Success`, `Failed`, or `Cancelled`). Non-async entries keep `entry.status` verbatim.
+fn effective_subagent_status(
+    entry: &WorkLogEntry,
+    entry_idx: usize,
+    work_log: &[WorkLogEntry],
+) -> ToolStatus {
+    if entry.status != ToolStatus::Success || !is_async_launch_receipt(&entry.detail_output) {
+        return entry.status;
+    }
+    let label = normalized_subagent_label(entry);
+    if label.is_empty() {
+        return entry.status;
+    }
+    let ordinal = work_log[..entry_idx]
+        .iter()
+        .filter(|prev| {
+            prev.kind == ToolKind::SubAgent && normalized_subagent_label(prev) == label
+        })
+        .count();
+    let mut matched = work_log
+        .iter()
+        .filter(|cand| cand.id.starts_with("bg_") && normalized_subagent_label(cand) == label);
+    matched
+        .clone()
+        .nth(ordinal)
+        .or_else(|| matched.next_back())
+        .map_or(entry.status, |bg| bg.status)
 }
 
 fn compact_command_label(command: &str, fallback_id: &str) -> String {
@@ -669,6 +738,74 @@ mod tests {
         assert_eq!(
             extract_friendly_file_title(dir.path(), "AUDIT_REPORT.md"),
             "Security Audit Report"
+        );
+    }
+
+    #[test]
+    fn effective_subagent_status_tracks_sibling_bg_card_for_async_launch_receipt() {
+        let receipt = "Async agent launched successfully.\nagentId: agent_123";
+        let work_log = vec![
+            WorkLogEntry {
+                id: "call_1".into(),
+                kind: ToolKind::SubAgent,
+                status: ToolStatus::Success,
+                title: "Agent: Audit auth".into(),
+                target: "Explore: Audit auth".into(),
+                duration_ms: 320,
+                summary: String::new(),
+                detail_output: receipt.into(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            },
+            WorkLogEntry {
+                id: "call_2".into(),
+                kind: ToolKind::SubAgent,
+                status: ToolStatus::Success,
+                title: "Agent: Audit billing".into(),
+                target: "Explore: Audit billing".into(),
+                duration_ms: 310,
+                summary: String::new(),
+                detail_output: receipt.into(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            },
+            WorkLogEntry {
+                id: "bg_auth".into(),
+                kind: ToolKind::Mcp,
+                status: ToolStatus::Running,
+                title: "[后台] Audit auth".into(),
+                target: "[后台] Audit auth".into(),
+                duration_ms: 0,
+                summary: String::new(),
+                detail_output: String::new(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            },
+            WorkLogEntry {
+                id: "bg_billing".into(),
+                kind: ToolKind::Mcp,
+                status: ToolStatus::Cancelled,
+                title: "[Background] Audit billing".into(),
+                target: "[Background] Audit billing".into(),
+                duration_ms: 0,
+                summary: String::new(),
+                detail_output: String::new(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            },
+        ];
+
+        assert_eq!(
+            effective_subagent_status(&work_log[0], 0, &work_log),
+            ToolStatus::Running
+        );
+        assert_eq!(
+            effective_subagent_status(&work_log[1], 1, &work_log),
+            ToolStatus::Cancelled
         );
     }
 }
