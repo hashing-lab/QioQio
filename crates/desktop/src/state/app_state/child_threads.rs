@@ -1,7 +1,13 @@
 //! A view of a delegation, scoped to a parent turn. Session IDs are supplied
 //! only by the live host. Never restore a write capability from a work log.
+use std::collections::HashSet;
+
+use super::child_transcript::{
+    ExternalChildStatus, ExternalChildTranscript, entry_belongs_to_agent,
+    load_external_child_transcript,
+};
 use super::*;
-use qioqio_daemon::local_session::ChildDelivery;
+use qioqio_daemon::local_session::{ChildDelivery, ChildTranscriptKind};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
@@ -35,9 +41,7 @@ impl ChildKey {
 }
 
 pub(crate) fn is_delegation(entry: &WorkLogEntry) -> bool {
-    entry.kind == ToolKind::SubAgent
-        && entry.title == "spawn_subagent"
-        && !entry.id.trim().is_empty()
+    entry.kind == ToolKind::SubAgent && !entry.id.trim().is_empty()
 }
 
 #[derive(Default)]
@@ -68,16 +72,40 @@ pub(crate) struct ChildThread {
     pub(crate) session_id: Option<String>,
     pub(crate) status: ChildStatus,
     pub(crate) events: Vec<ChildEvent>,
+    pub(crate) external: Option<ExternalChildTranscript>,
+    pub(crate) collapsed_thinking: HashSet<usize>,
+    pub(crate) expanded_tools: HashSet<usize>,
     pub(crate) draft: String,
     pub(crate) rejected: bool,
     pending: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ChildEvent {
     Step(u64),
-    Tool { name: String, failed: bool },
-    Message { text: String, received: bool },
+    Prompt {
+        text: String,
+    },
+    Thinking {
+        text: String,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    Assistant {
+        text: String,
+    },
+    Tool {
+        name: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default)]
+        output_preview: String,
+        failed: bool,
+    },
+    Message {
+        text: String,
+        received: bool,
+    },
 }
 
 /// The saved projection is not a resumable runtime session. It intentionally
@@ -137,6 +165,26 @@ impl ChildThread {
     pub(crate) fn accepts_input(&self) -> bool {
         self.status == ChildStatus::Live && self.pending.is_none()
     }
+
+    /// Returns the displayable conversation/thinking timeline: persisted live events when
+    /// present, otherwise the read-only external ACP transcript (ZCode / JSONL / fallback).
+    pub(crate) fn display_events(&self) -> &[ChildEvent] {
+        if !self.events.is_empty() {
+            &self.events
+        } else if let Some(ext) = &self.external {
+            &ext.events
+        } else {
+            &[]
+        }
+    }
+
+    pub(crate) fn is_external_running(&self) -> bool {
+        self.session_id.is_none()
+            && self
+                .external
+                .as_ref()
+                .is_some_and(|e| e.status == Some(ExternalChildStatus::Running))
+    }
 }
 
 impl ChildThreads {
@@ -166,20 +214,59 @@ impl ChildThreads {
         changed
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn activity(
         &mut self,
         parent: &str,
         turn: &str,
         session: &str,
         name: String,
+        target: Option<String>,
+        output_preview: Option<String>,
         failed: bool,
-    ) {
-        if let Some((_, child)) = self.threads.iter_mut().find(|(k, c)| {
+    ) -> Option<ChildKey> {
+        if let Some((key, child)) = self.threads.iter_mut().find(|(k, c)| {
             k.parent == parent && k.turn == turn && c.session_id.as_deref() == Some(session)
         }) && !child.status.closed()
         {
-            child.events.push(ChildEvent::Tool { name, failed });
+            child.events.push(ChildEvent::Tool {
+                name,
+                target: target.unwrap_or_default(),
+                output_preview: output_preview.unwrap_or_default(),
+                failed,
+            });
+            return Some(key.clone());
         }
+        None
+    }
+
+    pub(super) fn transcript(
+        &mut self,
+        parent: &str,
+        turn: &str,
+        session: &str,
+        kind: ChildTranscriptKind,
+        text: String,
+    ) -> Option<ChildKey> {
+        if text.trim().is_empty() {
+            return None;
+        }
+        if let Some((key, child)) = self.threads.iter_mut().find(|(k, c)| {
+            k.parent == parent && k.turn == turn && c.session_id.as_deref() == Some(session)
+        }) && !child.status.closed()
+        {
+            let event = match kind {
+                ChildTranscriptKind::Prompt => ChildEvent::Prompt { text },
+                ChildTranscriptKind::Thinking => ChildEvent::Thinking {
+                    text,
+                    duration_ms: 0,
+                },
+                ChildTranscriptKind::Assistant => ChildEvent::Assistant { text },
+            };
+            child.events.push(event);
+            return Some(key.clone());
+        }
+        None
     }
 
     pub(super) fn progress(&mut self, parent: &str, turn: &str, call: &str, step: u64) {
@@ -333,6 +420,105 @@ impl DesktopStore {
         };
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn record_child_activity(
+        &mut self,
+        parent: &str,
+        turn: &str,
+        session: &str,
+        tool: String,
+        target: Option<String>,
+        output_preview: Option<String>,
+        failed: bool,
+    ) {
+        if let Some(key) =
+            self.children
+                .activity(parent, turn, session, tool, target, output_preview, failed)
+        {
+            self.persist_child_view(&key);
+        }
+    }
+
+    pub(super) fn record_child_transcript(
+        &mut self,
+        parent: &str,
+        turn: &str,
+        session: &str,
+        kind: ChildTranscriptKind,
+        text: String,
+    ) {
+        if let Some(key) = self.children.transcript(parent, turn, session, kind, text) {
+            self.persist_child_view(&key);
+        }
+    }
+
+    pub(crate) fn refresh_child_transcript(&mut self, key: &ChildKey) -> bool {
+        let Some(entry) = key.entry(self).cloned() else {
+            return false;
+        };
+        if self
+            .children
+            .get(key)
+            .is_some_and(|c| c.session_id.is_some() || !c.events.is_empty())
+        {
+            return false;
+        }
+        let turn_work_log: Vec<WorkLogEntry> = self
+            .timelines
+            .get(&key.parent)
+            .and_then(|items| {
+                items.iter().find_map(|item| match item {
+                    TimelineItem::AssistantTurn { id, work_log, .. } if id == &key.turn => {
+                        Some(work_log.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap_or_default();
+        let loaded = load_external_child_transcript(&key.parent, &entry, &turn_work_log);
+        let child = self.children.threads.entry(key.clone()).or_default();
+        if child.external == loaded {
+            return false;
+        }
+        child.external = loaded;
+        true
+    }
+
+    pub(super) fn maybe_refresh_active_external_child(&mut self, thread_id: &str, turn_id: &str, entry_id: &str) {
+        let Some(key) = self.active_child().cloned() else {
+            return;
+        };
+        if key.parent != thread_id || key.turn != turn_id {
+            return;
+        }
+        let matches_call = key.call == entry_id;
+        let matches_agent = self
+            .children
+            .get(&key)
+            .and_then(|c| c.external.as_ref())
+            .and_then(|e| e.agent_id.as_deref())
+            .is_some_and(|aid| entry_belongs_to_agent(entry_id, aid));
+        if matches_call || matches_agent {
+            let _ = self.refresh_child_transcript(&key);
+        }
+    }
+
+    pub(crate) fn toggle_child_thinking_collapsed(&mut self, key: &ChildKey, idx: usize) {
+        if let Some(child) = self.children.threads.get_mut(key)
+            && !child.collapsed_thinking.remove(&idx)
+        {
+            child.collapsed_thinking.insert(idx);
+        }
+    }
+
+    pub(crate) fn toggle_child_tool_expanded(&mut self, key: &ChildKey, idx: usize) {
+        if let Some(child) = self.children.threads.get_mut(key)
+            && !child.expanded_tools.remove(&idx)
+        {
+            child.expanded_tools.insert(idx);
+        }
+    }
+
     pub(crate) fn open_child(&mut self, turn: &str, call: &str) -> bool {
         let Some(parent) = &self.active_thread_id else {
             return false;
@@ -354,6 +540,7 @@ impl DesktopStore {
                 .threads
                 .insert(key.clone(), saved.unwrap_or_default());
         }
+        let _ = self.refresh_child_transcript(&key);
         self.remember_dock_item(super::right_tabs::DockItem::Child(key.clone()));
         self.selected_room_inspector = None;
         self.children.selected = Some(key);
@@ -375,9 +562,7 @@ impl DesktopStore {
     }
 
     pub(crate) fn active_child(&self) -> Option<&ChildKey> {
-        (self.right_dock_open
-            && self.right_dock_tab == RightDockTab::ChildConversation
-            && !self.approvals_drawer_open)
+        (self.right_dock_open && self.right_dock_tab == RightDockTab::ChildConversation)
             .then(|| self.selected_child())
             .flatten()
     }

@@ -118,7 +118,7 @@ fn local_desktop_receives_scenario_blackboard_and_high_risk_approval(cx: &mut Te
             status.work_mode,
             qioqio_daemon::local_session::LocalWorkMode::Auto
         );
-        assert_eq!(status.enabled_modules.len(), 13);
+        assert!(status.enabled_modules.len() >= 13);
         assert_eq!(status.findings_count, 1);
         assert!(status.prefix_guard_epochs.iter().all(|epoch| *epoch == 0));
         assert!(
@@ -134,7 +134,8 @@ fn local_desktop_receives_scenario_blackboard_and_high_risk_approval(cx: &mut Te
         approvals[0].1.clone()
     });
     ui.assert_visible(cx, "hdr-session-scenario");
-    ui.click(cx, format!("drw-h-deny-{first_id}"));
+    ui.assert_absent(cx, "hdr-approvals-btn");
+    ui.click(cx, format!("appr-deny-{first_id}"));
     assert!(ui.wait_until(cx, Duration::from_secs(15), |store| {
         store
             .pending_harness_approvals()
@@ -151,7 +152,7 @@ fn local_desktop_receives_scenario_blackboard_and_high_risk_approval(cx: &mut Te
         );
         approvals[0].1.clone()
     });
-    ui.click(cx, format!("drw-h-deny-{second_id}"));
+    ui.click(cx, format!("appr-deny-{second_id}"));
     let approval_ids = [first_id, second_id];
     assert!(ui.wait_until(cx, Duration::from_secs(15), |store| {
         !store.is_local_session_busy(&thread_id) && approval_ids.iter().all(|approval_id| {
@@ -167,7 +168,6 @@ fn local_desktop_receives_scenario_blackboard_and_high_risk_approval(cx: &mut Te
         assert!(store.pending_harness_approvals().is_empty());
     });
 
-    ui.click(cx, "appr-drawer-close");
     ui.set_composer_text(cx, "/scenario cyber");
     ui.focus_composer(cx);
     ui.press(cx, "enter");

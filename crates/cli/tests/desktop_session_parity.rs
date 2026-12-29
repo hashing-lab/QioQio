@@ -719,6 +719,24 @@ async fn desktop_child_receipt_requires_the_delegated_native_session() {
         && f["session_id"] == id
         && f["tool"] == "read"
         && f["failed"] == false));
+    assert!(
+        frames.iter().any(|f| f["type"] == "local_child_transcript"
+            && f["session_id"] == id
+            && f["kind"] == "prompt"
+            && f["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Review the documentation index"))),
+        "missing native child prompt transcript in frames"
+    );
+    assert!(
+        frames.iter().any(|f| f["type"] == "local_child_transcript"
+            && f["session_id"] == id
+            && f["kind"] == "assistant"
+            && f["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("Index reviewed."))),
+        "missing native child assistant transcript in frames"
+    );
     assert_eq!(
         frames
             .iter()

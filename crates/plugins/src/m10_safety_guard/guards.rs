@@ -21,6 +21,32 @@ use super::{
 use crate::m10_safety_guard::hitl::ensure_policy_block_prefix;
 use crate::m10_safety_guard::path_guard::canonicalize_with_nonexistent_tail;
 
+/// Question prefix used by interactive limit-override approval cards so Desktop/CLI frontends
+/// recognize and render them as high-risk limit approval dialogs (never auto-skipped).
+pub const BUDGET_OVERRIDE_APPROVAL_PREFIX: &str = "Session limit reached: ";
+
+/// Reason prefix stamped when an interactive operator explicitly declines extending a budget limit,
+/// preventing outer turn controllers from asking a duplicate confirmation card.
+pub const USER_DECLINED_BUDGET_PREFIX: &str = "user declined budget extension: ";
+
+/// Computes the next step budget tier when the operator chooses "Extend limit and continue".
+pub fn extend_step_limit(current_limit: usize, used: usize) -> usize {
+    let base = current_limit.max(used);
+    base.saturating_add(base.max(50))
+}
+
+/// Computes the next cumulative token budget tier when the operator chooses "Extend limit and continue".
+pub fn extend_token_limit(current_limit: u64, used: u64) -> u64 {
+    let base = current_limit.max(used);
+    base.saturating_add(base.max(2_000_000))
+}
+
+/// Computes the next wall-clock limit tier (seconds) when the operator chooses "Extend limit and continue".
+pub fn extend_wall_limit(current_limit: u64, elapsed: u64) -> u64 {
+    let base = current_limit.max(elapsed);
+    base.saturating_add(base.max(900))
+}
+
 impl SafetyGuardPlugin {
     pub(super) async fn log_hook_decision(
         &self,
@@ -50,34 +76,167 @@ impl SafetyGuardPlugin {
         ctx: &PluginContext,
         stage: HookStage,
     ) -> CoreResult<()> {
-        let (limits, usage) = (
+        let (mut limits, usage) = (
             ctx.session.budget_limits().await,
             ctx.session.budget_usage().await,
         );
-        let max_steps = match (limits.max_steps, self.config.max_steps_override) {
-            (0, Some(o)) => o,
-            (l, Some(o)) => l.min(o),
-            (l, None) => l,
+        let session_override = self
+            .session_budget_overrides
+            .lock()
+            .await
+            .get(&ctx.session_id)
+            .copied()
+            .unwrap_or_default();
+        let can_escalate = self.config.escalate_policy_blocks_to_hitl
+            && !ctx.agent_id.as_str().starts_with("subagent-");
+
+        let max_steps = match session_override.max_steps {
+            Some(0) => 0,
+            Some(ov) => ov,
+            None => match (limits.max_steps, self.config.max_steps_override) {
+                (0, Some(o)) => o,
+                (l, Some(o)) => l.min(o),
+                (l, None) => l,
+            },
         };
         if max_steps > 0 && usage.steps >= max_steps {
-            let reason = format!("budget exceeded: steps {} >= limit {max_steps}", usage.steps);
-            self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
-                .await;
-            return Err(CoreError::BudgetExceeded(reason));
+            if can_escalate {
+                let next_steps = extend_step_limit(max_steps, usage.steps);
+                let opt_extend = format!("1) Extend limit to {next_steps} steps and continue");
+                let opt_unlimited = "2) Remove step limit for this session".to_owned();
+                let opt_stop = "3) Stop and report progress".to_owned();
+                let resp = self
+                    .hitl
+                    .ask_user(AskUserRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        question: format!(
+                            "{BUDGET_OVERRIDE_APPROVAL_PREFIX}step limit reached ({} / {max_steps} steps). How would you like to proceed?",
+                            usage.steps
+                        ),
+                        options: vec![opt_extend.clone(), opt_unlimited, opt_stop],
+                        default_option: Some(opt_extend),
+                        multi_select: false,
+                        high_risk: true,
+                    })
+                    .await?;
+                let answer = resp.answer.trim().to_ascii_lowercase();
+                if resp.answered && (answer.starts_with('1') || answer.contains("extend")) {
+                    self.override_session_budget(&ctx.session_id, Some(next_steps), None)
+                        .await;
+                    limits.max_steps = next_steps;
+                    let _ = ctx.session.set_budget_limits(limits).await;
+                    self.log_hook_decision(
+                        ctx,
+                        stage,
+                        "budget_extended",
+                        format!("step limit extended from {max_steps} to {next_steps} by operator"),
+                    )
+                    .await;
+                } else if resp.answered && (answer.starts_with('2') || answer.contains("remove")) {
+                    self.override_session_budget(&ctx.session_id, Some(0), None)
+                        .await;
+                    limits.max_steps = 0;
+                    let _ = ctx.session.set_budget_limits(limits).await;
+                    self.log_hook_decision(
+                        ctx,
+                        stage,
+                        "budget_unlimited",
+                        format!("step limit ({max_steps}) removed for this session by operator"),
+                    )
+                    .await;
+                } else {
+                    let reason = format!(
+                        "{USER_DECLINED_BUDGET_PREFIX}steps {} >= limit {max_steps}",
+                        usage.steps
+                    );
+                    self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
+                        .await;
+                    return Err(CoreError::BudgetExceeded(reason));
+                }
+            } else {
+                let reason = format!("budget exceeded: steps {} >= limit {max_steps}", usage.steps);
+                self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
+                    .await;
+                return Err(CoreError::BudgetExceeded(reason));
+            }
         }
-        let max_tokens = match (limits.max_tokens, self.config.max_tokens_override) {
-            (0, Some(o)) => o,
-            (l, Some(o)) => l.min(o),
-            (l, None) => l,
+
+        let max_tokens = match session_override.max_tokens {
+            Some(0) => 0,
+            Some(ov) => ov,
+            None => match (limits.max_tokens, self.config.max_tokens_override) {
+                (0, Some(o)) => o,
+                (l, Some(o)) => l.min(o),
+                (l, None) => l,
+            },
         };
         if max_tokens > 0 && usage.total_tokens >= max_tokens {
-            let reason = format!(
-                "budget exceeded: tokens {} >= limit {max_tokens}",
-                usage.total_tokens
-            );
-            self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
-                .await;
-            return Err(CoreError::BudgetExceeded(reason));
+            if can_escalate {
+                let next_tokens = extend_token_limit(max_tokens, usage.total_tokens);
+                let opt_extend = format!("1) Extend limit to {next_tokens} tokens and continue");
+                let opt_unlimited = "2) Remove token limit for this session".to_owned();
+                let opt_stop = "3) Stop and report progress".to_owned();
+                let resp = self
+                    .hitl
+                    .ask_user(AskUserRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        question: format!(
+                            "{BUDGET_OVERRIDE_APPROVAL_PREFIX}token limit reached ({} / {max_tokens} tokens). How would you like to proceed?",
+                            usage.total_tokens
+                        ),
+                        options: vec![opt_extend.clone(), opt_unlimited, opt_stop],
+                        default_option: Some(opt_extend),
+                        multi_select: false,
+                        high_risk: true,
+                    })
+                    .await?;
+                let answer = resp.answer.trim().to_ascii_lowercase();
+                if resp.answered && (answer.starts_with('1') || answer.contains("extend")) {
+                    self.override_session_budget(&ctx.session_id, None, Some(next_tokens))
+                        .await;
+                    limits.max_tokens = next_tokens;
+                    let _ = ctx.session.set_budget_limits(limits).await;
+                    self.log_hook_decision(
+                        ctx,
+                        stage,
+                        "budget_extended",
+                        format!(
+                            "token limit extended from {max_tokens} to {next_tokens} by operator"
+                        ),
+                    )
+                    .await;
+                } else if resp.answered && (answer.starts_with('2') || answer.contains("remove")) {
+                    self.override_session_budget(&ctx.session_id, None, Some(0))
+                        .await;
+                    limits.max_tokens = 0;
+                    let _ = ctx.session.set_budget_limits(limits).await;
+                    self.log_hook_decision(
+                        ctx,
+                        stage,
+                        "budget_unlimited",
+                        format!("token limit ({max_tokens}) removed for this session by operator"),
+                    )
+                    .await;
+                } else {
+                    let reason = format!(
+                        "{USER_DECLINED_BUDGET_PREFIX}tokens {} >= limit {max_tokens}",
+                        usage.total_tokens
+                    );
+                    self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
+                        .await;
+                    return Err(CoreError::BudgetExceeded(reason));
+                }
+            } else {
+                let reason = format!(
+                    "budget exceeded: tokens {} >= limit {max_tokens}",
+                    usage.total_tokens
+                );
+                self.log_hook_decision(ctx, stage, "budget_exceeded", reason.clone())
+                    .await;
+                return Err(CoreError::BudgetExceeded(reason));
+            }
         }
         Ok(())
     }

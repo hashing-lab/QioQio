@@ -135,6 +135,7 @@ leader_to_subagent_steering = true
 subagent_max_steps = 40
 subagent_timeout_secs = 300
 subagent_max_token_budget_pct = 50
+subagent_compaction_max_tokens = 128000
 subagent_default_strategy = "compile_exec"
 subagent_force_skills = ["zero-day-audit"]
 sticky_resume_enabled = true

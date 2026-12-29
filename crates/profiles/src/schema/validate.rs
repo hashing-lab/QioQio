@@ -93,6 +93,19 @@ impl ProfileConfig {
             ));
         }
 
+        if self
+            .plugins
+            .config
+            .m11_multi_agent_orchestrator
+            .subagent_compaction_max_tokens
+            == Some(0)
+        {
+            return Err(ProfileError::validation(
+                "plugins.config.m11_multi_agent_orchestrator.subagent_compaction_max_tokens",
+                "subagent_compaction_max_tokens must be > 0 when set",
+            ));
+        }
+
         for plugin_id in &self.plugins.enabled {
             if !KNOWN_PLUGIN_IDS.contains(&plugin_id.as_str()) {
                 return Err(ProfileError::validation(

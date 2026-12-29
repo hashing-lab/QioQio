@@ -21,6 +21,108 @@ impl DesktopStore {
         harness_pending + self.live_gateway_approvals.len()
     }
 
+    /// Returns `true` when the currently active thread has an unresolved `ApprovalCard` docked
+    /// above its composer.
+    pub fn has_active_pending_approval(&self) -> bool {
+        self.active_timeline().iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::ApprovalCard {
+                    resolution: None,
+                    ..
+                }
+            )
+        })
+    }
+
+    /// Counts pending approvals/questions that are NOT visible in the currently active thread's
+    /// inline `pending-dock`: background threads awaiting approval/input plus Gateway capability
+    /// approvals. Drives the top-right header jump button (never opens a drawer).
+    pub fn offscreen_pending_approvals_count(&self) -> usize {
+        let active_tid = (self.primary_mode == PrimaryMode::Workspace)
+            .then_some(self.active_thread_id.as_deref())
+            .flatten();
+        let background_threads: usize = self
+            .timelines
+            .iter()
+            .filter(|(tid, _)| active_tid != Some(tid.as_str()))
+            .flat_map(|(_, items)| items.iter())
+            .filter(|item| {
+                matches!(
+                    item,
+                    TimelineItem::ApprovalCard {
+                        resolution: None,
+                        ..
+                    } | TimelineItem::AskUserCard {
+                        submitted: false,
+                        ..
+                    }
+                )
+            })
+            .count();
+        background_threads + self.live_gateway_approvals.len()
+    }
+
+    /// Jumps directly to the next background thread awaiting approval/input, or to
+    /// `Settings -> Gateway` when only Gateway capability approvals are pending.
+    pub fn jump_to_next_offscreen_approval(&mut self) -> bool {
+        let active_tid = (self.primary_mode == PrimaryMode::Workspace)
+            .then_some(self.active_thread_id.as_deref())
+            .flatten()
+            .map(str::to_owned);
+        let next_tid = self
+            .threads
+            .iter()
+            .map(|t| &t.id)
+            .find(|tid| {
+                active_tid.as_deref() != Some(tid.as_str())
+                    && self.timelines.get(*tid).is_some_and(|items| {
+                        items.iter().any(|item| {
+                            matches!(
+                                item,
+                                TimelineItem::ApprovalCard {
+                                    resolution: None,
+                                    ..
+                                } | TimelineItem::AskUserCard {
+                                    submitted: false,
+                                    ..
+                                }
+                            )
+                        })
+                    })
+            })
+            .cloned()
+            .or_else(|| {
+                self.timelines.iter().find_map(|(tid, items)| {
+                    (active_tid.as_deref() != Some(tid.as_str())
+                        && items.iter().any(|item| {
+                            matches!(
+                                item,
+                                TimelineItem::ApprovalCard {
+                                    resolution: None,
+                                    ..
+                                } | TimelineItem::AskUserCard {
+                                    submitted: false,
+                                    ..
+                                }
+                            )
+                        }))
+                    .then(|| tid.clone())
+                })
+            });
+        if let Some(tid) = next_tid {
+            self.primary_mode = PrimaryMode::Workspace;
+            self.select_thread(&tid);
+            return true;
+        }
+        if !self.live_gateway_approvals.is_empty() {
+            self.primary_mode = PrimaryMode::Settings;
+            self.settings_tab = SettingsTab::Gateway;
+            return true;
+        }
+        false
+    }
+
     /// Collects pending Harness tool HITL items
     /// `(thread_id, card_id, tier, tool_name, target, command_preview, reason)`.
     pub fn pending_harness_approvals(

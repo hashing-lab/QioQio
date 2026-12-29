@@ -175,25 +175,19 @@ pub(crate) fn compute_chat_column_gutters(
         - f32::from(win_insets.left)
         - f32::from(win_insets.right);
     let left_chrome_w = if store.sidebar_open { 264.0 } else { 0.0 };
-    let right_chrome_w = if store.approvals_drawer_open {
-        380.0
-    } else if store.right_dock_open {
-        410.0
-    } else {
-        0.0
-    };
+    let right_chrome_w = if store.right_dock_open { 410.0 } else { 0.0 };
     let available_chat_w = (viewport_w - left_chrome_w - right_chrome_w).max(320.0);
-    let dock_or_drawer_open = store.right_dock_open || store.approvals_drawer_open;
+    let dock_open = store.right_dock_open;
     let summary_layout = compute_summary_layout(
         store.config.summary_panel_mode,
         available_chat_w,
-        dock_or_drawer_open,
+        dock_open,
         store.summary_expand.narrow_overlay_expanded,
     );
     let prev_summary_layout = compute_summary_layout(
         store.summary_prev_mode,
         available_chat_w,
-        dock_or_drawer_open,
+        dock_open,
         false,
     );
     if is_empty {

@@ -484,6 +484,12 @@ async fn finish_active_turn(
     let _ = state.lease_manager.revoke_all().await;
     state.drain_observed(obs_rx).await;
     state.drain_net_interceptions(proxy_reg_rx).await;
+    // Persist any operator-approved mid-turn budget extensions/removals back into the live
+    // profile so subsequent turns inherit the updated session limits instead of reverting.
+    let live_budget = state.base_ctx.session.budget_limits().await;
+    state.profile.safety.budget.max_steps = live_budget.max_steps;
+    state.profile.safety.budget.max_tokens = live_budget.max_tokens;
+    state.profile.safety.budget.max_wall_secs = live_budget.max_wall_secs;
     if let Err(err) = sync_history_after_turn(
         state.base_ctx.event_log.as_ref(),
         state.base_ctx.session.as_ref(),

@@ -399,7 +399,6 @@ pub(super) fn with_shell_actions(
                 let store = &this.app_state.read(cx).store;
                 let had = store.command_palette_open
                     || store.settings_open
-                    || store.approvals_drawer_open
                     || store.git_modal_open
                     || store.remote_ssh_modal.open
                     || store.remote_access_modal_open
@@ -570,7 +569,6 @@ pub(super) fn with_shell_actions(
             this.app_state.update(cx, |s, cx| {
                 s.store.command_palette_open = false;
                 s.store.settings_open = false;
-                s.store.approvals_drawer_open = false;
                 s.store.git_modal_open = false;
                 s.store.remote_ssh_modal.open = false;
                 s.store.remote_access_modal_open = false;

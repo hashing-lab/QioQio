@@ -157,9 +157,34 @@ impl DesktopStore {
             LocalSessionOutput::LocalChild { call_id, session_id, writable } => {
                 self.bind_child(thread_id, &call_id, session_id, writable);
             }
-            LocalSessionOutput::LocalChildActivity { session_id, tool, failed } => {
+            LocalSessionOutput::LocalChildActivity {
+                session_id,
+                tool,
+                failed,
+                target,
+                output_preview,
+            } => {
                 if let Some(handle) = self.local_sessions.get(thread_id) {
-                    self.children.activity(thread_id, &handle.turn_id, &session_id, tool, failed);
+                    let turn_id = handle.turn_id.clone();
+                    self.record_child_activity(
+                        thread_id,
+                        &turn_id,
+                        &session_id,
+                        tool,
+                        target,
+                        output_preview,
+                        failed,
+                    );
+                }
+            }
+            LocalSessionOutput::LocalChildTranscript {
+                session_id,
+                kind,
+                text,
+            } => {
+                if let Some(handle) = self.local_sessions.get(thread_id) {
+                    let turn_id = handle.turn_id.clone();
+                    self.record_child_transcript(thread_id, &turn_id, &session_id, kind, text);
                 }
             }
             LocalSessionOutput::LocalChildReceipt { session_id, request_id, delivery } => {
@@ -334,9 +359,6 @@ impl DesktopStore {
         );
         let _ = self.db.replace_thread_timeline(thread_id, timeline);
         self.refresh_local_approval_status(thread_id);
-        if requires_approval {
-            self.approvals_drawer_open = true;
-        }
     }
 
     pub(super) fn resolve_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {

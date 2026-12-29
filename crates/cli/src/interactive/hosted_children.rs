@@ -5,10 +5,51 @@ use std::sync::{Arc, Mutex, Weak};
 
 use anyhow::Result;
 use qioqio_core::{EventLog, EventPayload, SessionState, SessionStatus, SteeringMessage, TaskId};
-use qioqio_daemon::local_session::{ChildDelivery, LocalSessionOutput};
+use qioqio_daemon::local_session::{ChildDelivery, ChildTranscriptKind, LocalSessionOutput};
 
 use crate::policy::RuntimePolicyPlugin;
 use crate::wiring::stream_json::write_line;
+
+const MAX_TRANSCRIPT_PROMPT_CHARS: usize = 8_192;
+const MAX_TRANSCRIPT_TEXT_CHARS: usize = 16_384;
+const MAX_TOOL_TARGET_CHARS: usize = 160;
+const MAX_TOOL_OUTPUT_PREVIEW_CHARS: usize = 600;
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let mut chars = trimmed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn summarize_tool_call_target(args: &serde_json::Value) -> Option<String> {
+    let obj = args.as_object()?;
+    for key in [
+        "file_path",
+        "path",
+        "command",
+        "pattern",
+        "query",
+        "url",
+        "glob",
+        "task",
+        "key",
+        "description",
+    ] {
+        if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let first_line = trimmed.lines().next().unwrap_or(trimmed).trim();
+                return Some(truncate_chars(first_line, MAX_TOOL_TARGET_CHARS));
+            }
+        }
+    }
+    None
+}
 
 #[derive(Default)]
 pub(crate) struct ChildSessions(Mutex<HashMap<String, Child>>);
@@ -22,6 +63,7 @@ struct Child {
     log: Arc<dyn EventLog>,
     cursor: Option<qioqio_core::EventId>,
     pending: Option<(String, String)>,
+    tool_targets: HashMap<String, String>,
 }
 
 fn ordinary_scenario(id: &str) -> bool {
@@ -58,11 +100,7 @@ impl ChildSessions {
         session: &Arc<dyn SessionState>,
         policy: &Weak<RuntimePolicyPlugin>,
     ) {
-        if call.is_empty()
-            || !policy
-                .upgrade()
-                .is_some_and(|p| ordinary_scenario(&p.profile_snapshot().scenario.id))
-        {
+        if call.is_empty() || policy.upgrade().is_none() {
             return;
         }
         if let Ok(mut children) = self.0.lock() {
@@ -74,8 +112,22 @@ impl ChildSessions {
                 log: session.event_log(),
                 cursor: None,
                 pending: None,
+                tool_targets: HashMap::new(),
             });
         }
+    }
+
+    pub(super) async fn report_all(&self, redactor: &crate::policy::SecretRedactor) -> Result<()> {
+        let calls: Vec<String> = self
+            .0
+            .lock()
+            .ok()
+            .map(|children| children.keys().cloned().collect())
+            .unwrap_or_default();
+        for call in calls {
+            self.report(&call, false, redactor).await?;
+        }
+        Ok(())
     }
 
     pub(super) async fn report(
@@ -84,14 +136,14 @@ impl ChildSessions {
         settled: bool,
         redactor: &crate::policy::SecretRedactor,
     ) -> Result<()> {
-        let (session_id, log, cursor, pending) = {
+        let (session_id, log, cursor, pending, mut tool_targets) = {
             let Ok(mut children) = self.0.lock() else {
                 return Ok(());
             };
             let Some(child) = children.get_mut(call) else {
                 return Ok(());
             };
-            if !settled {
+            if !settled && !child.advertised {
                 write_line(&LocalSessionOutput::LocalChild {
                     call_id: call.to_owned(),
                     session_id: child.id.clone(),
@@ -104,14 +156,14 @@ impl ChildSessions {
                 child.log.clone(),
                 child.cursor.clone(),
                 child.pending.clone(),
+                child.tool_targets.clone(),
             );
             if settled {
                 children.remove(call);
             }
             snapshot
         };
-        // Only forward tool names and results, never model internals, arguments
-        // or tool output. Read each new part of the native lineage once.
+        // Forward redacted conversation turns, thinking blocks, and tool activity once per event.
         let Ok(head) = log.head().await else {
             return Ok(());
         };
@@ -128,13 +180,73 @@ impl ChildSessions {
         let mut consumed = false;
         for event in delta.into_iter().rev() {
             match event {
-                EventPayload::ToolResult {
-                    tool_name, output, ..
+                EventPayload::UserInput { content, .. } => {
+                    let clean = truncate_chars(
+                        &redactor.redact_str(&content),
+                        MAX_TRANSCRIPT_PROMPT_CHARS,
+                    );
+                    if !clean.is_empty() {
+                        write_line(&LocalSessionOutput::LocalChildTranscript {
+                            session_id: session_id.clone(),
+                            kind: ChildTranscriptKind::Prompt,
+                            text: clean,
+                        })?;
+                    }
+                }
+                EventPayload::ModelResponse {
+                    content,
+                    reasoning_content,
+                    ..
                 } => {
+                    if let Some(rc) = reasoning_content {
+                        let clean = truncate_chars(
+                            &redactor.redact_str(&rc),
+                            MAX_TRANSCRIPT_TEXT_CHARS,
+                        );
+                        if !clean.is_empty() {
+                            write_line(&LocalSessionOutput::LocalChildTranscript {
+                                session_id: session_id.clone(),
+                                kind: ChildTranscriptKind::Thinking,
+                                text: clean,
+                            })?;
+                        }
+                    }
+                    let clean = truncate_chars(
+                        &redactor.redact_str(&content),
+                        MAX_TRANSCRIPT_TEXT_CHARS,
+                    );
+                    if !clean.is_empty() {
+                        write_line(&LocalSessionOutput::LocalChildTranscript {
+                            session_id: session_id.clone(),
+                            kind: ChildTranscriptKind::Assistant,
+                            text: clean,
+                        })?;
+                    }
+                }
+                EventPayload::ToolCall {
+                    call_id, arguments, ..
+                } => {
+                    if let Some(target) = summarize_tool_call_target(&arguments) {
+                        tool_targets.insert(call_id.to_string(), redactor.redact_str(&target));
+                    }
+                }
+                EventPayload::ToolResult {
+                    call_id,
+                    tool_name,
+                    output,
+                    ..
+                } => {
+                    let target = tool_targets.remove(call_id.as_str());
+                    let preview = truncate_chars(
+                        &redactor.redact_str(&output.content),
+                        MAX_TOOL_OUTPUT_PREVIEW_CHARS,
+                    );
                     write_line(&LocalSessionOutput::LocalChildActivity {
                         session_id: session_id.clone(),
                         tool: redactor.redact_str(&tool_name),
                         failed: output.is_error,
+                        target,
+                        output_preview: (!preview.is_empty()).then_some(preview),
                     })?;
                 }
                 EventPayload::SteeringInject { source, .. } => {
@@ -156,6 +268,7 @@ impl ChildSessions {
             && let Some(child) = children.get_mut(call)
         {
             child.cursor = head;
+            child.tool_targets = tool_targets;
             if consumed {
                 child.pending = None;
             }

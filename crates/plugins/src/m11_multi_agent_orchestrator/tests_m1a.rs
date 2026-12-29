@@ -110,7 +110,9 @@ fn base_req(task: &str) -> SubagentRequest {
         executor: "native".to_owned(),
         strategy: SubagentStrategy::StaticSearch,
         max_steps: Some(4),
+        max_tokens: None,
         token_budget_pct: Some(20),
+        compaction_max_tokens: None,
         target_files: Vec::new(),
         roster_role: Some("worker".to_owned()),
         context_notes: None,
@@ -872,5 +874,89 @@ async fn m11_branch_dead_end_opt_out_preserves_siblings_and_converged_cancels() 
                 .as_deref()
                 .is_some_and(|d| d.contains("branch_group_converged:grp-1:winner=br-b"))
     }));
+}
+
+#[tokio::test]
+async fn m11_unlimited_parent_allows_unlimited_default_and_explicit_child_budget_with_resumable_handoff()
+{
+    let ws = TempDir::new().unwrap();
+    let logs_dir = ws.path().join("subagents");
+    let llm = Arc::new(MockLlmProvider::new("subagent-budget-handoff-mock"));
+    // Step 1 makes a read tool call so step 2 hits max_steps = 1 before producing a final text.
+    llm.push_response(qioqio_core::LlmResponse {
+        model: "subagent-budget-handoff-mock".to_owned(),
+        content: "Checked initial module layout.".to_owned(),
+        reasoning_content: None,
+        tool_calls: vec![qioqio_core::ToolCallSpec::new(
+            qioqio_core::ToolCallId::from_string("c1"),
+            "echo_probe",
+            serde_json::json!({}),
+        )],
+        usage: qioqio_core::TokenUsage {
+            input_tokens: 100,
+            output_tokens: 40,
+            ..Default::default()
+        },
+        finish_reason: qioqio_core::FinishReason::ToolCalls,
+        opaque_state: None,
+    });
+    llm.push_text("unused second step");
+
+    let reg = Arc::new(std::sync::RwLock::new(ToolRegistry::new()));
+    let parent_log = Arc::new(qioqio_core::InMemoryEventLog::new());
+    let unlimited = qioqio_core::BudgetLimits {
+        max_steps: 0,
+        max_tokens: 0,
+        max_wall_secs: 0,
+    };
+    let parent_session: Arc<dyn qioqio_core::SessionState> =
+        Arc::new(qioqio_core::DefaultSessionState::new(
+            SessionId::new(),
+            parent_log,
+            unlimited,
+            Vec::new(),
+        ));
+    let cfg = MultiAgentOrchestratorConfig {
+        default_budget: unlimited,
+        ..Default::default()
+    };
+
+    let rt = NativeSubagentRuntime::new(llm, reg).with_subagent_logs_dir(&logs_dir);
+    let delegate = OrchestratorSubagentDelegate::new(
+        cfg,
+        Arc::new(ExecutorRegistry::new()),
+        Arc::new(InMemoryBlackboardStore::new()),
+        OrchestratorRuntimeOptions::default()
+            .with_parent_session(parent_session)
+            .with_subagent_max_steps(0)
+            .with_default_hypothesis_timeout_secs(0)
+            .with_sticky_resume_enabled(true)
+            .with_native_runtime(rt),
+    );
+    let ctx = make_tool_ctx(ws.path());
+
+    // Explicitly budgeted child stops cleanly on its own 1-step cap and emits a resumable handoff
+    // directive with `resume_subagent_id` for the parent to ask the user before resuming.
+    let mut req = base_req("Audit authentication module with explicit 1-step budget");
+    req.max_steps = Some(1);
+    req.max_tokens = Some(500_000);
+    req.max_wall_secs = None;
+    req.compaction_max_tokens = Some(64_000);
+
+    let outcome = delegate.spawn(&ctx, req).await.unwrap();
+    assert!(outcome.aborted);
+    let sid = outcome.subagent_id.as_deref().expect("subagent_id persisted");
+    assert!(
+        outcome.summary.contains("[Subagent Budget Handoff — Resumable]"),
+        "expected resumable budget handoff directive: {}",
+        outcome.summary
+    );
+    assert!(
+        outcome
+            .summary
+            .contains(&format!("resume_subagent_id=\"{sid}\"")),
+        "expected resume_subagent_id pointer in handoff: {}",
+        outcome.summary
+    );
 }
 

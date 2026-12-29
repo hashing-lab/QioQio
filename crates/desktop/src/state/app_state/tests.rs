@@ -2436,7 +2436,8 @@ fn external_read_local_approval_exposes_dir_and_always_read_session_options() {
 
     assert!(store.supports_session_approval(&card_id));
     assert!(store.supports_session_all_approval(&card_id));
-    assert!(store.approvals_drawer_open);
+    assert!(store.has_active_pending_approval());
+    assert_eq!(store.offscreen_pending_approvals_count(), 0);
     let found = store.active_timeline().iter().any(|item| {
         matches!(
             item,
@@ -2453,6 +2454,99 @@ fn external_read_local_approval_exposes_dir_and_always_read_session_options() {
         )
     });
     assert!(found, "expected ApprovalCard for external read");
+}
+
+#[test]
+fn offscreen_approval_jump_routes_to_background_thread_and_gateway_and_limit_gate_uses_fused_ask_user()
+{
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionOutput};
+
+    let mut store = test_store();
+    let active_tid = store.active_thread_id.clone().expect("active thread");
+    let bg_tid = store
+        .threads
+        .iter()
+        .find(|t| t.id != active_tid)
+        .map(|t| t.id.clone())
+        .expect("second thread");
+
+    // 1. Limit-override prompt arrives with `allow_once_choice: None` and `high_risk: true`:
+    //    must register as a fused `AskUserCard` (preserving all 3 options) and never light up
+    //    the offscreen header jump button while already viewing the active thread.
+    store.apply_local_session_output(
+        &active_tid,
+        LocalSessionOutput::LocalApproval {
+            approval: LocalApproval {
+                id: "limit-override-1".to_owned(),
+                high_risk: true,
+                tool: None,
+                question: "Session limit reached: step limit reached (50 / 50 steps). How would you like to proceed?".to_owned(),
+                target: None,
+                options: vec![
+                    "1) Extend limit to 100 steps and continue".to_owned(),
+                    "2) Remove step limit for this session".to_owned(),
+                    "3) Stop and report progress".to_owned(),
+                ],
+                multi_select: false,
+                default_choice: Some(0),
+                allow_once_choice: None,
+                member_id: None,
+                member_handle: None,
+            },
+        },
+    );
+    assert_eq!(store.offscreen_pending_approvals_count(), 0);
+    assert!(store.active_timeline().iter().any(|item| matches!(
+        item,
+        TimelineItem::AskUserCard { id, options, submitted: false, .. }
+            if id == "limit-override-1" && options.len() == 3
+    )));
+
+    // 2. Background thread approval lights up offscreen counter and jumps directly to that thread.
+    store.apply_local_session_output(
+        &bg_tid,
+        LocalSessionOutput::LocalApproval {
+            approval: LocalApproval {
+                id: "bg-appr-1".to_owned(),
+                high_risk: false,
+                tool: Some("bash_pty".to_owned()),
+                question: "Allow shell command?".to_owned(),
+                target: Some("ls -la".to_owned()),
+                options: vec!["Allow once".to_owned(), "Deny".to_owned()],
+                multi_select: false,
+                default_choice: Some(0),
+                allow_once_choice: Some(0),
+                member_id: None,
+                member_handle: None,
+            },
+        },
+    );
+    assert_eq!(store.offscreen_pending_approvals_count(), 1);
+    assert!(store.jump_to_next_offscreen_approval());
+    assert_eq!(store.primary_mode, PrimaryMode::Workspace);
+    assert_eq!(store.active_thread_id.as_deref(), Some(bg_tid.as_str()));
+    // Now `active_tid` still has the unresolved AskUserCard offscreen!
+    assert_eq!(store.offscreen_pending_approvals_count(), 1);
+
+    // 3. Clearing thread items leaves only a Gateway approval -> jumps straight to Settings -> Gateway.
+    store.timelines.get_mut(&active_tid).unwrap().clear();
+    store.timelines.get_mut(&bg_tid).unwrap().clear();
+    store
+        .live_gateway_approvals
+        .push(GatewayCapabilityApproval {
+            approval_id: "gw-1".to_owned(),
+            capability_id: "cap-browser-click".to_owned(),
+            capability_name: "browser.click".to_owned(),
+            capability_kind: "browser".to_owned(),
+            source: "chrome-ext".to_owned(),
+            arguments_summary: String::new(),
+            side_effects_hint: "clicks page button".to_owned(),
+            status: "pending".to_owned(),
+        });
+    assert_eq!(store.offscreen_pending_approvals_count(), 1);
+    assert!(store.jump_to_next_offscreen_approval());
+    assert_eq!(store.primary_mode, PrimaryMode::Settings);
+    assert_eq!(store.settings_tab, SettingsTab::Gateway);
 }
 
 #[test]

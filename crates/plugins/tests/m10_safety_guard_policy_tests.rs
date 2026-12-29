@@ -930,3 +930,177 @@ async fn m10_and_m02_escalate_all_policy_blocks_to_hitl_without_silent_denial() 
     assert!(m02_blocked.is_error);
     assert_eq!(hitl_m02_deny.reasons.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn m10_interactive_budget_escalates_on_main_agent_and_fails_cleanly_on_subagent() {
+    use std::sync::Mutex;
+    use qioqio_core::{CoreError, ModelHookContext, TokenUsage};
+    use qioqio_plugins::m10_safety_guard::{
+        ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse,
+        BUDGET_OVERRIDE_APPROVAL_PREFIX, HitlApprover, SafetyGuardConfig,
+        USER_DECLINED_BUDGET_PREFIX,
+    };
+
+    struct QueuedAskHitl {
+        answers: Mutex<Vec<AskUserResponse>>,
+        questions: Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl HitlApprover for QueuedAskHitl {
+        async fn request_approval(
+            &self,
+            _req: ApprovalRequest,
+        ) -> qioqio_core::CoreResult<ApprovalResponse> {
+            Ok(ApprovalResponse {
+                approved: true,
+                note: None,
+            })
+        }
+
+        async fn ask_user(&self, req: AskUserRequest) -> qioqio_core::CoreResult<AskUserResponse> {
+            assert!(req.high_risk);
+            assert!(req.question.starts_with(BUDGET_OVERRIDE_APPROVAL_PREFIX));
+            self.questions.lock().unwrap().push(req.question);
+            let mut g = self.answers.lock().unwrap();
+            Ok(if g.is_empty() {
+                AskUserResponse {
+                    answered: false,
+                    answer: String::new(),
+                }
+            } else {
+                g.remove(0)
+            })
+        }
+    }
+
+    let ws = TempDir::new().unwrap();
+    let (_log, exec_ctx) = make_exec_ctx(ws.path());
+    exec_ctx
+        .session
+        .set_budget_limits(BudgetLimits {
+            max_steps: 2,
+            max_tokens: 1_000,
+            max_wall_secs: 0,
+        })
+        .await
+        .unwrap();
+    exec_ctx
+        .session
+        .record_usage(&TokenUsage {
+            input_tokens: 800,
+            output_tokens: 300,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    exec_ctx.session.increment_step().await.unwrap();
+    exec_ctx.session.increment_step().await.unwrap();
+
+    let hitl = Arc::new(QueuedAskHitl {
+        answers: Mutex::new(vec![
+            AskUserResponse {
+                answered: true,
+                answer: "1) Extend limit and continue".to_owned(),
+            },
+            AskUserResponse {
+                answered: true,
+                answer: "2) Remove token limit for this session".to_owned(),
+            },
+        ]),
+        questions: Mutex::new(Vec::new()),
+    });
+    let m10 = SafetyGuardPlugin::new(
+        SafetyGuardConfig {
+            escalate_policy_blocks_to_hitl: true,
+            max_steps_override: Some(2),
+            max_tokens_override: Some(1_000),
+            ..SafetyGuardConfig::default()
+        },
+        Some(hitl.clone()),
+    );
+
+    let main_pctx = PluginContext {
+        session_id: exec_ctx.session_id.clone(),
+        agent_id: AgentId::from_string("worker"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: ws.path().to_path_buf(),
+        work_dir: ws.path().to_path_buf(),
+        session: Arc::clone(&exec_ctx.session),
+        event_log: Arc::clone(&exec_ctx.event_log),
+        blackboard: Arc::clone(&exec_ctx.blackboard),
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+
+    let mut msgs = Vec::new();
+    let mut visible_tool_mask = None;
+    let mut model_ctx = ModelHookContext {
+        step: 2,
+        static_system_prefix: "sys",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut visible_tool_mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    m10.before_model(&main_pctx, &mut model_ctx)
+        .await
+        .expect("main agent budget hits must extend/remove cleanly when operator approves");
+    assert_eq!(hitl.questions.lock().unwrap().len(), 2);
+    let updated = exec_ctx.session.budget_limits().await;
+    assert_eq!(updated.max_steps, 52);
+    assert_eq!(updated.max_tokens, 0);
+
+    // Operator declining returns BudgetExceeded stamped with USER_DECLINED_BUDGET_PREFIX.
+    let deny_hitl = Arc::new(QueuedAskHitl {
+        answers: Mutex::new(vec![AskUserResponse {
+            answered: true,
+            answer: "3) Stop and report progress".to_owned(),
+        }]),
+        questions: Mutex::new(Vec::new()),
+    });
+    let m10_deny = SafetyGuardPlugin::new(
+        SafetyGuardConfig {
+            escalate_policy_blocks_to_hitl: true,
+            max_steps_override: Some(1),
+            ..SafetyGuardConfig::default()
+        },
+        Some(deny_hitl.clone()),
+    );
+    let err = m10_deny
+        .before_model(&main_pctx, &mut model_ctx)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, CoreError::BudgetExceeded(ref r) if r.starts_with(USER_DECLINED_BUDGET_PREFIX)),
+        "declined budget hit must stamp USER_DECLINED_BUDGET_PREFIX, got {err:?}"
+    );
+
+    // Subagent (`agent_id = "subagent-..."`) MUST NOT prompt HITL directly; it returns
+    // CoreError::BudgetExceeded so the orchestrator can produce a resumable handoff for the parent.
+    let sub_hitl = Arc::new(QueuedAskHitl {
+        answers: Mutex::new(Vec::new()),
+        questions: Mutex::new(Vec::new()),
+    });
+    let m10_sub = SafetyGuardPlugin::new(
+        SafetyGuardConfig {
+            escalate_policy_blocks_to_hitl: true,
+            max_steps_override: Some(1),
+            ..SafetyGuardConfig::default()
+        },
+        Some(sub_hitl.clone()),
+    );
+    let mut sub_pctx = main_pctx;
+    sub_pctx.agent_id = AgentId::from_string("subagent-hunter");
+    let sub_err = m10_sub
+        .before_model(&sub_pctx, &mut model_ctx)
+        .await
+        .unwrap_err();
+    assert!(matches!(sub_err, CoreError::BudgetExceeded(_)));
+    assert!(
+        sub_hitl.questions.lock().unwrap().is_empty(),
+        "subagent budget hit must never pop a direct HITL prompt"
+    );
+}

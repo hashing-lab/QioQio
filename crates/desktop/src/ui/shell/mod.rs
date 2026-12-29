@@ -18,7 +18,6 @@ use crate::state::{
     AppState, PendingAgentSwitch, PendingUndoConfirm, PrimaryMode, SummaryQuickAddTarget,
 };
 use crate::theme::{DesktopPalette, UiFontRole, UiTypographySettings};
-use crate::ui::approvals_drawer::render_approvals_drawer;
 use crate::ui::brand_icons::render_agent_runtime_icon;
 use crate::ui::call_trace_view::render_call_trace_view;
 use crate::ui::chat_header::render_chat_header;
@@ -41,6 +40,7 @@ use crate::ui::workspace_views::{
 
 mod bindings;
 mod child_page;
+mod child_page_events;
 mod bootstrap;
 pub(crate) mod consistency_banner;
 mod frame_state;
@@ -551,10 +551,7 @@ pub(super) fn expanded_workspace_dock(
     store: &crate::state::DesktopStore,
     file_preview: Option<bool>,
 ) -> Option<RightDockTab> {
-    if store.primary_mode != PrimaryMode::Workspace
-        || !store.right_dock_open
-        || store.approvals_drawer_open
-    {
+    if store.primary_mode != PrimaryMode::Workspace || !store.right_dock_open {
         return None;
     }
     let tab = store.right_dock_tab;
@@ -605,7 +602,6 @@ impl Render for DesktopShell {
         let child_review_expanded = expanded_dock == Some(RightDockTab::ChildConversation);
         let web_expanded = expanded_dock == Some(RightDockTab::Web);
         let dock_review_expanded = expanded_dock.is_some();
-        let approvals_drawer_open = store.approvals_drawer_open;
         let overlays = OverlayState::capture(store);
         let web_occluded = overlays.is_web_viewport_occluded(store, cx);
         let room_member_modal_open = store.room_member_modal.is_some();
@@ -901,7 +897,7 @@ impl Render for DesktopShell {
         };
 
         let primary_surface: gpui_kit::AnyElement = match primary_mode {
-            PrimaryMode::Workspace if right_dock_open && !approvals_drawer_open => {
+            PrimaryMode::Workspace if right_dock_open => {
                 // Keep the dock in the very same GPUI element path: moving it
                 // out of the split would reset keyed source/preview and scroll state.
                 let dock = if dock_review_expanded {
@@ -1148,15 +1144,7 @@ impl Render for DesktopShell {
                         primary_surface,
                         self.page_motion,
                         cx.reduce_motion(),
-                    ))
-                    // Global Non-Blocking Approvals Drawer (available from any primary surface)
-                    .when(approvals_drawer_open, |row| {
-                        row.child(motion::animate_drawer_right(
-                            render_approvals_drawer(&self.app_state, &palette, window, cx),
-                            "anim-approvals-drawer",
-                            cx.reduce_motion(),
-                        ))
-                    }),
+                    )),
             );
 
         let main_body: gpui_kit::AnyElement = if sidebar_open {
@@ -1294,14 +1282,11 @@ impl Render for DesktopShell {
                 - f32::from(win_insets.left)
                 - f32::from(win_insets.right);
             let left_chrome_w = if sidebar_open { 264.0 } else { 0.0 };
-            let right_chrome_w = if primary_mode == PrimaryMode::Workspace {
-                if approvals_drawer_open {
-                    380.0
-                } else if right_dock_open && !dock_review_expanded {
-                    410.0
-                } else {
-                    0.0
-                }
+            let right_chrome_w = if primary_mode == PrimaryMode::Workspace
+                && right_dock_open
+                && !dock_review_expanded
+            {
+                410.0
             } else {
                 0.0
             };

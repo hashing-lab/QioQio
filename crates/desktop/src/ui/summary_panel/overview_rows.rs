@@ -387,22 +387,19 @@ fn activate_record(
             turn_id,
             index,
             status,
-            is_native_child,
             tool_title,
             target,
             summary,
             detail,
             duration_ms,
         } => {
-            if *is_native_child
-                && app.update(cx, |s, cx| {
-                    let opened = s.store.open_child(turn_id, call);
-                    if opened {
-                        cx.notify();
-                    }
-                    opened
-                })
-            {
+            if app.update(cx, |s, cx| {
+                let opened = s.store.open_child(turn_id, call);
+                if opened {
+                    cx.notify();
+                }
+                opened
+            }) {
                 return;
             }
             open_subagent_detail_dialog(

@@ -109,9 +109,6 @@ impl DesktopStore {
                 _ => {}
             }
         }
-        let initial_approvals_open = std::env::var("QIOQIO_DESKTOP_APPROVALS")
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-            .unwrap_or(false);
         let mut workspace_storage_error = None;
         let wanted_memory = in_memory_db || config.use_in_memory_db;
         let mut db = if wanted_memory {
@@ -385,7 +382,6 @@ impl DesktopStore {
             resources_tab: initial_resources_tab,
             integrations_tab: initial_integrations_tab,
             rail_open: false,
-            approvals_drawer_open: initial_approvals_open,
             sidebar_open: true,
             sidebar_search_open: false,
             dev_mock_mode: DesktopConfig::dev_mock_enabled(),
@@ -636,7 +632,7 @@ impl DesktopStore {
             env_check_report: None,
             env_check_running: false,
             env_fix_busy_id: None,
-            high_risk_confirm_id: None,
+            high_risk_denial_enter_guard: false,
             runtime_consistency: None,
             runtime_consistency_checking: false,
             runtime_consistency_repairing: false,

@@ -10,7 +10,7 @@ use qioqio_core::{
     FinishReason, FollowUpTask, ModelStreamUpdate, PluginManager, RunTermination, SessionId,
     SessionState, TaskId, TokenUsage, ToolDispatcher, ToolRegistry, WorktreeMergeQueue,
 };
-use qioqio_plugins::m10_safety_guard::{HitlApprover, Redactor};
+use qioqio_plugins::m10_safety_guard::{HitlApprover, Redactor, SafetyGuardPlugin};
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     MultiAgentOrchestratorPlugin, RosterExecutionRequest, TeamRosterPreset,
 };
@@ -19,6 +19,7 @@ use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::interactive::history::format_external_history_prompt;
+use crate::interactive::limit_gate::run_native_turn_with_limit_gate;
 use crate::interactive::hitl::HitlUiRequest;
 use crate::interactive::stream_preview::StreamPreviews;
 use crate::interactive::stream_session::{ObservedSession, SessionObservation};
@@ -335,9 +336,15 @@ pub(crate) struct TurnRuntime {
     pub orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub active_roster: Option<TeamRosterPreset>,
     pub llm_trace: Arc<crate::policy::LlmTraceSink>,
+    pub hitl: Arc<dyn HitlApprover>,
+    pub safety_guard: Option<Arc<SafetyGuardPlugin>>,
+    /// When `true` (non-fail-closed interactive sessions), soft execution limits (`BudgetExceeded`,
+    /// `MaxStopRetriesExceeded`, and non-user-denied `HookBlocked`) pause and ask the operator via
+    /// HITL before stopping.
+    pub interactive_limit_gate: bool,
 }
 
-fn build_turn_task(
+pub(crate) fn build_turn_task(
     rt: &TurnRuntime,
     role: &str,
     prompt: String,
@@ -448,7 +455,7 @@ async fn run_single_role_turn(
         )
         .await
     } else {
-        Ok(exec.execute(task, &ctx).await?)
+        run_native_turn_with_limit_gate(rt, &exec, role, task, &ctx).await
     }
 }
 

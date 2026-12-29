@@ -389,7 +389,8 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
                     )
                     .with_max_wall_secs_cap(self.runtime_options.default_hypothesis_timeout_secs)
                     .with_default_strategy(self.runtime_options.subagent_default_strategy)
-                    .with_room_isolation(active_room_dispatcher.is_some()),
+                    .with_room_isolation(active_room_dispatcher.is_some())
+                    .with_budget_controls(self.runtime_options.expose_subagent_budget_controls),
             ));
             list.push(Arc::new(SteerSubagentTool {
                 comm_hub: Arc::clone(&self.comm_hub),

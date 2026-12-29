@@ -1,17 +1,22 @@
 //! A delegated conversation owns a separate composer, focus and scroll position.
 //! It never calls the main composer's submit, slash or attachment paths.
+use std::time::Duration;
+
+use super::child_page_events::{format_event_counts, render_child_event, render_demo_transcript};
 use super::*;
 use crate::domain::ToolStatus;
-use crate::state::app_state::child_threads::{ChildEvent, ChildKey, ChildStatus};
+use crate::state::app_state::child_threads::{ChildEvent, ChildKey, ChildStatus, ChildThread};
+use crate::state::app_state::child_transcript::{ExternalChildStatus, is_async_launch_receipt};
 use gpui_kit::AppContext as _;
-use gpui_kit::component::input::{InputEvent, Textarea};
 use gpui_kit::component::Disableable as _;
+use gpui_kit::component::input::{InputEvent, Textarea};
 
 pub(super) struct ChildPage {
     pub(super) key: ChildKey,
     input: Entity<TextareaState>,
     scroll: ScrollHandle,
     _subscription: Subscription,
+    _poll_task: Option<gpui_kit::Task<()>>,
     event_count: usize,
 }
 
@@ -24,10 +29,10 @@ impl ChildPage {
     ) -> Self {
         let store = &app.read(cx).store;
         let locale = store.active_locale();
-        let draft = store
+        let (draft, initial_count, accepts_input) = store
             .children
             .get(&key)
-            .map(|c| c.draft.clone())
+            .map(|c| (c.draft.clone(), c.display_events().len(), c.accepts_input()))
             .unwrap_or_default();
         let input = cx.new(|cx| {
             let mut input = TextareaState::new(window, cx)
@@ -59,16 +64,11 @@ impl ChildPage {
             input,
             scroll: ScrollHandle::new(),
             _subscription: subscription,
-            event_count: 0,
+            _poll_task: None,
+            event_count: initial_count,
         };
         page.sync(app, window, cx);
-        if app
-            .read(cx)
-            .store
-            .children
-            .get(&page.key)
-            .is_some_and(crate::state::app_state::child_threads::ChildThread::accepts_input)
-        {
+        if accepts_input {
             page.input.update(cx, |input, cx| input.focus(window, cx));
         }
         page
@@ -84,19 +84,76 @@ impl ChildPage {
         window: &mut Window,
         cx: &mut Context<DesktopShell>,
     ) {
-        let Some(child) = app.read(cx).store.children.get(&self.key) else {
+        let Some((count, is_live, ext_running, draft_empty)) =
+            app.read(cx).store.children.get(&self.key).map(|child| {
+                let ext_running = child.is_external_running();
+                (
+                    child.display_events().len(),
+                    child.status == ChildStatus::Live || ext_running,
+                    ext_running,
+                    child.draft.is_empty(),
+                )
+            })
+        else {
+            self._poll_task = None;
             return;
         };
-        let count = child.events.len();
-        let clear = child.draft.is_empty() && !self.input.read(cx).value().is_empty();
+        let clear = draft_empty && !self.input.read(cx).value().is_empty();
         if count > self.event_count {
             self.event_count = count;
-            self.scroll.scroll_to_bottom();
+            if is_live {
+                self.scroll.scroll_to_bottom();
+            }
         }
         if clear {
             self.input
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
+        self.ensure_external_poll(app, window, cx, ext_running);
+    }
+
+    fn ensure_external_poll(
+        &mut self,
+        app: &Entity<AppState>,
+        window: &mut Window,
+        cx: &mut Context<DesktopShell>,
+        running: bool,
+    ) {
+        if !running {
+            self._poll_task = None;
+            return;
+        }
+        if self._poll_task.is_some() {
+            return;
+        }
+        let poll_app = app.clone();
+        let poll_key = self.key.clone();
+        self._poll_task = Some(window.spawn(cx, async move |cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1_500))
+                    .await;
+                let keep_going = cx
+                    .update(|_, cx| {
+                        poll_app.update(cx, |s, cx| {
+                            if s.store.active_child() != Some(&poll_key) {
+                                return false;
+                            }
+                            if s.store.refresh_child_transcript(&poll_key) {
+                                cx.notify();
+                            }
+                            s.store
+                                .children
+                                .get(&poll_key)
+                                .is_some_and(ChildThread::is_external_running)
+                        })
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     pub(super) fn render(
@@ -105,23 +162,39 @@ impl ChildPage {
         p: &DesktopPalette,
         window: &Window,
         cx: &App,
-    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+    ) -> impl IntoElement {
         let store = &app.read(cx).store;
         let child = store.children.get(&self.key).expect("selected delegation");
         let log = self.key.entry(store).expect("active work log");
         let locale = store.active_locale();
+        let events = child.display_events();
+        let ext = child.external.as_ref();
+        let ext_running = child.is_external_running();
+
         // Older records can have a verified completion but no usable child
         // connection. Project that state for display; never enable sending.
-        let display_status = match (child.status, log.status) {
-            (ChildStatus::Log | ChildStatus::ReadOnly, ToolStatus::Success) => ChildStatus::Completed,
-            (ChildStatus::Log | ChildStatus::ReadOnly, ToolStatus::Failed | ToolStatus::Cancelled) => {
-                ChildStatus::Failed
+        let display_status = if let Some(ext_status) = ext.and_then(|e| e.status) {
+            match ext_status {
+                ExternalChildStatus::Running => ChildStatus::Live,
+                ExternalChildStatus::Completed => ChildStatus::Completed,
+                ExternalChildStatus::Failed => ChildStatus::Failed,
             }
-            (status, _) => status,
+        } else {
+            match (child.status, log.status) {
+                (ChildStatus::Log | ChildStatus::ReadOnly, ToolStatus::Success) => {
+                    ChildStatus::Completed
+                }
+                (
+                    ChildStatus::Log | ChildStatus::ReadOnly,
+                    ToolStatus::Failed | ToolStatus::Cancelled,
+                ) => ChildStatus::Failed,
+                (status, _) => status,
+            }
         };
         let status = match display_status {
             ChildStatus::Log => tr(locale, "Delegation record", "委派记录"),
             ChildStatus::ReadOnly => tr(locale, "Read-only", "只读"),
+            ChildStatus::Live if ext_running => tr(locale, "Running · Read-only", "运行中，只读"),
             ChildStatus::Live if child.is_sending() => tr(locale, "Sending…", "正在发送…"),
             ChildStatus::Live if !child.accepts_input() => {
                 tr(locale, "Waiting for the subagent", "等待子代理接收")
@@ -140,7 +213,7 @@ impl ChildPage {
         } else {
             status
         };
-        let step = child.events.iter().rev().find_map(|event| match event {
+        let step = events.iter().rev().find_map(|event| match event {
             ChildEvent::Step(n) => Some(*n),
             _ => None,
         });
@@ -150,6 +223,12 @@ impl ChildPage {
             ChildStatus::Failed => ("child-status-stopped", p.danger),
             _ => ("child-status-record", p.text_muted),
         };
+        let counts_label = format_event_counts(events, locale);
+        let model_badge = ext.and_then(|e| e.model_id.clone());
+        let show_refresh = ext.is_some();
+        let refresh_app = app.clone();
+        let refresh_key = self.key.clone();
+
         let heading = v_flex()
             .w_full()
             .flex_shrink_0()
@@ -161,17 +240,48 @@ impl ChildPage {
             .border_b_1()
             .border_color(p.border_subtle)
             .child(
-                div()
-                    .text_size(p.fonts.lg)
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(if log.target.is_empty() {
-                        log.title.clone()
-                    } else {
-                        log.target.clone()
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(p.fonts.lg)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(if log.target.is_empty() {
+                                log.title.clone()
+                            } else {
+                                log.target.clone()
+                            }),
+                    )
+                    .when(show_refresh, |row| {
+                        let tip = tr(locale, "Refresh subagent transcript", "刷新子代理对话记录");
+                        row.child(
+                            crate::ui::controls::icon_button(
+                                "child-refresh",
+                                LucideIcon::RefreshCw,
+                                crate::ui::controls::ControlSize::Compact,
+                                p,
+                            )
+                            .accessibility_label(tip)
+                            .tooltip(tip)
+                            .on_click(move |_, _, cx| {
+                                refresh_app.update(cx, |s, cx| {
+                                    s.store.refresh_child_transcript(&refresh_key);
+                                    cx.notify();
+                                });
+                            }),
+                        )
                     }),
             )
             .child(
                 h_flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .text_size(p.fonts.xs)
@@ -181,135 +291,109 @@ impl ChildPage {
                             .id(status_id)
                             .test_support(),
                     )
+                    .when_some(model_badge, |row, model| {
+                        row.child(div().text_color(p.text_muted).child(format!("· {model}")))
+                    })
                     .when_some(step.filter(|_| active), |row, step| {
                         row.child(match locale {
                             Locale::ZhCn => format!("· 第 {step} 步"),
                             Locale::EnUs => format!("· Step {step}"),
                         })
+                    })
+                    .when_some(counts_label, |row, counts| {
+                        row.child(div().text_color(p.text_muted).child(counts))
                     }),
             );
-        let mut timeline = v_flex().w_full().max_w(px(820.)).min_w_0().gap_3().py_4().flex_shrink_0();
+
+        let mut timeline = v_flex()
+            .w_full()
+            .max_w(px(820.))
+            .min_w_0()
+            .gap_3()
+            .py_4()
+            .flex_shrink_0();
         if demo {
             timeline = timeline.child(render_demo_transcript(locale, log.status, p));
         }
-        let last_message = child
-            .events
+        let last_message = events
             .iter()
             .rposition(|e| matches!(e, ChildEvent::Message { .. }));
-        for (index, event) in child.events.iter().enumerate() {
-            timeline = match event {
-                ChildEvent::Tool { name, failed } => {
-                    let display_name = match name.as_str() {
-                        "read" => tr(locale, "Read file", "读取文件"),
-                        "write" => tr(locale, "Write file", "写入文件"),
-                        _ => name.as_str(),
-                    };
-                    let status = if *failed {
-                        tr(locale, "Failed", "失败")
-                    } else {
-                        tr(locale, "Completed", "已完成")
-                    };
-                    timeline.child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .text_size(p.fonts.xs)
-                            .text_color(if *failed { p.danger } else { p.text_secondary })
-                            .child(
-                                Icon::new(if *failed {
-                                    LucideIcon::CircleAlert
-                                } else {
-                                    LucideIcon::Check
-                                })
-                                .size(p.controls.icon_sm),
-                            )
-                            .child(format!("{display_name} · {status}")),
-                    )
-                }
-                // Generic step numbers are shown once in the heading. The
-                // timeline keeps the actual activity, messages and receipts.
-                ChildEvent::Step(_) => timeline,
-                ChildEvent::Message { text, received } => {
-                    let receipt = if *received {
-                        tr(locale, "Received by subagent", "子代理已接收")
-                    } else if child.status == ChildStatus::Live {
-                        tr(locale, "Queued in subagent session", "已进入子会话队列")
-                    } else {
-                        tr(locale, "Queued · Receipt unconfirmed", "已入队，未确认接收")
-                    };
-                    timeline.child(
-                        v_flex()
-                            .w_full()
-                            .items_end()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .max_w_full()
-                                    .bg(p.bg_message_user)
-                                    .rounded_lg()
-                                    .px_3()
-                                    .py_2()
-                                    .child(text.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(p.fonts.xs)
-                                    .text_color(p.text_muted)
-                                    .child(receipt)
-                                    .map(|label| {
-                                        if *received && last_message == Some(index) {
-                                            label
-                                                .id("child-received")
-                                                .test_support()
-                                                .into_any_element()
-                                        } else {
-                                            label.into_any_element()
-                                        }
-                                    }),
-                            ),
-                    )
-                }
-            };
+        for (index, event) in events.iter().enumerate() {
+            if let Some(el) =
+                render_child_event(app, &self.key, child, index, event, last_message, p, locale)
+            {
+                timeline = timeline.child(el);
+            }
         }
-        let result = if !log.detail_output.is_empty() {
-            Some(serde_json::from_str::<serde_json::Value>(&log.detail_output)
-                .ok()
-                .and_then(|value| value.get("summary")?.as_str().map(str::to_owned))
-                .unwrap_or_else(|| log.detail_output.clone()))
-        } else if !demo && !active && !log.summary.is_empty() {
+
+        let hide_launch_receipt = ext.is_some_and(|e| e.is_async_launch_receipt)
+            && !events.is_empty()
+            && is_async_launch_receipt(&log.detail_output);
+
+        let result = if hide_launch_receipt {
+            None
+        } else if !log.detail_output.is_empty() {
+            Some(
+                serde_json::from_str::<serde_json::Value>(&log.detail_output)
+                    .ok()
+                    .and_then(|value| value.get("summary")?.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| log.detail_output.clone()),
+            )
+        } else if !demo && !active && !ext_running && !log.summary.is_empty() {
             Some(log.summary.clone())
         } else {
             None
         };
         if let Some(output) = result {
+            let duplicate_assistant = events.iter().rev().any(|e| match e {
+                ChildEvent::Assistant { text } => text.trim() == output.trim(),
+                _ => false,
+            });
+            if !duplicate_assistant {
+                timeline = timeline.child(
+                    v_flex()
+                        .gap_1()
+                        .pt_3()
+                        .child(
+                            div()
+                                .text_size(p.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(p.text_secondary)
+                                .child(tr(locale, "Delegation result", "委派结果")),
+                        )
+                        .id("child-delegation-result")
+                        .min_w_0()
+                        .test_support()
+                        .child(
+                            crate::ui::messages_timeline::code_block::render_selectable_markdown_chunk(
+                                app,
+                                &format!("child-result-{}", log.id),
+                                output,
+                                p.fonts.body,
+                                p.text_primary,
+                                gpui_kit::relative(1.6),
+                                p,
+                                locale,
+                            ),
+                        ),
+                );
+            }
+        } else if ext_running {
             timeline = timeline.child(
-                v_flex()
-                    .gap_1()
-                    .pt_3()
-                    .child(
-                        div()
-                            .text_size(p.fonts.xs)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(p.text_secondary)
-                            .child(tr(locale, "Delegation result", "委派结果")),
-                    )
-                    .id("child-delegation-result")
-                    .min_w_0()
-                    .test_support()
-                    .child(crate::ui::messages_timeline::code_block::render_selectable_markdown_chunk(
-                        app,
-                        &format!("child-result-{}", log.id),
-                        output,
-                        p.fonts.body,
-                        p.text_primary,
-                        gpui_kit::relative(1.6),
-                        p,
+                div()
+                    .pt_2()
+                    .text_size(p.fonts.xs)
+                    .text_color(p.text_muted)
+                    .child(tr(
                         locale,
+                        "Subagent is running in background · transcript updates automatically…",
+                        "子代理正在后台运行，对话与思考过程会自动刷新…",
                     )),
             );
-        } else if !demo && child.events.is_empty() && !log.summary.is_empty() {
+        } else if !demo && events.is_empty() && !log.summary.is_empty() {
             timeline = timeline.child(log.summary.clone());
         }
+
         let send = app.clone();
         let owner = self.key.clone();
         let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
@@ -414,10 +498,13 @@ impl ChildPage {
                             .w_full()
                             .items_center()
                             .px_4()
-                            .child(crate::ui::document_preview::content_fade::Content::Child {
-                                key: self.key.clone(),
-                                expanded: store.child_review_expanded,
-                            }.fade(timeline))
+                            .child(
+                                crate::ui::document_preview::content_fade::Content::Child {
+                                    key: self.key.clone(),
+                                    expanded: store.child_review_expanded,
+                                }
+                                .fade(timeline),
+                            )
                             .test_support(),
                     )
                     .vertical_scrollbar(&self.scroll),
@@ -437,6 +524,7 @@ impl ChildPage {
                     )
                 },
             )
+            .test_support()
     }
 }
 
@@ -445,47 +533,4 @@ fn submit(app: &Entity<AppState>, key: &ChildKey, cx: &mut App) {
         s.store.submit_child(key);
         cx.notify();
     });
-}
-
-/// Fixed, benign examples for Developer Tools. These do not create events,
-/// establish receipts, or give the sample a composer.
-fn render_demo_transcript(locale: Locale, status: ToolStatus, p: &DesktopPalette) -> impl IntoElement {
-    let message = tr(
-        locale,
-        "Can you review this outline and suggest a clearer order?",
-        "帮我看下这份提纲，章节顺序怎么排更清楚？",
-    );
-    let reply = tr(
-        locale,
-        "The examples come before readers know what the document is for. I'd start with the goal, then explain the steps and end with one example.",
-        "现在示例出现得有点早，读者还不知道这份文档要解决什么问题。建议先讲目标，再讲步骤，最后放一个完整示例。",
-    );
-    v_flex()
-        .w_full()
-        .gap_3()
-        .child(
-            v_flex()
-                .id("child-demo-prompt")
-                .test_support()
-                .w_full()
-                .items_end()
-                .gap_1()
-                .child(div().text_size(p.fonts.xs).text_color(p.text_secondary).child(tr(
-                    locale, "Main conversation · demo", "主会话 · 演示",
-                )))
-                .child(div().bg(p.bg_message_user).rounded_lg().px_3().py_2().text_size(p.fonts.body).child(message)),
-        )
-        .when(status == ToolStatus::Success, |column| {
-            column.child(
-                v_flex()
-                    .id("child-demo-reply")
-                    .test_support()
-                    .w_full()
-                    .gap_1()
-                    .child(div().text_size(p.fonts.xs).text_color(p.text_secondary).child(tr(
-                        locale, "Subagent · demo", "子智能体 · 演示",
-                    )))
-                    .child(div().text_size(p.fonts.body).child(reply)),
-            )
-        })
 }

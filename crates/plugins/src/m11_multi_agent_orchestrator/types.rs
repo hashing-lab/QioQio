@@ -363,6 +363,7 @@ pub struct OrchestratorRuntimeOptions {
     pub subagent_max_steps: u32,
     pub subagent_max_token_budget_pct: u8,
     pub expose_spawn_subagent_tool: bool,
+    pub expose_subagent_budget_controls: bool,
     pub enable_frontier_pump: bool,
     pub frontier_pump_config: FrontierPumpConfig,
     /// Optional layout/compression overrides applied to cold-worker `<frontier_probe_slice>` prompts.
@@ -422,6 +423,7 @@ impl Default for OrchestratorRuntimeOptions {
             subagent_max_steps: qioqio_tools::DEFAULT_SUBAGENT_MAX_STEPS,
             subagent_max_token_budget_pct: qioqio_tools::MAX_SUBAGENT_TOKEN_BUDGET_PCT,
             expose_spawn_subagent_tool: false,
+            expose_subagent_budget_controls: false,
             enable_frontier_pump: false,
             frontier_pump_config: FrontierPumpConfig::default(),
             slice_layout: SliceLayoutConfig::default(),
@@ -471,14 +473,19 @@ impl OrchestratorRuntimeOptions {
         self
     }
 
+    /// Sets default subagent wall-clock ceiling (`0` disables the default ceiling).
     pub fn with_default_hypothesis_timeout_secs(mut self, secs: u64) -> Self {
-        self.default_hypothesis_timeout_secs = secs.max(1);
+        self.default_hypothesis_timeout_secs = secs;
         self
     }
 
+    /// Sets default subagent step cap (`0` disables the default cap).
     pub fn with_subagent_max_steps(mut self, max_steps: u32) -> Self {
-        self.subagent_max_steps =
-            max_steps.clamp(1, qioqio_tools::MAX_CONFIGURABLE_SUBAGENT_STEPS);
+        self.subagent_max_steps = if max_steps == 0 {
+            0
+        } else {
+            max_steps.clamp(1, qioqio_tools::MAX_CONFIGURABLE_SUBAGENT_STEPS)
+        };
         self
     }
 
@@ -518,6 +525,11 @@ impl OrchestratorRuntimeOptions {
 
     pub fn with_expose_spawn_subagent_tool(mut self, expose: bool) -> Self {
         self.expose_spawn_subagent_tool = expose;
+        self
+    }
+
+    pub fn with_expose_subagent_budget_controls(mut self, expose: bool) -> Self {
+        self.expose_subagent_budget_controls = expose;
         self
     }
 

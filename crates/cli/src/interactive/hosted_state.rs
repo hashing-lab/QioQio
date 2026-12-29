@@ -241,6 +241,7 @@ impl HostedSessionState {
         }
         apply_scenario_profile_preserving_prefix(profile, preset);
         profile.safety.budget.max_steps = 0;
+        profile.safety.budget.max_tokens = 0;
         profile.safety.budget.max_wall_secs = 0;
         if user_disabled_m10 {
             profile.plugins.enabled.retain(|id| id != "m10_safety_guard");
@@ -389,12 +390,6 @@ pub(crate) fn hosted_interaction_mode(
 
 /// Returns `true` for security/offensive/zero-day scenarios that maintain dedicated
 /// special-purpose token & compaction budgets (left untouched by non-security ceiling scaling).
-fn is_security_budget_scenario(scenario_id: &str) -> bool {
-    let norm = scenario_id.trim().to_ascii_lowercase();
-    matches!(norm.as_str(), "cyber" | "pentest-ctf" | "zero-day-audit")
-        || norm.starts_with("cyber-")
-}
-
 /// Non-credential runtime scratch / tool-output directories owned by each built-in ACP agent.
 /// Strictly excludes credential, auth, settings, and security subdirectories.
 pub(crate) fn acp_runtime_scratch_roots(profile: &ProfileConfig, home: &Path) -> Vec<PathBuf> {
@@ -465,8 +460,6 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
 ) {
     let cyber = profile.scenario.id == "cyber";
     let isolated = untrusted || is_untrusted_profile(profile);
-    let model_window = crate::policy::telemetry::effective_context_window(profile, None);
-    let non_security_budget = !is_security_budget_scenario(&profile.scenario.id);
     if !profile
         .plugins
         .enabled
@@ -498,22 +491,21 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
         // Keep test-tamper protection opt-in rather than blocking everyday Desktop test edits.
         config.m10_safety_guard.protect_existing_tests = false;
     }
-    // Disable `max_steps` and `max_wall_secs` across all interactive Desktop sessions
-    // (step/wall-clock cutoffs are reserved for headless security benchmark scenarios).
+    // Interactive Desktop sessions NEVER impose silent hard budget limits on the top-level
+    // coordinator (all scenarios default to unlimited steps, tokens, and wall-clock; explicit
+    // user-configured caps escalate to HITL before stopping).
     profile.safety.budget.max_steps = 0;
+    profile.safety.budget.max_tokens = 0;
     profile.safety.budget.max_wall_secs = 0;
-    // Non-security scenarios scale token budgets to the model's full ceiling (security scenarios
-    // like `cyber*` / `zero-day-audit` preserve their dedicated budget & compaction thresholds).
-    if non_security_budget {
-        config.m05_context_hygiene.compaction_max_tokens = None;
-        let step_budget = model_window.saturating_mul(profile.safety.budget.max_steps.max(64) as u64);
-        profile.safety.budget.max_tokens = profile
-            .safety
-            .budget
-            .max_tokens
-            .max(step_budget)
-            .max(20_000_000);
-    }
+    // Parent interactive conversations compact strictly by model-window percentage (no hidden
+    // headless benchmark cap), while subagents keep their own `subagent_compaction_max_tokens`.
+    config.m05_context_hygiene.compaction_max_tokens = None;
+    // Interactive Desktop subagents also default to unlimited steps/wall-clock (relying on
+    // auto-compaction) unless the user/leader explicitly specifies a per-task limit, and always
+    // enable sticky resume so any budgeted subagent can hand off cleanly and resume after approval.
+    config.m11_multi_agent_orchestrator.subagent_max_steps = 0;
+    config.m11_multi_agent_orchestrator.subagent_timeout_secs = 0;
+    config.m11_multi_agent_orchestrator.sticky_resume_enabled = Some(true);
     config.m02_progressive_skills.quarantine_workspace_skills |= isolated;
     config.m11_multi_agent_orchestrator.enable_frontier_pump = false;
     config

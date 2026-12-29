@@ -344,17 +344,24 @@ impl OrchestratorSubagentDelegate {
     }
 
     async fn compute_subagent_budget(&self, req: &SubagentRequest) -> BudgetLimits {
-        let steps_cap = self
-            .options
-            .subagent_max_steps
-            .clamp(1, MAX_CONFIGURABLE_SUBAGENT_STEPS);
-        let default_steps = DEFAULT_SUBAGENT_MAX_STEPS.min(steps_cap);
-        let max_steps = usize::try_from(
+        let max_steps = if self.options.subagent_max_steps == 0 {
             req.max_steps
-                .unwrap_or(default_steps)
-                .clamp(1, steps_cap),
-        )
-        .unwrap_or(12);
+                .filter(|&s| s > 0)
+                .map(|s| usize::try_from(s.min(MAX_CONFIGURABLE_SUBAGENT_STEPS)).unwrap_or(0))
+                .unwrap_or(0)
+        } else {
+            let steps_cap = self
+                .options
+                .subagent_max_steps
+                .clamp(1, MAX_CONFIGURABLE_SUBAGENT_STEPS);
+            let default_steps = DEFAULT_SUBAGENT_MAX_STEPS.min(steps_cap);
+            usize::try_from(
+                req.max_steps
+                    .unwrap_or(default_steps)
+                    .clamp(1, steps_cap),
+            )
+            .unwrap_or(12)
+        };
         let pct_cap = self
             .options
             .subagent_max_token_budget_pct
@@ -378,7 +385,13 @@ impl OrchestratorSubagentDelegate {
             self.config.default_budget.max_tokens
         };
 
-        let max_tokens = if remaining_pool == 0 {
+        let max_tokens = if let Some(explicit) = req.max_tokens.filter(|&v| v > 0) {
+            if remaining_pool > 0 {
+                explicit.min(remaining_pool).max(1)
+            } else {
+                explicit
+            }
+        } else if remaining_pool == 0 {
             0
         } else {
             let scaled = (u128::from(remaining_pool) * u128::from(pct)) / 100;
@@ -389,11 +402,14 @@ impl OrchestratorSubagentDelegate {
             // honor an explicit caller-provided subagent cap if non-zero, otherwise unlimited.
             req.max_wall_secs.filter(|&s| s > 0).unwrap_or(0)
         } else {
-            let wall_ceiling = self
-                .options
-                .default_hypothesis_timeout_secs
-                .min(self.config.default_budget.max_wall_secs)
-                .max(1);
+            let wall_ceiling = if self.options.default_hypothesis_timeout_secs == 0 {
+                self.config.default_budget.max_wall_secs.max(1)
+            } else {
+                self.options
+                    .default_hypothesis_timeout_secs
+                    .min(self.config.default_budget.max_wall_secs)
+                    .max(1)
+            };
             req.max_wall_secs
                 .map(|s| s.clamp(1, wall_ceiling))
                 .unwrap_or(wall_ceiling)
@@ -807,8 +823,11 @@ impl OrchestratorSubagentDelegate {
                 child_opts.acp_delegate = None;
                 child_opts.room_dispatcher = None;
                 child_opts.sticky_resume_enabled = false;
-                child_opts.subagent_max_steps =
-                    u32::try_from(sub_budget.max_steps).unwrap_or(120).clamp(1, 120);
+                child_opts.subagent_max_steps = if sub_budget.max_steps == 0 {
+                    0
+                } else {
+                    u32::try_from(sub_budget.max_steps).unwrap_or(120).clamp(1, 120)
+                };
                 if sub_budget.max_wall_secs > 0 {
                     child_opts.default_hypothesis_timeout_secs =
                         sub_budget.max_wall_secs.clamp(1, 900);
@@ -862,13 +881,14 @@ impl OrchestratorSubagentDelegate {
                 // `PrefixStabilityGuard` remains at epoch 0 across depth-1 and depth-2 runs,
                 // while runtime limits (max 3 concurrent, clamped steps/wall) enforce in `child_delegate`.
                 let existing_spawn = reg.get_registered("spawn_subagent").map(|r| {
-                    r.spec
-                        .parameters_schema
-                        .get("properties")
-                        .and_then(|p| p.get("isolation"))
-                        .is_some()
+                    let props = r.spec.parameters_schema.get("properties");
+                    (
+                        props.and_then(|p| p.get("isolation")).is_some(),
+                        props.and_then(|p| p.get("max_tokens")).is_some(),
+                    )
                 });
-                let parent_room_isolation = existing_spawn.unwrap_or(false);
+                let (parent_room_isolation, parent_budget_controls) =
+                    existing_spawn.unwrap_or((false, self.options.expose_subagent_budget_controls));
                 let bare_registry = existing_spawn.is_none();
                 let child_delegate_dyn: Arc<dyn SubagentDelegate> =
                     Arc::clone(child_delegate) as Arc<dyn SubagentDelegate>;
@@ -879,7 +899,8 @@ impl OrchestratorSubagentDelegate {
                     )
                     .with_max_wall_secs_cap(self.options.default_hypothesis_timeout_secs)
                     .with_default_strategy(self.options.subagent_default_strategy)
-                    .with_room_isolation(parent_room_isolation);
+                    .with_room_isolation(parent_room_isolation)
+                    .with_budget_controls(parent_budget_controls);
                 let _ = reg.unregister("spawn_subagent");
                 reg.register_for_plugin(PLUGIN_ID, Arc::new(child_spawn))?;
                 if reg.unregister("wait_subagent") || bare_registry {
@@ -1040,12 +1061,16 @@ impl OrchestratorSubagentDelegate {
             metadata: BTreeMap::from([("tier".to_owned(), serde_json::json!(tier_meta_str))]),
         };
 
+        let mut sub_engine_cfg = rt.engine_config.clone();
+        if let Some(cap) = req.compaction_max_tokens.filter(|&v| v > 0) {
+            sub_engine_cfg.compaction_token_threshold = Some(cap);
+        }
         let engine = HarnessEngine::with_default_dispatcher(
             selected_llm,
             pm,
             sub_tool_registry,
         )
-        .with_config(rt.engine_config.clone());
+        .with_config(sub_engine_cfg);
 
         // `max_wall_secs == 0` disables wall-clock timeout for subagents (unlimited).
         // For bounded long-running subagents (>= 120s), grant a bounded 30s grace window beyond
@@ -1158,6 +1183,21 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
             summary
         };
 
+        let attach_budget_handoff = |mut summary: String, reason: &str| -> String {
+            if meta_path.is_some() && self.options.sticky_resume_enabled {
+                if !summary.is_empty() {
+                    summary.push_str("\n\n");
+                }
+                summary.push_str(&format!(
+                    "[Subagent Budget Handoff — Resumable]\n\
+Limit reached: {reason}\n\
+Persisted subagent_id: {subagent_id}\n\
+Leader action: Summarize the verified stage progress above for the user, and use `ask_user` to ask whether to continue via `spawn_subagent(resume_subagent_id=\"{subagent_id}\", ...)` with an extended or unlimited budget, or stop here."
+                ));
+            }
+            summary
+        };
+
         let run_res = match selected {
             SubagentSelectOutcome::Cancelled => {
                 if let Some(ref mp) = meta_path {
@@ -1187,15 +1227,13 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     update_subagent_meta_status(mp, subagent_id, &role, &sub_work_dir, "aborted");
                 }
                 let salvaged = salvage_subagent_log(&log).await;
-                let summary = format_salvaged_summary(
-                    format!(
-                        "Subagent hypothesis timed out after {}s.",
-                        sub_budget.max_wall_secs
-                    ),
-                    &salvaged,
+                let timeout_reason = format!(
+                    "Subagent hypothesis timed out after {}s.",
+                    sub_budget.max_wall_secs
                 );
+                let summary = format_salvaged_summary(timeout_reason.clone(), &salvaged);
                 return Ok(SubagentOutcome {
-                    summary: attach_manifest(summary),
+                    summary: attach_budget_handoff(attach_manifest(summary), &timeout_reason),
                     evidence_event_ids: salvaged.evidence_event_ids,
                     file_line_refs: Vec::new(),
                     used_steps: salvaged.used_steps,
@@ -1250,8 +1288,18 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                         if aborted { "aborted" } else { "completed" },
                     );
                 }
+                let budget_reason = match &outcome.termination {
+                    RunTermination::BudgetExceeded { reason } => Some(reason.clone()),
+                    _ => None,
+                };
+                let summary = attach_manifest(final_text);
+                let summary = if let Some(reason) = &budget_reason {
+                    attach_budget_handoff(summary, reason)
+                } else {
+                    summary
+                };
                 Ok(SubagentOutcome {
-                    summary: attach_manifest(final_text),
+                    summary,
                     evidence_event_ids,
                     file_line_refs,
                     used_steps: u32::try_from(outcome.steps).unwrap_or(u32::MAX),
@@ -1278,7 +1326,7 @@ Stop starting new exploratory branches or tool loops. Immediately emit a concise
                     .map(|c| c.raw)
                     .collect();
                 Ok(SubagentOutcome {
-                    summary: attach_manifest(summary),
+                    summary: attach_budget_handoff(attach_manifest(summary), &reason),
                     evidence_event_ids: salvaged.evidence_event_ids,
                     file_line_refs,
                     used_steps: salvaged.used_steps,

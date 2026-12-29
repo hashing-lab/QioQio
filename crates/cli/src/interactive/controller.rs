@@ -672,6 +672,10 @@ impl ActorState {
             orchestrator: self.orchestrator.clone(),
             active_roster: self.backend_hook.active_roster(),
             llm_trace: Arc::clone(&self.llm_trace),
+            hitl: Arc::clone(&self.hitl),
+            safety_guard: self.safety_guard.clone(),
+            interactive_limit_gate: !self.untrusted_repo
+                && !self.profile.plugins.config.m10_safety_guard.fail_closed,
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {

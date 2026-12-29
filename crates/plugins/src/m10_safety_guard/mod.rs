@@ -23,7 +23,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-pub use guards::AskUserTool;
+pub use guards::{
+    AskUserTool, BUDGET_OVERRIDE_APPROVAL_PREFIX, USER_DECLINED_BUDGET_PREFIX,
+    extend_step_limit, extend_token_limit, extend_wall_limit,
+};
 pub use hitl::{default_high_risk_command_patterns, ensure_policy_block_prefix};
 pub use path_guard::{
     AI_IGNORE_FILES, AiIgnoreRules, READ_SCOPE_APPROVAL_PREFIX, canonicalize_with_nonexistent_tail,
@@ -199,6 +202,14 @@ impl SafetyGuardOptions {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SessionBudgetOverride {
+    /// `None` = use base limit; `Some(0)` = unlimited for this session; `Some(n)` = extended cap.
+    pub max_steps: Option<usize>,
+    /// `None` = use base limit; `Some(0)` = unlimited for this session; `Some(n)` = extended cap.
+    pub max_tokens: Option<u64>,
+}
+
 pub struct SafetyGuardPlugin {
     pub(super) meta: PluginMetadata,
     pub(super) config: SafetyGuardConfig,
@@ -212,6 +223,7 @@ pub struct SafetyGuardPlugin {
     pub(super) tool_calls_by_session: Mutex<BTreeMap<SessionId, usize>>,
     pub(super) session_created_files: Mutex<BTreeMap<SessionId, BTreeSet<PathBuf>>>,
     pub(super) session_sandbox_bypass: Mutex<BTreeSet<SessionId>>,
+    pub(super) session_budget_overrides: Mutex<BTreeMap<SessionId, SessionBudgetOverride>>,
     pub(super) read_approval_gate: Mutex<()>,
     pub(super) compile_error: Option<String>,
     pub(super) untrusted_flag: AtomicBool,
@@ -264,6 +276,7 @@ impl SafetyGuardPlugin {
             tool_calls_by_session: Mutex::new(BTreeMap::new()),
             session_created_files: Mutex::new(BTreeMap::new()),
             session_sandbox_bypass: Mutex::new(BTreeSet::new()),
+            session_budget_overrides: Mutex::new(BTreeMap::new()),
             read_approval_gate: Mutex::new(()),
             compile_error: compile_error.clone(),
             untrusted_flag: AtomicBool::new(false),
@@ -349,6 +362,25 @@ impl SafetyGuardPlugin {
 
     pub fn is_untrusted_repo(&self) -> bool {
         self.untrusted_flag.load(Ordering::Relaxed)
+    }
+
+    /// Synchronizes an operator-approved interactive budget extension or removal (`Some(0)` =
+    /// unlimited) into this guard so `max_steps_override` / `max_tokens_override` never re-trip
+    /// on an already-approved session cap.
+    pub async fn override_session_budget(
+        &self,
+        session_id: &SessionId,
+        max_steps: Option<usize>,
+        max_tokens: Option<u64>,
+    ) {
+        let mut guard = self.session_budget_overrides.lock().await;
+        let entry = guard.entry(session_id.clone()).or_default();
+        if let Some(steps) = max_steps {
+            entry.max_steps = Some(steps);
+        }
+        if let Some(tokens) = max_tokens {
+            entry.max_tokens = Some(tokens);
+        }
     }
 
     async fn escalate_out_of_scope_reads(

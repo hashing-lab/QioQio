@@ -669,6 +669,10 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// Maximum percentage slice of parent remaining token budget per subagent (default 25; 1..=100).
     #[serde(default = "default_subagent_max_token_budget_pct")]
     pub subagent_max_token_budget_pct: u8,
+    /// Optional absolute token ceiling for subagent auto-compaction (decoupled from the parent
+    /// conversation's `m05_context_hygiene.compaction_max_tokens`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_compaction_max_tokens: Option<u64>,
     /// Optional skill names baked exclusively into spawned native subagents (when empty,
     /// subagents inherit the profile's top-level `m02_progressive_skills.force_enable` skills).
     #[serde(default)]
@@ -758,6 +762,7 @@ impl Default for M11MultiAgentOrchestratorConfig {
             subagent_max_steps: default_subagent_max_steps(),
             subagent_timeout_secs: default_subagent_timeout_secs(),
             subagent_max_token_budget_pct: default_subagent_max_token_budget_pct(),
+            subagent_compaction_max_tokens: None,
             subagent_force_skills: Vec::new(),
             preserve_subagent_processes_on_exit: false,
             max_frontier_slots: None,

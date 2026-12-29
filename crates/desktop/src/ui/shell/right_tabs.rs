@@ -439,7 +439,14 @@ fn item_label(
         }
         DockItem::Child(key) => (
             key.entry(store)
-                .map(|entry| entry.target.trim())
+                .map(|entry| {
+                    let target = entry.target.trim();
+                    if !target.is_empty() {
+                        target
+                    } else {
+                        entry.title.trim()
+                    }
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or(tr(locale, "Child chat", "子会话"))
                 .to_owned(),

@@ -40,7 +40,6 @@ pub(super) enum Destination {
         turn_id: String,
         index: usize,
         status: ToolStatus,
-        is_native_child: bool,
         tool_title: String,
         target: String,
         summary: String,
@@ -276,8 +275,6 @@ impl SummaryOverview {
                             && !entry.id.trim().is_empty()
                             && seen_subagents.insert((id.as_str(), entry.id.as_str()))
                         {
-                            let is_native_child =
-                                crate::state::app_state::child_threads::is_delegation(entry);
                             let display_title = subagent_display_title(entry);
                             if !display_title.is_empty() {
                                 overview.subagents.push(OverviewRecord {
@@ -289,7 +286,6 @@ impl SummaryOverview {
                                         turn_id: id.clone(),
                                         index,
                                         status: entry.status,
-                                        is_native_child,
                                         tool_title: entry.title.clone(),
                                         target: entry.target.clone(),
                                         summary: entry.summary.clone(),

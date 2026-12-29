@@ -219,8 +219,7 @@ pub fn render_chat_header(
         .is_some_and(|t| t.status.is_active_work())
         || store.scheduled_tasks.iter().any(|s| s.enabled);
     let summary_tip = tr(locale, "Summary Panel · right-click for modes", "摘要面板 · 右键切换模式");
-    let pending_approvals = store.pending_approvals_count();
-    let approvals_open = store.approvals_drawer_open;
+    let offscreen_approvals = store.offscreen_pending_approvals_count();
     let active_thread_id = store.active_thread_id.clone();
     let active_room_member_count = store
         .active_thread()
@@ -774,32 +773,34 @@ pub fn render_chat_header(
                                     .test_support(),
                             )
                         })
-                        .when(pending_approvals > 0 || approvals_open, |row| {
+                        .when(offscreen_approvals > 0, |row| {
                             row.child(
                                 icon_button("hdr-approvals-btn", LucideIcon::Bell, ControlSize::Compact, palette)
                                     .w_auto()
                                     .px_2()
-                                    .selected(approvals_open)
-                                    .toggled(approvals_open)
-                                    .aria_expanded(approvals_open)
-                                    .accessibility_label(tr(locale, "Approvals", "审批"))
-                                    .tooltip(tr(locale, "Approvals", "审批"))
+                                    .accessibility_label(tr(
+                                        locale,
+                                        "Jump to pending approval",
+                                        "跳转到待处理审批",
+                                    ))
+                                    .tooltip(tr(
+                                        locale,
+                                        "Jump to pending approval in another thread or Gateway",
+                                        "跳转到其他对话或网关的待处理审批",
+                                    ))
                                     .on_click(move |_, _, cx| {
                                         st_appr.update(cx, |s, cx| {
-                                            s.store.approvals_drawer_open =
-                                                !s.store.approvals_drawer_open;
+                                            s.store.jump_to_next_offscreen_approval();
                                             cx.notify();
                                         });
                                     })
-                                    .when(pending_approvals > 0, |this| {
-                                        this.child(
-                                            div()
-                                                .text_size(palette.fonts.micro)
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(palette.warning)
-                                                .child(pending_approvals.to_string()),
-                                        )
-                                    }),
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.warning)
+                                            .child(offscreen_approvals.to_string()),
+                                    ),
                             )
                         })
                         .child({

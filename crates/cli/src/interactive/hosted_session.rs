@@ -211,6 +211,7 @@ impl LocalHost {
             tokio::select! {
                 _ = bg_poll.tick(), if !cancelled => {
                     self.write_background_jobs_if_changed(&mut last_bg_jobs).await?;
+                    children.report_all(&self.redactor).await?;
                 }
                 event = self.events.recv() => match event.context("Desktop session controller stopped")? {
                     ControllerEvent::ModelStream { request_id, update } => {
@@ -568,6 +569,10 @@ impl LocalHost {
                         .options
                         .first()
                         .is_some_and(|option| option == "y) Confirm Allow");
+                // Limit-override prompts (`BUDGET_OVERRIDE_APPROVAL_PREFIX`) intentionally stay as
+                // fused Composer `AskUserCard`s (`allow_once_choice: None`) so all 3 choices
+                // (Extend / Remove for session / Stop) plus free-text guidance render inline in
+                // the chat composer, while `high_risk: true` prevents Auto mode from auto-skipping.
                 if auto && !request.high_risk && (sandbox || read_scope.is_some()) {
                     let _ = reply.send(AskUserResponse {
                         answered: true,

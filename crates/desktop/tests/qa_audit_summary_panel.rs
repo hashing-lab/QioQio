@@ -2038,14 +2038,22 @@ fn ui_summary_overview_full_parity_nav_acp_subagents_bg_jobs_and_artifacts(
     ui.press(cx, "escape");
     ui.assert_absent(cx, "summary-bg-job-dialog");
 
-    // 3. ACP Subagent collected & opens detail dialog
+    // 3. ACP Subagent collected & opens right-dock ChildConversation tab (no fallback modal)
     let sub_row_id = format!("summary-subagents-{turn_id}-acp-sub-1");
+    let sub_tab_id = format!("dock-tab-child-{turn_id}-acp-sub-1");
     ui.assert_visible(cx, "summary-sec-subagents");
     ui.assert_visible(cx, ElementId::Name(sub_row_id.clone().into()));
     ui.click(cx, ElementId::Name(sub_row_id.into()));
-    ui.assert_visible(cx, "summary-subagent-detail-dialog");
-    ui.click(cx, "summary-subagent-jump-timeline");
     ui.assert_absent(cx, "summary-subagent-detail-dialog");
+    ui.assert_visible(cx, ElementId::Name(sub_tab_id.into()));
+    ui.assert_visible(cx, "child-page");
+    ui.assert_visible(cx, "child-delegation-result");
+    ui.assert_absent(cx, "child-send");
+    ui.click(
+        cx,
+        ElementId::Name(format!("dock-tab-close-child-{turn_id}-acp-sub-1").into()),
+    );
+    ui.assert_absent(cx, "child-page");
 
     // 4. Artifacts: real-disk ACP Edit Markdown + ProposedPlanCard
     ui.assert_visible(cx, "summary-sec-artifacts");

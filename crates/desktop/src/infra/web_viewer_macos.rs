@@ -172,7 +172,6 @@ pub fn parse_console_ipc_payload(raw: &str) -> Option<WebConsoleEntry> {
 pub struct WebViewportOcclusionInput {
     pub overlay_covers_workspace: bool,
     pub context_menu_open: bool,
-    pub approvals_drawer_open: bool,
     pub model_picker_open: bool,
     pub project_switcher_open: bool,
     pub branch_switcher_open: bool,
@@ -197,7 +196,6 @@ impl WebViewportOcclusionPolicy {
     pub const fn is_overlay_occluded(input: &WebViewportOcclusionInput) -> bool {
         input.overlay_covers_workspace
             || input.context_menu_open
-            || input.approvals_drawer_open
             || input.model_picker_open
             || input.project_switcher_open
             || input.branch_switcher_open
@@ -230,7 +228,6 @@ pub fn web_viewport_occlusion_input(
     WebViewportOcclusionInput {
         overlay_covers_workspace,
         context_menu_open: store.active_context_menu.is_some(),
-        approvals_drawer_open: store.approvals_drawer_open,
         model_picker_open: store.model_picker_open,
         project_switcher_open: store.project_switcher_open,
         branch_switcher_open: store.branch_switcher_open,
@@ -1028,10 +1025,6 @@ mod tests {
         let occluded = cx.read(|cx| is_web_viewport_occluded(false, &store, cx));
         assert!(!occluded);
         assert!(cx.read(|cx| is_web_viewport_occluded(true, &store, cx)));
-
-        store.approvals_drawer_open = true;
-        assert!(cx.read(|cx| is_web_viewport_occluded(false, &store, cx)));
-        store.approvals_drawer_open = false;
 
         store.model_picker_open = true;
         assert!(cx.read(|cx| is_web_viewport_occluded(false, &store, cx)));

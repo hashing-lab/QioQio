@@ -1347,6 +1347,9 @@ pub(crate) fn build_m11_runtime_options_with(
         .with_subagent_default_strategy(default_strategy)
         .with_rate_limit_tracker(Arc::clone(&rate_limit_tracker))
         .with_expose_spawn_subagent_tool(true)
+        .with_expose_subagent_budget_controls(
+            m11.subagent_max_steps == 0 || m11.subagent_compaction_max_tokens.is_some(),
+        )
         .with_parent_session(session)
         .with_reasoning_prohibitions(reasoning_prohibitions.to_vec())
         .with_max_frontier_slots(max_frontier_slots)
@@ -1506,10 +1509,9 @@ pub(crate) fn build_m11_runtime_options_with(
             "subagent-worker",
             llm_trace,
         );
-        let mut runtime = NativeSubagentRuntime::new(traced_worker, shared_reg)
-            .with_engine_config(crate::policy::telemetry::effective_engine_config_for_profile(
-                profile, None,
-            ));
+        let mut runtime = NativeSubagentRuntime::new(traced_worker, shared_reg).with_engine_config(
+            crate::policy::telemetry::effective_subagent_engine_config_for_profile(profile, None),
+        );
         if mock_script.is_none()
             && !parse_bool_env(&get_env, "QIOQIO_OFFLINE").unwrap_or(false)
         {

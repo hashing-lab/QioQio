@@ -177,6 +177,56 @@ pub(crate) fn effective_engine_config_for_profile(
         compaction_target_tokens: m05.compaction_target_tokens,
     }
 }
+
+/// Builds `EngineConfig` for native subagents, decoupling subagent auto-compaction ceilings
+/// (`m11_multi_agent_orchestrator.subagent_compaction_max_tokens`) from the parent session's
+/// window-percentage policy so interactive main chats can stay at 50% of the model window while
+/// long-chain security/research subagents compact cleanly at e.g. 128k tokens.
+pub(crate) fn effective_subagent_engine_config_for_profile(
+    profile: &qioqio_profiles::ProfileConfig,
+    model_override: Option<&str>,
+) -> qioqio_core::EngineConfig {
+    let m05 = &profile.plugins.config.m05_context_hygiene;
+    let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
+    let m05_enabled = profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m05_context_hygiene");
+    let subagent_cap = match (
+        m05.compaction_max_tokens.filter(|&v| v > 0),
+        m11.subagent_compaction_max_tokens.filter(|&v| v > 0),
+    ) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    let compaction_token_threshold = if let Some(explicit) =
+        profile.model.compaction_token_threshold.filter(|&v| v > 0)
+    {
+        Some(subagent_cap.map_or(explicit, |cap| explicit.min(cap)))
+    } else if m05_enabled {
+        let window = effective_context_window(profile, model_override);
+        let (output_ceiling, _) = effective_output_ceiling_tokens(profile, None);
+        Some(autocompact_threshold_with_cap(
+            window,
+            output_ceiling,
+            None,
+            m05.compaction_trigger_pct,
+            m05.compaction_safety_reserve_tokens,
+            subagent_cap,
+        ))
+    } else {
+        None
+    };
+    qioqio_core::EngineConfig {
+        compaction_message_threshold: m05.compaction_message_threshold.filter(|&v| v > 0),
+        compaction_token_threshold,
+        compaction_keep_recent: m05.compaction_keep_recent,
+        compaction_target_tokens: m05.compaction_target_tokens,
+    }
+}
 /// Context occupancy percentage above which `<harness_hud>` appends a warning.
 pub const HUD_HIGH_WATERMARK_PCT: f64 = 75.0;
 

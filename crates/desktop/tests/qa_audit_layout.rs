@@ -291,8 +291,10 @@ fn qa_layout_empty_hero_all_sizes(cx: &mut gpui_kit::TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn qa_layout_approvals_drawer_and_user_bubble_width(cx: &mut gpui_kit::TestAppContext) {
-    let qa = QaCase::start("qa_layout_approvals_drawer_and_user_bubble_width");
+fn qa_layout_inline_approval_dock_header_jump_and_user_bubble_width(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let qa = QaCase::start("qa_layout_inline_approval_dock_header_jump_and_user_bubble_width");
     let ui = launch_sized(cx, 1360.0, 900.0, ThemePreference::QioQioCream);
     let (uid_eth, _) = ui.seed_completed_turn(
         cx,
@@ -308,10 +310,9 @@ fn qa_layout_approvals_drawer_and_user_bubble_width(cx: &mut gpui_kit::TestAppCo
         f32::from(b_initial.size.height),
     );
 
-    // Seed approval cards:
+    // Seed approval cards in active thread:
     // 1. Resolved legacy empty-target card (renders inline in timeline -> must omit blank target box)
-    // 2. Pending populated ACP run_command card (first pending -> docked card + drawer, both show target)
-    // 3. Pending empty-target card (second pending -> drawer -> must omit blank target box)
+    // 2. Pending populated ACP run_command card (renders inline in pending-dock, no separate drawer)
     ui.store_update(cx, |s| {
         if let Some(tid) = s.active_thread_id.clone() {
             let items = s.timelines.entry(tid).or_default();
@@ -336,55 +337,17 @@ fn qa_layout_approvals_drawer_and_user_bubble_width(cx: &mut gpui_kit::TestAppCo
                 resolution: None,
                 participant: None,
             });
-            items.push(qioqio_desktop::domain::TimelineItem::ApprovalCard {
-                id: "local-hitl-empty-pending".to_owned(),
-                tier: qioqio_desktop::domain::ApprovalTier::Standard,
-                tool_name: "run_command".to_owned(),
-                target: String::new(),
-                preview: String::new(),
-                reason: "ACP role 'worker' requests permission for 'ls -la'".to_owned(),
-                resolution: None,
-                participant: None,
-            });
         }
-        s.approvals_drawer_open = true;
     });
     ui.render(cx);
 
-    // Approvals Drawer must stay docked on the right edge (~360px) while primary chat keeps full remaining width.
-    let b_drawer = ui.bounds(cx, "approvals-drawer");
-    let b_card_open = ui.bounds(cx, "cmp-card");
-    let b_bubble_open = ui.bounds(cx, bubble_id.clone());
-    let b_close_btn = ui.bounds(cx, "appr-drawer-close");
-    assert!(
-        (f32::from(b_drawer.size.width) - 360.0).abs() <= 4.0,
-        "approvals drawer width should stay ~360px, got {:.1}",
-        f32::from(b_drawer.size.width),
-    );
-    assert!(
-        f32::from(b_drawer.origin.x) >= 980.0 && f32::from(b_close_btn.origin.x) >= 1200.0,
-        "approvals drawer should stay docked at right edge: drawer.x={:.1} close.x={:.1}",
-        f32::from(b_drawer.origin.x),
-        f32::from(b_close_btn.origin.x),
-    );
-    assert!(
-        f32::from(b_card_open.size.width) >= 500.0,
-        "approvals drawer crushed primary chat surface: cmp-card w={:.1}",
-        f32::from(b_card_open.size.width),
-    );
-    assert!(
-        f32::from(b_bubble_open.size.width) >= 400.0
-            && f32::from(b_bubble_open.size.height) <= 140.0,
-        "user bubble collapsed while drawer open: w={:.1} h={:.1}",
-        f32::from(b_bubble_open.size.width),
-        f32::from(b_bubble_open.size.height),
-    );
-
-    // Empty target must NOT render blank target boxes; populated target must render in both card and drawer.
+    // Independent Approvals Drawer is removed; active-thread approvals live solely in pending-dock
+    // and never light up the offscreen header jump button.
+    ui.assert_absent(cx, "approvals-drawer");
+    ui.assert_absent(cx, "hdr-approvals-btn");
+    assert!(ui.exists(cx, "pending-dock"));
     ui.assert_absent(cx, "appr-target-local-hitl-empty-target");
-    ui.assert_absent(cx, "drw-h-target-local-hitl-empty-pending");
     assert!(ui.exists(cx, "appr-target-local-hitl-with-target"));
-    assert!(ui.exists(cx, "drw-h-target-local-hitl-with-target"));
 
     // Resolved approval card defaults to a compact single-line row (<= 48px) and expands on click.
     let b_resolved = ui.bounds(cx, "appr-resolved-local-hitl-empty-target");
@@ -428,21 +391,44 @@ fn qa_layout_approvals_drawer_and_user_bubble_width(cx: &mut gpui_kit::TestAppCo
     ui.render(cx);
     ui.assert_absent(cx, "appr-target-local-hitl-with-target");
 
-    // Closing the Approvals Drawer must keep the user bubble wide and well-proportioned.
-    ui.store_update(cx, |s| {
-        s.approvals_drawer_open = false;
+    // Option B: background thread pending approval lights up `hdr-approvals-btn`; clicking it
+    // jumps straight to that background thread (never opens any drawer).
+    let bg_tid = ui.store_update(cx, |s| {
+        let active = s.active_thread_id.clone().unwrap();
+        let bg = s
+            .threads
+            .iter()
+            .find(|t| t.id != active)
+            .map(|t| t.id.clone())
+            .expect("second thread");
+        s.timelines
+            .entry(bg.clone())
+            .or_default()
+            .push(qioqio_desktop::domain::TimelineItem::ApprovalCard {
+                id: "bg-hitl-1".to_owned(),
+                tier: qioqio_desktop::domain::ApprovalTier::Standard,
+                tool_name: "bash_pty".to_owned(),
+                target: "echo hi".to_owned(),
+                preview: String::new(),
+                reason: "background approval".to_owned(),
+                resolution: None,
+                participant: None,
+            });
+        bg
     });
     ui.render(cx);
-    let b_after = ui.bounds(cx, bubble_id.clone());
-    assert!(
-        f32::from(b_after.size.width) >= 400.0 && f32::from(b_after.size.height) <= 140.0,
-        "user bubble collapsed after closing drawer: w={:.1} h={:.1}",
-        f32::from(b_after.size.width),
-        f32::from(b_after.size.height),
+    ui.assert_visible(cx, "hdr-approvals-btn");
+    ui.click(cx, "hdr-approvals-btn");
+    ui.render(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_id.clone()),
+        Some(bg_tid)
     );
+    ui.assert_absent(cx, "approvals-drawer");
+    ui.assert_absent(cx, "hdr-approvals-btn");
+    assert!(ui.exists(cx, "pending-dock"));
 
-    // ApprovalsDrawer open -> close at 1024x680 narrows user bubble from 600px -> ~326px;
-    // closing it must immediately restore the user bubble back to full width (>= 500px).
+    // Opening and closing Right Dock at 1024x680 must restore user bubble back to full width (>= 500px).
     let ui2 = launch_sized(cx, 1024.0, 680.0, ThemePreference::QioQioCream);
     let (uid2, _) = ui2.seed_completed_turn(
         cx,
@@ -458,23 +444,17 @@ fn qa_layout_approvals_drawer_and_user_bubble_width(cx: &mut gpui_kit::TestAppCo
         f32::from(b2_init.size.height),
     );
     ui2.store_update(cx, |s| {
-        s.approvals_drawer_open = true;
+        s.right_dock_open = true;
     });
     ui2.render(cx);
-    let b2_narrow = ui2.bounds(cx, b2_id.clone());
-    assert!(
-        f32::from(b2_narrow.size.width) >= 250.0 && f32::from(b2_narrow.size.width) <= 360.0,
-        "1024px drawer-open user bubble should wrap within narrowed column: w={:.1}",
-        f32::from(b2_narrow.size.width),
-    );
     ui2.store_update(cx, |s| {
-        s.approvals_drawer_open = false;
+        s.right_dock_open = false;
     });
     ui2.render(cx);
     let b2_restored = ui2.bounds(cx, b2_id);
     assert!(
         f32::from(b2_restored.size.width) >= 500.0 && f32::from(b2_restored.size.height) <= 140.0,
-        "user bubble stayed trapped after drawer restore at 1024px: w={:.1} h={:.1}",
+        "user bubble stayed trapped after right-dock restore at 1024px: w={:.1} h={:.1}",
         f32::from(b2_restored.size.width),
         f32::from(b2_restored.size.height),
     );

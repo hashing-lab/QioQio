@@ -366,21 +366,18 @@ impl DesktopStore {
     }
 
     pub fn resolve_active_approval_key(&mut self, key: &str) -> bool {
-        if !self.approvals_drawer_open {
-            return false;
-        }
         let Some((id, tier)) = self.active_timeline().iter().rev().find_map(|item| match item {
             TimelineItem::ApprovalCard { id, tier, resolution: None, .. } => Some((id.clone(), *tier)),
             _ => None,
         }) else {
-            // Repeated Enter after a high-risk denial must stay in the approval
-            // drawer so it cannot submit a draft that was waiting underneath.
-            return key == "enter" && self.active_timeline().iter().rev().find_map(|item| match item {
-                TimelineItem::ApprovalCard { tier, resolution, .. } => Some(
-                    *tier == ApprovalTier::HighRisk && *resolution == Some(ApprovalDecision::Deny),
-                ),
-                _ => None,
-            }).unwrap_or(false);
+            // Repeated Enter immediately after a high-risk denial is absorbed once so it cannot
+            // accidentally submit a draft that was waiting underneath.
+            if key == "enter" && self.high_risk_denial_enter_guard {
+                self.high_risk_denial_enter_guard = false;
+                return true;
+            }
+            self.high_risk_denial_enter_guard = false;
+            return false;
         };
         let decision = match (tier, key) {
             (_, "escape" | "n") | (ApprovalTier::HighRisk, "enter") => ApprovalDecision::Deny,
@@ -388,6 +385,8 @@ impl DesktopStore {
             (ApprovalTier::Standard, "a") if self.supports_session_approval(&id) => ApprovalDecision::AllowSession,
             _ => return false,
         };
+        self.high_risk_denial_enter_guard =
+            tier == ApprovalTier::HighRisk && decision == ApprovalDecision::Deny;
         self.resolve_approval(&id, decision);
         true
     }

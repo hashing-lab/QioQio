@@ -108,6 +108,7 @@ enable_frontier_pump = true
 frontier_pump_concurrency = 3
 frontier_pump_max_steps = 6
 isolate_worker_cwd = false
+subagent_compaction_max_tokens = 128000
 
 [plugins.config.m15_fact_cloud]
 read_vaults = ["global", "domain/code-audit", "domain/smart-contract"]

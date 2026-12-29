@@ -124,6 +124,7 @@ allow_mixed_acp_native = true
 enable_frontier_pump = true
 frontier_pump_concurrency = 3
 frontier_pump_max_steps = 6
+subagent_compaction_max_tokens = 128000
 
 [plugins.config.m13_output_compressor]
 enable_dehydrator = true

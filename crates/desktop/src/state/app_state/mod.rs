@@ -644,7 +644,6 @@ pub struct DesktopStore {
     pub resources_tab: ResourcesTab,
     pub integrations_tab: IntegrationsTab,
     pub rail_open: bool,
-    pub approvals_drawer_open: bool,
     pub pending_dock_collapsed: bool,
     pub pending_dock_selected_id: Option<String>,
     pub sidebar_open: bool,
@@ -941,7 +940,9 @@ pub struct DesktopStore {
     pub env_check_report: Option<EnvCheckReport>,
     pub env_check_running: bool,
     pub env_fix_busy_id: Option<String>,
-    pub high_risk_confirm_id: Option<String>,
+    /// Guards repeated Enter presses right after a high-risk approval denial so an accidental
+    /// double-Enter cannot submit a queued composer draft.
+    pub high_risk_denial_enter_guard: bool,
     pub runtime_consistency: Option<RuntimeConsistencyReport>,
     pub runtime_consistency_checking: bool,
     pub runtime_consistency_repairing: bool,
@@ -1004,6 +1005,7 @@ pub mod live_views;
 mod mission_queue;
 mod modules;
 pub(crate) mod child_threads;
+pub(crate) mod child_transcript;
 pub(crate) mod right_tabs;
 mod local_session;
 mod next_suggestion;

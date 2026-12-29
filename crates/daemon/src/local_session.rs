@@ -248,6 +248,14 @@ pub struct LocalSessionStatus {
     pub findings_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildTranscriptKind {
+    Prompt,
+    Thinking,
+    Assistant,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum LocalSessionOutput {
@@ -260,6 +268,15 @@ pub enum LocalSessionOutput {
         session_id: String,
         tool: String,
         failed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_preview: Option<String>,
+    },
+    LocalChildTranscript {
+        session_id: String,
+        kind: ChildTranscriptKind,
+        text: String,
     },
     LocalChildReceipt {
         session_id: String,

@@ -107,6 +107,7 @@ leader_to_subagent_steering = true
 subagent_max_steps = 120
 subagent_timeout_secs = 1800
 subagent_max_token_budget_pct = 50
+subagent_compaction_max_tokens = 128000
 subagent_force_skills = ["engineering-ops"]
 preserve_subagent_processes_on_exit = true
 

@@ -306,3 +306,71 @@ async fn spawn_subagent_respects_configurable_default_strategy() {
         assert_eq!(recorded[1].strategy, SubagentStrategy::StaticSearch);
     }
 }
+
+#[tokio::test]
+async fn spawn_subagent_unlimited_defaults_and_explicit_budget_controls() {
+    let ws = tempdir().unwrap();
+    let ctx = test_ctx(ws.path());
+    let delegate = Arc::new(MockSubagentDelegate::new());
+
+    // Legacy bounded mode keeps `max_tokens` / `compaction_max_tokens` out of spec so
+    // cyber benchmark golden ToolSpec hashes stay unchanged.
+    let bounded = SpawnSubagentTool::new(delegate.clone()).with_caps(12, 25);
+    let bounded_props = bounded.spec().parameters_schema["properties"].clone();
+    assert!(bounded_props.get("max_tokens").is_none());
+    assert!(bounded_props.get("compaction_max_tokens").is_none());
+
+    // Interactive Desktop mode (`max_steps_cap = 0`, `max_wall_secs_cap = 0`) defaults to
+    // unlimited while exposing explicit `max_tokens` and `compaction_max_tokens` controls.
+    let interactive = SpawnSubagentTool::new(delegate.clone())
+        .with_caps(0, 25)
+        .with_max_wall_secs_cap(0);
+    let props = interactive.spec().parameters_schema["properties"].clone();
+    assert!(props.get("max_tokens").is_some());
+    assert!(props.get("compaction_max_tokens").is_some());
+    assert!(props["max_steps"].get("default").is_none());
+
+    // Omitting limits leaves max_steps / max_tokens / max_wall_secs / compaction_max_tokens as None.
+    interactive
+        .execute(json!({"task": "Long autonomous research"}), &ctx)
+        .await
+        .unwrap();
+    // Explicit user-requested caps pass through cleanly.
+    interactive
+        .execute(
+            json!({
+                "task": "Bounded 30m audit",
+                "max_steps": 80,
+                "max_tokens": 2_500_000,
+                "max_wall_secs": 1800,
+                "compaction_max_tokens": 128_000
+            }),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    {
+        let recorded = delegate.recorded.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].max_steps, None);
+        assert_eq!(recorded[0].max_tokens, None);
+        assert_eq!(recorded[0].max_wall_secs, None);
+        assert_eq!(recorded[0].compaction_max_tokens, None);
+
+        assert_eq!(recorded[1].max_steps, Some(80));
+        assert_eq!(recorded[1].max_tokens, Some(2_500_000));
+        assert_eq!(recorded[1].max_wall_secs, Some(1800));
+        assert_eq!(recorded[1].compaction_max_tokens, Some(128_000));
+    }
+
+    for bad in [
+        json!({"task": "x", "max_tokens": 0}),
+        json!({"task": "x", "compaction_max_tokens": 100}),
+    ] {
+        assert!(
+            interactive.execute(bad.clone(), &ctx).await.is_err(),
+            "expected invalid budget arg to fail: {bad}"
+        );
+    }
+}

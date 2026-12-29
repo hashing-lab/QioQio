@@ -366,7 +366,8 @@ impl ControllerBackendHook for RoomLeadBackendHook {
                 let tool = SpawnSubagentTool::new(m11.subagent_delegate())
                     .with_caps(opts.subagent_max_steps, opts.subagent_max_token_budget_pct)
                     .with_max_wall_secs_cap(opts.default_hypothesis_timeout_secs)
-                    .with_room_isolation(true);
+                    .with_room_isolation(true)
+                    .with_budget_controls(opts.expose_subagent_budget_controls);
                 let _ = reg.register_for_plugin(M11_PLUGIN_ID, Arc::new(tool));
             }
         }

@@ -27,6 +27,7 @@ pub(crate) mod hosted_state;
 pub mod hud;
 pub mod inspect_catalog;
 pub mod interception;
+mod limit_gate;
 pub mod live_backend_hook;
 pub mod log_sink;
 pub mod memory_cmd;

@@ -1,4 +1,3 @@
-pub mod approvals_drawer;
 pub mod attachment_preview;
 pub mod blackboard;
 pub mod brand_icons;

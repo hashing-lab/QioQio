@@ -60,7 +60,13 @@ pub struct SubagentRequest {
     pub executor: String,
     pub strategy: SubagentStrategy,
     pub max_steps: Option<u32>,
+    /// Optional explicit token budget for this subagent (independent of parent pool when parent is unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
     pub token_budget_pct: Option<u8>,
+    /// Optional per-subagent auto-compaction trigger ceiling in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_max_tokens: Option<u64>,
     pub target_files: Vec<String>,
     pub roster_role: Option<String>,
     pub context_notes: Option<String>,
@@ -137,7 +143,11 @@ struct SpawnSubagentArgs {
     #[serde(default)]
     max_steps: Option<u32>,
     #[serde(default)]
+    max_tokens: Option<u64>,
+    #[serde(default)]
     token_budget_pct: Option<u8>,
+    #[serde(default)]
+    compaction_max_tokens: Option<u64>,
     #[serde(default)]
     target_files: Vec<String>,
     #[serde(default)]
@@ -340,6 +350,7 @@ pub struct SpawnSubagentTool {
     max_wall_secs_cap: Option<u64>,
     default_strategy: SubagentStrategy,
     expose_room_isolation: bool,
+    expose_budget_controls: bool,
 }
 
 impl SpawnSubagentTool {
@@ -351,6 +362,7 @@ impl SpawnSubagentTool {
             max_wall_secs_cap: None,
             default_strategy: SubagentStrategy::StaticSearch,
             expose_room_isolation: false,
+            expose_budget_controls: false,
         }
     }
 
@@ -359,21 +371,35 @@ impl SpawnSubagentTool {
         self
     }
 
+    /// Configures step and token-percentage caps. `max_steps_cap == 0` means no default step
+    /// cap (unlimited unless the caller explicitly specifies `max_steps`).
     pub fn with_caps(mut self, max_steps_cap: u32, max_token_budget_pct: u8) -> Self {
-        self.max_steps_cap = max_steps_cap.clamp(1, MAX_CONFIGURABLE_SUBAGENT_STEPS);
+        self.max_steps_cap = if max_steps_cap == 0 {
+            0
+        } else {
+            max_steps_cap.clamp(1, MAX_CONFIGURABLE_SUBAGENT_STEPS)
+        };
         self.max_token_budget_pct =
             max_token_budget_pct.clamp(1, MAX_CONFIGURABLE_SUBAGENT_TOKEN_BUDGET_PCT);
         self
     }
 
+    /// Configures wall-clock timeout ceiling. `max_wall_secs == 0` removes the default ceiling.
     pub fn with_max_wall_secs_cap(mut self, max_wall_secs: u64) -> Self {
-        self.max_wall_secs_cap = Some(max_wall_secs.max(1));
+        self.max_wall_secs_cap = (max_wall_secs > 0).then_some(max_wall_secs);
         self
     }
 
     /// Opt-in flag used inside Multi-Agent Rooms so single-agent golden ToolSpec hashes stay unchanged.
     pub fn with_room_isolation(mut self, expose: bool) -> Self {
         self.expose_room_isolation = expose;
+        self
+    }
+
+    /// Opt-in flag to expose explicit `max_tokens` and `compaction_max_tokens` controls in the
+    /// ToolSpec schema without altering golden ToolSpec hashes for legacy benchmark profiles.
+    pub fn with_budget_controls(mut self, expose: bool) -> Self {
+        self.expose_budget_controls = expose;
         self
     }
 
@@ -385,6 +411,23 @@ impl SpawnSubagentTool {
 #[async_trait]
 impl Tool for SpawnSubagentTool {
     fn spec(&self) -> ToolSpec {
+        let expose_budget = self.expose_budget_controls || self.max_steps_cap == 0;
+        let max_steps_schema = if self.max_steps_cap == 0 {
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": MAX_CONFIGURABLE_SUBAGENT_STEPS,
+                "description": "Optional maximum reasoning/tool steps. Omit for unlimited (relying on auto-compaction); set only when the user explicitly requests a step cap."
+            })
+        } else {
+            json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": self.max_steps_cap,
+                "default": self.max_steps_cap,
+                "description": format!("Maximum reasoning/tool steps (capped at {}).", self.max_steps_cap)
+            })
+        };
         let schema = build_object_schema(
             vec![
                 (
@@ -410,6 +453,19 @@ impl Tool for SpawnSubagentTool {
                         "description": "When true and branch_group_id is set, successful completion automatically cancels remaining running siblings in the same branch group."
                     }),
                 ),
+            ]
+            .into_iter()
+            .chain(expose_budget.then(|| {
+                (
+                    "compaction_max_tokens",
+                    json!({
+                        "type": "integer",
+                        "minimum": 4096,
+                        "description": "Optional auto-compaction trigger ceiling in tokens for this subagent (overrides scenario default; useful for keeping long-chain subagents sharp)."
+                    }),
+                )
+            }))
+            .chain([
                 (
                     "context_notes",
                     json!({
@@ -433,8 +489,7 @@ impl Tool for SpawnSubagentTool {
                         "description": "Execution target: 'native', 'acp:<adapter>', or 'cli:<adapter>'."
                     }),
                 ),
-            ]
-            .into_iter()
+            ])
             .chain(self.expose_room_isolation.then(|| {
                 (
                     "isolation",
@@ -446,17 +501,21 @@ impl Tool for SpawnSubagentTool {
                     }),
                 )
             }))
-            .chain([
+            .chain([(
+                "max_steps",
+                max_steps_schema,
+            )])
+            .chain(expose_budget.then(|| {
                 (
-                    "max_steps",
+                    "max_tokens",
                     json!({
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": self.max_steps_cap,
-                        "default": self.max_steps_cap,
-                        "description": format!("Maximum reasoning/tool steps (capped at {}).", self.max_steps_cap)
+                        "description": "Optional explicit cumulative token budget for this subagent. Omit for unlimited in interactive sessions; set only when the user explicitly requests a token cap."
                     }),
-                ),
+                )
+            }))
+            .chain([
                 (
                     "max_wall_secs",
                     json!({
@@ -581,7 +640,7 @@ impl Tool for SpawnSubagentTool {
         }
 
         let max_steps = match parsed.max_steps {
-            None => self.max_steps_cap,
+            None => (self.max_steps_cap > 0).then_some(self.max_steps_cap),
             Some(0) => {
                 return Err(ToolError::InvalidInput {
                     tool: "spawn_subagent".to_owned(),
@@ -589,7 +648,35 @@ impl Tool for SpawnSubagentTool {
                 }
                 .into());
             }
-            Some(n) => n.min(self.max_steps_cap),
+            Some(n) => Some(if self.max_steps_cap == 0 {
+                n.min(MAX_CONFIGURABLE_SUBAGENT_STEPS)
+            } else {
+                n.min(self.max_steps_cap)
+            }),
+        };
+
+        let max_tokens = match parsed.max_tokens {
+            None => None,
+            Some(0) => {
+                return Err(ToolError::InvalidInput {
+                    tool: "spawn_subagent".to_owned(),
+                    message: "max_tokens must be >= 1".to_owned(),
+                }
+                .into());
+            }
+            Some(n) => Some(n),
+        };
+
+        let compaction_max_tokens = match parsed.compaction_max_tokens {
+            None => None,
+            Some(v) if v < 4_096 => {
+                return Err(ToolError::InvalidInput {
+                    tool: "spawn_subagent".to_owned(),
+                    message: "compaction_max_tokens must be >= 4096".to_owned(),
+                }
+                .into());
+            }
+            Some(v) => Some(v),
         };
 
         let token_budget_pct = match parsed.token_budget_pct {
@@ -640,8 +727,10 @@ impl Tool for SpawnSubagentTool {
             task: parsed.task.trim().to_owned(),
             executor: executor.clone(),
             strategy: effective_strategy,
-            max_steps: Some(max_steps),
+            max_steps,
+            max_tokens,
             token_budget_pct: Some(token_budget_pct),
+            compaction_max_tokens,
             target_files,
             roster_role: parsed.roster_role.and_then(|s| {
                 let t = s.trim();

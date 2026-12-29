@@ -199,6 +199,7 @@ impl DesktopStore {
                         });
                     }
                 }
+                let mut updated_entry_id = None;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -215,6 +216,7 @@ impl DesktopStore {
                                 .get_mut(&turn_id)
                                 .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
                             collapse_active_thinking(thinking, segments, think_ms);
+                            updated_entry_id = Some(entry.id.clone());
                             upsert_work_log_and_segment(work_log, segments, entry);
                             break;
                         }
@@ -224,6 +226,9 @@ impl DesktopStore {
                         &self.user_toggled_thinking,
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                     );
+                }
+                if let Some(entry_id) = updated_entry_id {
+                    self.maybe_refresh_active_external_child(&thread_id, &turn_id, &entry_id);
                 }
             }
             LiveTurnEvent::AcpCapabilities {

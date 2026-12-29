@@ -401,3 +401,141 @@ fn ui_delegated_child_real_native_session(cx: &mut TestAppContext) {
     reopened.assert_visible(cx, "child-received");
     reopened.assert_absent(cx, "child-send");
 }
+
+#[gpui_kit::test]
+fn ui_acp_zcode_subagent_opens_right_dock_tab_with_conversation_and_thinking(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{SummaryPanelMode, ToolKind, ToolStatus, WorkLogEntry};
+
+    let root = tempfile::tempdir().unwrap();
+    let zcode_cli = root.path().join("zcode-cli");
+    let db_dir = zcode_cli.join("db");
+    let agent_dir = zcode_cli
+        .join("agents")
+        .join("sess_parent")
+        .join("agent_pay_01");
+    std::fs::create_dir_all(&db_dir).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+
+    let output_file = agent_dir.join("output.txt");
+    std::fs::write(
+        agent_dir.join("metadata.json"),
+        serde_json::json!({
+            "agentId": "agent_pay_01",
+            "childSessionId": "sess_subagent_agent_pay_01",
+            "prompt": "Audit Pay.asp and file upload handlers for critical bugs.",
+            "outputFile": output_file.to_string_lossy(),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let conn = rusqlite::Connection::open(db_dir.join("db.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session (id TEXT PRIMARY KEY, last_outcome TEXT, title TEXT);
+         CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, sequence INTEGER, data TEXT);
+         CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, sequence INTEGER, data TEXT);",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO session VALUES ('sess_subagent_agent_pay_01', 'completed', 'Audit Pay')",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES ('m1', 'sess_subagent_agent_pay_01', 100, 1, ?1)",
+        [r#"{"role":"user"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO message VALUES ('m2', 'sess_subagent_agent_pay_01', 200, 2, ?1)",
+        [r#"{"role":"assistant","modelId":"GLM-5.3-Flash"}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p1', 'm1', 'sess_subagent_agent_pay_01', 100, 0, ?1)",
+        [r#"{"type":"text","text":"Audit Pay.asp and file upload handlers for critical bugs."}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p2', 'm2', 'sess_subagent_agent_pay_01', 200, 1, ?1)",
+        [r#"{"type":"reasoning","text":"Checking chak.asp auth check before file upload.","time":{"start":200,"end":1800}}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p3', 'm2', 'sess_subagent_agent_pay_01', 210, 2, ?1)",
+        [r#"{"type":"tool","tool":"Read","state":{"status":"completed","input":{"file_path":"/repo/chak.asp"},"output":"Response.Write \"denied\" (missing Response.End)"}}"#],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO part VALUES ('p4', 'm2', 'sess_subagent_agent_pay_01', 220, 3, ?1)",
+        [r#"{"type":"text","text":"Confirmed auth bypass in chak.asp because Response.End is missing."}"#],
+    )
+    .unwrap();
+    drop(conn);
+
+    let ui = UiDriver::launch_live_workdir(cx, root.path());
+    let (_, turn_id) = ui.seed_completed_turn(
+        cx,
+        "Audit high severity bugs",
+        "Delegated three parallel audit subagents.",
+    );
+    ui.store_update(cx, |s| {
+        s.sidebar_open = false;
+        s.config.summary_panel_mode = SummaryPanelMode::Expanded;
+        let tid = s.active_thread_id.clone().unwrap();
+        if let Some(TimelineItem::AssistantTurn { work_log, .. }) = s
+            .timelines
+            .get_mut(&tid)
+            .unwrap()
+            .iter_mut()
+            .find(|it| it.id() == turn_id)
+        {
+            work_log.push(WorkLogEntry {
+                id: "call_zcode_pay".into(),
+                kind: ToolKind::SubAgent,
+                title: "Agent: 审计支付与文件操作".into(),
+                target: "Explore: 审计支付与文件操作".into(),
+                status: ToolStatus::Success,
+                duration_ms: 316,
+                summary: String::new(),
+                detail_output: format!(
+                    "Async agent launched successfully.\nagentId: agent_pay_01\noutput_file: {}",
+                    output_file.display()
+                ),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            });
+        }
+    });
+
+    let summary_row = ElementId::Name(format!("summary-subagents-{turn_id}-call_zcode_pay").into());
+    ui.click(cx, summary_row);
+    ui.assert_absent(cx, "summary-subagent-detail-dialog");
+    ui.assert_visible(
+        cx,
+        ElementId::Name(format!("dock-tab-child-{turn_id}-call_zcode_pay").into()),
+    );
+    ui.assert_visible(cx, "child-page");
+    ui.assert_visible(cx, "child-prompt");
+    ui.assert_visible(cx, "child-thinking-1");
+    ui.assert_visible(cx, "child-thinking-body-1");
+    ui.assert_visible(cx, "child-tool-2");
+    ui.assert_visible(cx, "child-assistant-3");
+    ui.assert_visible(cx, "child-status-completed");
+    ui.assert_absent(cx, "child-delegation-result");
+    ui.assert_absent(cx, "child-send");
+
+    // Toggle thinking disclosure closed and back open
+    ui.click(cx, "child-thinking-hdr-1");
+    ui.assert_absent(cx, "child-thinking-body-1");
+    ui.click(cx, "child-thinking-hdr-1");
+    ui.assert_visible(cx, "child-thinking-body-1");
+
+    // Expand tool output preview on click
+    ui.assert_absent(cx, "child-tool-out-2");
+    ui.click(cx, "child-tool-2");
+    ui.assert_visible(cx, "child-tool-out-2");
+}

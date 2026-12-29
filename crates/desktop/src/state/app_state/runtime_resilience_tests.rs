@@ -53,7 +53,6 @@ fn repeated_default_confirmation_never_allows_high_risk() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = store(&dir);
     store.apply_preset(PresetId::PendingHighRiskApproval);
-    store.approvals_drawer_open = true;
     assert!(store.resolve_active_approval_key("enter"));
     assert!(store.resolve_active_approval_key("enter"));
     assert!(store.active_timeline().iter().any(|item| matches!(

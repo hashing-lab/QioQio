@@ -37,17 +37,37 @@ pub(super) fn subscribe_composer(
             return;
         }
         let mods = ev.keystroke.modifiers;
-        if !mods.control && !mods.platform && !mods.alt && !mods.shift {
-            let handled = st_popup_key.update(cx, |state, cx| {
-                let handled = state.store.resolve_active_approval_key(&ev.keystroke.key);
+        let composer_focused_for_appr = inp_popup_key
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        if !composer_focused_for_appr
+            && !mods.control
+            && !mods.platform
+            && !mods.alt
+            && !mods.shift
+        {
+            let can_resolve_approval = {
+                let s = &st_popup_key.read(cx).store;
+                s.primary_mode == PrimaryMode::Workspace
+                    && s.active_context_menu.is_none()
+                    && !s.command_palette_open
+                    && !s.settings_open
+                    && !s.git_modal_open
+                    && !s.onboarding_open
+            };
+            if can_resolve_approval {
+                let handled = st_popup_key.update(cx, |state, cx| {
+                    let handled = state.store.resolve_active_approval_key(&ev.keystroke.key);
+                    if handled {
+                        cx.notify();
+                    }
+                    handled
+                });
                 if handled {
-                    cx.notify();
+                    cx.stop_propagation();
+                    return;
                 }
-                handled
-            });
-            if handled {
-                cx.stop_propagation();
-                return;
             }
         }
         let allow_popup_keys = {
@@ -114,7 +134,6 @@ pub(super) fn subscribe_composer(
                         || store.command_palette_open
                         || store.pending_undo_confirm.is_some()
                         || store.settings_open
-                        || (!composer_focused && store.approvals_drawer_open)
                         || store.git_modal_open
                         || store.remote_ssh_modal.open
                         || store.remote_access_modal_open

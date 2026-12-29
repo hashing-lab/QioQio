@@ -363,11 +363,9 @@ const SCENES: &[Scene] = &[
         s.command_palette_open = true;
     }, &[]),
     (
-        "approvals_drawer_open",
+        "pending_approval_dock",
         PresetId::PendingStandardApproval,
-        |s| {
-            s.approvals_drawer_open = true;
-        },
+        |_| {},
         &[],
     ),
     (
@@ -687,7 +685,7 @@ fn qa_review_component_pages() {
             s.0, "workspace_chat" | "workspace_empty" | "workspace_streaming"
                 | "workspace_ask_user" | "workspace_plan_review" | "workspace_error"
                 | "model_picker_open" | "agent_picker_open" | "permission_picker_open"
-                | "context_popover_open" | "command_palette_open" | "approvals_drawer_open"
+                | "context_popover_open" | "command_palette_open" | "pending_approval_dock"
                 | "provider_modal_open" | "terminal_drawer_open"
         )) {
             if should_run(&focus, scene.0) {
