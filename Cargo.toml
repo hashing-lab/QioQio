@@ -69,7 +69,7 @@ genai = "0.7.5"
 agent-client-protocol = { version = "5.6.1", features = ["process", "stdio", "unstable_end_turn_token_usage"] }
 rmcp = { version = "3.12.0", features = ["server", "client", "transport-io", "transport-child-process", "macros", "schemars"] }
 schemars = "1.2"
-pyrit = { git = "ssh://git@github.com/hashing-lab/pyrit-rs.git", rev = "c8dc95b14b86ea61b9b00f37e7b79cdf3a7b5f31", default-features = false, features = ["harness", "sqlite-rusqlite"] }
+pyrit = { git = "ssh://git@github.com/hashing-lab/pyrit-rs.git", rev = "5c646b4e75f28d5493c8a9f86e2099b73ed5255f", default-features = false, features = ["harness", "sqlite-rusqlite"] }
 
 # Tools / Sandbox / Storage / Security / Config / CLI
 rightkit-sandbox = "0.6"

@@ -6,7 +6,7 @@
 - **Working Tree State**: **Uncommitted WIP** — 25 modified tracked files + 8 new untracked files (0 staged).
 - **Upstream Dependency Pinned**:
   ```toml
-  pyrit = { git = "ssh://git@github.com/hashing-lab/pyrit-rs.git", rev = "c8dc95b14b86ea61b9b00f37e7b79cdf3a7b5f31", default-features = false, features = ["harness", "sqlite-rusqlite"] }
+  pyrit = { git = "ssh://git@github.com/hashing-lab/pyrit-rs.git", rev = "5c646b4e75f28d5493c8a9f86e2099b73ed5255f", default-features = false, features = ["harness", "sqlite-rusqlite"] }
   ```
 
 ---
@@ -28,8 +28,8 @@
 
 **P2 progress (2026-12-29 follow-up):**
 9. ✅ **Live progress notices during refusal auto-jailbreak** (`PYRIT_PROGRESS_STREAM = "pyrit_progress"`): `M18` emits `EventPayload::ExternalAgentOutput` on start, each target/attacker attempt (`ProgressPromptTarget`), and final completion/error (`is_final: true`). Wired across CLI TUI/Plain (`ui_core/controller_loop.rs` clears stale refusal preview & transitions `WaitingApproval -> Streaming`), `desktop-stdio` (`stream_json.rs` projects `pyrit_progress` as `reasoning_delta`), and Daemon attach (`harness_bridge.rs` + `daemon_updates.rs` → `HarnessUiDelta::ThinkingChunk` inline in the active turn's Thinking/Progress block). Token accounting for jailbreak turns is **intentionally exempted** per user decision.
-10. 📋 **Ready for upstream (`pyrit-rs`)**: Compressed embedded YAML/JSON/prompt assets (`data/pyrit/**/*.{yaml,yml,json,prompt}`, ~1.05 MB solid-deflate compressed, lazy atomic extraction fallback in `resolve_home_path()`) — prompt delivered to user.
-11. 📋 **Ready for upstream (`pyrit-rs`)**: Fix `!Send` `MemoryInterface::initialize_async` / `SQLiteMemory::open_async` (`std::sync::Mutex` held across `.await`) — prompt delivered to user.
+10. ✅ **Embedded compressed YAML/JSON/prompt assets** (`pyrit-rs` `5c646b4e`): `pyrit-core` now compiles with `[default,embed-assets]` enabled automatically via `pyrit`'s `harness` feature (zero new third-party crates in `Cargo.lock`), lazily extracting compressed `data/pyrit/` templates when the compile-time workspace dir is absent.
+11. ✅ **`Send`-safe `SQLiteMemory::open_async`** (`pyrit-rs` `5c646b4e`): removed the temporary dedicated-thread `open_sqlite_memory_send` wrapper in `crates/plugins/src/m18_pyrit_redteam/tools.rs` and switched directly to `SQLiteMemory::open_async(&path).await`.
 12. ✅ **Full E2E + Desktop hosted-session parity + Developer Panel scenario**:
     - `redteam run --mock-script --json` e2e test (`e2e_pyrit_redteam.rs`, 4/4 ✅).
     - Desktop hosted-session parity test (`crates/cli/tests/desktop_session_parity.rs`: `m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues`, ✅) covering both `LocalWorkMode::Auto` approve → live `pyrit_progress` + rescue and `Skip` paths.
@@ -47,7 +47,7 @@
 - Pre-existing baseline failures on clean HEAD (unchanged): 3 desktop lib tests (`agent_backend_aliases…`, `reasoning_effort…`, `build_popup_items…`), 1 `e2e_real_compaction`, 12 env-dependent `run-ui-tests.sh` tests.
 - `python3 -m unittest discover -s tests/fixtures` 13/13 OK · `scripts/audit_code_size.py`: all touched files within review boundary.
 
-**Still open:** P2-10 & P2-11 (upstream `pyrit-rs` changes via provided prompt, then bump `rev` in `Cargo.toml` and remove `open_sqlite_memory_send`), P2-13 (permanent docs updates).
+**Still open:** P2-13 (permanent docs updates).
 
 ---
 

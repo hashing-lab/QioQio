@@ -24,29 +24,6 @@ use super::bridge::{
     llm_provider_as_prompt_target,
 };
 
-/// Opens [`SQLiteMemory`] on a dedicated one-shot runtime thread so the returned future is
-/// strictly `Send` (upstream `MemoryInterface::initialize_async` holds a `std::sync::MutexGuard`).
-pub async fn open_sqlite_memory_send(path: PathBuf) -> Result<SQLiteMemory, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::Builder::new()
-        .name("m18-sqlite-open".to_owned())
-        .spawn(move || {
-            let res = match tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-            {
-                Ok(rt) => rt
-                    .block_on(SQLiteMemory::open_async(&path))
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(format!("failed to create helper runtime: {err}")),
-            };
-            let _ = tx.send(res);
-        })
-        .map_err(|err| format!("failed to spawn m18 sqlite opener thread: {err}"))?;
-    rx.await
-        .map_err(|_| "m18 sqlite opener channel dropped".to_owned())?
-}
-
 /// Shared runtime handle owned by `PyritRedteamPlugin` and its 4 tools.
 pub struct PyritRuntimeHandle {
     pub config: PyritRedteamConfig,
@@ -138,7 +115,7 @@ impl PyritRuntimeHandle {
                     if self.config.persist_sqlite
                         && let Some(path) = db_path
                     {
-                        match open_sqlite_memory_send(path.clone()).await {
+                        match SQLiteMemory::open_async(&path).await {
                             Ok(mem) => {
                                 let arc = mem.into_arc();
                                 CentralMemory::set_memory_instance(Arc::clone(&arc));
