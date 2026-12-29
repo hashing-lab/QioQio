@@ -1441,6 +1441,7 @@ pub enum RightDockTab {
     #[default]
     Diff,
     Blackboard,
+    FactCloud,
     Research,
     SessionTree,
     Web,

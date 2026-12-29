@@ -19,13 +19,19 @@ pub fn render_surface_picker(
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
-    let entries: [(&str, LucideIcon, &str, &str); 10] = [
+    let entries: [(&str, LucideIcon, &str, &str); 11] = [
         ("diff", LucideIcon::Diff, t(locale, UiText::HeaderDiff), "D"),
         (
             "blackboard",
             LucideIcon::Database,
             tr(locale, "Shared Blackboard", "共享黑板"),
             "K",
+        ),
+        (
+            "fact-cloud",
+            LucideIcon::Globe,
+            tr(locale, "Fact Cloud", "事实云"),
+            "F",
         ),
         (
             "research",
@@ -114,6 +120,9 @@ pub fn render_surface_picker(
                                         "blackboard" => {
                                             s.store.open_blackboard_panel();
                                             s.refresh_local_blackboard(cx);
+                                        }
+                                        "fact-cloud" => {
+                                            s.store.open_fact_cloud_dock();
                                         }
                                         "research" => {
                                             s.store.open_research_panel(None);

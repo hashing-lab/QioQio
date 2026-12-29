@@ -61,6 +61,7 @@ enum QuickSearchAction {
     OpenSettings,
     OpenModulesSettings,
     OpenFactCloud,
+    ToggleFactCloud,
     OpenAssets,
     EnvSelfCheck,
     ToggleDiff,
@@ -427,6 +428,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         ),
         (
             QuickSearchEntry {
+                id: "act-fact-cloud-dock".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::Globe),
+                title: tr(locale, "Toggle Fact Cloud panel", "切换右侧事实云面板").into(),
+                trailing: None,
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::ToggleFactCloud,
+            },
+            "fact cloud m15 dock tab panel 事实云 右侧面板 知识图谱 关系图",
+            false,
+        ),
+        (
+            QuickSearchEntry {
                 id: "act-fact-cloud".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::Globe),
@@ -435,7 +449,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 trailing_is_shortcut: false,
                 action: QuickSearchAction::OpenFactCloud,
             },
-            "fact cloud m15 openfact knowledge graph 事实云 知识图谱 关系图",
+            "fact cloud m15 openfact knowledge graph 事实云 知识图谱 关系图 工作台",
             false,
         ),
         (
@@ -792,6 +806,14 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.store.open_fact_cloud_explorer(timeline_scroll_y);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::ToggleFactCloud => {
+            app_state.update(cx, |s, cx| {
+                s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
+                s.store.toggle_right_dock(RightDockTab::FactCloud);
                 cx.notify();
             });
         }

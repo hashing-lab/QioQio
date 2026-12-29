@@ -21,6 +21,7 @@ impl DockItem {
                 RightDockTab::Files => "files",
                 RightDockTab::Diff => "diff",
                 RightDockTab::Blackboard => "blackboard",
+                RightDockTab::FactCloud => "fact-cloud",
                 RightDockTab::Research => "research",
                 RightDockTab::SessionTree => "tree",
                 RightDockTab::Web => "web",
@@ -281,6 +282,8 @@ impl DesktopStore {
                 if tab == RightDockTab::Blackboard {
                     self.blackboard_ui.clear_unread();
                     self.blackboard_ui.invalidate();
+                } else if tab == RightDockTab::FactCloud {
+                    self.refresh_fact_cloud_snapshot();
                 } else if tab == RightDockTab::Research {
                     self.research_ui.invalidate();
                 }
@@ -291,6 +294,7 @@ impl DesktopStore {
         self.right_dock_open = true;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.fact_cloud_expanded = false;
         self.research_expanded = false;
         self.web_expanded = false;
     }
@@ -357,6 +361,7 @@ impl DesktopStore {
             self.right_tabs.1 = None;
             self.diff_review_expanded = false;
             self.blackboard_expanded = false;
+            self.fact_cloud_expanded = false;
             self.research_expanded = false;
             self.web_expanded = false;
         }

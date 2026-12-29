@@ -20,6 +20,7 @@ use crate::ui::file_tree_panel::render_file_tree_panel;
 use crate::ui::motion;
 use crate::ui::research_panel::render_research_panel;
 use crate::ui::web_panel::{WebPanelInputs, render_web_panel};
+use crate::ui::workspace_views::render_fact_cloud_dock_view;
 
 use super::DesktopShell;
 use super::session_tree::render_session_tree_panel;
@@ -30,6 +31,7 @@ pub(super) struct RightDockFrame {
     pub(super) file_preview: Option<bool>,
     pub(super) diff_review_expanded: bool,
     pub(super) blackboard_expanded: bool,
+    pub(super) fact_cloud_expanded: bool,
     pub(super) child_review_expanded: bool,
     pub(super) research_expanded: bool,
     pub(super) web_expanded: bool,
@@ -51,6 +53,7 @@ impl DesktopShell {
             file_preview,
             diff_review_expanded,
             blackboard_expanded,
+            fact_cloud_expanded,
             child_review_expanded,
             research_expanded,
             web_expanded,
@@ -77,6 +80,15 @@ impl DesktopShell {
                     locale,
                     "Expand Blackboard workspace",
                     "宽屏展开黑板（矩阵/因果图）",
+                ),
+            )),
+            RightDockTab::FactCloud => Some((
+                "dock-fc-expand-toggle",
+                fact_cloud_expanded,
+                tr(
+                    locale,
+                    "Expand Fact Cloud workspace",
+                    "宽屏展开事实云（看板/图谱）",
                 ),
             )),
             RightDockTab::ChildConversation => Some((
@@ -181,6 +193,9 @@ impl DesktopShell {
                                                     RightDockTab::Blackboard => {
                                                         s.store.blackboard_expanded = !expanded
                                                     }
+                                                    RightDockTab::FactCloud => {
+                                                        s.store.fact_cloud_expanded = !expanded
+                                                    }
                                                     RightDockTab::ChildConversation => {
                                                         s.store.child_review_expanded = !expanded
                                                     }
@@ -272,6 +287,15 @@ impl DesktopShell {
                                 cx,
                             )
                             .into_any_element(),
+                            RightDockTab::FactCloud => render_fact_cloud_dock_view(
+                                &self.app_state,
+                                &self.fact_cloud_search_input,
+                                &self.fact_cloud_version_input,
+                                &self.composer_input,
+                                fact_cloud_expanded,
+                                palette,
+                                cx,
+                            ),
                             RightDockTab::Research => render_research_panel(
                                 &self.app_state,
                                 &self.research_search_input,

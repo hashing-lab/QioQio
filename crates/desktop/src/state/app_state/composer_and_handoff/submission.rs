@@ -121,6 +121,10 @@ impl DesktopStore {
                     self.toggle_right_dock(RightDockTab::Blackboard);
                     return None;
                 }
+                "/facts" | "/fact-cloud" | "/fc" => {
+                    self.toggle_right_dock(RightDockTab::FactCloud);
+                    return None;
+                }
                 "/terminal" | "/term" => {
                     self.terminal_open = !self.terminal_open;
                     return None;

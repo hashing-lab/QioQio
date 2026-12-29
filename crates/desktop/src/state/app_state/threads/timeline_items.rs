@@ -6,6 +6,7 @@ impl DesktopStore {
         self.set_file_preview_expanded(false);
         let leaving_review = std::mem::take(&mut self.diff_review_expanded)
             || std::mem::take(&mut self.blackboard_expanded)
+            || std::mem::take(&mut self.fact_cloud_expanded)
             || std::mem::take(&mut self.research_expanded);
         self.terminal_open = leaving_review || file_expanded || !self.terminal_open;
     }
@@ -14,6 +15,7 @@ impl DesktopStore {
         self.set_file_preview_expanded(false);
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.fact_cloud_expanded = false;
         self.research_expanded = false;
         if self.right_dock_open && self.right_dock_tab == tab {
             self.right_dock_open = false;
@@ -23,6 +25,8 @@ impl DesktopStore {
             if tab == RightDockTab::Blackboard {
                 self.blackboard_ui.clear_unread();
                 self.blackboard_ui.invalidate();
+            } else if tab == RightDockTab::FactCloud {
+                self.refresh_fact_cloud_snapshot();
             } else if tab == RightDockTab::Research {
                 self.research_ui.invalidate();
             }

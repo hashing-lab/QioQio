@@ -177,18 +177,23 @@ fn render_board_column(
     facts: &[&FactRecord],
     target_version: &str,
     selected_id: Option<&str>,
+    compact: bool,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
     let pal = *palette;
     v_flex()
         .id(id)
-        .flex_1()
-        .min_w(px(250.0))
+        .when(compact, gpui_kit::Styled::w_full)
+        .when(!compact, |el| el.flex_1().min_w(px(250.0)))
         .p_2p5()
         .gap_2()
         .rounded_xl()
-        .bg(pal.bg_sidebar)
+        .bg(if compact {
+            pal.bg_canvas
+        } else {
+            pal.bg_sidebar
+        })
         .border_1()
         .border_color(pal.border_subtle)
         .child(
@@ -243,6 +248,7 @@ fn render_board_column(
 
 pub(super) fn render_facts_board(
     app_state: &Entity<AppState>,
+    compact: bool,
     palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
@@ -281,6 +287,64 @@ pub(super) fn render_facts_board(
         }
     }
 
+    let columns: [(&'static str, &str, Hsla, &[&FactRecord]); 4] = [
+        (
+            "fc-col-verified",
+            tr(locale, "Verified & Active", "已验证有效"),
+            palette.success,
+            &verified,
+        ),
+        (
+            "fc-col-staged",
+            tr(locale, "Observed / Staged", "观测与待审候选"),
+            palette.warning,
+            &staged,
+        ),
+        (
+            "fc-col-negatives",
+            tr(locale, "Bounded Negatives", "有界负向界定"),
+            palette.purple,
+            &negatives,
+        ),
+        (
+            "fc-col-contested",
+            tr(locale, "Contested / Historical", "争议与历史"),
+            palette.danger,
+            &contested,
+        ),
+    ];
+
+    if compact {
+        let has_any = columns.iter().any(|(_, _, _, list)| !list.is_empty());
+        let mut stack = v_flex().w_full().gap_2p5();
+        for (id, title, accent, list) in columns {
+            if has_any && list.is_empty() {
+                continue;
+            }
+            stack = stack.child(render_board_column(
+                app_state,
+                id,
+                title,
+                accent,
+                list,
+                &tv,
+                sel.as_deref(),
+                true,
+                locale,
+                palette,
+            ));
+        }
+        return div()
+            .id("fc-board-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scrollbar()
+            .p_3()
+            .child(stack)
+            .into_any_element();
+    }
+
     div()
         .id("fc-board-scroll")
         .flex_1()
@@ -294,56 +358,27 @@ pub(super) fn render_facts_board(
                 .items_start()
                 .gap_3()
                 .flex_wrap()
-                .child(render_board_column(
-                    app_state,
-                    "fc-col-verified",
-                    tr(locale, "Verified & Active", "已验证有效"),
-                    palette.success,
-                    &verified,
-                    &tv,
-                    sel.as_deref(),
-                    locale,
-                    palette,
-                ))
-                .child(render_board_column(
-                    app_state,
-                    "fc-col-staged",
-                    tr(locale, "Observed / Staged", "观测与待审候选"),
-                    palette.warning,
-                    &staged,
-                    &tv,
-                    sel.as_deref(),
-                    locale,
-                    palette,
-                ))
-                .child(render_board_column(
-                    app_state,
-                    "fc-col-negatives",
-                    tr(locale, "Bounded Negatives", "有界负向界定"),
-                    palette.purple,
-                    &negatives,
-                    &tv,
-                    sel.as_deref(),
-                    locale,
-                    palette,
-                ))
-                .child(render_board_column(
-                    app_state,
-                    "fc-col-contested",
-                    tr(locale, "Contested / Historical", "争议与历史"),
-                    palette.danger,
-                    &contested,
-                    &tv,
-                    sel.as_deref(),
-                    locale,
-                    palette,
-                )),
+                .children(columns.into_iter().map(|(id, title, accent, list)| {
+                    render_board_column(
+                        app_state,
+                        id,
+                        title,
+                        accent,
+                        list,
+                        &tv,
+                        sel.as_deref(),
+                        false,
+                        locale,
+                        palette,
+                    )
+                })),
         )
         .into_any_element()
 }
 
 pub(super) fn render_surface_tree(
     app_state: &Entity<AppState>,
+    compact: bool,
     palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
@@ -397,6 +432,148 @@ pub(super) fn render_surface_tree(
 
     let st_all = app_state.clone();
 
+    let tree_list = v_flex()
+        .w_full()
+        .gap_1()
+        .child(
+            div()
+                .pb_1p5()
+                .border_b_1()
+                .border_color(pal.border_subtle)
+                .text_size(pal.fonts.xs)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(pal.text_primary)
+                .child(tr(locale, "Structural Surface Tree", "结构化路径树")),
+        )
+        .child(
+            h_flex()
+                .id("fc-tree-all")
+                .w_full()
+                .px_2()
+                .py_1p5()
+                .rounded_md()
+                .cursor_pointer()
+                .justify_between()
+                .bg(if selected_prefix.is_empty() {
+                    pal.accent_soft
+                } else {
+                    pal.bg_surface
+                })
+                .hover(|s| s.bg(pal.bg_row_hover))
+                .on_click(move |_, _, cx| {
+                    st_all.update(cx, |s, cx| {
+                        s.store.fact_cloud.tree_prefix.clear();
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .text_size(pal.fonts.micro)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child(tr(locale, "All Surfaces", "全部路径")),
+                )
+                .child(
+                    div()
+                        .font_family(pal.mono_font_family)
+                        .text_size(pal.fonts.micro)
+                        .text_color(pal.text_muted)
+                        .child(format!("{}", filtered.len())),
+                )
+                .test_support(),
+        )
+        .children(prefix_counts.into_iter().map(|(prefix, count)| {
+            let depth = prefix.matches('/').count();
+            let active = selected_prefix == prefix;
+            let st_p = app_state.clone();
+            let p_click = prefix.clone();
+            h_flex()
+                .id(ElementId::Name(format!("fc-tree-{prefix}").into()))
+                .w_full()
+                .pl(px(8.0 + (depth as f32 * 12.0).min(48.0)))
+                .pr_2()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .justify_between()
+                .gap_2()
+                .bg(if active {
+                    pal.accent_soft
+                } else {
+                    pal.bg_surface
+                })
+                .hover(|s| s.bg(pal.bg_row_hover))
+                .on_click(move |_, _, cx| {
+                    let p = p_click.clone();
+                    st_p.update(cx, |s, cx| {
+                        s.store.fact_cloud.tree_prefix = p;
+                        cx.notify();
+                    });
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(pal.mono_font_family)
+                        .text_size(pal.fonts.micro)
+                        .text_color(if active {
+                            pal.accent
+                        } else {
+                            pal.text_secondary
+                        })
+                        .truncate()
+                        .child(prefix),
+                )
+                .child(
+                    div()
+                        .font_family(pal.mono_font_family)
+                        .text_size(pal.fonts.micro)
+                        .text_color(pal.text_muted)
+                        .child(format!("{count}")),
+                )
+        }));
+
+    let fact_list = v_flex()
+        .w_full()
+        .gap_2p5()
+        .children(matching.into_iter().map(|f| {
+            render_fact_card(
+                app_state,
+                f,
+                &tv,
+                sel_id.as_deref() == Some(f.id.as_str()),
+                locale,
+                palette,
+            )
+        }));
+
+    if compact {
+        return div()
+            .id("fc-tree-compact-scroll")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scrollbar()
+            .p_3()
+            .child(
+                v_flex()
+                    .w_full()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .id("fc-tree-left-scroll")
+                            .w_full()
+                            .max_h(px(210.0))
+                            .overflow_y_scrollbar()
+                            .p_2p5()
+                            .map(|s| crate::ui::controls::style_surface_card(s, &pal))
+                            .child(tree_list),
+                    )
+                    .child(fact_list),
+            )
+            .into_any_element();
+    }
+
     h_flex()
         .flex_1()
         .min_w_0()
@@ -414,108 +591,7 @@ pub(super) fn render_surface_tree(
                 .overflow_y_scrollbar()
                 .p_2p5()
                 .map(|s| crate::ui::controls::style_surface_card(s, &pal))
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_1()
-                        .child(
-                            div()
-                                .pb_1p5()
-                                .border_b_1()
-                                .border_color(pal.border_subtle)
-                                .text_size(pal.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(pal.text_primary)
-                                .child(tr(locale, "Structural Surface Tree", "结构化路径树")),
-                        )
-                        .child(
-                            h_flex()
-                                .id("fc-tree-all")
-                                .w_full()
-                                .px_2()
-                                .py_1p5()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .justify_between()
-                                .bg(if selected_prefix.is_empty() {
-                                    pal.accent_soft
-                                } else {
-                                    pal.bg_surface
-                                })
-                                .hover(|s| s.bg(pal.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    st_all.update(cx, |s, cx| {
-                                        s.store.fact_cloud.tree_prefix.clear();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(pal.text_primary)
-                                        .child(tr(locale, "All Surfaces", "全部路径")),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_muted)
-                                        .child(format!("{}", filtered.len())),
-                                )
-                                .test_support(),
-                        )
-                        .children(prefix_counts.into_iter().map(|(prefix, count)| {
-                            let depth = prefix.matches('/').count();
-                            let active = selected_prefix == prefix;
-                            let st_p = app_state.clone();
-                            let p_click = prefix.clone();
-                            h_flex()
-                                .id(ElementId::Name(format!("fc-tree-{prefix}").into()))
-                                .w_full()
-                                .pl(px(8.0 + (depth as f32 * 12.0).min(48.0)))
-                                .pr_2()
-                                .py_1()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .justify_between()
-                                .gap_2()
-                                .bg(if active {
-                                    pal.accent_soft
-                                } else {
-                                    pal.bg_surface
-                                })
-                                .hover(|s| s.bg(pal.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    let p = p_click.clone();
-                                    st_p.update(cx, |s, cx| {
-                                        s.store.fact_cloud.tree_prefix = p;
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(if active {
-                                            pal.accent
-                                        } else {
-                                            pal.text_secondary
-                                        })
-                                        .truncate()
-                                        .child(prefix),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_muted)
-                                        .child(format!("{count}")),
-                                )
-                        })),
-                ),
+                .child(tree_list),
         )
         // Right filtered fact list
         .child(
@@ -525,21 +601,7 @@ pub(super) fn render_surface_tree(
                 .min_w_0()
                 .h_full()
                 .overflow_y_scrollbar()
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2p5()
-                        .children(matching.into_iter().map(|f| {
-                            render_fact_card(
-                                app_state,
-                                f,
-                                &tv,
-                                sel_id.as_deref() == Some(f.id.as_str()),
-                                locale,
-                                palette,
-                            )
-                        })),
-                ),
+                .child(fact_list),
         )
         .into_any_element()
 }

@@ -195,6 +195,7 @@ impl DesktopStore {
     pub fn open_research_panel(&mut self, sub_tab: Option<ResearchSubTab>) {
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.fact_cloud_expanded = false;
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::Research;
         if let Some(tab) = sub_tab {

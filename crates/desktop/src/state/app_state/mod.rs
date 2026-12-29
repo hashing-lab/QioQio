@@ -667,6 +667,7 @@ pub struct DesktopStore {
     pub(crate) right_tabs: right_tabs::RightTabs,
     pub diff_review_expanded: bool,
     pub blackboard_expanded: bool,
+    pub fact_cloud_expanded: bool,
     pub(crate) child_review_expanded: bool,
     pub blackboard_ui: BlackboardUiState,
     pub research_expanded: bool,
@@ -1035,7 +1036,7 @@ pub use assets::{
     AssetViewMode, M16LiveStatus, StructuredImportMode, StructuredImportWizardState,
 };
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
-pub use blackboard::BlackboardUiState;
+pub use blackboard::{BlackboardActivation, BlackboardUiState};
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
 pub use capabilities_ops::{
     ACP_TARGET_AGENT_OPTIONS, CapabilitiesUiState, CapabilityScopeFilter, McpAddModalState,

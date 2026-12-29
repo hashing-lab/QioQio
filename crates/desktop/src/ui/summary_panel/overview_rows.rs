@@ -41,6 +41,8 @@ pub(super) fn render_top_nav_rows(
     let any = show_diff
         || overview.files
         || overview.terminal
+        || overview.show_blackboard
+        || overview.show_fact_cloud
         || overview.show_plugins
         || overview.research_report
         || overview.research_sources > 0;
@@ -73,6 +75,9 @@ pub(super) fn render_top_nav_rows(
                             s.store.right_dock_open = false;
                         } else {
                             s.store.summary_expand.narrow_overlay_expanded = false;
+                            s.store.blackboard_expanded = false;
+                            s.store.fact_cloud_expanded = false;
+                            s.store.research_expanded = false;
                             s.store.right_dock_open = true;
                             s.store.right_dock_tab = RightDockTab::Diff;
                             s.refresh_live_git_diff(cx);
@@ -187,6 +192,105 @@ pub(super) fn render_top_nav_rows(
                     active,
                     palette,
                 ))
+                .test_support(),
+        );
+    }
+
+    if overview.show_blackboard {
+        let app_bb = app.clone();
+        let owner_bb = owner.clone();
+        let active = overview.blackboard_active;
+        let count_badge =
+            (overview.blackboard_count > 0).then(|| overview.blackboard_count.to_string());
+        column = column.child(
+            nav_row_shell("summary-overview-blackboard", active, palette)
+                .on_click(move |_, _, cx| {
+                    app_bb.update(cx, |state, cx| {
+                        if state.store.active_thread_id.as_deref() != Some(owner_bb.as_str()) {
+                            return;
+                        }
+                        if state.store.right_dock_open
+                            && state.store.right_dock_tab == RightDockTab::Blackboard
+                        {
+                            state.store.right_dock_open = false;
+                            state.store.blackboard_expanded = false;
+                        } else {
+                            state.store.summary_expand.narrow_overlay_expanded = false;
+                            state.store.open_blackboard_panel();
+                            state.refresh_local_blackboard(cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(nav_row_leading(
+                    IconName::Database,
+                    tr(locale, "Blackboard", "共享黑板"),
+                    active,
+                    palette,
+                ))
+                .when_some(count_badge, |row, cnt| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(palette.bg_row_hover)
+                            .child(
+                                inline_label(cnt, palette.fonts.micro, palette)
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                })
+                .test_support(),
+        );
+    }
+
+    if overview.show_fact_cloud {
+        let app_fc = app.clone();
+        let owner_fc = owner.clone();
+        let active = overview.fact_cloud_active;
+        let count_badge =
+            (overview.fact_cloud_count > 0).then(|| overview.fact_cloud_count.to_string());
+        column = column.child(
+            nav_row_shell("summary-overview-fact-cloud", active, palette)
+                .on_click(move |_, _, cx| {
+                    app_fc.update(cx, |state, cx| {
+                        if state.store.active_thread_id.as_deref() != Some(owner_fc.as_str()) {
+                            return;
+                        }
+                        if state.store.right_dock_open
+                            && state.store.right_dock_tab == RightDockTab::FactCloud
+                        {
+                            state.store.right_dock_open = false;
+                            state.store.fact_cloud_expanded = false;
+                        } else {
+                            state.store.summary_expand.narrow_overlay_expanded = false;
+                            state.store.open_fact_cloud_dock();
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(nav_row_leading(
+                    IconName::Globe,
+                    tr(locale, "Fact Cloud", "事实云"),
+                    active,
+                    palette,
+                ))
+                .when_some(count_badge, |row, cnt| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_full()
+                            .bg(palette.bg_row_hover)
+                            .child(
+                                inline_label(cnt, palette.fonts.micro, palette)
+                                    .text_color(palette.text_muted),
+                            ),
+                    )
+                })
                 .test_support(),
         );
     }
@@ -363,6 +467,7 @@ fn show_files(state: &mut AppState) {
     state.store.right_dock_tab = RightDockTab::Files;
     state.store.diff_review_expanded = false;
     state.store.blackboard_expanded = false;
+    state.store.fact_cloud_expanded = false;
     state.store.research_expanded = false;
 }
 

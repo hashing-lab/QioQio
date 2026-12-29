@@ -10,7 +10,8 @@ pub(crate) mod sidebar_selection;
 
 pub use app_state::{
     ACP_TARGET_AGENT_OPTIONS, AppState, AssetEditorModalState, AssetGraphSubView, AssetScopeCounts,
-    AssetScopeFilter, AssetSpaceState, AssetViewMode, AttachmentPreviewTarget, BlackboardUiState,
+    AssetScopeFilter, AssetSpaceState, AssetViewMode, AttachmentPreviewTarget,
+    BlackboardActivation, BlackboardUiState,
     CapabilitiesUiState, CapabilityScopeFilter, CompactionSupport, ComposerNextSuggestion,
     ComposerPopupKind, DeleteConfirmTarget, DesktopStore, FEEDBACK_MAX_ATTACHMENTS,
     FactCloudExplorerState, FactCloudTab, FeedbackAttachment, FeedbackCategory, FeedbackModalState,

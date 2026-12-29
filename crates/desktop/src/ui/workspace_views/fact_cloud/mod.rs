@@ -57,6 +57,48 @@ pub fn render_fact_cloud_explorer_view(
     palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
+    render_fact_cloud_surface(
+        app_state,
+        search_input,
+        version_input,
+        composer_input,
+        false,
+        palette,
+        cx,
+    )
+}
+
+/// Renders Fact Cloud inside the workspace Right Dock (`compact = !expanded_wide`).
+pub fn render_fact_cloud_dock_view(
+    app_state: &Entity<AppState>,
+    search_input: &Entity<InputState>,
+    version_input: &Entity<InputState>,
+    composer_input: &Entity<TextareaState>,
+    expanded_wide: bool,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> AnyElement {
+    render_fact_cloud_surface(
+        app_state,
+        search_input,
+        version_input,
+        composer_input,
+        !expanded_wide,
+        palette,
+        cx,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_fact_cloud_surface(
+    app_state: &Entity<AppState>,
+    search_input: &Entity<InputState>,
+    version_input: &Entity<InputState>,
+    composer_input: &Entity<TextareaState>,
+    compact: bool,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> AnyElement {
     let pal = *palette;
     let store = &app_state.read(cx).store;
     let locale = store.config.language.resolve();
@@ -113,12 +155,225 @@ pub fn render_fact_cloud_explorer_view(
             )
         };
 
-    let st_back = app_state.clone();
     let st_refresh = app_state.clone();
     let st_staged = app_state.clone();
     let st_reset = app_state.clone();
     let search_for_reset = search_input.clone();
     let version_for_reset = version_input.clone();
+    let m15_enabled = store.is_fact_cloud_enabled_for_active_thread();
+
+    let header_title_row = if compact {
+        h_flex()
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(26.0))
+                            .h(px(26.0))
+                            .flex_shrink_0()
+                            .rounded_md()
+                            .bg(if m15_enabled {
+                                pal.accent_soft
+                            } else {
+                                pal.bg_surface
+                            })
+                            .border_1()
+                            .border_color(if m15_enabled {
+                                pal.accent.opacity(0.28)
+                            } else {
+                                pal.border_subtle
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(LucideIcon::Globe)
+                                    .size(pal.icon(13.5))
+                                    .text_color(if m15_enabled {
+                                        pal.accent
+                                    } else {
+                                        pal.text_muted
+                                    }),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .gap(px(1.0))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(pal.fonts.sm)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(pal.text_primary)
+                                            .truncate()
+                                            .child(tr(locale, "Fact Cloud", "本地事实云")),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_1p5()
+                                            .py(px(1.0))
+                                            .rounded_sm()
+                                            .bg(pal.bg_surface)
+                                            .border_1()
+                                            .border_color(pal.border_subtle)
+                                            .font_family(pal.mono_font_family)
+                                            .text_size(pal.fonts.micro)
+                                            .text_color(pal.text_muted)
+                                            .child(stats_badge),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(if m15_enabled {
+                                        pal.success
+                                    } else {
+                                        pal.text_muted
+                                    })
+                                    .truncate()
+                                    .child(if m15_enabled {
+                                        tr(locale, "M15 Active", "M15 已启用")
+                                    } else {
+                                        tr(locale, "M15 Global Store", "M15 全局事实库")
+                                    }),
+                            ),
+                    ),
+            )
+            .child(
+                icon_button(
+                    "fc-refresh-btn",
+                    LucideIcon::RotateCcw,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .tooltip(tr(locale, "Refresh Fact Cloud", "刷新本地事实云"))
+                .on_click(move |_, _, cx| {
+                    st_refresh.update(cx, |s, cx| {
+                        s.store.refresh_fact_cloud_snapshot();
+                        cx.notify();
+                    });
+                }),
+            )
+            .into_any_element()
+    } else {
+        h_flex()
+            .w_full()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .flex_wrap()
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Icon::new(LucideIcon::Globe)
+                            .size(pal.icon(16.0))
+                            .text_color(pal.accent),
+                    )
+                    .child(
+                        div()
+                            .text_size(pal.fonts.sm)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(pal.text_primary)
+                            .child(tr(
+                                locale,
+                                "OpenFact Local Fact Cloud (M15)",
+                                "OpenFact 本地事实云工作台 (M15)",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_full()
+                            .bg(pal.bg_code_inline)
+                            .font_family(pal.mono_font_family)
+                            .text_size(pal.fonts.micro)
+                            .text_color(pal.text_muted)
+                            .child(stats_badge),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(render_kpi_pill(
+                        tr(locale, "Facts", "事实"),
+                        total_facts,
+                        pal.accent,
+                        pal.accent_soft,
+                        palette,
+                    ))
+                    .child(render_kpi_pill(
+                        tr(locale, "Verified", "已验证"),
+                        verified_cnt,
+                        pal.success,
+                        pal.success_soft,
+                        palette,
+                    ))
+                    .child(render_kpi_pill(
+                        tr(locale, "Negatives", "负向界定"),
+                        neg_cnt,
+                        pal.purple,
+                        pal.purple_soft,
+                        palette,
+                    ))
+                    .child(render_kpi_pill(
+                        tr(locale, "Staged", "待审"),
+                        staged_cnt,
+                        pal.warning,
+                        pal.warning_soft,
+                        palette,
+                    ))
+                    .child(render_kpi_pill(
+                        tr(locale, "Contested", "争议"),
+                        contested_cnt,
+                        pal.danger,
+                        pal.danger_soft,
+                        palette,
+                    ))
+                    .child(render_kpi_pill(
+                        tr(locale, "Edges", "边"),
+                        edges_cnt,
+                        pal.text_secondary,
+                        pal.bg_canvas,
+                        palette,
+                    ))
+                    .child(
+                        action_button(
+                            "fc-refresh-btn",
+                            tr(locale, "Refresh", "刷新"),
+                            ControlTone::Secondary,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::RotateCcw))
+                        .on_click(move |_, _, cx| {
+                            st_refresh.update(cx, |s, cx| {
+                                s.store.refresh_fact_cloud_snapshot();
+                                cx.notify();
+                            });
+                        }),
+                    ),
+            )
+            .into_any_element()
+    };
 
     v_flex()
         .id("fact-cloud-explorer-root")
@@ -127,153 +382,94 @@ pub fn render_fact_cloud_explorer_view(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .bg(pal.bg_canvas)
+        .bg(if compact {
+            pal.bg_sidebar
+        } else {
+            pal.bg_canvas
+        })
         // 1. Header + KPI Strip
         .child(
             v_flex()
                 .w_full()
-                .px_5()
-                .py_3()
-                .gap_2p5()
-                .bg(pal.bg_surface)
+                .when(compact, |el| el.px_3p5().py_2p5().gap_2().bg(pal.bg_sidebar))
+                .when(!compact, |el| el.px_5().py_3().gap_2p5().bg(pal.bg_surface))
                 .border_b_1()
                 .border_color(pal.border_subtle)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .flex_wrap()
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    action_button(
-                                        "fc-nav-back",
-                                        tr(locale, "Back", "返回"),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::ArrowLeft))
-                                    .on_click(move |_, _, cx| {
-                                        st_back.update(cx, |s, cx| {
-                                            s.store.close_fact_cloud_explorer();
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::Globe)
-                                        .size(pal.icon(16.0))
-                                        .text_color(pal.accent),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.sm)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_primary)
-                                        .child(tr(
-                                            locale,
-                                            "OpenFact Local Fact Cloud (M15)",
-                                            "OpenFact 本地事实云工作台 (M15)",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(pal.bg_code_inline)
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_muted)
-                                        .child(stats_badge),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_wrap()
-                                .child(render_kpi_pill(
-                                    tr(locale, "Facts", "事实"),
-                                    total_facts,
-                                    pal.accent,
-                                    pal.accent_soft,
-                                    palette,
-                                ))
-                                .child(render_kpi_pill(
-                                    tr(locale, "Verified", "已验证"),
-                                    verified_cnt,
-                                    pal.success,
-                                    pal.success_soft,
-                                    palette,
-                                ))
-                                .child(render_kpi_pill(
-                                    tr(locale, "Negatives", "负向界定"),
+                .child(header_title_row)
+                .when(compact && store_initialized, |hdr| {
+                    hdr.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_1()
+                            .flex_wrap()
+                            .child(render_kpi_pill(
+                                tr(locale, "Facts", "事实"),
+                                total_facts,
+                                pal.accent,
+                                pal.accent_soft,
+                                palette,
+                            ))
+                            .child(render_kpi_pill(
+                                tr(locale, "Verified", "已验证"),
+                                verified_cnt,
+                                pal.success,
+                                pal.success_soft,
+                                palette,
+                            ))
+                            .when(neg_cnt > 0, |row| {
+                                row.child(render_kpi_pill(
+                                    tr(locale, "Neg", "负向"),
                                     neg_cnt,
                                     pal.purple,
                                     pal.purple_soft,
                                     palette,
                                 ))
-                                .child(render_kpi_pill(
+                            })
+                            .when(staged_cnt > 0, |row| {
+                                row.child(render_kpi_pill(
                                     tr(locale, "Staged", "待审"),
                                     staged_cnt,
                                     pal.warning,
                                     pal.warning_soft,
                                     palette,
                                 ))
-                                .child(render_kpi_pill(
+                            })
+                            .when(contested_cnt > 0, |row| {
+                                row.child(render_kpi_pill(
                                     tr(locale, "Contested", "争议"),
                                     contested_cnt,
                                     pal.danger,
                                     pal.danger_soft,
                                     palette,
                                 ))
-                                .child(render_kpi_pill(
-                                    tr(locale, "Edges", "边"),
-                                    edges_cnt,
-                                    pal.text_secondary,
-                                    pal.bg_canvas,
-                                    palette,
-                                ))
-                                .child(
-                                    action_button(
-                                        "fc-refresh-btn",
-                                        tr(locale, "Refresh", "刷新"),
-                                        ControlTone::Secondary,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::RotateCcw))
-                                    .on_click(move |_, _, cx| {
-                                        st_refresh.update(cx, |s, cx| {
-                                            s.store.refresh_fact_cloud_snapshot();
-                                            cx.notify();
-                                        });
-                                    }),
-                                ),
-                        ),
-                )
+                            })
+                            .child(render_kpi_pill(
+                                tr(locale, "Edges", "边"),
+                                edges_cnt,
+                                pal.text_secondary,
+                                pal.bg_surface,
+                                palette,
+                            )),
+                    )
+                })
                 // Filter toolbar: Search + Target Version + Staged toggle + Reset
                 .child(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap_2()
+                        .gap_1p5()
                         .flex_wrap()
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(220.0))
+                                .min_w(px(if compact { 180.0 } else { 220.0 }))
                                 .child(Input::new(search_input).cleanable(true)),
                         )
                         .child(
                             div()
-                                .w(px(210.0))
+                                .when(compact, |el| el.flex_1().min_w(px(120.0)))
+                                .when(!compact, |el| el.w(px(210.0)))
                                 .child(Input::new(version_input).cleanable(true)),
                         )
                         .child(
@@ -381,8 +577,9 @@ pub fn render_fact_cloud_explorer_view(
                     h_flex()
                         .w_full()
                         .items_center()
-                        .gap_1p5()
-                        .pt_1()
+                        .gap_1()
+                        .flex_wrap()
+                        .pt_0p5()
                         .children(FactCloudTab::ALL.into_iter().map(|tab| {
                             let is_active = active_tab == tab;
                             let st_tab = app_state.clone();
@@ -393,9 +590,14 @@ pub fn render_fact_cloud_explorer_view(
                                 FactCloudTab::Curations => LucideIcon::Clock,
                                 FactCloudTab::Scorecard => LucideIcon::Award,
                             };
+                            let label = if compact {
+                                tab.short_label_for(locale)
+                            } else {
+                                tab.label_for(locale)
+                            };
                             action_button(
                                 ElementId::Name(format!("fc-tab-{tab:?}").into()),
-                                tab.label_for(locale),
+                                label,
                                 if is_active {
                                     ControlTone::Primary
                                 } else {
@@ -431,8 +633,22 @@ pub fn render_fact_cloud_explorer_view(
                     .child(err),
             )
         })
-        // 2. Main Body + Pinned Right Detail Drawer
-        .child(
+        // 2. Main Body + Pinned Right Detail Drawer (full-width inline view in compact dock)
+        .child(if compact && has_detail {
+            h_flex()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .child(drawer::render_fact_detail_drawer(
+                    app_state,
+                    composer_input,
+                    true,
+                    palette,
+                    cx,
+                ))
+        } else {
             h_flex()
                 .flex_1()
                 .w_full()
@@ -445,7 +661,8 @@ pub fn render_fact_cloud_explorer_view(
                         .h_full()
                         .items_center()
                         .justify_center()
-                        .p_8()
+                        .when(compact, gpui_kit::Styled::p_4)
+                        .when(!compact, gpui_kit::Styled::p_8)
                         .child(
                             v_flex()
                                 .max_w(px(520.0))
@@ -490,22 +707,22 @@ pub fn render_fact_cloud_explorer_view(
                 } else {
                     match active_tab {
                         FactCloudTab::Board => {
-                            board_and_tree::render_facts_board(app_state, palette, cx)
+                            board_and_tree::render_facts_board(app_state, compact, palette, cx)
                         }
                         FactCloudTab::Tree => {
-                            board_and_tree::render_surface_tree(app_state, palette, cx)
+                            board_and_tree::render_surface_tree(app_state, compact, palette, cx)
                         }
-                        FactCloudTab::Graph => {
-                            graph_canvas::render_relation_graph_canvas(app_state, palette, cx)
-                        }
+                        FactCloudTab::Graph => graph_canvas::render_relation_graph_canvas(
+                            app_state, compact, palette, cx,
+                        ),
                         FactCloudTab::Curations => {
                             curations_and_export::render_curations_and_aliases(
-                                app_state, palette, cx,
+                                app_state, compact, palette, cx,
                             )
                         }
                         FactCloudTab::Scorecard => {
                             curations_and_export::render_scorecard_and_export(
-                                app_state, palette, cx,
+                                app_state, compact, palette, cx,
                             )
                         }
                     }
@@ -514,11 +731,12 @@ pub fn render_fact_cloud_explorer_view(
                     row.child(drawer::render_fact_detail_drawer(
                         app_state,
                         composer_input,
+                        false,
                         palette,
                         cx,
                     ))
-                }),
-        )
+                })
+        })
         .test_support()
         .into_any_element()
 }

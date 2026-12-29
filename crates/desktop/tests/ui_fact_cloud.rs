@@ -12,7 +12,8 @@ use qioqio_facts::{
     ScopeSpec, Testability, VerificationStatus, Visibility,
 };
 
-use qioqio_desktop::state::{FactCloudTab, PrimaryMode};
+use qioqio_desktop::domain::RightDockTab;
+use qioqio_desktop::state::{BlackboardActivation, FactCloudTab, PrimaryMode};
 
 use ui_harness::UiDriver;
 
@@ -149,9 +150,11 @@ fn native_gpui_fact_cloud_explorer_5_tabs_graph_curation_export_and_chat_handoff
     });
     ui.render(cx);
 
-    // 1. Explorer opened cleanly on Board tab with 4 facts loaded
+    // 1. Explorer opened cleanly on Board tab with 4 facts loaded, without duplicate Back button
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::FactCloud);
     ui.assert_visible(cx, "fact-cloud-explorer-root");
+    ui.assert_visible(cx, "hdr-page-back");
+    ui.assert_absent(cx, "fc-nav-back");
     ui.assert_visible(cx, "fc-col-verified");
     ui.assert_visible(cx, "fc-col-staged");
     ui.assert_visible(cx, "fc-col-negatives");
@@ -212,4 +215,95 @@ fn native_gpui_fact_cloud_explorer_5_tabs_graph_curation_export_and_chat_handoff
 
     ui.click(cx, "fc-drawer-insert-chat");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+}
+
+#[gpui_kit::test]
+fn fact_cloud_right_dock_tab_expand_and_summary_panel_quick_entries(cx: &mut TestAppContext) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_f1_id, _f2_id, staged_id) = seed_desktop_fact_store(tmp.path());
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    let facts_dir = tmp.path().to_path_buf();
+    ui.seed_completed_turn(
+        cx,
+        "Audit the ASP project for critical vulnerabilities",
+        "Audit complete and recorded in blackboard + fact cloud.",
+    );
+
+    // Default plain thread: neither Blackboard nor Fact Cloud enabled -> Summary Panel stays quiet.
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_absent(cx, "summary-overview-blackboard");
+    ui.assert_absent(cx, "summary-overview-fact-cloud");
+
+    // Enable `code-audit` scenario (activates M14 Frontier Ledger + M15 Fact Cloud).
+    ui.store_update(cx, |s| {
+        s.fact_cloud.facts_dir_override = Some(facts_dir);
+        let tid = s.active_thread_id.clone().expect("active thread");
+        if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+            th.scenario_id = Some("code-audit".to_owned());
+        }
+    });
+    ui.render(cx);
+
+    assert_eq!(
+        ui.store_read(
+            cx,
+            qioqio_desktop::state::DesktopStore::active_blackboard_activation
+        ),
+        BlackboardActivation::M14Active
+    );
+    assert!(ui.store_read(
+        cx,
+        qioqio_desktop::state::DesktopStore::is_fact_cloud_enabled_for_active_thread
+    ));
+    ui.assert_visible(cx, "summary-overview-blackboard");
+    ui.assert_visible(cx, "summary-overview-fact-cloud");
+
+    // 1. Click Summary Panel "Fact Cloud" entry -> opens RightDockTab::FactCloud in Workspace.
+    ui.click(cx, "summary-overview-fact-cloud");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::FactCloud
+    );
+    ui.assert_visible(cx, "fact-cloud-explorer-root");
+    ui.assert_absent(cx, "fc-nav-back");
+
+    // 2. Compact Right Dock supports all 5 tabs & inline full-width detail drawer.
+    ui.click(cx, ElementId::Name(format!("fc-card-{staged_id}").into()));
+    ui.assert_visible(cx, "fc-detail-drawer");
+    ui.click(cx, "fc-drawer-close");
+    ui.assert_absent(cx, "fc-detail-drawer");
+
+    ui.click(cx, "fc-tab-Tree");
+    ui.assert_visible(cx, "fc-tree-all");
+    ui.click(cx, "fc-tab-Graph");
+    ui.assert_visible(cx, "fc-graph-viewport");
+    ui.click(cx, "fc-tab-Curations");
+    assert_eq!(ui.store_read(cx, |s| s.fact_cloud.tab), FactCloudTab::Curations);
+    ui.click(cx, "fc-tab-Scorecard");
+    ui.assert_visible(cx, "fc-exp-dry-run");
+    ui.click(cx, "fc-tab-Board");
+
+    // 3. Expand Right Dock Fact Cloud to full workspace width, then Escape back to split view.
+    ui.click(cx, "dock-fc-expand-toggle");
+    assert!(ui.store_read(cx, |s| s.fact_cloud_expanded));
+    ui.press(cx, "escape");
+    assert!(!ui.store_read(cx, |s| s.fact_cloud_expanded));
+    assert!(ui.store_read(cx, |s| s.right_dock_open));
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::FactCloud
+    );
+
+    // 4. Switch smoothly via Right Dock + menu / store to Blackboard and verify M14 Active status.
+    ui.store_update(cx, qioqio_desktop::state::DesktopStore::open_blackboard_panel);
+    ui.render(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| s.right_dock_tab),
+        RightDockTab::Blackboard
+    );
+    ui.assert_visible(cx, "bb-panel-root");
+    ui.assert_absent(cx, "bb-enable-m04-btn");
 }

@@ -969,6 +969,7 @@ pub fn render_chat_header(
                                             s.store.set_file_preview_expanded(false);
                                             s.store.diff_review_expanded = false;
                                             s.store.blackboard_expanded = false;
+                                            s.store.fact_cloud_expanded = false;
                                             s.store.child_review_expanded = false;
                                             s.store.research_expanded = false;
                                             s.store.web_expanded = false;
@@ -983,6 +984,10 @@ pub fn render_chat_header(
                                                 {
                                                     s.store.blackboard_ui.clear_unread();
                                                     s.store.blackboard_ui.invalidate();
+                                                } else if s.store.right_dock_tab
+                                                    == RightDockTab::FactCloud
+                                                {
+                                                    s.store.refresh_fact_cloud_snapshot();
                                                 } else if s.store.right_dock_tab
                                                     == RightDockTab::Research
                                                 {

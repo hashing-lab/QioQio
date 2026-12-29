@@ -290,6 +290,7 @@ fn build_menu(app: &Entity<AppState>, scroll: &ScrollHandle, show_dev: bool, cx:
         RightDockTab::Files,
         RightDockTab::Diff,
         RightDockTab::Blackboard,
+        RightDockTab::FactCloud,
         RightDockTab::Research,
         RightDockTab::SessionTree,
         RightDockTab::DevPanel,
@@ -457,6 +458,7 @@ fn item_label(
                 RightDockTab::Files => (tr(locale, "Files", "文件"), IconName::FolderOpen),
                 RightDockTab::Diff => (tr(locale, "Git changes", "Git 变更"), IconName::Diff),
                 RightDockTab::Blackboard => (tr(locale, "Blackboard", "黑板"), IconName::Database),
+                RightDockTab::FactCloud => (tr(locale, "Fact Cloud", "事实云"), IconName::Globe),
                 RightDockTab::Research => (tr(locale, "Research", "研究"), IconName::BookOpen),
                 RightDockTab::SessionTree => {
                     (tr(locale, "Event tree", "事件树"), IconName::GitBranch)

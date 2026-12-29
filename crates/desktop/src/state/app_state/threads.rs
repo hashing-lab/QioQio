@@ -9,6 +9,7 @@ impl DesktopStore {
         self.children.selected = None;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
+        self.fact_cloud_expanded = false;
         self.research_expanded = false;
         self.web_expanded = false;
         self.blackboard_ui.reset_thread_transient();

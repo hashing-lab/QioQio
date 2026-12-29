@@ -123,6 +123,17 @@ fn trigger_find_in_view(
 ) {
     match this.app_state.read(cx).store.primary_mode {
         PrimaryMode::Workspace => {
+            let expanded_fact_cloud = {
+                let store = &this.app_state.read(cx).store;
+                store.right_dock_open
+                    && store.right_dock_tab == RightDockTab::FactCloud
+                    && store.fact_cloud_expanded
+            };
+            if expanded_fact_cloud {
+                this.fact_cloud_search_input
+                    .update(cx, |i, cx| i.focus(window, cx));
+                return;
+            }
             let (already_open, active_tid) = {
                 let store = &this.app_state.read(cx).store;
                 (store.thread_search.open, store.active_thread_id.clone())
@@ -464,6 +475,7 @@ pub(super) fn with_shell_actions(
                         s.store.set_file_preview_expanded(false);
                         s.store.diff_review_expanded = false;
                         s.store.blackboard_expanded = false;
+                        s.store.fact_cloud_expanded = false;
                         s.store.research_expanded = false;
                         s.store.web_expanded = false;
                         cx.notify();

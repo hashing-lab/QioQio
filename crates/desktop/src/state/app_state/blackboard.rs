@@ -8,12 +8,43 @@ use qioqio_plugins::m04_state_blackboard::{ATTEMPT_KEY_PREFIX, DELIVERABLE_KEY_P
 use qioqio_plugins::m14_frontier_ledger::FRONTIER_CELL_PREFIX;
 
 use crate::domain::{ModuleScope, RightDockTab, ToastLevel};
-use crate::i18n::tr;
+use crate::i18n::{Locale, tr};
 use crate::state::blackboard::{
-    BlackboardKindFilter, BlackboardLayerFilter, BlackboardSnapshot, BlackboardSubTab,
-    delete_blackboard_entry, export_blackboard_dag_html_file, load_blackboard_snapshot,
-    move_blackboard_entry_layer, release_blackboard_intent, write_blackboard_entry,
+    BlackboardBackendKind, BlackboardKindFilter, BlackboardLayerFilter, BlackboardSnapshot,
+    BlackboardSubTab, delete_blackboard_entry, export_blackboard_dag_html_file,
+    load_blackboard_snapshot, move_blackboard_entry_layer, release_blackboard_intent,
+    resolve_existing_blackboard_store, write_blackboard_entry,
 };
+
+/// Effective runtime activation state of the Shared Blackboard for a thread.
+///
+/// Both `M04` (`m04_state_blackboard`) and `M14` (`m14_frontier_ledger`, physically isolated
+/// successor to M04) drive the shared Blackboard store and `qioqio-blackboard` MCP server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlackboardActivation {
+    M14Active,
+    M04Active,
+    /// Neither M04 nor M14 is declared in the profile/overrides, yet a live store with entries exists.
+    StoreActive,
+    Standby,
+}
+
+impl BlackboardActivation {
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Standby)
+    }
+
+    #[must_use]
+    pub const fn status_label(self, locale: Locale) -> &'static str {
+        match self {
+            Self::M14Active => tr(locale, "M14 Active", "M14 已启用"),
+            Self::M04Active => tr(locale, "M04 Active", "M04 已启用"),
+            Self::StoreActive => tr(locale, "Blackboard Active", "黑板已启用"),
+            Self::Standby => tr(locale, "M04 Standby", "M04 未启用"),
+        }
+    }
+}
 
 use super::DesktopStore;
 
@@ -156,6 +187,7 @@ impl DesktopStore {
     /// Opens the Blackboard right-dock tab (clearing unread count & refreshing snapshot).
     pub fn open_blackboard_panel(&mut self) {
         self.diff_review_expanded = false;
+        self.fact_cloud_expanded = false;
         self.research_expanded = false;
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::Blackboard;
@@ -194,6 +226,7 @@ impl DesktopStore {
             return;
         }
         self.blackboard_expanded = false;
+        self.fact_cloud_expanded = false;
         self.diff_review_expanded = false;
         self.research_expanded = false;
         self.focused_event_id = Some(trimmed.to_owned());
@@ -201,20 +234,45 @@ impl DesktopStore {
         self.right_dock_tab = RightDockTab::SessionTree;
     }
 
-    /// Returns whether `m04_state_blackboard` is currently enabled for the active thread.
+    /// Resolves the effective Blackboard activation state for the active thread.
+    ///
+    /// Recognizes `m14_frontier_ledger` (which supersedes `m04_state_blackboard` on audit/cyber/
+    /// deep-research scenarios), `m04_state_blackboard`, and any already-populated session/workspace
+    /// blackboard store (e.g. written by ACP agents via `qioqio-blackboard` MCP).
+    #[must_use]
+    pub fn active_blackboard_activation(&self) -> BlackboardActivation {
+        let modules = match self.active_thread_id.as_deref() {
+            Some(tid) => self.resolve_modules_for_context(ModuleScope::Session, None, Some(tid)),
+            None => self.resolve_modules_for_context(ModuleScope::Global, None, None),
+        };
+        if modules
+            .iter()
+            .any(|m| m.spec.id == "m14_frontier_ledger" && m.effective)
+        {
+            return BlackboardActivation::M14Active;
+        }
+        if modules
+            .iter()
+            .any(|m| m.spec.id == "m04_state_blackboard" && m.effective)
+        {
+            return BlackboardActivation::M04Active;
+        }
+        let wd = self.active_workdir();
+        let sd = self.active_thread_session_dir();
+        if resolve_existing_blackboard_store(wd.as_deref(), sd.as_deref()).is_some() {
+            let snap = self.active_blackboard_snapshot();
+            if snap.backend != BlackboardBackendKind::None && !snap.is_empty() {
+                return BlackboardActivation::StoreActive;
+            }
+        }
+        BlackboardActivation::Standby
+    }
+
+    /// Returns whether Blackboard (`M04`, `M14`, or an active populated store) is enabled for the
+    /// active thread.
     #[must_use]
     pub fn is_m04_blackboard_enabled_for_active_thread(&self) -> bool {
-        let Some(tid) = self.active_thread_id.as_deref() else {
-            return self
-                .resolve_modules_for_context(ModuleScope::Global, None, None)
-                .into_iter()
-                .find(|m| m.spec.id == "m04_state_blackboard")
-                .is_some_and(|m| m.effective);
-        };
-        self.resolve_modules_for_context(ModuleScope::Session, None, Some(tid))
-            .into_iter()
-            .find(|m| m.spec.id == "m04_state_blackboard")
-            .is_some_and(|m| m.effective)
+        self.active_blackboard_activation().is_active()
     }
 
     /// Enables `m04_state_blackboard` for the active thread (or global scope if no thread exists).

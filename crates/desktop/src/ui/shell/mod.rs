@@ -559,6 +559,7 @@ pub(super) fn expanded_workspace_dock(
         RightDockTab::Files => file_preview == Some(true),
         RightDockTab::Diff => store.diff_review_expanded,
         RightDockTab::Blackboard => store.blackboard_expanded,
+        RightDockTab::FactCloud => store.fact_cloud_expanded,
         RightDockTab::Research => store.research_expanded,
         RightDockTab::ChildConversation => store.child_review_expanded,
         RightDockTab::Web => store.web_expanded,
@@ -598,6 +599,7 @@ impl Render for DesktopShell {
         let expanded_dock = expanded_workspace_dock(store, file_preview);
         let diff_review_expanded = expanded_dock == Some(RightDockTab::Diff);
         let blackboard_expanded = expanded_dock == Some(RightDockTab::Blackboard);
+        let fact_cloud_expanded = expanded_dock == Some(RightDockTab::FactCloud);
         let research_expanded = expanded_dock == Some(RightDockTab::Research);
         let child_review_expanded = expanded_dock == Some(RightDockTab::ChildConversation);
         let web_expanded = expanded_dock == Some(RightDockTab::Web);
@@ -664,6 +666,7 @@ impl Render for DesktopShell {
                 file_preview,
                 diff_review_expanded,
                 blackboard_expanded,
+                fact_cloud_expanded,
                 child_review_expanded,
                 research_expanded,
                 web_expanded,

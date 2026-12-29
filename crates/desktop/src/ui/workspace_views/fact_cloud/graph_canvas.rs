@@ -102,6 +102,7 @@ fn world_to_screen(pt: (f32, f32), pan: (f32, f32), zoom: f32) -> (f32, f32) {
 
 pub(super) fn render_relation_graph_canvas(
     app_state: &Entity<AppState>,
+    compact: bool,
     palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
@@ -233,8 +234,8 @@ pub(super) fn render_relation_graph_canvas(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .p_4()
-        .gap_2p5()
+        .when(compact, |el| el.p_2p5().gap_2())
+        .when(!compact, |el| el.p_4().gap_2p5())
         // Graph Toolbar
         .child(
             h_flex()
@@ -299,16 +300,18 @@ pub(super) fn render_relation_graph_canvas(
                     h_flex()
                         .items_center()
                         .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .child(tr(
-                                    locale,
-                                    "Drag nodes · Drag background to pan · Scroll to zoom",
-                                    "拖拽节点调位置 · 拖背景平移 · 滚轮缩放",
-                                )),
-                        )
+                        .when(!compact, |row| {
+                            row.child(
+                                div()
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Drag nodes · Drag background to pan · Scroll to zoom",
+                                        "拖拽节点调位置 · 拖背景平移 · 滚轮缩放",
+                                    )),
+                            )
+                        })
                         .child(
                             action_button(
                                 "fc-graph-zoom-out",

@@ -58,7 +58,8 @@ pub fn render_blackboard_panel(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let ui = store.blackboard_ui.clone();
-    let m04_enabled = store.is_m04_blackboard_enabled_for_active_thread();
+    let bb_activation = store.active_blackboard_activation();
+    let m04_enabled = bb_activation.is_active();
     let snapshot = store.active_blackboard_snapshot();
 
     let (core_count, working_count, _archive_count) = snapshot.layer_counts(ui.show_internal_keys);
@@ -210,11 +211,7 @@ pub fn render_blackboard_panel(
                                                     palette.text_muted
                                                 })
                                                 .truncate()
-                                                .child(if m04_enabled {
-                                                    tr(locale, "M04 Active", "M04 已启用")
-                                                } else {
-                                                    tr(locale, "M04 Standby", "M04 未启用")
-                                                }),
+                                                .child(bb_activation.status_label(locale)),
                                         ),
                                 ),
                         )

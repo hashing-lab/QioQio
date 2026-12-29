@@ -106,6 +106,12 @@ pub(super) struct SummaryOverview {
     pub(super) diff_active: bool,
     pub(super) files_active: bool,
     pub(super) terminal_active: bool,
+    pub(super) show_blackboard: bool,
+    pub(super) blackboard_active: bool,
+    pub(super) blackboard_count: usize,
+    pub(super) show_fact_cloud: bool,
+    pub(super) fact_cloud_active: bool,
+    pub(super) fact_cloud_count: usize,
     pub(super) backend: AgentBackend,
     pub(super) show_plugins: bool,
     pub(super) plugins_count: usize,
@@ -125,6 +131,12 @@ impl Default for SummaryOverview {
             diff_active: false,
             files_active: false,
             terminal_active: false,
+            show_blackboard: false,
+            blackboard_active: false,
+            blackboard_count: 0,
+            show_fact_cloud: false,
+            fact_cloud_active: false,
+            fact_cloud_count: 0,
             backend: AgentBackend::Native,
             show_plugins: false,
             plugins_count: 0,
@@ -198,6 +210,31 @@ impl SummaryOverview {
             .is_some_and(crate::state::research::ResearchPanelSnapshot::has_report);
         let research_sources = research_snap.as_ref().map_or(0, |s| s.sources.len());
 
+        let bb_activation = store.active_blackboard_activation();
+        let show_blackboard = bb_activation.is_active();
+        let blackboard_count = if show_blackboard {
+            let snap = store.active_blackboard_snapshot();
+            let (c, w, a) = snap.layer_counts(false);
+            let visible = c + w + a;
+            if visible > 0 {
+                visible
+            } else {
+                snap.entries.len()
+            }
+        } else {
+            0
+        };
+        let show_fact_cloud = store.is_fact_cloud_enabled_for_active_thread();
+        let fact_cloud_count = if show_fact_cloud {
+            store
+                .fact_cloud
+                .snapshot
+                .as_ref()
+                .map_or(0, |snap| snap.stats.total_facts)
+        } else {
+            0
+        };
+
         let mut overview = Self {
             owner: Some(thread.id.clone()),
             files: has_workspace || !indexed.is_empty() || has_diffs,
@@ -205,6 +242,15 @@ impl SummaryOverview {
             diff_active: store.right_dock_open && store.right_dock_tab == RightDockTab::Diff,
             files_active: store.right_dock_open && store.right_dock_tab == RightDockTab::Files,
             terminal_active: store.terminal_open,
+            show_blackboard,
+            blackboard_active: store.right_dock_open
+                && store.right_dock_tab == RightDockTab::Blackboard,
+            blackboard_count,
+            show_fact_cloud,
+            fact_cloud_active: (store.right_dock_open
+                && store.right_dock_tab == RightDockTab::FactCloud)
+                || store.primary_mode == crate::state::PrimaryMode::FactCloud,
+            fact_cloud_count,
             backend,
             show_plugins,
             plugins_count,

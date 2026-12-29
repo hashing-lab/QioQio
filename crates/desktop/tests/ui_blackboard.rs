@@ -557,3 +557,60 @@ fn ui_blackboard_live_mutation_unread_badge_and_chat_tool_jump(cx: &mut TestAppC
         Some("fact/live_key")
     );
 }
+
+#[gpui_kit::test]
+fn ui_blackboard_m14_scenario_and_populated_store_report_active(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // 1. Thread with `code-audit` scenario uses M14 Frontier Ledger (mutually exclusive with M04).
+    //    Blackboard MUST report M14Active and NEVER show the conflicting "Enable M04" button.
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+            th.scenario_id = Some("code-audit".to_owned());
+        }
+        s.open_blackboard_panel();
+    });
+    ui.render(cx);
+
+    assert_eq!(
+        ui.store_read(
+            cx,
+            qioqio_desktop::state::DesktopStore::active_blackboard_activation
+        ),
+        qioqio_desktop::state::BlackboardActivation::M14Active
+    );
+    assert!(ui.store_read(
+        cx,
+        qioqio_desktop::state::DesktopStore::is_m04_blackboard_enabled_for_active_thread
+    ));
+    ui.assert_visible(cx, "bb-panel-root");
+    ui.assert_absent(cx, "bb-enable-m04-btn");
+
+    // 2. Plain thread (no M04/M14 enabled) whose session dir already has populated blackboard.jsonl
+    //    (e.g. written via ACP MCP) MUST report StoreActive and show Summary Panel entry.
+    ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+            th.scenario_id = None;
+        }
+        assert!(s.save_blackboard_entry(
+            "audit:finding-1",
+            r#"{"severity":"Critical","title":"Auth bypass"}"#,
+            BlackboardLayer::Working,
+            BlackboardEntryKind::Finding,
+        ));
+    });
+    ui.seed_completed_turn(cx, "Inspect findings", "Findings saved to blackboard.");
+    ui.store_update(cx, |s| s.right_dock_open = false);
+    ui.render(cx);
+
+    assert_eq!(
+        ui.store_read(
+            cx,
+            qioqio_desktop::state::DesktopStore::active_blackboard_activation
+        ),
+        qioqio_desktop::state::BlackboardActivation::StoreActive
+    );
+    ui.assert_visible(cx, "summary-overview-blackboard");
+}

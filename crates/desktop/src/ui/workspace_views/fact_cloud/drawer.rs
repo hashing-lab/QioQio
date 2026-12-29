@@ -37,6 +37,7 @@ fn section_block(title: &str, body: String, mono: bool, pal: &DesktopPalette) ->
 pub(super) fn render_fact_detail_drawer(
     app_state: &Entity<AppState>,
     composer_input: &Entity<TextareaState>,
+    compact: bool,
     palette: &DesktopPalette,
     cx: &App,
 ) -> AnyElement {
@@ -118,7 +119,8 @@ pub(super) fn render_fact_detail_drawer(
             .join("\n")
     };
 
-    let st_close = app_state.clone();
+    let st_close_compact = app_state.clone();
+    let st_close_wide = app_state.clone();
     let st_approve = app_state.clone();
     let st_verify = app_state.clone();
     let st_promote = app_state.clone();
@@ -143,32 +145,74 @@ pub(super) fn render_fact_detail_drawer(
             .unwrap_or_default()
     );
 
-    v_flex()
-        .id("fc-detail-drawer")
-        .w(px(420.0))
-        .flex_shrink_0()
-        .h_full()
-        .bg(pal.bg_surface)
-        .border_l_1()
-        .border_color(pal.border_subtle)
+    let drawer_root = if compact {
+        v_flex()
+            .id("fc-detail-drawer")
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .h_full()
+            .bg(pal.bg_sidebar)
+    } else {
+        v_flex()
+            .id("fc-detail-drawer")
+            .w(px(420.0))
+            .flex_shrink_0()
+            .h_full()
+            .bg(pal.bg_surface)
+            .border_l_1()
+            .border_color(pal.border_subtle)
+    };
+
+    drawer_root
         // Drawer header
         .child(
             h_flex()
                 .w_full()
-                .px_4()
-                .py_3()
+                .px_3p5()
+                .py_2p5()
+                .gap_2()
                 .items_center()
                 .justify_between()
                 .border_b_1()
                 .border_color(pal.border_subtle)
-                .child(
+                .child(if compact {
+                    action_button(
+                        "fc-drawer-close",
+                        tr(locale, "Back to list", "返回列表"),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .icon(Icon::new(LucideIcon::ArrowLeft))
+                    .on_click(move |_, _, cx| {
+                        st_close_compact.update(cx, |s, cx| {
+                            s.store.select_fact_cloud_fact(None);
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element()
+                } else {
                     div()
+                        .min_w_0()
+                        .truncate()
                         .font_family(pal.mono_font_family)
                         .text_size(pal.fonts.micro)
                         .text_color(pal.text_muted)
-                        .child(f.id.clone()),
-                )
-                .child(
+                        .child(f.id.clone())
+                        .into_any_element()
+                })
+                .child(if compact {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(pal.mono_font_family)
+                        .text_size(pal.fonts.micro)
+                        .text_color(pal.text_muted)
+                        .child(f.id.clone())
+                        .into_any_element()
+                } else {
                     icon_button(
                         "fc-drawer-close",
                         LucideIcon::X,
@@ -176,12 +220,13 @@ pub(super) fn render_fact_detail_drawer(
                         palette,
                     )
                     .on_click(move |_, _, cx| {
-                        st_close.update(cx, |s, cx| {
+                        st_close_wide.update(cx, |s, cx| {
                             s.store.select_fact_cloud_fact(None);
                             cx.notify();
                         });
-                    }),
-                ),
+                    })
+                    .into_any_element()
+                }),
         )
         // Scrollable detail content
         .child(
@@ -299,6 +344,7 @@ pub(super) fn render_fact_detail_drawer(
                         });
                         st_insert.update(cx, |s, cx| {
                             s.store.primary_mode = PrimaryMode::Workspace;
+                            s.store.fact_cloud_expanded = false;
                             let loc = s.store.config.language.resolve();
                             s.store.push_toast(
                                 ToastLevel::Success,

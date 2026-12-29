@@ -12,7 +12,7 @@ use qioqio_facts::{
 use qioqio_plugins::m10_safety_guard::Redactor;
 use qioqio_profiles::QioqioHome;
 
-use crate::domain::ToastLevel;
+use crate::domain::{ModuleScope, RightDockTab, ToastLevel};
 use crate::i18n::{Locale, tr};
 
 use super::{DesktopStore, PrimaryMode};
@@ -43,6 +43,16 @@ impl FactCloudTab {
             Self::Graph => tr(locale, "Relation Graph", "关系图谱"),
             Self::Curations => tr(locale, "Curations & Aliases", "审计与别名"),
             Self::Scorecard => tr(locale, "Scorecard & Export", "记分卡与导出"),
+        }
+    }
+
+    pub fn short_label_for(self, locale: Locale) -> &'static str {
+        match self {
+            Self::Board => tr(locale, "Board", "看板"),
+            Self::Tree => tr(locale, "Tree", "路径"),
+            Self::Graph => tr(locale, "Graph", "图谱"),
+            Self::Curations => tr(locale, "Log", "审计"),
+            Self::Scorecard => tr(locale, "Export", "导出"),
         }
     }
 }
@@ -234,6 +244,33 @@ impl DesktopStore {
         if self.primary_mode != PrimaryMode::FactCloud {
             self.navigate_to_mode(PrimaryMode::FactCloud, timeline_scroll_y, false);
         }
+    }
+
+    /// Opens the Fact Cloud right-dock tab inside the workspace (side-by-side with chat)
+    /// and refreshes the live local snapshot.
+    pub fn open_fact_cloud_dock(&mut self) {
+        self.primary_mode = PrimaryMode::Workspace;
+        self.set_file_preview_expanded(false);
+        self.diff_review_expanded = false;
+        self.blackboard_expanded = false;
+        self.research_expanded = false;
+        self.child_review_expanded = false;
+        self.web_expanded = false;
+        self.right_dock_open = true;
+        self.right_dock_tab = RightDockTab::FactCloud;
+        self.refresh_fact_cloud_snapshot();
+    }
+
+    /// Returns whether `m15_fact_cloud` is currently enabled for the active thread (or global scope).
+    #[must_use]
+    pub fn is_fact_cloud_enabled_for_active_thread(&self) -> bool {
+        let modules = match self.active_thread_id.as_deref() {
+            Some(tid) => self.resolve_modules_for_context(ModuleScope::Session, None, Some(tid)),
+            None => self.resolve_modules_for_context(ModuleScope::Global, None, None),
+        };
+        modules
+            .iter()
+            .any(|m| m.spec.id == "m15_fact_cloud" && m.effective)
     }
 
     pub fn close_fact_cloud_explorer(&mut self) {

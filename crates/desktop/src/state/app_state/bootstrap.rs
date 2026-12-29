@@ -403,6 +403,7 @@ impl DesktopStore {
             right_tabs: Default::default(),
             diff_review_expanded: false,
             blackboard_expanded: false,
+            fact_cloud_expanded: false,
             child_review_expanded: false,
             blackboard_ui: BlackboardUiState::default(),
             research_expanded: false,
