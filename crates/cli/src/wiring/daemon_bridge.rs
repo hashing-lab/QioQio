@@ -164,6 +164,10 @@ impl ControllerDaemonBackend {
                             request_id: req_id.clone(),
                             prompt: format!("Approve tool '{}'?", request.tool_name),
                             high_risk_reason: request.reason,
+                            options: Vec::new(),
+                            default_option: None,
+                            high_risk: false,
+                            is_ask_user: false,
                         };
                         hitl_map
                             .lock()
@@ -174,12 +178,18 @@ impl ControllerDaemonBackend {
                     HitlUiRequest::AskUser { request, reply } => {
                         let item = PendingHitlItem {
                             request_id: req_id.clone(),
-                            prompt: request.question,
+                            prompt: request.question.clone(),
                             high_risk_reason: if request.options.is_empty() {
                                 "ask_user".to_owned()
                             } else {
                                 format!("options: {}", request.options.join(" | "))
                             },
+                            // Structured payload so attached clients render a real
+                            // multi-option AskUser card instead of a binary approval.
+                            options: request.options.clone(),
+                            default_option: request.default_option.clone(),
+                            high_risk: request.high_risk,
+                            is_ask_user: true,
                         };
                         hitl_map
                             .lock()

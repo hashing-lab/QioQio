@@ -68,6 +68,10 @@ fn bug_daemon_01_secrets_stored_as_the_value_of_a_sensitive_json_key_escape_reda
             request_id: "r".to_owned(),
             prompt: "run with password=hunter2hunter2?".to_owned(),
             high_risk_reason: "api_key=QUJDREVGR0hJSktMTU5PUFFSU1Q".to_owned(),
+            options: Vec::new(),
+            default_option: None,
+            high_risk: false,
+            is_ask_user: false,
         },
     ];
     let mut leaks = Vec::new();

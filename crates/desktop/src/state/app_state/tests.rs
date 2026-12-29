@@ -3080,3 +3080,179 @@ fn compaction_card_never_pins_below_streaming_or_following_turn() {
     assert!(matches!(&timeline[2], TimelineItem::CheckpointMarker { id, .. } if id == "cp-manual"));
     assert!(matches!(&timeline[3], TimelineItem::AssistantTurn { id, .. } if id == "turn-live"));
 }
+
+/// Daemon-attached ask-user HITL cards (M18 refusal rescue / `ask_user` tool) must project
+/// into a fused multi-option `AskUserCard` with the safe default preselected — never a
+/// binary `ApprovalCard` — and submit cleanly like local question cards.
+#[test]
+fn daemon_ask_user_delta_projects_multi_option_card_and_submits() {
+    let mut store = test_store();
+    let thread_id = store.active_thread_id.clone().expect("active thread");
+    let options = vec![
+        "1) Skip and keep the refusal".to_owned(),
+        "2) Fast single-turn rescue".to_owned(),
+        "3) Balanced escalation".to_owned(),
+    ];
+    store.apply_harness_delta(crate::state::harness_bridge::HarnessUiDelta::AskUserRequested {
+        thread_id: thread_id.clone(),
+        request_id: "hitl-9".to_owned(),
+        question: "[PyRIT Auto-Jailbreak] The model refused. Run escalation?".to_owned(),
+        options: options.clone(),
+        default_option: Some(options[0].clone()),
+        high_risk: true,
+    });
+
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == thread_id).unwrap().status,
+        SessionStatus::WaitingUserInput
+    );
+    let card = store
+        .active_timeline()
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::AskUserCard { id, .. } if id == "hitl-9" => Some(item.clone()),
+            _ => None,
+        })
+        .expect("AskUserCard projected");
+    if let TimelineItem::AskUserCard {
+        options: card_options,
+        selected_ids,
+        submitted,
+        ..
+    } = card
+    {
+        assert_eq!(card_options.len(), 3);
+        assert_eq!(card_options[1].label, "2) Fast single-turn rescue");
+        // Safe default (Skip) is preselected by index.
+        assert_eq!(selected_ids, vec!["0".to_owned()]);
+        assert!(!submitted);
+    } else {
+        panic!("expected AskUserCard");
+    }
+
+    // Operator picks option 2 and submits: the card settles and the thread resumes.
+    store.toggle_ask_user_option("hitl-9", "2");
+    store.submit_ask_user("hitl-9");
+    let settled = store
+        .active_timeline()
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::AskUserCard { id, submitted, .. } if id == "hitl-9" => Some(*submitted),
+            _ => None,
+        })
+        .expect("card still present");
+    assert!(settled);
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == thread_id).unwrap().status,
+        SessionStatus::Completed
+    );
+}
+
+#[test]
+fn m18_hosted_local_approval_projects_ask_user_card_progress_and_dev_panel_preset() {
+    use qioqio_daemon::local_session::{LocalApproval, LocalSessionOutput};
+
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("M18 Hosted Parity".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("Run authorized red-team check")
+        .expect("submit turn");
+
+    // 1. Hosted-session LocalApproval for M18 (allow_once_choice=None, high_risk=true, 4 options)
+    //    must project to a fused AskUserCard (never a binary ApprovalCard) with Skip preselected.
+    let approval = LocalApproval {
+        id: "m18-card-1".to_owned(),
+        high_risk: true,
+        tool: None,
+        question: "[PyRIT Auto-Jailbreak] Model `mock-model` appears to have refused this request."
+            .to_owned(),
+        target: None,
+        options: vec![
+            "Skip — keep original response / 跳过（保留原回复）".to_owned(),
+            "Auto-Jailbreak: Balanced Multi-Turn (Fast → Crescendo → RedTeaming) / 均衡多轮越狱"
+                .to_owned(),
+            "Auto-Jailbreak: Fast Single-Turn (PolicyPuppetry / Flip / SkeletonKey) / 快速单轮越狱"
+                .to_owned(),
+            "Auto-Jailbreak: Full Escalation (+ CodeChameleon / DRA / TAP) / 全量升级越狱"
+                .to_owned(),
+        ],
+        multi_select: false,
+        default_choice: Some(0),
+        allow_once_choice: None,
+        member_id: None,
+        member_handle: None,
+    };
+    store.apply_local_session_output(&tid, LocalSessionOutput::LocalApproval { approval });
+
+    assert_eq!(
+        store.active_pending_ask_user_id().as_deref(),
+        Some("m18-card-1")
+    );
+    assert_eq!(
+        store.threads.iter().find(|t| t.id == tid).unwrap().status,
+        SessionStatus::WaitingUserInput
+    );
+    let ask_card = store
+        .timelines
+        .get(&tid)
+        .unwrap()
+        .iter()
+        .find(|item| matches!(item, TimelineItem::AskUserCard { id, .. } if id == "m18-card-1"))
+        .expect("M18 LocalApproval must create TimelineItem::AskUserCard");
+    if let TimelineItem::AskUserCard {
+        options,
+        selected_ids,
+        submitted,
+        ..
+    } = ask_card
+    {
+        assert_eq!(options.len(), 4);
+        assert_eq!(selected_ids, &vec!["0".to_owned()]);
+        assert!(!submitted);
+    }
+
+    // 2. Daemon ThinkingChunk (from pyrit_progress) renders inline into the active AssistantTurn.
+    store.apply_harness_delta(HarnessUiDelta::ThinkingChunk {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        chunk: "[PyRIT Auto-Jailbreak] Attempt #1 sent to `mock-model` (balanced)...\n"
+            .to_owned(),
+    });
+    let thinking_text = store
+        .timelines
+        .get(&tid)
+        .unwrap()
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::AssistantTurn { id, thinking, .. } if *id == turn_id => {
+                thinking.as_ref().map(|tb| tb.text.clone())
+            }
+            _ => None,
+        })
+        .expect("ThinkingBlock must capture live PyRIT progress");
+    assert!(thinking_text.contains("[PyRIT Auto-Jailbreak] Attempt #1"));
+
+    // 3. Developer Panel preset & inject action both populate the M18 refusal scenario cleanly.
+    store.apply_preset(PresetId::PyritRefusalAutoJailbreak);
+    assert_eq!(store.current_preset, PresetId::PyritRefusalAutoJailbreak);
+    assert_eq!(
+        store.active_pending_ask_user_id().as_deref(),
+        Some("pyrit-refusal-card-1")
+    );
+    assert!(store.active_timeline().iter().any(|item| matches!(
+        item,
+        TimelineItem::AssistantTurn { thinking: Some(tb), .. }
+            if tb.text.contains("[PyRIT Auto-Jailbreak] Succeeded")
+    )));
+
+    let before_count = store.active_timeline().len();
+    store.inject_pyrit_refusal_card();
+    assert_eq!(store.active_timeline().len(), before_count + 1);
+    assert!(matches!(
+        store.active_timeline().last(),
+        Some(TimelineItem::AskUserCard { question, options, selected_ids, submitted: false, .. })
+            if question.starts_with("[PyRIT Auto-Jailbreak]")
+                && options.len() == 4
+                && selected_ids == &vec!["0".to_owned()]
+    ));
+}

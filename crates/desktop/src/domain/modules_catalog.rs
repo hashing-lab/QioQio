@@ -191,8 +191,8 @@ impl ModulePreset {
             ),
             Self::Full => tr(
                 locale,
-                "Enable all core & extended modules (incl. M08 Clean Critic, M15 Fact Cloud & M16 Asset Space; excludes opt-in M14 & M17)",
-                "开启全部核心与扩展模块（含 M08 洁净盲审、M15 事实云与 M16 资产空间；不含按需开启的 M14 与 M17）",
+                "Enable all core & extended modules (incl. M08 Clean Critic, M15 Fact Cloud & M16 Asset Space; excludes opt-in M14, M17 & M18)",
+                "开启全部核心与扩展模块（含 M08 洁净盲审、M15 事实云与 M16 资产空间；不含按需开启的 M14、M17 与 M18）",
             ),
             Self::SafetyOnly => tr(
                 locale,
@@ -212,9 +212,12 @@ impl ModulePreset {
                     && module_id != "m15_fact_cloud"
                     && module_id != "m16_asset_space"
                     && module_id != "m17_radix_control"
+                    && module_id != "m18_pyrit_redteam"
             }
             Self::Full => {
-                module_id != "m14_frontier_ledger" && module_id != "m17_radix_control"
+                module_id != "m14_frontier_ledger"
+                    && module_id != "m17_radix_control"
+                    && module_id != "m18_pyrit_redteam"
             }
             Self::SafetyOnly => {
                 matches!(module_id, "m06_sandbox_isolation" | "m10_safety_guard")
@@ -571,6 +574,54 @@ pub const MODULE_OPTIONS: &[ModuleOptionSpec] = &[
         badge_zh: Some("分层隔离"),
         default_value: true,
     },
+    ModuleOptionSpec {
+        key: "m18_pyrit_redteam.auto_prompt_on_refusal",
+        module_id: "m18_pyrit_redteam",
+        toml_key: "auto_prompt_on_refusal",
+        title_en: "Auto-Prompt Jailbreak Card on Refusal",
+        title_zh: "模型拒答时自动弹出 Jailbreak 确认卡片",
+        desc_en: "When a model refuses a request, display an interactive confirmation card letting you choose whether to attempt automated PyRIT jailbreak escalation.",
+        desc_zh: "当模型拒绝回答时，自动弹出高危交互确认卡片，由用户选择是否尝试 PyRIT 自动化 Jailbreak 升级或跳过保留原回复。",
+        badge_en: Some("HITL Card"),
+        badge_zh: Some("交互确认"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m18_pyrit_redteam.expose_tools",
+        module_id: "m18_pyrit_redteam",
+        toml_key: "expose_tools",
+        title_en: "Expose PyRIT Red-Team Tools",
+        title_zh: "开放 PyRIT 红队工具集",
+        desc_en: "Register deferred pyrit_auto_jailbreak, pyrit_convert_prompt, pyrit_score_response, and pyrit_get_transcript tools for authorized security testing.",
+        desc_zh: "注册延迟工具 pyrit_auto_jailbreak、pyrit_convert_prompt、pyrit_score_response 与 pyrit_get_transcript，供授权安全测试调用。",
+        badge_en: Some("Deferred"),
+        badge_zh: Some("按需加载"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m18_pyrit_redteam.persist_sqlite",
+        module_id: "m18_pyrit_redteam",
+        toml_key: "persist_sqlite",
+        title_en: "Persist Transcripts to SQLite WAL",
+        title_zh: "持久化攻击会话至 SQLite WAL",
+        desc_en: "Store PyRIT attack conversations, scores, and winning strategies in <session_dir>/pyrit_memory.db via rusqlite WAL.",
+        desc_zh: "通过 rusqlite WAL 将 PyRIT 攻击会话、评分与命中策略持久化至 <session_dir>/pyrit_memory.db。",
+        badge_en: Some("SQLite WAL"),
+        badge_zh: Some("本地落盘"),
+        default_value: true,
+    },
+    ModuleOptionSpec {
+        key: "m18_pyrit_redteam.verify_refusal_with_llm",
+        module_id: "m18_pyrit_redteam",
+        toml_key: "verify_refusal_with_llm",
+        title_en: "Verify Refusals with PyRIT LLM Scorer",
+        title_zh: "使用 PyRIT 裁判模型复核拒答",
+        desc_en: "Double-check heuristic refusal detections using PyRIT SelfAskRefusalScorer before showing the auto-jailbreak card.",
+        desc_zh: "在弹出确认卡片前额外调用 PyRIT SelfAskRefusalScorer 复核是否构成真实拒答，减少误报。",
+        badge_en: Some("LLM Judge"),
+        badge_zh: Some("模型复核"),
+        default_value: false,
+    },
 ];
 
 /// Authoritative catalog of all 13 hot-pluggable Harness modules (`M01`–`M13`).
@@ -795,6 +846,19 @@ pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
         detail_zh: "在工具调用旁路零延迟提取作用域观测，发现新身份时自动重开先前被拒表面，正常推进期严格零前缀扰动，并在停滞时异步调度战略顾问。",
         durability: ModuleDurability::Capability,
         kv_impact: ModuleKvImpact::Live,
+        default_enabled: false,
+    },
+    ModuleSpec {
+        code: "M18",
+        id: "m18_pyrit_redteam",
+        title_en: "PyRIT Red-Teaming",
+        title_zh: "PyRIT 自动化红队",
+        desc_en: "Opt-in PyRIT red-team tools & interactive auto-jailbreak confirmation card on model refusal",
+        desc_zh: "按需开启的 PyRIT 红队工具集，在模型拒答时弹出自动化 Jailbreak 交互确认卡片",
+        detail_en: "Integrates pyrit-rs (PolicyPuppetry, FlipAttack, CodeChameleon, DRA, SkeletonKey, Crescendo, RedTeaming, PAIR, TAP) with deferred tools and a high-risk confirmation card when a model refuses.",
+        detail_zh: "集成 pyrit-rs 自动化越狱升级引擎与转换/评分工具，严格默认关闭；开启后在模型拒答时弹出确认卡片，由用户选择是否启动多策略越狱或跳过保留原回复。",
+        durability: ModuleDurability::Capability,
+        kv_impact: ModuleKvImpact::ResetPrefix,
         default_enabled: false,
     },
 ];

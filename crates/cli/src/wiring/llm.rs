@@ -564,6 +564,55 @@ fn live_failover_target(
     Ok(FailoverTarget::new(provider).with_model_override(qualified_model))
 }
 
+/// Builds a dedicated live attacker provider for M18
+/// (`plugins.config.m18_pyrit_redteam.attacker_model`) when the selector targets a different
+/// provider (`"provider/model"`), mirroring `live_failover_target`'s cross-provider auth and
+/// endpoint resolution. Returns `Ok(None)` for model-only or same-provider selectors (the
+/// primary session provider handle is reused with a model override, as before).
+pub(crate) fn build_pyrit_attacker_provider(
+    profile: &ProfileConfig,
+    attacker_model: &str,
+) -> Result<Option<(Arc<dyn LlmProvider>, String)>> {
+    let Some((provider, model)) = attacker_model.split_once('/') else {
+        return Ok(None);
+    };
+    let model = model.trim();
+    if model.is_empty() {
+        bail!("missing model after provider '{provider}' in attacker_model");
+    }
+    let provider = canonical_provider_name(provider);
+    if provider == canonical_provider_name(&profile.model.provider) {
+        return Ok(None);
+    }
+    let home = (!cfg!(test)).then(|| QioqioHome::resolve(None));
+    let env = (!cfg!(test)).then(ScannerEnv::from_env);
+    let stored_auth = env
+        .as_ref()
+        .map(|env| resolve_provider_auth(home.as_deref(), &provider, env))
+        .transpose()?
+        .flatten();
+    let builtin = is_known_genai_adapter(&provider) || provider == "codex";
+    if !(builtin || stored_auth.is_some()) {
+        bail!("no credentials configured for cross-provider attacker_model '{attacker_model}'");
+    }
+    let mut cfg =
+        genai_config_for_provider(profile, &provider, |var| std::env::var(var).ok(), stored_auth)?;
+    let endpoint = cfg
+        .default_endpoint
+        .get_or_insert_with(EndpointOverride::new);
+    if !builtin && endpoint.base_url.is_none() {
+        bail!("no endpoint configured for attacker provider '{provider}'");
+    }
+    let adapter = endpoint
+        .adapter_kind
+        .as_deref()
+        .unwrap_or_else(|| builtin_adapter(&provider));
+    let qualified_model = format!("{adapter}::{model}");
+    endpoint.model_override = Some(model.to_owned());
+    let provider_handle = build_live_provider(cfg)?;
+    Ok(Some((provider_handle, qualified_model)))
+}
+
 fn build_live_pool(
     profile: &ProfileConfig,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,

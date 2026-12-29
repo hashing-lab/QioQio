@@ -40,6 +40,7 @@ pub(crate) mod model_override;
 pub mod orchestration;
 pub mod plugin_configs;
 pub mod profile;
+pub mod redteam_cmd;
 pub mod reflect_cmd;
 pub mod remote_cmd;
 pub mod schedule_cmd;
@@ -86,6 +87,7 @@ pub use blackboard::{exec_bb, exec_bb_mcp};
 pub use capabilities_cmd::{exec_mcp_cli, exec_skill_cli, format_capabilities_cli_text};
 pub use harness_mcp::exec_harness_mcp;
 pub use fact_cmd::{exec_fact, exec_fact_mcp};
+pub use redteam_cmd::{exec_pyrit_mcp, exec_redteam, format_redteam_cli_text};
 pub(crate) use blackboard::{open_blackboard_store, resolve_blackboard_path};
 pub(crate) use commands::compute_replay_stats;
 pub use commands::{

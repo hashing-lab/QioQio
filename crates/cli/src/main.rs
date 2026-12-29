@@ -349,6 +349,23 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
         Some(Commands::FactMcp(args)) => {
             wiring::exec_fact_mcp(args).await?;
         }
+        Some(Commands::Redteam(args)) => {
+            let as_json = match &args.command {
+                commands::RedteamSubcommand::Run(r) => r.json,
+                commands::RedteamSubcommand::Convert(c) => c.json,
+                commands::RedteamSubcommand::Score(s) => s.json,
+                commands::RedteamSubcommand::List(l) => l.json,
+            };
+            let val = wiring::exec_redteam(args).await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&val)?);
+            } else {
+                println!("{}", wiring::format_redteam_cli_text(&val));
+            }
+        }
+        Some(Commands::PyritMcp(args)) => {
+            wiring::exec_pyrit_mcp(*args).await?;
+        }
         Some(Commands::Asset(args)) => {
             let val = wiring::exec_asset(*args).await?;
             println!("{}", serde_json::to_string_pretty(&val)?);

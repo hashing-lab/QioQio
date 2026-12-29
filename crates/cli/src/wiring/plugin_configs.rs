@@ -1109,6 +1109,87 @@ pub(crate) fn build_m17_plugin_with(
     plugin
 }
 
+pub(crate) fn build_m18_plugin(
+    profile: &ProfileConfig,
+    hitl: Arc<dyn qioqio_plugins::m10_safety_guard::HitlApprover>,
+    session_dir: Option<&Path>,
+    redactor: Option<Arc<qioqio_plugins::m10_safety_guard::Redactor>>,
+    egress_policy: qioqio_tools::WebEgressPolicy,
+) -> Arc<qioqio_plugins::PyritRedteamPlugin> {
+    let defaults = qioqio_profiles::M18PyritRedteamConfig::default();
+    let m18 = profile
+        .plugins
+        .config
+        .m18_pyrit_redteam
+        .as_ref()
+        .unwrap_or(&defaults);
+    let default_preset = qioqio_plugins::PyritPresetKind::parse_str(&m18.default_preset)
+        .unwrap_or(qioqio_plugins::PyritPresetKind::Balanced);
+    let refusal_detection_mode =
+        qioqio_plugins::RefusalDetectionMode::parse_str(&m18.refusal_detection_mode)
+            .unwrap_or(qioqio_plugins::RefusalDetectionMode::Hybrid);
+    let cfg = qioqio_plugins::PyritRedteamConfig {
+        auto_prompt_on_refusal: m18.auto_prompt_on_refusal,
+        default_preset,
+        refusal_detection_mode,
+        verify_refusal_with_llm: m18.verify_refusal_with_llm,
+        expose_tools: m18.expose_tools,
+        deferred_tools: m18.deferred_tools,
+        persist_sqlite: m18.persist_sqlite,
+        db_path: m18
+            .db_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from),
+        max_turns: m18.max_turns.max(1),
+        max_backtracks: m18.max_backtracks,
+        tap_width: m18.tap_width.max(1),
+        tap_depth: m18.tap_depth.max(1),
+        tap_branching: m18.tap_branching.max(1),
+        attacker_model: m18
+            .attacker_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    };
+    let attacker_model = cfg
+        .attacker_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let plugin = qioqio_plugins::PyritRedteamPlugin::with_options(
+        cfg,
+        hitl,
+        session_dir.map(Path::to_path_buf),
+        redactor,
+    );
+    // Explicit external PyRIT targets are scope-checked against the same session web
+    // egress policy as web_fetch (Offline / ScopedWhitelist / GuardedPublic).
+    plugin.set_egress_policy(egress_policy);
+    // Cross-provider `attacker_model = "provider/model"` resolves a dedicated attacker
+    // provider (own auth + endpoint); model-only / same-provider selectors keep reusing
+    // the primary session provider with a model override.
+    if let Some(attacker_model) = attacker_model
+        && let Some((provider, model)) =
+            match super::llm::build_pyrit_attacker_provider(profile, &attacker_model) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed building cross-provider PyRIT attacker provider; reusing primary session provider"
+                    );
+                    None
+                }
+            }
+    {
+        plugin.set_attacker_provider(provider, model);
+    }
+    Arc::new(plugin)
+}
+
 fn parse_bool_env(get_env: &impl Fn(&str) -> Option<String>, key: &str) -> Option<bool> {
     get_env(key).and_then(|raw| match raw.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),

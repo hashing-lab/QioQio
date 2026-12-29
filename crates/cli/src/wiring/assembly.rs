@@ -34,6 +34,7 @@ use qioqio_plugins::m12_temporary_scaffolds::{
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_plugins::m17_radix_control::RadixControlPlugin;
+use qioqio_plugins::m18_pyrit_redteam::PyritRedteamPlugin;
 use qioqio_plugins::state_bridge::{
     AssetSyncProvider, BridgeSinkRecord, BridgeSinkReport, CompactionFatigueCounter,
     DigestAnchorProvider, FactRecallProvider, FrontierSinkHandle, PauseState, StopGateProvider,
@@ -65,7 +66,8 @@ use super::plugin_configs::{
     resolve_session_writable_dirs,
     build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
-    build_m16_plugin, build_m17_plugin, build_semantic_sieve_handle, regex_escape_pattern,
+    build_m16_plugin, build_m17_plugin, build_m18_plugin, build_semantic_sieve_handle,
+    regex_escape_pattern,
 };
 pub(crate) use super::plugin_configs::grant_profile_path_scopes;
 use super::profile::resolve_builtin_skills_dir;
@@ -262,6 +264,7 @@ pub(crate) struct AssembledPlugins {
     pub asset_space: Option<Arc<qioqio_plugins::AssetSpacePlugin>>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub radix_control: Option<Arc<RadixControlPlugin>>,
+    pub pyrit_redteam: Option<Arc<PyritRedteamPlugin>>,
     #[allow(dead_code)]
     pub pause_tx: tokio::sync::watch::Sender<PauseState>,
     pub frontier_worker_static_prefix: String,
@@ -450,6 +453,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
     let mut fact_cloud_opt: Option<Arc<qioqio_plugins::FactCloudPlugin>> = None;
     let mut asset_space_opt: Option<Arc<qioqio_plugins::AssetSpacePlugin>> = None;
     let mut radix_control_opt: Option<Arc<RadixControlPlugin>> = None;
+    let mut pyrit_redteam_opt: Option<Arc<PyritRedteamPlugin>> = None;
     let mut deterministic_verifier_opt: Option<Arc<DeterministicVerifierPlugin>> = None;
     let mut orchestrator_opt: Option<Arc<MultiAgentOrchestratorPlugin>> = None;
     let mut model_router_opt: Option<Arc<ModelRouterPlugin>> = None;
@@ -943,6 +947,26 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     Err(arc) => arc,
                 };
                 radix_control_opt = Some(Arc::clone(&plugin));
+                mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
+            }
+            "m18_pyrit_redteam" => {
+                let m18_redactor = safety_guard_opt.as_ref().map(|sg| sg.shared_redactor());
+                let plugin = build_m18_plugin(
+                    profile,
+                    Arc::clone(&hitl),
+                    session_dir,
+                    m18_redactor,
+                    build_web_tools_config(profile).egress_policy,
+                );
+                if let Some(ref rev_llm) = reviewer_llm {
+                    let default_model = super::exec_run::effective_model_for_role(
+                        profile,
+                        &profile.scenario.default_role,
+                    )
+                    .unwrap_or_else(|| profile.model.default_model.clone());
+                    plugin.set_llm_provider(Arc::clone(rev_llm), default_model);
+                }
+                pyrit_redteam_opt = Some(Arc::clone(&plugin));
                 mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
             }
             "m05_context_hygiene" => {
@@ -1676,6 +1700,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         fact_cloud: fact_cloud_opt,
         asset_space: asset_space_opt,
         radix_control: radix_control_opt,
+        pyrit_redteam: pyrit_redteam_opt,
         pause_tx,
         frontier_worker_static_prefix: baked.static_prefix,
         forced_skill_iron_rules: baked.iron_rules,

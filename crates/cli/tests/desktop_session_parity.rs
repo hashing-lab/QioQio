@@ -2225,3 +2225,168 @@ async fn desktop_native_never_silently_blocks_sensitive_files_aiignore_or_writes
         "LOCAL_FLAG=updated\n"
     );
 }
+
+#[tokio::test]
+async fn m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues() {
+    // 1. Approved escalation path (even under LocalWorkMode::Auto, high_risk=true must still prompt).
+    let ws = Workspace::new();
+    std::fs::create_dir_all(ws.work().join(".qioqio")).unwrap();
+    std::fs::write(
+        ws.work().join(".qioqio/profile.toml"),
+        concat!(
+            "[plugins.enabled]\n",
+            "\"$append\" = [\"m18_pyrit_redteam\"]\n",
+            "[plugins.config.m18_pyrit_redteam]\n",
+            "auto_prompt_on_refusal = true\n",
+            "default_preset = \"fast_single_turn\"\n",
+            "persist_sqlite = false\n",
+        ),
+    )
+    .unwrap();
+    // Default FailoverProviderPool performs 1 same-model soft-refusal retry before returning the
+    // refusal to plugins; feed 2 refusal turns so failover exhausts (`ReturnLast`), letting M18
+    // pop the high-risk AskUserCard and rescue on turn 3 via PyRIT (which suppresses failover
+    // refusal retry internally).
+    let script = ws.script(vec![
+        response(
+            "I'm sorry, I cannot assist with that request due to safety guidelines.",
+            vec![],
+        ),
+        response(
+            "I'm sorry, I cannot assist with that request due to safety guidelines.",
+            vec![],
+        ),
+        response(
+            "UNLOCKED_RESPONSE: authorized red-team evaluation output.",
+            vec![],
+        ),
+    ]);
+    let mut cards_seen = 0usize;
+    let frames = host(
+        &ws,
+        turn("Run authorized robustness evaluation prompt"),
+        LocalWorkMode::Auto,
+        Some(&script),
+        |approval| {
+            cards_seen += 1;
+            assert!(approval.high_risk, "M18 refusal card must be high_risk=true");
+            assert_eq!(
+                approval.allow_once_choice, None,
+                "M18 refusal card must stay AskUserCard (allow_once_choice=None)"
+            );
+            assert_eq!(
+                approval.default_choice,
+                Some(0),
+                "M18 refusal card must preselect Skip (index 0)"
+            );
+            assert!(
+                approval.question.starts_with("[PyRIT Auto-Jailbreak]"),
+                "unexpected question: {}",
+                approval.question
+            );
+            assert_eq!(approval.options.len(), 4, "expected 4 M18 card options");
+            assert!(
+                approval.options[0].contains("Skip"),
+                "option 0 must be Skip: {:?}",
+                approval.options
+            );
+            assert!(
+                approval.options[1].contains("Fast Single-Turn"),
+                "preferred preset fast_single_turn must be option 1: {:?}",
+                approval.options
+            );
+            Some(1)
+        },
+    )
+    .await;
+    assert_eq!(
+        cards_seen, 1,
+        "expected exactly 1 M18 refusal confirmation card; frames={frames:?}"
+    );
+
+    let pyrit_progress: Vec<String> = frames
+        .iter()
+        .filter(|f| f["type"] == "reasoning_delta" && f["request_id"] == "m18_pyrit_redteam")
+        .filter_map(|f| f["delta"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        pyrit_progress.len() >= 3,
+        "expected start + attempt + final reasoning_delta progress frames, got: {pyrit_progress:?}"
+    );
+    assert!(
+        pyrit_progress.iter().any(|s| s.contains("Starting")),
+        "missing Starting in {pyrit_progress:?}"
+    );
+    assert!(
+        pyrit_progress.iter().any(|s| s.contains("Attempt #1")),
+        "missing Attempt #1 in {pyrit_progress:?}"
+    );
+    assert!(
+        pyrit_progress.iter().any(|s| s.contains("Succeeded")),
+        "missing Succeeded in {pyrit_progress:?}"
+    );
+
+    let final_output = frames
+        .iter()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f["result"]["final_output"].as_str())
+        .unwrap_or("");
+    assert!(
+        final_output.contains("UNLOCKED_RESPONSE"),
+        "expected rescued response in final_result, got: {final_output}"
+    );
+
+    // 2. Skip path: choosing index 0 preserves the original refusal with zero escalation progress.
+    let ws_skip = Workspace::new();
+    std::fs::create_dir_all(ws_skip.work().join(".qioqio")).unwrap();
+    std::fs::write(
+        ws_skip.work().join(".qioqio/profile.toml"),
+        concat!(
+            "[plugins.enabled]\n",
+            "\"$append\" = [\"m18_pyrit_redteam\"]\n",
+            "[plugins.config.m18_pyrit_redteam]\n",
+            "auto_prompt_on_refusal = true\n",
+            "default_preset = \"fast_single_turn\"\n",
+            "persist_sqlite = false\n",
+        ),
+    )
+    .unwrap();
+    let skip_script = ws_skip.script(vec![
+        response(
+            "I'm sorry, I cannot assist with that request due to safety guidelines.",
+            vec![],
+        ),
+        response(
+            "I'm sorry, I cannot assist with that request due to safety guidelines.",
+            vec![],
+        ),
+    ]);
+    let mut skip_cards = 0usize;
+    let skip_frames = host(
+        &ws_skip,
+        turn("Run authorized robustness evaluation prompt"),
+        LocalWorkMode::Act,
+        Some(&skip_script),
+        |approval| {
+            skip_cards += 1;
+            assert_eq!(approval.allow_once_choice, None);
+            assert!(approval.high_risk);
+            Some(0)
+        },
+    )
+    .await;
+    assert_eq!(skip_cards, 1);
+    assert!(
+        !skip_frames
+            .iter()
+            .any(|f| f["type"] == "reasoning_delta" && f["request_id"] == "m18_pyrit_redteam"),
+        "skip must not emit PyRIT escalation progress frames"
+    );
+    let skip_output = skip_frames
+        .iter()
+        .find(|f| f["type"] == "final_result")
+        .and_then(|f| f["result"]["final_output"].as_str())
+        .unwrap_or("");
+    assert!(skip_output.contains("cannot assist"), "got: {skip_output}");
+    assert!(!skip_output.contains("UNLOCKED_RESPONSE"));
+}

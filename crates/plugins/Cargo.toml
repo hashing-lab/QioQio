@@ -20,6 +20,7 @@ async-trait = { workspace = true }
 chrono = { workspace = true }
 fs2 = { workspace = true }
 globset = { workspace = true }
+pyrit = { workspace = true }
 regex = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }

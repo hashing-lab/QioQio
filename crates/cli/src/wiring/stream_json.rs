@@ -249,6 +249,20 @@ pub(crate) fn write_persisted_event(
                     "delta": delta,
                 }))?;
             }
+            "pyrit_progress" if !content.is_empty() => {
+                let redacted = redactor.redact_str(&content);
+                let delta = if redacted.ends_with('\n') {
+                    redacted
+                } else {
+                    format!("{redacted}\n")
+                };
+                write_line(&json!({
+                    "type": "reasoning_delta",
+                    "request_id": executor_id,
+                    "attempt": 0,
+                    "delta": delta,
+                }))?;
+            }
             "subagent_progress" => {
                 if let Ok(step) = content.parse::<usize>() {
                     write_line(&json!({

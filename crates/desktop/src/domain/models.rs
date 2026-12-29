@@ -1496,6 +1496,7 @@ pub enum PresetId {
     PendingStandardApproval,
     PendingHighRiskApproval,
     ClarifyingQuestion,
+    PyritRefusalAutoJailbreak,
     PlanModeReview,
     MultiFileDiffAndCheckpoints,
     ErrorRateLimitRecovery,
@@ -1503,13 +1504,14 @@ pub enum PresetId {
 }
 
 impl PresetId {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::IdleWorkspace,
         Self::ActiveStreamingTurn,
         Self::ToolExecutionStorm,
         Self::PendingStandardApproval,
         Self::PendingHighRiskApproval,
         Self::ClarifyingQuestion,
+        Self::PyritRefusalAutoJailbreak,
         Self::PlanModeReview,
         Self::MultiFileDiffAndCheckpoints,
         Self::ErrorRateLimitRecovery,
@@ -1532,6 +1534,9 @@ impl PresetId {
                 tr(locale, "Pending High-Risk Approval", "待确认高危审批")
             }
             Self::ClarifyingQuestion => tr(locale, "Clarifying Question (AskUser)", "澄清提问卡片"),
+            Self::PyritRefusalAutoJailbreak => {
+                tr(locale, "PyRIT Refusal Auto-Jailbreak", "PyRIT 拒答自动越狱")
+            }
             Self::PlanModeReview => tr(locale, "Plan Mode Review", "规划方案评审"),
             Self::MultiFileDiffAndCheckpoints => {
                 tr(locale, "Multi-File Diff & Checkpoints", "多文件变更与检查点")
@@ -1578,6 +1583,11 @@ impl PresetId {
                 locale,
                 "Interactive multi-option AskUser clarification card",
                 "可交互多选项 AskUser 澄清提问卡片",
+            ),
+            Self::PyritRefusalAutoJailbreak => tr(
+                locale,
+                "M18 live jailbreak progress log & 4-option refusal confirmation AskUserCard",
+                "M18 拒答越狱实时进度日志与 4 选项高危确认 AskUserCard",
             ),
             Self::PlanModeReview => tr(
                 locale,

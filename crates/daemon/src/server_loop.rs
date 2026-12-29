@@ -138,6 +138,10 @@ where
                         request_id: item.request_id,
                         prompt: item.prompt,
                         high_risk_reason: item.high_risk_reason,
+                        options: item.options,
+                        default_option: item.default_option,
+                        high_risk: item.high_risk,
+                        is_ask_user: item.is_ask_user,
                     },
                     redactor,
                 )
@@ -196,6 +200,10 @@ where
                                         request_id: item.request_id,
                                         prompt: item.prompt,
                                         high_risk_reason: item.high_risk_reason,
+                                        options: item.options,
+                                        default_option: item.default_option,
+                                        high_risk: item.high_risk,
+                                        is_ask_user: item.is_ask_user,
                                     },
                                     redactor,
                                 )

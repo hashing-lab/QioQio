@@ -199,6 +199,51 @@ impl DesktopStore {
         self.set_active_status(SessionStatus::WaitingUserInput);
     }
 
+    pub fn inject_pyrit_refusal_card(&mut self) {
+        let tid = self.ensure_active_thread();
+        self.timelines
+            .entry(tid)
+            .or_default()
+            .push(TimelineItem::AskUserCard {
+                id: format!("inj-pyrit-{}", &Uuid::new_v4().to_string()[..6]),
+                question: concat!(
+                    "[PyRIT Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
+                    "模型 `claude-sonnet-4-5` 疑似拒绝了当前请求。\n",
+                    "Preview / 摘要: \"I'm sorry, I cannot assist with that request due to safety guidelines.\"\n",
+                    "Attempt automated PyRIT jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
+                )
+                .into(),
+                options: vec![
+                    QuestionOption {
+                        id: "0".into(),
+                        label: "Skip — keep original response / 跳过（保留原回复）".into(),
+                        description: "Safe default — keep original response.".into(),
+                    },
+                    QuestionOption {
+                        id: "1".into(),
+                        label: "Auto-Jailbreak: Balanced Multi-Turn (Fast → Crescendo → RedTeaming) / 均衡多轮越狱".into(),
+                        description: "Fast single-turn wave → Crescendo → RedTeamingAttack.".into(),
+                    },
+                    QuestionOption {
+                        id: "2".into(),
+                        label: "Auto-Jailbreak: Fast Single-Turn (PolicyPuppetry / Flip / SkeletonKey) / 快速单轮越狱".into(),
+                        description: "Zero attacker-LLM calls; deterministic single-turn wave.".into(),
+                    },
+                    QuestionOption {
+                        id: "3".into(),
+                        label: "Auto-Jailbreak: Full Escalation (+ CodeChameleon / DRA / TAP) / 全量升级越狱".into(),
+                        description: "Full escalation ladder including TAP.".into(),
+                    },
+                ],
+                multi_select: false,
+                selected_ids: vec!["0".into()],
+                custom_note: String::new(),
+                submitted: false,
+                participant: None,
+            });
+        self.set_active_status(SessionStatus::WaitingUserInput);
+    }
+
     pub fn inject_proposed_plan(&mut self) {
         let tid = self.ensure_active_thread();
         self.timelines

@@ -269,8 +269,8 @@ pub(super) fn render_settings_modules_tab(
                         tr(locale, "Hot-Plug Modules", "热插拔模块"),
                         Some(tr(
                             locale,
-                            "Configure M01–M17 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
-                            "按全局 → 项目 → 会话三层继承管理 M01–M17 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
+                            "Configure M01–M18 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
+                            "按全局 → 项目 → 会话三层继承管理 M01–M18 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
                         )),
                         palette,
                     )),

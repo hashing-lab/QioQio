@@ -772,8 +772,10 @@ impl HarnessPlugin for SafetyGuardPlugin {
         } else {
             None
         };
-        let web_egress_retry = if matches!(tool_name.as_str(), "web_fetch" | "web_search")
-            && self.config.escalate_policy_blocks_to_hitl
+        let web_egress_retry = if matches!(
+            tool_name.as_str(),
+            "web_fetch" | "web_search" | "pyrit_auto_jailbreak"
+        ) && self.config.escalate_policy_blocks_to_hitl
         {
             Some((call.clone(), next.clone()))
         } else {
@@ -843,6 +845,34 @@ impl HarnessPlugin for SafetyGuardPlugin {
                 if resp.approved {
                     out = qioqio_tools::web::with_approved_egress_url(
                         "web_search".to_owned(),
+                        web_next.call(web_call),
+                    )
+                    .await?;
+                }
+            } else if web_call.name == "pyrit_auto_jailbreak"
+                && out.content.starts_with("egress policy blocked ")
+                && let Some(raw_url) =
+                    crate::m18_pyrit_redteam::extract_external_target_url(&web_call.arguments)
+            {
+                let resp = self
+                    .hitl
+                    .request_approval(ApprovalRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        tool_name: "pyrit_auto_jailbreak".to_owned(),
+                        arguments: web_call.arguments.clone(),
+                        reason: format!(
+                            "High-risk action: pyrit_auto_jailbreak against external target '{raw_url}' was blocked by egress policy ({}). Allow once?",
+                            out.content
+                        ),
+                    })
+                    .await?;
+                if resp.approved {
+                    let approved_url = qioqio_tools::web::parse_and_validate_url_syntax(&raw_url)
+                        .map(|u| u.to_string())
+                        .unwrap_or_else(|_| raw_url.to_owned());
+                    out = qioqio_tools::web::with_approved_egress_url(
+                        approved_url,
                         web_next.call(web_call),
                     )
                     .await?;

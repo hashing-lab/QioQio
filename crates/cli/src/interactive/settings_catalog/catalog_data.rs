@@ -134,7 +134,7 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         kv_impact: KvCacheImpact::Live,
         durability: None,
     },
-    // 2. Harness Hot-Plug Modules (M01-M17)
+    // 2. Harness Hot-Plug Modules (M01-M18)
     SettingEntryMeta {
         id: "m01_exact_search",
         aliases: &["m01"],
@@ -553,6 +553,61 @@ pub const SETTINGS_CATALOG: &[SettingEntryMeta] = &[
         kv_impact: KvCacheImpact::Live,
         durability: Some(DurabilityBadge::Capability),
     },
+    SettingEntryMeta {
+        id: "m18_pyrit_redteam",
+        aliases: &["m18", "pyrit_redteam", "pyrit", "redteam", "jailbreak"],
+        section: SettingsSection::Plugins,
+        title_en: "M18 PyRIT Red-Teaming",
+        title_zh: "M18 PyRIT 自动化红队",
+        desc_en: "Opt-in PyRIT red-team toolset & interactive auto-jailbreak card on model refusal",
+        desc_zh: "按需开启的 PyRIT 自动化红队工具集，并在模型拒答时弹出自动化 Jailbreak 确认卡片",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m18.auto_prompt_on_refusal",
+        aliases: &["auto_prompt_on_refusal"],
+        section: SettingsSection::Plugins,
+        title_en: "M18 · Auto-Prompt On Refusal",
+        title_zh: "M18 · 拒答自动弹卡",
+        desc_en: "Pop the interactive auto-jailbreak confirmation card when a refusal is detected",
+        desc_zh: "检测到模型拒答时自动弹出自动化 Jailbreak 确认卡片",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m18.expose_tools",
+        aliases: &["expose_tools"],
+        section: SettingsSection::Plugins,
+        title_en: "M18 · Expose PyRIT Tools",
+        title_zh: "M18 · 注册 PyRIT 工具",
+        desc_en: "Register the 4 deferred pyrit_* tools for the model",
+        desc_zh: "向模型注册 4 个延迟加载的 pyrit_* 工具",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m18.persist_sqlite",
+        aliases: &["persist_sqlite"],
+        section: SettingsSection::Plugins,
+        title_en: "M18 · Persistent SQLite Memory",
+        title_zh: "M18 · SQLite 持久记忆",
+        desc_en: "Persist PyRIT attack transcripts in the session's WAL pyrit_memory.db",
+        desc_zh: "将 PyRIT 攻击记录持久化到会话 WAL pyrit_memory.db",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
+    SettingEntryMeta {
+        id: "m18.verify_refusal_with_llm",
+        aliases: &["verify_refusal_with_llm"],
+        section: SettingsSection::Plugins,
+        title_en: "M18 · LLM Refusal Verification",
+        title_zh: "M18 · LLM 拒答复核",
+        desc_en: "Confirm heuristic refusals with a PyRIT SelfAskRefusalScorer pass",
+        desc_zh: "用 PyRIT SelfAskRefusalScorer 复核启发式拒答判定",
+        kv_impact: KvCacheImpact::ResetPrefix,
+        durability: Some(DurabilityBadge::Capability),
+    },
     // 3. Pluggable Infrastructure & Role Executors
     SettingEntryMeta {
         id: "sandbox_backend",
@@ -696,6 +751,9 @@ pub fn resolve_plugin_id(raw: &str) -> Option<&'static str> {
         "m15" | "m15_fact_cloud" | "fact_cloud" | "openfact" => Some("m15_fact_cloud"),
         "m16" | "m16_asset_space" | "asset_space" | "assets" => Some("m16_asset_space"),
         "m17" | "m17_radix_control" | "radix_control" | "radix" => Some("m17_radix_control"),
+        "m18" | "m18_pyrit_redteam" | "pyrit_redteam" | "pyrit" | "redteam" | "jailbreak" => {
+            Some("m18_pyrit_redteam")
+        }
         _ => None,
     }
 }
@@ -709,7 +767,8 @@ pub fn plugin_durability(plugin_id: &str) -> DurabilityBadge {
         | "m13_output_compressor"
         | "m15_fact_cloud"
         | "m16_asset_space"
-        | "m17_radix_control" => DurabilityBadge::Capability,
+        | "m17_radix_control"
+        | "m18_pyrit_redteam" => DurabilityBadge::Capability,
         "m12_temporary_scaffolds" => DurabilityBadge::Scaffold,
         _ => DurabilityBadge::Substrate,
     }

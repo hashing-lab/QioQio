@@ -99,9 +99,29 @@ fn format_server_frame(frame: &ServerFrame) -> Option<String> {
             request_id,
             prompt,
             high_risk_reason,
-        } => Some(format!(
-            "[HITL:{request_id}] {prompt} ({high_risk_reason}) — /approve {request_id} | /deny {request_id}"
-        )),
+            options,
+            is_ask_user,
+            ..
+        } => {
+            if *is_ask_user && !options.is_empty() {
+                Some(format!(
+                    "[HITL:{request_id}] {prompt}\n  {}\n  answer: /approve {request_id} <option text or free reply> | skip: /deny {request_id}",
+                    options
+                        .iter()
+                        .map(|o| format!("- {o}"))
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
+                ))
+            } else if *is_ask_user {
+                Some(format!(
+                    "[HITL:{request_id}] {prompt} — reply: /approve {request_id} <your answer> | /deny {request_id}"
+                ))
+            } else {
+                Some(format!(
+                    "[HITL:{request_id}] {prompt} ({high_risk_reason}) — /approve {request_id} | /deny {request_id}"
+                ))
+            }
+        }
         ServerFrame::ActionableAlert {
             kind,
             message,
@@ -179,17 +199,27 @@ async fn handle_attach_line(
         return Ok(false);
     }
     if let Some(rest) = trimmed.strip_prefix("/approve") {
-        let req_id = rest
-            .split_whitespace()
+        // `/approve <request_id> [free-text answer]`: the optional answer is forwarded as
+        // `user_input` so ask-user HITL cards (e.g. M18 refusal options) receive the
+        // operator's chosen option text verbatim.
+        let mut parts = rest.trim_start().splitn(2, char::is_whitespace);
+        let req_id = parts
             .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .or_else(|| last_hitl_id.clone())
             .ok_or_else(|| anyhow::anyhow!("no pending HITL request ID"))?;
+        let answer = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         session
             .send(&ClientFrame::HitlDecision {
                 request_id: req_id,
                 approved: true,
-                user_input: None,
+                user_input: answer,
             })
             .await?;
         return Ok(false);

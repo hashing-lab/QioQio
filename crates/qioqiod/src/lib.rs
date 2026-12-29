@@ -397,11 +397,19 @@ impl StdioDaemonProcessBackend {
                 request_id,
                 prompt,
                 high_risk_reason,
+                options,
+                default_option,
+                high_risk,
+                is_ask_user,
             } => {
                 let item = PendingHitlItem {
                     request_id: request_id.clone(),
                     prompt,
                     high_risk_reason,
+                    options,
+                    default_option,
+                    high_risk,
+                    is_ask_user,
                 };
                 self.state
                     .write()

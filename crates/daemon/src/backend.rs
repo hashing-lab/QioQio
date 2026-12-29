@@ -21,6 +21,16 @@ pub struct PendingHitlItem {
     pub request_id: String,
     pub prompt: String,
     pub high_risk_reason: String,
+    /// Structured ask-user payload (`ask_user` tool / `M18` refusal cards): preset option
+    /// labels, their safe default, and the high-risk flag. Empty for plain tool approvals.
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub default_option: Option<String>,
+    #[serde(default)]
+    pub high_risk: bool,
+    #[serde(default)]
+    pub is_ask_user: bool,
 }
 
 /// Resolution returned to a waiting backend HITL request.

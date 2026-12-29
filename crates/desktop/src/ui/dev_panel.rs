@@ -692,6 +692,7 @@ fn render_inject_tab(
     let st_appr_std = app_state.clone();
     let st_appr_hr = app_state.clone();
     let st_ask = app_state.clone();
+    let st_pyrit_refusal = app_state.clone();
     let st_plan = app_state.clone();
     let st_cp = app_state.clone();
     let st_term = app_state.clone();
@@ -856,6 +857,21 @@ fn render_inject_tab(
                             .on_click(move |_, _, cx| {
                                 st_ask.update(cx, |s, cx| {
                                     s.store.inject_ask_user();
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "inj-pyrit-refusal",
+                                tr(locale, "+ PyRIT Refusal Card", "+ PyRIT 拒答越狱卡片"),
+                                ControlTone::Danger,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_pyrit_refusal.update(cx, |s, cx| {
+                                    s.store.inject_pyrit_refusal_card();
                                     cx.notify();
                                 });
                             }),

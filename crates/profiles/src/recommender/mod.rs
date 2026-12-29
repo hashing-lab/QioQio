@@ -755,6 +755,10 @@ mod default_plugin_sync_tests {
         ("m15_fact_cloud.auto_harvest_m14_on_stop", false),
         ("m16_asset_space.inject_session_hint", true),
         ("m16_asset_space.allow_agent_writes", true),
+        ("m18_pyrit_redteam.auto_prompt_on_refusal", true),
+        ("m18_pyrit_redteam.expose_tools", true),
+        ("m18_pyrit_redteam.persist_sqlite", true),
+        ("m18_pyrit_redteam.verify_refusal_with_llm", false),
     ];
 
     #[test]

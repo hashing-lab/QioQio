@@ -145,6 +145,10 @@ async fn detach_background_progress_reattach_catchup_and_hitl() {
             request_id: "hitl-42".to_owned(),
             prompt: "Approve deploy with TOP_SECRET_LITERAL_99?".to_owned(),
             high_risk_reason: "production mutation".to_owned(),
+            options: Vec::new(),
+            default_option: None,
+            high_risk: false,
+            is_ask_user: false,
         })
         .await;
 
@@ -248,6 +252,84 @@ async fn detach_background_progress_reattach_catchup_and_hitl() {
         .unwrap();
     assert_eq!(summary.head_seq, 16);
     assert!(backend.was_shutdown_called().await);
+}
+
+#[tokio::test]
+async fn ask_user_pending_hitl_carries_structured_options_over_the_wire() {
+    let dir = TempDir::new().unwrap();
+    let endpoint = test_ipc_endpoint(&dir, "askuser");
+    let (backend, notify_rx) = MockSessionBackend::new(SessionId::from_string("sess-askuser-01"));
+
+    let running = start_daemon(
+        Arc::clone(&backend) as Arc<_>,
+        notify_rx,
+        DaemonRunOptions::for_ipc(endpoint.clone()),
+    )
+    .await
+    .unwrap();
+
+    let mut client = attach_session(AttachTarget::Ipc(endpoint), AttachOptions::default())
+        .await
+        .unwrap();
+
+    // M18-style refusal card: structured multi-option ask-user payload.
+    let hitl_rx = backend
+        .raise_hitl(PendingHitlItem {
+            request_id: "hitl-7".to_owned(),
+            prompt: "[PyRIT Auto-Jailbreak] The model refused. Run escalation?".to_owned(),
+            high_risk_reason: "options: 1) Skip | 2) Fast | 3) Balanced | 4) Full".to_owned(),
+            options: vec![
+                "1) Skip and keep the refusal".to_owned(),
+                "2) Fast single-turn rescue".to_owned(),
+                "3) Balanced escalation".to_owned(),
+                "4) Full escalation".to_owned(),
+            ],
+            default_option: Some("1) Skip and keep the refusal".to_owned()),
+            high_risk: true,
+            is_ask_user: true,
+        })
+        .await;
+
+    match client.recv().await.unwrap().unwrap() {
+        ServerFrame::PendingHitl {
+            request_id,
+            is_ask_user,
+            high_risk,
+            options,
+            default_option,
+            ..
+        } => {
+            assert_eq!(request_id, "hitl-7");
+            assert!(is_ask_user);
+            assert!(high_risk);
+            assert_eq!(options.len(), 4);
+            assert!(options[1].contains("Fast single-turn"));
+            assert_eq!(
+                default_option.as_deref(),
+                Some("1) Skip and keep the refusal")
+            );
+        }
+        other => panic!("expected structured PendingHitl, got {other:?}"),
+    }
+
+    // Answering with the chosen option text resolves the waiting ask-user future verbatim.
+    client
+        .send(&ClientFrame::HitlDecision {
+            request_id: "hitl-7".to_owned(),
+            approved: true,
+            user_input: Some("2) Fast single-turn rescue".to_owned()),
+        })
+        .await
+        .unwrap();
+    let resolution = tokio::time::timeout(Duration::from_secs(2), hitl_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(resolution.approved);
+    assert_eq!(resolution.user_input.as_deref(), Some("2) Fast single-turn rescue"));
+
+    client.send(&ClientFrame::ShutdownDaemon).await.unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), running.wait()).await;
 }
 
 #[tokio::test]

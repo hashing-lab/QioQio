@@ -105,6 +105,8 @@ mod tests_runtime_resilience;
 mod tests_v061_hardening;
 #[cfg(test)]
 mod tests_v071_output_ceiling;
+#[cfg(test)]
+mod tests_m18_settings;
 
 use std::io::{self, IsTerminal};
 use std::path::Path;

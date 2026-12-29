@@ -180,6 +180,22 @@ impl HostedTools {
             {
                 return false;
             }
+            if matches!(
+                spec.name.as_str(),
+                "pyrit_auto_jailbreak"
+                    | "pyrit_convert_prompt"
+                    | "pyrit_score_response"
+                    | "pyrit_get_transcript"
+            ) && (!enabled.iter().any(|id| id == "m18_pyrit_redteam")
+                || profile
+                    .plugins
+                    .config
+                    .m18_pyrit_redteam
+                    .as_ref()
+                    .is_some_and(|cfg| !cfg.expose_tools))
+            {
+                return false;
+            }
             if matches!(spec.name.as_str(), "bash_pty" | "mux_session") {
                 if profile.sandbox.allow_shell == Some(false) {
                     return false;

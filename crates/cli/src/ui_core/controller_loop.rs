@@ -217,6 +217,16 @@ impl BridgeState {
                     }
                 }
             }
+            qioqio_core::EventPayload::ExternalAgentOutput { stream, .. }
+                if stream == qioqio_plugins::PYRIT_PROGRESS_STREAM =>
+            {
+                if self.model_preview.finish() {
+                    self.emit(UiEvent::ClearStreamingPreview);
+                }
+                if self.snapshot.turn_phase == TurnPhase::WaitingApproval {
+                    self.set_phase(TurnPhase::Streaming);
+                }
+            }
             qioqio_core::EventPayload::ExternalAgentOutput { executor_id, stream, content, .. }
                 if matches!(stream.as_str(), "subagent_progress" | "subagent_settled") =>
             {

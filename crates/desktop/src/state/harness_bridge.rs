@@ -53,6 +53,11 @@ pub enum HarnessUiDelta {
         chunk: String,
         tokens_out: u64,
     },
+    ThinkingChunk {
+        thread_id: String,
+        turn_id: String,
+        chunk: String,
+    },
     ToolUpdate {
         thread_id: String,
         turn_id: String,
@@ -65,6 +70,14 @@ pub enum HarnessUiDelta {
         tool_name: String,
         prompt: String,
         reason: String,
+    },
+    AskUserRequested {
+        thread_id: String,
+        request_id: String,
+        question: String,
+        options: Vec<String>,
+        default_option: Option<String>,
+        high_risk: bool,
     },
     Notice {
         kind: String,
@@ -540,6 +553,19 @@ pub fn translate_server_frame_with_baseline(
                             chunk: content,
                             tokens_out: 0,
                         });
+                    } else if matches!(stream.as_str(), "thought" | "pyrit_progress")
+                        && !content.is_empty()
+                    {
+                        let chunk = if stream == "pyrit_progress" && !content.ends_with('\n') {
+                            format!("{content}\n")
+                        } else {
+                            content
+                        };
+                        out.push(HarnessUiDelta::ThinkingChunk {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            chunk,
+                        });
                     } else if stream == "capability"
                         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&content)
                     {
@@ -747,22 +773,40 @@ pub fn translate_server_frame_with_baseline(
             request_id,
             prompt,
             high_risk_reason,
+            options,
+            default_option,
+            high_risk,
+            is_ask_user,
         } => {
-            let tier = if high_risk_reason.to_ascii_lowercase().contains("high")
-                || high_risk_reason.to_ascii_lowercase().contains("destructive")
-            {
-                ApprovalTier::HighRisk
+            if is_ask_user {
+                // Structured ask-user card (`ask_user` tool / M18 refusal rescue): render a
+                // real multi-option question card, never a binary approval.
+                vec![HarnessUiDelta::AskUserRequested {
+                    thread_id: thread_id.to_owned(),
+                    request_id,
+                    question: prompt,
+                    options,
+                    default_option,
+                    high_risk,
+                }]
             } else {
-                ApprovalTier::Standard
-            };
-            vec![HarnessUiDelta::ApprovalRequested {
-                thread_id: thread_id.to_owned(),
-                request_id,
-                tier,
-                tool_name: "harness_hitl".to_owned(),
-                prompt,
-                reason: high_risk_reason,
-            }]
+                let tier = if high_risk
+                    || high_risk_reason.to_ascii_lowercase().contains("high")
+                    || high_risk_reason.to_ascii_lowercase().contains("destructive")
+                {
+                    ApprovalTier::HighRisk
+                } else {
+                    ApprovalTier::Standard
+                };
+                vec![HarnessUiDelta::ApprovalRequested {
+                    thread_id: thread_id.to_owned(),
+                    request_id,
+                    tier,
+                    tool_name: "harness_hitl".to_owned(),
+                    prompt,
+                    reason: high_risk_reason,
+                }]
+            }
         }
         ServerFrame::ActionableAlert { kind, message, .. } => {
             vec![HarnessUiDelta::Notice { kind, message }]

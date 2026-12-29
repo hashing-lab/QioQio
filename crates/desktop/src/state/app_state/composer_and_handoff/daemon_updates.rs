@@ -265,6 +265,17 @@ impl DesktopStore {
                     self.apply_daemon_status_update(&thread_id, update);
                 }
             }
+            HarnessUiDelta::ThinkingChunk {
+                thread_id,
+                turn_id,
+                chunk,
+            } => {
+                self.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+                    thread_id,
+                    turn_id,
+                    delta: chunk,
+                });
+            }
             HarnessUiDelta::MarkdownChunk {
                 thread_id,
                 turn_id,
@@ -388,6 +399,57 @@ impl DesktopStore {
                     preview: prompt,
                     reason,
                     resolution: None,
+                    participant: None,
+                });
+                auto_collapse_aged_thinking(
+                    items,
+                    &self.user_toggled_thinking,
+                    THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                );
+            }
+            HarnessUiDelta::AskUserRequested {
+                thread_id,
+                request_id,
+                question,
+                options,
+                default_option,
+                ..
+            } => {
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                    t.status = SessionStatus::WaitingUserInput;
+                }
+                let items = self.timelines.entry(thread_id).or_default();
+                super::super::turn_projection::anchor_interaction_in_active_turn(
+                    items,
+                    None,
+                    &request_id,
+                );
+                // Mirror `register_local_approval`'s fused AskUserCard (index-keyed options,
+                // safe default preselected) so remote daemon attaches behave like local ones.
+                items.push(TimelineItem::AskUserCard {
+                    id: request_id,
+                    question,
+                    options: options
+                        .iter()
+                        .enumerate()
+                        .map(|(index, label)| QuestionOption {
+                            id: index.to_string(),
+                            label: label.clone(),
+                            description: String::new(),
+                        })
+                        .collect(),
+                    multi_select: false,
+                    selected_ids: default_option
+                        .and_then(|def| {
+                            options
+                                .iter()
+                                .position(|opt| opt == &def)
+                                .map(|idx| idx.to_string())
+                        })
+                        .into_iter()
+                        .collect(),
+                    custom_note: String::new(),
+                    submitted: false,
                     participant: None,
                 });
                 auto_collapse_aged_thinking(

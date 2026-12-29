@@ -488,6 +488,7 @@ async fn spawn_controller_with_role_llms(
     let orchestrator = assembled.orchestrator;
     let output_compressor = assembled.output_compressor;
     let blackboard_plugin = assembled.blackboard_plugin;
+    let pyrit_redteam = assembled.pyrit_redteam;
     let telemetry = assembled.telemetry;
     let scenario_switch = assembled.scenario_switch;
     let rate_limit_tracker = assembled.rate_limit_tracker;
@@ -589,6 +590,27 @@ async fn spawn_controller_with_role_llms(
         Some(&llm_trace),
         Some(&rate_limit_tracker),
     )?;
+    if let Some(m18) = &pyrit_redteam
+        && let Some((prov, guard)) = role_llms.get(&effective_default_role)
+    {
+        // Unwrap `PrefixStabilityGuard` so PyRIT's tool-less target/attacker probes do not
+        // collide with the session's locked `(static_system_prefix, tools)` baseline.
+        let unguarded = guard
+            .as_ref()
+            .map(|g| {
+                crate::policy::TracingLlmProvider::wrap(
+                    Arc::clone(g.inner()),
+                    "m18-pyrit",
+                    Arc::clone(&llm_trace),
+                )
+            })
+            .unwrap_or_else(|| Arc::clone(prov));
+        m18.set_llm_provider(
+            unguarded,
+            effective_model_for_role(&profile, &effective_default_role)
+                .unwrap_or_else(|| profile.model.default_model.clone()),
+        );
+    }
     shared_compaction_supported.store(
         role_executors
             .get(&effective_default_role)
@@ -756,6 +778,7 @@ async fn spawn_controller_with_role_llms(
         progressive_skills,
         orchestrator,
         output_compressor,
+        pyrit_redteam,
         telemetry,
         shared_telemetry: Arc::clone(&shared_telemetry),
         shared_mux: Arc::clone(&shared_mux),

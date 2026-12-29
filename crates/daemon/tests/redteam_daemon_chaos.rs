@@ -552,6 +552,10 @@ async fn racing_answers_to_the_same_pending_hitl_resolve_exactly_once() {
                 request_id: id.clone(),
                 prompt: format!("run rm -rf /? 👨‍👩‍👧‍👦 round {round}"),
                 high_risk_reason: "destructive".to_owned(),
+                options: Vec::new(),
+                default_option: None,
+                high_risk: false,
+                is_ask_user: false,
             })
             .await;
         // Both clients learn about the pending request, each exactly once.

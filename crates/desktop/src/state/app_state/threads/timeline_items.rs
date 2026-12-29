@@ -442,12 +442,18 @@ impl DesktopStore {
             self.submit_local_answer(card_id, clean_note.as_deref());
             return;
         }
+        // Daemon-attached ask-user cards (request ids `hitl-*`) must forward the chosen
+        // option text / free reply back over the harness bridge, mirroring how local
+        // sessions resolve `resolve_with_answer`.
+        let mut daemon_answer: Option<String> = None;
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
             for item in items {
                 if let TimelineItem::AskUserCard {
                     id,
+                    options,
+                    selected_ids,
                     custom_note: note_slot,
                     submitted,
                     ..
@@ -457,9 +463,29 @@ impl DesktopStore {
                     if let Some(ref note) = clean_note {
                         *note_slot = note.clone();
                     }
+                    let selected_labels: Vec<String> = options
+                        .iter()
+                        .filter(|opt| selected_ids.iter().any(|sel| sel == &opt.id))
+                        .map(|opt| opt.label.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    daemon_answer = match (selected_labels.is_empty(), note_slot.trim().is_empty())
+                    {
+                        (false, false) => {
+                            Some(format!("{} — {}", selected_labels.join(", "), note_slot.trim()))
+                        }
+                        (false, true) => Some(selected_labels.join(", ")),
+                        (true, false) => Some(note_slot.trim().to_owned()),
+                        (true, true) => None,
+                    };
                     *submitted = true;
                 }
             }
+        }
+        if card_id.starts_with("hitl-")
+            && let Some(bridge) = &self.active_harness_bridge
+        {
+            let _ = bridge.resolve_hitl(card_id, true, daemon_answer);
         }
         self.set_active_status(SessionStatus::Completed);
         self.push_toast(ToastLevel::Success, "Submitted answer to agent", None);
@@ -539,6 +565,13 @@ impl DesktopStore {
             }
             let _ = self.db.replace_thread_timeline(tid, items);
         }
+        // Daemon-attached ask-user cards must resolve fail-closed (unanswered) so the
+        // waiting HITL future never hangs; M18's refusal card then falls back to Skip.
+        if card_id.starts_with("hitl-")
+            && let Some(bridge) = &self.active_harness_bridge
+        {
+            let _ = bridge.resolve_hitl(card_id, false, None);
+        }
         self.pending_dock_collapsed = false;
         self.pending_dock_selected_id = None;
         if let Some(tid) = owner_tid {
@@ -594,6 +627,11 @@ impl DesktopStore {
                 }
             }
             let _ = self.db.replace_thread_timeline(&tid, items);
+        }
+        if card_id.starts_with("hitl-")
+            && let Some(bridge) = &self.active_harness_bridge
+        {
+            let _ = bridge.resolve_hitl(card_id, true, Some(wire_answer.to_owned()));
         }
         self.set_active_status(SessionStatus::Completed);
     }

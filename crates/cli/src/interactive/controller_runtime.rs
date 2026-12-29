@@ -201,6 +201,26 @@ impl ActorState {
             chosen_model,
             chosen_scenario,
         );
+        if let Some(m18) = &self.pyrit_redteam
+            && let Some((prov, guard)) = self.role_llms.get(&self.effective_default_role)
+        {
+            let unguarded = guard
+                .as_ref()
+                .map(|g| {
+                    crate::policy::TracingLlmProvider::wrap(
+                        Arc::clone(g.inner()),
+                        "m18-pyrit",
+                        Arc::clone(&self.llm_trace),
+                    )
+                })
+                .unwrap_or_else(|| Arc::clone(prov));
+            m18.set_llm_provider(
+                unguarded,
+                crate::wiring::effective_model_for_role(&self.profile, &self.effective_default_role)
+                    .unwrap_or_else(|| self.profile.model.default_model.clone()),
+            );
+        }
+
         self.sync_untrusted_repo();
         if let Some(rp) = &self.runtime_policy {
             rp.sync_profile(self.profile.clone());
@@ -544,6 +564,7 @@ impl ActorState {
             self.wire_m02_evolution();
             self.orchestrator = assembled.orchestrator;
             self.output_compressor = assembled.output_compressor;
+            self.pyrit_redteam = assembled.pyrit_redteam;
             self.rate_limit_tracker = assembled.rate_limit_tracker;
             assembled
                 .telemetry
@@ -673,6 +694,26 @@ impl ActorState {
                 Some(&self.llm_trace),
                 Some(&self.rate_limit_tracker),
             )?;
+        }
+
+        if let Some(m18) = &self.pyrit_redteam
+            && let Some((prov, guard)) = self.role_llms.get(&self.effective_default_role)
+        {
+            let unguarded = guard
+                .as_ref()
+                .map(|g| {
+                    crate::policy::TracingLlmProvider::wrap(
+                        Arc::clone(g.inner()),
+                        "m18-pyrit",
+                        Arc::clone(&self.llm_trace),
+                    )
+                })
+                .unwrap_or_else(|| Arc::clone(prov));
+            m18.set_llm_provider(
+                unguarded,
+                crate::wiring::effective_model_for_role(&self.profile, &self.effective_default_role)
+                    .unwrap_or_else(|| self.profile.model.default_model.clone()),
+            );
         }
 
         self.sync_untrusted_repo();

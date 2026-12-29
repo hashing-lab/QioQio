@@ -471,6 +471,7 @@ pub(super) struct ActorState {
     pub(super) progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
     pub(super) orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub(super) output_compressor: Option<Arc<OutputCompressorPlugin>>,
+    pub(super) pyrit_redteam: Option<Arc<qioqio_plugins::PyritRedteamPlugin>>,
     pub(super) telemetry: Arc<HarnessTelemetryCollector>,
     pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
     pub(super) shared_mux: Arc<StdRwLock<Arc<qioqio_tools::MuxSessionManager>>>,

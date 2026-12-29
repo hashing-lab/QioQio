@@ -25,7 +25,7 @@ fn slash_zh_keywords(name: &str) -> (&'static str, Vec<&'static str>) {
         "/resume" => ("恢复历史会话", vec!["恢复", "历史会话", "resume"]),
         "/copy" => ("复制代码块或回复 (OSC 52)", vec!["复制", "剪贴板", "copy", "osc52"]),
         "/settings" | "/config" => ("设置与热插拔控制台", vec!["设置", "配置", "热插拔", "settings", "config"]),
-        "/plugins" => ("插件开关 (M01-M17)", vec!["插件", "模块", "plugins", "m01", "m17"]),
+        "/plugins" => ("插件开关 (M01-M18)", vec!["插件", "模块", "plugins", "m01", "m18"]),
         "/model" => ("切换模型与推理档位", vec!["模型", "model", "effort"]),
         "/provider" => ("切换模型厂商", vec!["厂商", "提供商", "provider"]),
         "/effort" => ("设置推理深度", vec!["推理", "思考", "effort"]),

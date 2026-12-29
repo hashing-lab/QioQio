@@ -430,6 +430,10 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
                 request_id: "hitl-live-1".to_owned(),
                 prompt: "Approve cargo test execution?".to_owned(),
                 high_risk_reason: "standard workspace check".to_owned(),
+                options: Vec::new(),
+                default_option: None,
+                high_risk: false,
+                is_ask_user: false,
             })
             .await;
 

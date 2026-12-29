@@ -257,6 +257,10 @@ fn outbound_redactor_blocks_secrets_in_all_server_frames() {
             request_id: "r1".to_owned(),
             prompt: format!("api_key={openai_key}"),
             high_risk_reason: custom_secret.to_owned(),
+            options: Vec::new(),
+            default_option: None,
+            high_risk: false,
+            is_ask_user: false,
         },
         ServerFrame::ActionableAlert {
             kind: "warn".to_owned(),

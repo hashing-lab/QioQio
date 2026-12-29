@@ -3,12 +3,14 @@ mod capabilities;
 mod extra;
 mod fact;
 mod mission;
+mod redteam;
 mod worker;
 pub use asset::*;
 pub use capabilities::*;
 pub use extra::*;
 pub use fact::*;
 pub use mission::*;
+pub use redteam::*;
 pub use worker::*;
 
 use std::path::PathBuf;
@@ -65,6 +67,11 @@ pub enum Commands {
     /// Serve the local OpenFact Fact Cloud over MCP stdio (NDJSON-RPC 2.0)
     #[command(name = "fact-mcp")]
     FactMcp(FactMcpArgs),
+    /// Run PyRIT automated red-teaming, prompt conversion, and response scoring
+    Redteam(RedteamArgs),
+    /// Serve PyRIT automated red-teaming tools over MCP stdio (NDJSON-RPC 2.0)
+    #[command(name = "pyrit-mcp")]
+    PyritMcp(Box<PyritMcpArgs>),
     /// Manage the 3-layer scoped Asset Space (put, list, search, show, link, matrix, promote, delete)
     Asset(Box<AssetArgs>),
     /// Run an offline evaluation suite and optional Deletion Test ablation

@@ -282,6 +282,17 @@ pub enum ServerFrame {
         request_id: String,
         prompt: String,
         high_risk_reason: String,
+        /// Structured ask-user payload (e.g. `ask_user` tool or `M18` refusal cards) so
+        /// attached clients render a real multi-option question card instead of a binary
+        /// approval. Empty for plain tool approvals.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        options: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_option: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        high_risk: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        is_ask_user: bool,
     },
     ActionableAlert {
         kind: String,

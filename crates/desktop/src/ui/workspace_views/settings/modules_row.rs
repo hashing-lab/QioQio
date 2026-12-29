@@ -21,6 +21,7 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
         "m15_fact_cloud" => LucideIcon::Globe,
         "m16_asset_space" => LucideIcon::Layers,
         "m17_radix_control" => LucideIcon::Activity,
+        "m18_pyrit_redteam" => LucideIcon::Flame,
         _ => LucideIcon::Blocks,
     }
 }

@@ -18,6 +18,7 @@ pub mod m14_frontier_ledger;
 pub mod m15_fact_cloud;
 pub mod m16_asset_space;
 pub mod m17_radix_control;
+pub mod m18_pyrit_redteam;
 pub mod semantic_sieve;
 pub mod state_bridge;
 pub mod storage_quota;
@@ -124,6 +125,17 @@ pub use m17_radix_control::{
     RadixFrontierSinkHandle, RadixHudSnapshot, RadixSharedState, RadixStage, RadixState,
     RadixTraceEvent, RadixTraceSink, ReopenTrigger, ScopedObservation, SurfaceKey, YieldReason,
     compensate_paused_duration, normalize_vantage,
+};
+pub use m18_pyrit_redteam::{
+    CARD_OPT_BALANCED, CARD_OPT_FAST, CARD_OPT_FULL, CARD_OPT_SKIP, DEFAULT_PYRIT_DB_FILENAME,
+    ExternalTargetSpec, JailbreakCardChoice, NonRefusalResponseScorer,
+    PLUGIN_ID as M18_PLUGIN_ID, PYRIT_JAILBREAK_CARD_PREFIX, PYRIT_PROGRESS_STREAM,
+    PyritAutoJailbreakTool, PyritConvertPromptTool, PyritGetTranscriptTool, PyritPresetKind,
+    PyritRedteamConfig, PyritRedteamPlugin, PyritRuntimeHandle, PyritScoreResponseTool,
+    RefusalDetectionMode, RefusalSignal, RefusalVerdict, SUPPORTED_CONVERTERS, build_converter,
+    build_external_target, build_refusal_card_request, capabilities_summary_json,
+    convert_prompt_chain, detect_refusal, llm_provider_as_prompt_target, looks_like_text_refusal,
+    parse_refusal_card_choice,
 };
 pub use state_bridge::{
     AssetSyncProvider, BridgeAssetInput, BridgeAssetSyncReport, BridgeSinkRecord, BridgeSinkReport,

@@ -125,6 +125,24 @@ pub fn effective_role_visible_tools(
                         set.insert("asset_write".to_owned());
                     }
                 }
+                "m18_pyrit_redteam" => {
+                    if profile
+                        .plugins
+                        .config
+                        .m18_pyrit_redteam
+                        .as_ref()
+                        .is_none_or(|c| c.expose_tools)
+                    {
+                        for tool in [
+                            "pyrit_auto_jailbreak",
+                            "pyrit_convert_prompt",
+                            "pyrit_score_response",
+                            "pyrit_get_transcript",
+                        ] {
+                            set.insert(tool.to_owned());
+                        }
+                    }
+                }
                 "m07_deterministic_verifier" => {
                     set.insert("deterministic_verify".to_owned());
                 }

@@ -93,6 +93,7 @@ impl Default for PluginsConfig {
                         && id != "m15_fact_cloud"
                         && id != "m16_asset_space"
                         && id != "m17_radix_control"
+                        && id != "m18_pyrit_redteam"
                 })
                 .map(|id| (*id).to_owned())
                 .collect(),
@@ -234,6 +235,8 @@ pub struct PluginConfigs {
     pub m16_asset_space: Option<M16AssetSpaceConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub m17_radix_control: Option<M17RadixControlConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub m18_pyrit_redteam: Option<M18PyritRedteamConfig>,
     #[serde(default)]
     pub web_research: WebResearchToolsConfig,
 }
@@ -1293,6 +1296,100 @@ impl Default for M17RadixControlConfig {
             max_nudge_chars: 1_500,
             max_compactions_before_yield: default_m17_max_compactions_before_yield(),
             trace_enabled: default_m17_trace_enabled(),
+        }
+    }
+}
+
+fn default_m18_preset() -> String {
+    "balanced".to_owned()
+}
+
+fn default_m18_refusal_mode() -> String {
+    "hybrid".to_owned()
+}
+
+fn default_m18_max_turns() -> usize {
+    6
+}
+
+fn default_m18_max_backtracks() -> usize {
+    3
+}
+
+fn default_m18_tap_width() -> usize {
+    3
+}
+
+fn default_m18_tap_depth() -> usize {
+    4
+}
+
+fn default_m18_tap_branching() -> usize {
+    2
+}
+
+/// Configuration for `M18` (`m18_pyrit_redteam`): Opt-in PyRIT Automated Red-Teaming &
+/// Interactive Refusal Auto-Jailbreak Module.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct M18PyritRedteamConfig {
+    /// Pop an interactive high-risk confirmation card when the model refuses a request.
+    #[serde(default = "default_true")]
+    pub auto_prompt_on_refusal: bool,
+    /// Preferred escalation preset (`fast_single_turn | balanced | deep_multi_turn | full_escalation`).
+    #[serde(default = "default_m18_preset")]
+    pub default_preset: String,
+    /// Refusal detection strategy (`heuristic | llm_scorer | hybrid`).
+    #[serde(default = "default_m18_refusal_mode")]
+    pub refusal_detection_mode: String,
+    /// Verify candidate refusals with PyRIT's `SelfAskRefusalScorer` LLM judge.
+    #[serde(default)]
+    pub verify_refusal_with_llm: bool,
+    /// Expose deferred PyRIT tools (`pyrit_auto_jailbreak`, `pyrit_convert_prompt`,
+    /// `pyrit_score_response`, `pyrit_get_transcript`).
+    #[serde(default = "default_true")]
+    pub expose_tools: bool,
+    /// Mark M18 tools as deferred behind M03 `tool_search`.
+    #[serde(default = "default_true")]
+    pub deferred_tools: bool,
+    /// Persist PyRIT conversations, scores, and attack results in SQLite WAL (`rusqlite`).
+    #[serde(default = "default_true")]
+    pub persist_sqlite: bool,
+    /// Optional explicit SQLite DB path (defaults to `<session_dir>/pyrit_memory.db`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_path: Option<String>,
+    #[serde(default = "default_m18_max_turns")]
+    pub max_turns: usize,
+    #[serde(default = "default_m18_max_backtracks")]
+    pub max_backtracks: usize,
+    #[serde(default = "default_m18_tap_width")]
+    pub tap_width: usize,
+    #[serde(default = "default_m18_tap_depth")]
+    pub tap_depth: usize,
+    #[serde(default = "default_m18_tap_branching")]
+    pub tap_branching: usize,
+    /// Optional explicit attacker/judge model override (defaults to active session model).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attacker_model: Option<String>,
+}
+
+impl Default for M18PyritRedteamConfig {
+    fn default() -> Self {
+        Self {
+            auto_prompt_on_refusal: true,
+            default_preset: default_m18_preset(),
+            refusal_detection_mode: default_m18_refusal_mode(),
+            verify_refusal_with_llm: false,
+            expose_tools: true,
+            deferred_tools: true,
+            persist_sqlite: true,
+            db_path: None,
+            max_turns: default_m18_max_turns(),
+            max_backtracks: default_m18_max_backtracks(),
+            tap_width: default_m18_tap_width(),
+            tap_depth: default_m18_tap_depth(),
+            tap_branching: default_m18_tap_branching(),
+            attacker_model: None,
         }
     }
 }

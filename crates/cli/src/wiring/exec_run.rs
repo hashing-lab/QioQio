@@ -812,6 +812,7 @@ pub(super) async fn exec_run_inner(
     let assembled_fact_cloud = assembled.fact_cloud;
     let assembled_asset_space = assembled.asset_space;
     let assembled_radix_control = assembled.radix_control;
+    let assembled_pyrit_redteam = assembled.pyrit_redteam;
     let assembled_mux_manager = assembled.mux_manager;
     let session_rate_limit_tracker = Arc::clone(&assembled.rate_limit_tracker);
     let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
@@ -1027,6 +1028,25 @@ pub(super) async fn exec_run_inner(
                         role_name.clone(),
                         Arc::clone(&llm_trace),
                     );
+                    let m18_raw = guard
+                        .as_ref()
+                        .map(|g| {
+                            TracingLlmProvider::wrap(
+                                Arc::clone(g.inner()),
+                                "m18-pyrit",
+                                Arc::clone(&llm_trace),
+                            )
+                        })
+                        .unwrap_or_else(|| Arc::clone(&llm));
+                    if let Some(m18) = &assembled_pyrit_redteam
+                        && role_name == profile.scenario.default_role
+                    {
+                        m18.set_llm_provider(
+                            m18_raw,
+                            effective_model_for_role(&profile, &role_name)
+                                .unwrap_or_else(|| profile.model.default_model.clone()),
+                        );
+                    }
                     let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
                         .with_supported_roles(vec![role_name.clone()])
                         .with_engine_config(engine_config.clone());

@@ -150,6 +150,48 @@ impl ProfileConfig {
                 "max_nudge_chars must be >= 256",
             ));
         }
+        if let Some(m18) = &self.plugins.config.m18_pyrit_redteam {
+            match m18.default_preset.trim().to_ascii_lowercase().as_str() {
+                "fast" | "fast_single_turn" | "balanced" | "deep" | "deep_multi_turn" | "full"
+                | "full_escalation" => {}
+                other => {
+                    return Err(ProfileError::validation(
+                        "plugins.config.m18_pyrit_redteam.default_preset",
+                        format!(
+                            "unknown default_preset '{other}' (expected fast_single_turn|balanced|deep_multi_turn|full_escalation)"
+                        ),
+                    ));
+                }
+            }
+            match m18
+                .refusal_detection_mode
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "heuristic" | "llm_scorer" | "hybrid" => {}
+                other => {
+                    return Err(ProfileError::validation(
+                        "plugins.config.m18_pyrit_redteam.refusal_detection_mode",
+                        format!(
+                            "unknown refusal_detection_mode '{other}' (expected heuristic|llm_scorer|hybrid)"
+                        ),
+                    ));
+                }
+            }
+            if m18.max_turns < 1 {
+                return Err(ProfileError::validation(
+                    "plugins.config.m18_pyrit_redteam.max_turns",
+                    "max_turns must be >= 1",
+                ));
+            }
+            if m18.tap_width < 1 || m18.tap_depth < 1 || m18.tap_branching < 1 {
+                return Err(ProfileError::validation(
+                    "plugins.config.m18_pyrit_redteam",
+                    "tap_width, tap_depth, and tap_branching must all be >= 1",
+                ));
+            }
+        }
 
         let verifier_enabled = self
             .plugins

@@ -106,6 +106,17 @@ fn is_plugin_enabled(profile: &ProfileConfig, id: &str) -> bool {
     profile.plugins.enabled.iter().any(|p| p == id)
 }
 
+/// Reads M18's strictly opt-in `Option` config, falling back to defaults for display when
+/// the module has never been configured.
+fn m18_cfg(profile: &ProfileConfig) -> &qioqio_profiles::M18PyritRedteamConfig {
+    profile.plugins.config.m18_pyrit_redteam.as_ref().unwrap_or_else(|| {
+        M18_DEFAULTS.get_or_init(qioqio_profiles::M18PyritRedteamConfig::default)
+    })
+}
+
+static M18_DEFAULTS: std::sync::OnceLock<qioqio_profiles::M18PyritRedteamConfig> =
+    std::sync::OnceLock::new();
+
 fn role_executor_display(profile: &ProfileConfig, role: &str) -> String {
     let Some(b) = profile.roles.get(role) else {
         return "native".to_owned();
@@ -177,6 +188,10 @@ pub fn current_setting_value(
         "m13.enable_dehydrator" => profile.plugins.config.m13_output_compressor.enable_dehydrator.to_string(),
         "m13.terse_worker_mode" => profile.plugins.config.m13_output_compressor.terse_worker_mode.to_string(),
         "m13.slot_clock_enabled" => profile.plugins.config.m13_output_compressor.slot_clock_enabled.to_string(),
+        "m18.auto_prompt_on_refusal" => m18_cfg(profile).auto_prompt_on_refusal.to_string(),
+        "m18.expose_tools" => m18_cfg(profile).expose_tools.to_string(),
+        "m18.persist_sqlite" => m18_cfg(profile).persist_sqlite.to_string(),
+        "m18.verify_refusal_with_llm" => m18_cfg(profile).verify_refusal_with_llm.to_string(),
         "sandbox_backend" => sandbox_str(profile.sandbox.kind).to_owned(),
         "sandbox_mode" => profile.sandbox.mode.clone(),
         "network_mode" => network_str(profile.safety.network_mode).to_owned(),
@@ -647,6 +662,25 @@ pub fn apply_changes_to_candidate(
             "m13.slot_clock_enabled" => {
                 profile.plugins.config.m13_output_compressor.slot_clock_enabled =
                     parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                res.rebuild_plugins = true;
+            }
+            "m18.auto_prompt_on_refusal" | "m18.expose_tools" | "m18.persist_sqlite"
+            | "m18.verify_refusal_with_llm" => {
+                let flag =
+                    parse_bool_value(val).ok_or_else(|| format!("invalid bool '{val}'"))?;
+                let cfg = profile
+                    .plugins
+                    .config
+                    .m18_pyrit_redteam
+                    .get_or_insert_with(qioqio_profiles::M18PyritRedteamConfig::default);
+                match ch.key.as_str() {
+                    "m18.auto_prompt_on_refusal" => cfg.auto_prompt_on_refusal = flag,
+                    "m18.expose_tools" => cfg.expose_tools = flag,
+                    "m18.persist_sqlite" => cfg.persist_sqlite = flag,
+                    _ => cfg.verify_refusal_with_llm = flag,
+                }
+                // M18 reads its config from the immutable `PyritRuntimeHandle`, so live
+                // toggles must rebuild the plugin (assembly → build_m18_plugin).
                 res.rebuild_plugins = true;
             }
             "sandbox_mode" => {

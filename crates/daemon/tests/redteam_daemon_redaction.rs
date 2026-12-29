@@ -148,6 +148,10 @@ fn redactor_scrubs_literals_patterns_and_nested_json_in_every_frame_type() {
             request_id: "r".to_owned(),
             prompt: "run with sk-proj-abcdefghijklmnopqrstuvwx?".to_owned(),
             high_risk_reason: "AKIAABCDEFGHIJKLMNOP".to_owned(),
+            options: Vec::new(),
+            default_option: None,
+            high_risk: false,
+            is_ask_user: false,
         },
         ServerFrame::ActionableAlert {
             kind: "net".to_owned(),
@@ -226,6 +230,10 @@ async fn every_frame_leaving_the_daemon_loop_is_redacted_including_catch_up_and_
             request_id: "r1".to_owned(),
             prompt: "use sk-proj-abcdefghijklmnopqrstuvwx".to_owned(),
             high_risk_reason: "AKIAABCDEFGHIJKLMNOP".to_owned(),
+            options: Vec::new(),
+            default_option: None,
+            high_risk: false,
+            is_ask_user: false,
         })
         .await;
     d.backend.emit_alert("net", format!("blocked for {LIT_PLAIN}"), vec!["allow pw42".to_owned()]);
