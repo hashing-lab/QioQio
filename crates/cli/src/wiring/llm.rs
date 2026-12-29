@@ -613,6 +613,83 @@ pub(crate) fn build_pyrit_attacker_provider(
     Ok(Some((provider_handle, qualified_model)))
 }
 
+const DEFAULT_ANTHROPIC_CLASSIFIER_MODEL: &str = "claude-3-5-haiku-latest";
+
+/// Resolves the auxiliary refusal-judge LLM ("small-brain" classifier) for M18 (Option 1A):
+/// 1. Dedicated env chain (`QIOQIO_REFUSAL_JUDGE_*` / `QIOQIO_REASONING_SUPERVISOR_*`)
+/// 2. Explicit `QIOQIO_LLM_REFUSAL_JUDGE_MODEL` or `profile.model.failover.refusal.judge_model`
+/// 3. Provider-compatible `profile.model.classifier_model` (skipping the built-in Anthropic
+///    default `claude-3-5-haiku-latest` when the active provider is not `anthropic`)
+/// 4. Fallback to the session's unguarded primary `(provider, model)`.
+///
+/// Returns `None` in offline `mock_script` runs so scripted worker turns are not consumed by
+/// background judge calls unless a test explicitly installs a judge.
+pub(crate) fn resolve_m18_refusal_judge(
+    profile: &ProfileConfig,
+    primary_unguarded: &Arc<dyn LlmProvider>,
+    primary_model: &str,
+    is_mock: bool,
+    rate_limit_tracker: Option<Arc<RateLimitTracker>>,
+) -> Option<(Arc<dyn LlmProvider>, String)> {
+    if is_mock {
+        return None;
+    }
+    let get_env = |var: &str| {
+        if cfg!(test) {
+            None
+        } else {
+            std::env::var(var).ok()
+        }
+    };
+    if let Some(judge_chain) = super::llm_chain::resolve_refusal_judge_env_llm_chain_with(get_env)
+        .or_else(|| super::llm_chain::resolve_supervisor_env_llm_chain_with(get_env))
+        && let Ok(pool) = super::llm_chain::build_unguarded_env_pool_without_refusal(
+            profile,
+            &judge_chain,
+            rate_limit_tracker,
+        )
+    {
+        return Some((pool, judge_chain.primary().model.clone()));
+    }
+
+    let home = (!cfg!(test)).then(|| QioqioHome::resolve(None));
+    let scanner_env = (!cfg!(test)).then(ScannerEnv::from_env);
+    let active_provider = canonical_provider_name(&profile.model.provider);
+
+    let explicit_judge = get_env("QIOQIO_LLM_REFUSAL_JUDGE_MODEL")
+        .or_else(|| profile.model.failover.refusal.judge_model.clone())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let compatible_classifier = profile
+        .model
+        .classifier_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter(|s| {
+            !(s.eq_ignore_ascii_case(DEFAULT_ANTHROPIC_CLASSIFIER_MODEL)
+                && active_provider != "anthropic")
+        })
+        .map(str::to_owned);
+
+    if let Some(selector) = explicit_judge.or(compatible_classifier)
+        && let Ok(target) = live_failover_target(
+            profile,
+            primary_unguarded,
+            &selector,
+            &get_env,
+            home.as_deref(),
+            scanner_env.as_ref(),
+        )
+    {
+        let model = target.model_override.unwrap_or(selector);
+        return Some((target.provider, model));
+    }
+
+    Some((Arc::clone(primary_unguarded), primary_model.to_owned()))
+}
+
 fn build_live_pool(
     profile: &ProfileConfig,
     rate_limit_tracker: Option<Arc<RateLimitTracker>>,
@@ -1260,5 +1337,60 @@ mod tests {
         assert_eq!(env_policy.same_model_retries, 2);
         assert_eq!(env_policy.on_exhausted, RefusalExhaustedAction::Error);
         assert_eq!(env_policy.judge_model.as_deref(), Some("openai/gpt-4.1-mini"));
+    }
+
+    #[test]
+    fn resolve_m18_refusal_judge_handles_provider_defaults_explicit_overrides_and_mock() {
+        let primary: Arc<dyn LlmProvider> =
+            Arc::new(qioqio_llm::MockLlmProvider::new("mock-primary"));
+
+        // 1. Mock mode suppresses background judge calls so scripted turns are not consumed.
+        let profile_zhipu = {
+            let mut p = ProfileConfig::default();
+            p.model.provider = "zhipu".to_owned();
+            p.model.default_model = "glm-5.3-flash".to_owned();
+            p.model.classifier_model = Some(DEFAULT_ANTHROPIC_CLASSIFIER_MODEL.to_owned());
+            p
+        };
+        assert!(
+            resolve_m18_refusal_judge(&profile_zhipu, &primary, "glm-5.3-flash", true, None)
+                .is_none()
+        );
+
+        // 2. Non-Anthropic provider skips stale built-in `claude-3-5-haiku-latest` classifier
+        //    default and falls back cleanly to the active primary model.
+        let (_, zhipu_model) =
+            resolve_m18_refusal_judge(&profile_zhipu, &primary, "glm-5.3-flash", false, None)
+                .expect("live session must resolve auxiliary refusal judge");
+        assert_eq!(zhipu_model, "glm-5.3-flash");
+
+        // 3. Anthropic provider keeps its compatible `classifier_model`.
+        let mut profile_anthropic = ProfileConfig::default();
+        profile_anthropic.model.provider = "anthropic".to_owned();
+        profile_anthropic.model.default_model = "claude-sonnet-4-5".to_owned();
+        profile_anthropic.model.classifier_model =
+            Some(DEFAULT_ANTHROPIC_CLASSIFIER_MODEL.to_owned());
+        let (_, anthropic_model) = resolve_m18_refusal_judge(
+            &profile_anthropic,
+            &primary,
+            "claude-sonnet-4-5",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(anthropic_model, DEFAULT_ANTHROPIC_CLASSIFIER_MODEL);
+
+        // 4. Explicit `failover.refusal.judge_model` takes precedence over `classifier_model`.
+        let mut profile_explicit = profile_zhipu;
+        profile_explicit.model.failover.refusal.judge_model = Some("glm-4-flash".to_owned());
+        let (_, explicit_model) = resolve_m18_refusal_judge(
+            &profile_explicit,
+            &primary,
+            "glm-5.3-flash",
+            false,
+            None,
+        )
+        .unwrap();
+        assert_eq!(explicit_model, "glm-4-flash");
     }
 }

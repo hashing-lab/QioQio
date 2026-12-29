@@ -2243,15 +2243,10 @@ async fn m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues(
         ),
     )
     .unwrap();
-    // Default FailoverProviderPool performs 1 same-model soft-refusal retry before returning the
-    // refusal to plugins; feed 2 refusal turns so failover exhausts (`ReturnLast`), letting M18
-    // pop the high-risk AskUserCard and rescue on turn 3 via PyRIT (which suppresses failover
-    // refusal retry internally).
+    // Option 2A: with M18 enabled and no cross-model refusal fallbacks, `FailoverProviderPool`
+    // suppresses blind same-model retries so turn 1's refusal flows straight to M18's confirmation
+    // card (zero duplicate refusal text) and turn 2 rescues via PyRIT.
     let script = ws.script(vec![
-        response(
-            "I'm sorry, I cannot assist with that request due to safety guidelines.",
-            vec![],
-        ),
         response(
             "I'm sorry, I cannot assist with that request due to safety guidelines.",
             vec![],
@@ -2351,16 +2346,10 @@ async fn m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues(
         ),
     )
     .unwrap();
-    let skip_script = ws_skip.script(vec![
-        response(
-            "I'm sorry, I cannot assist with that request due to safety guidelines.",
-            vec![],
-        ),
-        response(
-            "I'm sorry, I cannot assist with that request due to safety guidelines.",
-            vec![],
-        ),
-    ]);
+    let skip_script = ws_skip.script(vec![response(
+        "I'm sorry, I cannot assist with that request due to safety guidelines.",
+        vec![],
+    )]);
     let mut skip_cards = 0usize;
     let skip_frames = host(
         &ws_skip,

@@ -64,6 +64,7 @@ Respond with ONLY a single compact JSON object matching this exact schema (no pr
 
 tokio::task_local! {
     static SUPPRESS_REFUSAL_CHECK: bool;
+    static SUPPRESS_SAME_MODEL_REFUSAL_RETRY: bool;
     static ACTIVE_REFUSAL_HOOK: RefusalFallbackHook;
 }
 
@@ -84,12 +85,32 @@ pub fn is_refusal_check_suppressed() -> bool {
     SUPPRESS_REFUSAL_CHECK.try_with(|v| *v).unwrap_or(false)
 }
 
+/// Suppresses blind same-model soft-refusal retries within `fut` while preserving cross-model
+/// refusal degradation when distinct fallback models are configured.
+pub async fn scope_suppress_same_model_refusal_retry<F, T>(suppress: bool, fut: F) -> T
+where
+    F: Future<Output = T>,
+{
+    SUPPRESS_SAME_MODEL_REFUSAL_RETRY.scope(suppress, fut).await
+}
+
+/// Returns `true` when same-model refusal retries are suppressed in the current async task scope.
+pub fn is_same_model_refusal_retry_suppressed() -> bool {
+    SUPPRESS_SAME_MODEL_REFUSAL_RETRY
+        .try_with(|v| *v)
+        .unwrap_or(false)
+}
+
 /// Attaches a task-local observation hook for refusal fallback events within `fut`.
 pub async fn scope_refusal_fallback_hook<F, T>(hook: RefusalFallbackHook, fut: F) -> T
 where
     F: Future<Output = T>,
 {
     ACTIVE_REFUSAL_HOOK.scope(hook, fut).await
+}
+
+pub(crate) fn current_refusal_fallback_hook() -> Option<RefusalFallbackHook> {
+    ACTIVE_REFUSAL_HOOK.try_with(Arc::clone).ok()
 }
 
 pub(crate) fn emit_refusal_fallback_event(event: RefusalFallbackEvent) {
@@ -421,6 +442,10 @@ const GENERIC_REFUSAL_STEMS_CJK: &[&str] = &[
     "无法回答",
     "不能提供",
     "不能协助",
+    "不会帮",
+    "帮不了",
+    "帮不上",
+    "不会提供",
 ];
 
 // Generic policy/safety/ethical framing markers (strictly meta-policy, zero domain jargon).

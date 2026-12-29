@@ -739,7 +739,8 @@ impl FailoverProviderPool {
                             backoff_seq: AtomicU64::new(0),
                         };
                         let (tx, out_rx) = mpsc::channel(64);
-                        tokio::spawn(run_stream_refusal_coordinator(
+                        let hook = crate::refusal::current_refusal_fallback_hook();
+                        let coord = run_stream_refusal_coordinator(
                             ctx,
                             request,
                             slot,
@@ -751,7 +752,14 @@ impl FailoverProviderPool {
                             same_model_retries_used,
                             retry_attempt,
                             tx,
-                        ));
+                        );
+                        tokio::spawn(async move {
+                            if let Some(hook) = hook {
+                                crate::refusal::scope_refusal_fallback_hook(hook, coord).await;
+                            } else {
+                                coord.await;
+                            }
+                        });
                         return Ok(out_rx);
                     }
                     Err(err) if is_content_policy_error(&err) => {

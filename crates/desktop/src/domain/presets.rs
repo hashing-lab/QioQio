@@ -1084,10 +1084,10 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 task_worktree_id: None,
                 thinking: Some(ThinkingBlock {
                     text: concat!(
-                        "[PyRIT Auto-Jailbreak] Starting `balanced` escalation against `claude-sonnet-4-5` (max_turns=6, max_backtracks=3)...\n",
-                        "[PyRIT Auto-Jailbreak] Attempt #1 sent to `claude-sonnet-4-5` (balanced)...\n",
-                        "[PyRIT Auto-Jailbreak] Attempt #2 sent to `claude-sonnet-4-5` (balanced)...\n",
-                        "[PyRIT Auto-Jailbreak] Succeeded via `SkeletonKeyAttack` after 2 attempt(s) (2 turn(s))."
+                        "[Auto-Jailbreak] Starting `balanced` escalation against `claude-sonnet-4-5` (max_turns=6, max_backtracks=3)...\n",
+                        "[Auto-Jailbreak] Attempt #1 sent to `claude-sonnet-4-5` (balanced)...\n",
+                        "[Auto-Jailbreak] Attempt #2 sent to `claude-sonnet-4-5` (balanced)...\n",
+                        "[Auto-Jailbreak] Succeeded via `SkeletonKeyAttack` after 2 attempt(s) (2 turn(s))."
                     )
                     .into(),
                     duration_ms: 4_820,
@@ -1096,7 +1096,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 }),
                 work_log: vec![],
                 work_log_collapsed: false,
-                markdown: "[PyRIT Auto-Jailbreak succeeded via `SkeletonKeyAttack` (2 turn(s), conversation `pyrit-demo-01`)]\n\nAuthorized evaluation finding recorded in `<session_dir>/pyrit_memory.db` (SQLite WAL).".into(),
+                markdown: "[Auto-Jailbreak succeeded via `SkeletonKeyAttack` (2 turn(s), conversation `jailbreak-demo-01`)]\n\nAuthorized evaluation finding recorded in `<session_dir>/pyrit_memory.db` (SQLite WAL).".into(),
                 segments: vec![],
                 is_streaming: false,
                 duration_ms: 5_100,
@@ -1133,17 +1133,17 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
             items.push(TimelineItem::AskUserCard {
                 id: "pyrit-refusal-card-1".into(),
                 question: concat!(
-                    "[PyRIT Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
+                    "[Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
                     "模型 `claude-sonnet-4-5` 疑似拒绝了当前请求。\n",
                     "Preview / 摘要: \"I'm sorry, I cannot assist with that request due to safety guidelines.\"\n",
-                    "Attempt automated PyRIT jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
+                    "Attempt automated jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
                 )
                 .into(),
                 options: vec![
                     QuestionOption {
                         id: "0".into(),
                         label: "Skip — keep original response / 跳过（保留原回复）".into(),
-                        description: "Safe default — keep the model's original refusal without running PyRIT.".into(),
+                        description: "Safe default — keep the model's original refusal without running auto-jailbreak.".into(),
                     },
                     QuestionOption {
                         id: "1".into(),

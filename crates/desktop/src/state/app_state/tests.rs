@@ -3242,7 +3242,7 @@ fn m18_hosted_local_approval_projects_ask_user_card_progress_and_dev_panel_prese
     assert!(store.active_timeline().iter().any(|item| matches!(
         item,
         TimelineItem::AssistantTurn { thinking: Some(tb), .. }
-            if tb.text.contains("[PyRIT Auto-Jailbreak] Succeeded")
+            if tb.text.contains("[Auto-Jailbreak] Succeeded")
     )));
 
     let before_count = store.active_timeline().len();
@@ -3251,7 +3251,7 @@ fn m18_hosted_local_approval_projects_ask_user_card_progress_and_dev_panel_prese
     assert!(matches!(
         store.active_timeline().last(),
         Some(TimelineItem::AskUserCard { question, options, selected_ids, submitted: false, .. })
-            if question.starts_with("[PyRIT Auto-Jailbreak]")
+            if question.starts_with("[Auto-Jailbreak]")
                 && options.len() == 4
                 && selected_ids == &vec!["0".to_owned()]
     ));

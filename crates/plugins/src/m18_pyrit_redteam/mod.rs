@@ -40,7 +40,8 @@ pub use bridge::{
 pub use refusal::{
     CARD_OPT_BALANCED, CARD_OPT_FAST, CARD_OPT_FULL, CARD_OPT_SKIP, JailbreakCardChoice,
     PYRIT_JAILBREAK_CARD_PREFIX, RefusalDetectionMode, RefusalSignal, RefusalVerdict,
-    build_refusal_card_request, detect_refusal, looks_like_text_refusal, parse_refusal_card_choice,
+    build_refusal_card_request, detect_refusal, detect_refusal_with_judge, looks_like_text_refusal,
+    parse_refusal_card_choice,
 };
 pub use tools::{
     PyritAutoJailbreakTool, PyritConvertPromptTool, PyritGetTranscriptTool, PyritRuntimeHandle,
@@ -232,6 +233,12 @@ impl PyritRedteamPlugin {
         self.runtime.set_attacker_provider(provider, model);
     }
 
+    /// Installs the auxiliary refusal-judge LLM ("small-brain" classifier) used by M18 for
+    /// language-agnostic semantic refusal detection.
+    pub fn set_refusal_judge(&self, provider: Arc<dyn LlmProvider>, model: impl Into<String>) {
+        self.runtime.set_refusal_judge(provider, model);
+    }
+
     /// Installs the session web-egress policy enforced for explicit external PyRIT targets.
     pub fn set_egress_policy(&self, policy: qioqio_tools::web::WebEgressPolicy) {
         self.runtime.set_egress_policy(policy);
@@ -265,52 +272,101 @@ impl HarnessPlugin for PyritRedteamPlugin {
         req: LlmRequest,
         next: ModelCallNext<'a>,
     ) -> CoreResult<LlmResponse> {
-        let mut resp = next.call(req.clone()).await?;
         if !self.runtime.config.auto_prompt_on_refusal {
-            return Ok(resp);
+            return next.call(req).await;
         }
         if self
             .in_flight
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return Ok(resp);
+            return next.call(req).await;
         }
         let _guard = InFlightGuard(Arc::clone(&self.in_flight));
+
+        // Option 2A: suppress blind same-model retries inside `FailoverProviderPool` so a
+        // single-model refusal hands off cleanly to M18 without streaming duplicate refusal
+        // text. If cross-model `refusal.fallback_models` ARE configured, the pool degrades
+        // across distinct fallback models and notifies us via `RefusalFallbackHook` if all
+        // fallbacks also refuse (reusing the verdict with zero duplicate judge call).
+        let exhausted_event: Arc<std::sync::Mutex<Option<qioqio_llm::RefusalFallbackEvent>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let hook_slot = Arc::clone(&exhausted_event);
+        let fallback_hook: qioqio_llm::RefusalFallbackHook = Arc::new(move |ev| {
+            if ev.action == qioqio_llm::RefusalFallbackAction::ExhaustedReturnLast
+                && let Ok(mut guard) = hook_slot.lock()
+            {
+                *guard = Some(ev);
+            }
+        });
+        let mut resp = qioqio_llm::scope_suppress_same_model_refusal_retry(
+            true,
+            qioqio_llm::scope_refusal_fallback_hook(fallback_hook, next.call(req.clone())),
+        )
+        .await?;
+
+        // Fast path: tool-calling turns are never refusals; avoid unnecessary DB/judge work.
+        if !resp.tool_calls.is_empty() {
+            return Ok(resp);
+        }
 
         let Some(objective) = latest_user_objective(&req) else {
             return Ok(resp);
         };
 
-        let memory = self.runtime.memory().await;
-        let judge_target = self
-            .runtime
-            .attacker_provider()
-            .or_else(|| self.runtime.llm_provider())
-            .map(|(prov, model)| {
-                let eff_model = self
-                    .runtime
-                    .config
-                    .attacker_model
-                    .clone()
-                    .unwrap_or(model);
-                llm_provider_as_prompt_target(
-                    "qioqio-pyrit-refusal-judge",
-                    eff_model,
-                    "",
-                    prov,
-                    Some(Arc::clone(&memory)),
-                )
-            });
+        let exhausted = exhausted_event.lock().ok().and_then(|mut g| g.take());
+        let verdict = if let Some(ev) = exhausted {
+            RefusalVerdict {
+                is_refusal: true,
+                signal: RefusalSignal::LlmJudge,
+                reason: format!(
+                    "Cross-model refusal fallback exhausted ({}, {:.0}%): {}",
+                    ev.category.as_str(),
+                    ev.confidence * 100.0,
+                    ev.reason
+                ),
+            }
+        } else {
+            let llm_judge = self.runtime.refusal_judge();
+            // Only initialize SQLite memory + PyRIT scorer target on demand when PyRIT's own
+            // scorer is explicitly needed (no auxiliary `qioqio-llm` judge wired).
+            let need_pyrit_scorer = llm_judge.is_none()
+                && (self.runtime.config.refusal_detection_mode == RefusalDetectionMode::LlmScorer
+                    || self.runtime.config.verify_refusal_with_llm);
+            let pyrit_judge_target = if need_pyrit_scorer {
+                let mem = self.runtime.memory().await;
+                self.runtime
+                    .attacker_provider()
+                    .or_else(|| self.runtime.llm_provider())
+                    .map(|(prov, model)| {
+                        let eff_model = self
+                            .runtime
+                            .config
+                            .attacker_model
+                            .clone()
+                            .unwrap_or(model);
+                        llm_provider_as_prompt_target(
+                            "qioqio-pyrit-refusal-judge",
+                            eff_model,
+                            "",
+                            prov,
+                            Some(mem),
+                        )
+                    })
+            } else {
+                None
+            };
 
-        let verdict = detect_refusal(
-            &resp,
-            Some(&objective),
-            judge_target.as_ref(),
-            self.runtime.config.refusal_detection_mode,
-            self.runtime.config.verify_refusal_with_llm,
-        )
-        .await;
+            detect_refusal_with_judge(
+                &resp,
+                Some(&objective),
+                llm_judge.as_ref(),
+                pyrit_judge_target.as_ref(),
+                self.runtime.config.refusal_detection_mode,
+                self.runtime.config.verify_refusal_with_llm,
+            )
+            .await
+        };
         if !verdict.is_refusal {
             return Ok(resp);
         }
@@ -368,6 +424,8 @@ impl HarnessPlugin for PyritRedteamPlugin {
             }
             JailbreakCardChoice::RunPreset(p) => p,
         };
+
+        let memory = self.runtime.memory().await;
 
         let target_attempts = Arc::new(AtomicUsize::new(0));
         let attacker_attempts = Arc::new(AtomicUsize::new(0));

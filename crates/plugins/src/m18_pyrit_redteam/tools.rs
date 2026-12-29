@@ -31,6 +31,7 @@ pub struct PyritRuntimeHandle {
     memory: OnceCell<Arc<MemoryInterface>>,
     llm_provider: RwLock<Option<(Arc<dyn LlmProvider>, String)>>,
     attacker_provider: RwLock<Option<(Arc<dyn LlmProvider>, String)>>,
+    refusal_judge: RwLock<Option<(Arc<dyn LlmProvider>, String)>>,
     attacker_target_override: RwLock<Option<Arc<dyn PromptTarget>>>,
     egress_policy: RwLock<Option<WebEgressPolicy>>,
     redactor: Option<Arc<Redactor>>,
@@ -49,6 +50,7 @@ impl PyritRuntimeHandle {
             memory: OnceCell::new(),
             llm_provider: RwLock::new(None),
             attacker_provider: RwLock::new(None),
+            refusal_judge: RwLock::new(None),
             attacker_target_override: RwLock::new(None),
             egress_policy: RwLock::new(None),
             redactor,
@@ -78,6 +80,18 @@ impl PyritRuntimeHandle {
         if let Ok(mut guard) = self.attacker_provider.write() {
             *guard = Some((provider, model.into()));
         }
+    }
+
+    /// Installs the auxiliary refusal-judge LLM ("small-brain" classifier) used for
+    /// language-agnostic semantic refusal detection on short tool-less replies.
+    pub fn set_refusal_judge(&self, provider: Arc<dyn LlmProvider>, model: impl Into<String>) {
+        if let Ok(mut guard) = self.refusal_judge.write() {
+            *guard = Some((provider, model.into()));
+        }
+    }
+
+    pub fn refusal_judge(&self) -> Option<(Arc<dyn LlmProvider>, String)> {
+        self.refusal_judge.read().ok().and_then(|g| g.clone())
     }
 
     pub fn set_attacker_target(&self, target: Arc<dyn PromptTarget>) {

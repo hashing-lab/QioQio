@@ -1535,7 +1535,7 @@ impl PresetId {
             }
             Self::ClarifyingQuestion => tr(locale, "Clarifying Question (AskUser)", "澄清提问卡片"),
             Self::PyritRefusalAutoJailbreak => {
-                tr(locale, "PyRIT Refusal Auto-Jailbreak", "PyRIT 拒答自动越狱")
+                tr(locale, "Jailbreak on Refusal", "Jailbreak 拒答自动越狱")
             }
             Self::PlanModeReview => tr(locale, "Plan Mode Review", "规划方案评审"),
             Self::MultiFileDiffAndCheckpoints => {

@@ -605,11 +605,18 @@ async fn spawn_controller_with_role_llms(
                 )
             })
             .unwrap_or_else(|| Arc::clone(prov));
-        m18.set_llm_provider(
-            unguarded,
-            effective_model_for_role(&profile, &effective_default_role)
-                .unwrap_or_else(|| profile.model.default_model.clone()),
-        );
+        let m18_model = effective_model_for_role(&profile, &effective_default_role)
+            .unwrap_or_else(|| profile.model.default_model.clone());
+        m18.set_llm_provider(Arc::clone(&unguarded), m18_model.clone());
+        if let Some((judge_prov, judge_model)) = crate::wiring::llm::resolve_m18_refusal_judge(
+            &profile,
+            &unguarded,
+            &m18_model,
+            mock_script.is_some(),
+            Some(Arc::clone(&rate_limit_tracker)),
+        ) {
+            m18.set_refusal_judge(judge_prov, judge_model);
+        }
     }
     shared_compaction_supported.store(
         role_executors

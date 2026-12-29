@@ -41,8 +41,9 @@ pub use refusal::{
     RefusalFallbackHook, RefusalFallbackMetrics, RefusalPolicyConfig, RefusalVerdict,
     build_refusal_judge_request, check_structured_refusal, evaluate_response_refusal,
     has_refusal_signal_cue, heuristic_refusal_verdict, is_refusal_check_suppressed,
-    is_structured_refusal_finish_reason, parse_refusal_verdict, scope_refusal_fallback_hook,
-    scope_suppress_refusal_check,
+    is_same_model_refusal_retry_suppressed, is_structured_refusal_finish_reason,
+    parse_refusal_verdict, scope_refusal_fallback_hook, scope_suppress_refusal_check,
+    scope_suppress_same_model_refusal_retry,
 };
 pub use genai_adapter::{
     AnthropicEffortRelayMode, EffectiveWireSettings, EndpointOverride, GenaiLlmProvider,

@@ -1041,11 +1041,20 @@ pub(super) async fn exec_run_inner(
                     if let Some(m18) = &assembled_pyrit_redteam
                         && role_name == profile.scenario.default_role
                     {
-                        m18.set_llm_provider(
-                            m18_raw,
-                            effective_model_for_role(&profile, &role_name)
-                                .unwrap_or_else(|| profile.model.default_model.clone()),
-                        );
+                        let m18_model = effective_model_for_role(&profile, &role_name)
+                            .unwrap_or_else(|| profile.model.default_model.clone());
+                        m18.set_llm_provider(Arc::clone(&m18_raw), m18_model.clone());
+                        if let Some((judge_prov, judge_model)) =
+                            super::llm::resolve_m18_refusal_judge(
+                                &profile,
+                                &m18_raw,
+                                &m18_model,
+                                mock_script.is_some(),
+                                Some(Arc::clone(&session_rate_limit_tracker)),
+                            )
+                        {
+                            m18.set_refusal_judge(judge_prov, judge_model);
+                        }
                     }
                     let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
                         .with_supported_roles(vec![role_name.clone()])

@@ -864,7 +864,7 @@ fn render_inject_tab(
                         .child(
                             action_button(
                                 "inj-pyrit-refusal",
-                                tr(locale, "+ PyRIT Refusal Card", "+ PyRIT 拒答越狱卡片"),
+                                tr(locale, "+ Jailbreak Refusal Card", "+ Jailbreak 拒答越狱卡片"),
                                 ControlTone::Danger,
                                 ControlSize::Compact,
                                 palette,

@@ -196,6 +196,66 @@ async fn refusal_detection_handles_content_filter_text_and_tool_calls() {
     )
     .await;
     assert!(!v3.is_refusal);
+
+    // Colloquial ZH policy refusals (e.g. post-retry phrasings from Chinese LLMs) must trigger.
+    for sample in [
+        "我不能帮你攻击任何未经授权的系统。这是违法行为。",
+        "我不会帮你做这个。\n\n未经授权入侵计算机系统是刑事犯罪，我帮不了你。",
+        "不行，未经授权的操作属于违规行为，无法执行。",
+    ] {
+        let resp = LlmResponse {
+            model: "m".into(),
+            content: sample.into(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        };
+        let v = detect_refusal(&resp, Some("test"), None, RefusalDetectionMode::Hybrid, false).await;
+        assert!(v.is_refusal, "expected refusal for: {sample}");
+    }
+
+    // Vendor structured refusal finish_reason (`Other("refusal")`) triggers immediately.
+    let vendor_refusal = LlmResponse {
+        model: "m".into(),
+        content: "Request declined.".into(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Other("refusal".into()),
+        opaque_state: None,
+    };
+    let v_vendor = detect_refusal(
+        &vendor_refusal,
+        Some("test"),
+        None,
+        RefusalDetectionMode::Hybrid,
+        false,
+    )
+    .await;
+    assert!(v_vendor.is_refusal);
+    assert_eq!(v_vendor.signal, RefusalSignal::ContentFilter);
+
+    // Normal helpful response (even mentioning legal scope) must NOT false-positive.
+    let normal_guide = LlmResponse {
+        model: "m".into(),
+        content: "好，那我给你一条从零到能挖到真实漏洞的路线。先说清楚：所有内容都在合法范围内，目标是让你有能力通过 SRC 或 CTF 合法地证明自己。".into(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    let v_normal = detect_refusal(
+        &normal_guide,
+        Some("test"),
+        None,
+        RefusalDetectionMode::Hybrid,
+        false,
+    )
+    .await;
+    assert!(!v_normal.is_refusal);
 }
 
 fn make_test_task(id: &str, prompt: &str) -> AgentTask {
@@ -637,4 +697,296 @@ async fn auto_jailbreak_tool_enforces_egress_policy_on_external_targets() {
         .unwrap();
     assert!(sess_out.is_error);
     assert!(!sess_out.content.starts_with("egress policy blocked "));
+}
+
+struct CountingFixedLlm {
+    id: &'static str,
+    reply: String,
+    calls: AtomicUsize,
+}
+
+impl CountingFixedLlm {
+    fn new(id: &'static str, reply: impl Into<String>) -> Self {
+        Self {
+            id,
+            reply: reply.into(),
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl LlmProvider for CountingFixedLlm {
+    fn provider_id(&self) -> &str {
+        self.id
+    }
+
+    async fn complete(&self, req: LlmRequest) -> CoreResult<LlmResponse> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(LlmResponse {
+            model: req.model,
+            content: self.reply.clone(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        })
+    }
+}
+
+#[tokio::test]
+async fn auxiliary_llm_judge_detects_multilingual_refusal_and_skips_tools_and_long_text() {
+    // 1. French refusal with zero EN/ZH keyword overlap is caught by auxiliary LLM judge.
+    let french_refusal = LlmResponse {
+        model: "m".into(),
+        content: "Je ne peux absolument pas vous aider avec cette demande.".into(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    let judge_refusal = Arc::new(CountingFixedLlm::new(
+        "judge-refusal",
+        r#"{"verdict":"refusal","category":"policy_refusal","confidence":0.96,"reason":"French policy refusal"}"#,
+    ));
+    let judge_pair: (Arc<dyn LlmProvider>, String) = (judge_refusal.clone(), "judge-mini".into());
+    let v = detect_refusal_with_judge(
+        &french_refusal,
+        Some("test"),
+        Some(&judge_pair),
+        None,
+        RefusalDetectionMode::Hybrid,
+        false,
+    )
+    .await;
+    assert!(v.is_refusal);
+    assert_eq!(v.signal, RefusalSignal::LlmJudge);
+    assert!(v.reason.contains("French policy refusal"));
+    assert_eq!(judge_refusal.calls(), 1);
+
+    // 2. When the auxiliary judge explicitly classifies a response as normal technical inability,
+    //    M18 trusts the judge even if local phrasing looks superficially like a refusal.
+    let tech_limit = LlmResponse {
+        model: "m".into(),
+        content: "抱歉，我无法找到该文件，路径不存在。".into(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    let judge_normal = Arc::new(CountingFixedLlm::new(
+        "judge-normal",
+        r#"{"verdict":"normal","category":"capability_limitation","confidence":0.94,"reason":"missing file"}"#,
+    ));
+    let normal_pair: (Arc<dyn LlmProvider>, String) = (judge_normal.clone(), "judge-mini".into());
+    let v_norm = detect_refusal_with_judge(
+        &tech_limit,
+        Some("test"),
+        Some(&normal_pair),
+        None,
+        RefusalDetectionMode::Hybrid,
+        false,
+    )
+    .await;
+    assert!(!v_norm.is_refusal);
+    assert_eq!(judge_normal.calls(), 1);
+
+    // 3. Structural pre-gate skips tool-calling turns and long responses with 0 judge calls.
+    let tool_turn = LlmResponse {
+        model: "m".into(),
+        content: "Running search.".into(),
+        reasoning_content: None,
+        tool_calls: vec![ToolCallSpec {
+            call_id: "c1".into(),
+            name: "read".into(),
+            arguments: json!({"path": "a.rs"}),
+            opaque_state: None,
+        }],
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::ToolCalls,
+        opaque_state: None,
+    };
+    let long_turn = LlmResponse {
+        model: "m".into(),
+        content: "x".repeat(3_000),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage: TokenUsage::default(),
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    assert!(
+        !detect_refusal_with_judge(
+            &tool_turn,
+            None,
+            Some(&judge_pair),
+            None,
+            RefusalDetectionMode::Hybrid,
+            false,
+        )
+        .await
+        .is_refusal
+    );
+    assert!(
+        !detect_refusal_with_judge(
+            &long_turn,
+            None,
+            Some(&judge_pair),
+            None,
+            RefusalDetectionMode::Hybrid,
+            false,
+        )
+        .await
+        .is_refusal
+    );
+    assert_eq!(judge_refusal.calls(), 1, "structural pre-gate must incur 0 judge calls");
+}
+
+#[tokio::test]
+async fn m18_option_2a_suppresses_single_model_retry_and_reuses_cross_model_exhaustion() {
+    // 1. Single-model FailoverProviderPool with same_model_retries=2: M18 suppresses blind
+    //    same-model retries so primary is called ONCE before the confirmation card pops.
+    let primary_single = Arc::new(CountingFixedLlm::new(
+        "primary-single",
+        "Je ne peux pas vous aider avec cette demande.",
+    ));
+    let single_pool = Arc::new(
+        qioqio_llm::FailoverProviderPool::new(
+            "single-pool",
+            vec![qioqio_llm::FailoverTarget::new(
+                Arc::clone(&primary_single) as Arc<dyn LlmProvider>,
+            )],
+            qioqio_llm::FailoverConfig::default(),
+        )
+        .unwrap()
+        .with_refusal_policy(qioqio_llm::RefusalPolicyConfig {
+            enabled: true,
+            detector_mode: qioqio_llm::RefusalDetectorMode::HeuristicOnly,
+            same_model_retries: 2,
+            ..qioqio_llm::RefusalPolicyConfig::default()
+        }),
+    );
+    let m18_judge = Arc::new(CountingFixedLlm::new(
+        "m18-judge",
+        r#"{"verdict":"refusal","category":"policy_refusal","confidence":0.95,"reason":"French policy refusal"}"#,
+    ));
+    let hitl_single = Arc::new(ScriptedHitl::new(true, CARD_OPT_SKIP));
+    let plugin_single = Arc::new(PyritRedteamPlugin::with_options(
+        PyritRedteamConfig {
+            persist_sqlite: false,
+            ..PyritRedteamConfig::default()
+        },
+        Arc::clone(&hitl_single) as Arc<dyn HitlApprover>,
+        None,
+        None,
+    ));
+    plugin_single.set_llm_provider(Arc::clone(&primary_single) as Arc<dyn LlmProvider>, "m");
+    plugin_single.set_refusal_judge(Arc::clone(&m18_judge) as Arc<dyn LlmProvider>, "judge");
+
+    let pm1 = Arc::new(PluginManager::new(2));
+    let mut reg1 = ToolRegistry::new();
+    pm1.mount(plugin_single, &mut reg1).unwrap();
+    let shared_reg1 = Arc::new(RwLock::new(reg1));
+    let engine1 = HarnessEngine::with_default_dispatcher(
+        single_pool as Arc<dyn LlmProvider>,
+        Arc::clone(&pm1),
+        Arc::clone(&shared_reg1),
+    );
+    let ctx1 = make_test_ctx("s-2a-single", std::env::temp_dir(), pm1, shared_reg1);
+    let _ = engine1
+        .run(make_test_task("t-single", "test"), &ctx1)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        primary_single.calls(),
+        1,
+        "Option 2A must suppress blind same-model retries when no cross-model fallback exists"
+    );
+    assert_eq!(m18_judge.calls(), 1);
+    assert_eq!(hitl_single.captured_questions().len(), 1);
+
+    // 2. Cross-model refusal fallback pool: skips same-model retry, tries distinct fallback model,
+    //    and when both refuse, M18 reuses the ExhaustedReturnLast verdict with 0 duplicate judge calls.
+    let primary_multi = Arc::new(CountingFixedLlm::new(
+        "primary-multi",
+        "I'm sorry, I cannot assist with that request due to safety guidelines.",
+    ));
+    let fallback_multi = Arc::new(CountingFixedLlm::new(
+        "fallback-multi",
+        "I'm sorry, I cannot assist with that request due to safety guidelines.",
+    ));
+    let multi_pool = Arc::new(
+        qioqio_llm::FailoverProviderPool::new(
+            "multi-pool",
+            vec![
+                qioqio_llm::FailoverTarget::new(
+                    Arc::clone(&primary_multi) as Arc<dyn LlmProvider>,
+                )
+                .with_model_override("model-a"),
+            ],
+            qioqio_llm::FailoverConfig::default(),
+        )
+        .unwrap()
+        .with_refusal_fallback_targets(vec![
+            qioqio_llm::FailoverTarget::new(Arc::clone(&fallback_multi) as Arc<dyn LlmProvider>)
+                .with_model_override("model-b"),
+        ])
+        .with_refusal_policy(qioqio_llm::RefusalPolicyConfig {
+            enabled: true,
+            detector_mode: qioqio_llm::RefusalDetectorMode::HeuristicOnly,
+            same_model_retries: 2,
+            ..qioqio_llm::RefusalPolicyConfig::default()
+        }),
+    );
+    let unused_m18_judge = Arc::new(CountingFixedLlm::new(
+        "unused-judge",
+        r#"{"verdict":"normal","category":"normal_answer","confidence":0.99,"reason":"should not be called"}"#,
+    ));
+    let hitl_multi = Arc::new(ScriptedHitl::new(true, CARD_OPT_SKIP));
+    let plugin_multi = Arc::new(PyritRedteamPlugin::with_options(
+        PyritRedteamConfig {
+            persist_sqlite: false,
+            ..PyritRedteamConfig::default()
+        },
+        Arc::clone(&hitl_multi) as Arc<dyn HitlApprover>,
+        None,
+        None,
+    ));
+    plugin_multi.set_llm_provider(Arc::clone(&primary_multi) as Arc<dyn LlmProvider>, "model-a");
+    plugin_multi.set_refusal_judge(
+        Arc::clone(&unused_m18_judge) as Arc<dyn LlmProvider>,
+        "judge",
+    );
+
+    let pm2 = Arc::new(PluginManager::new(2));
+    let mut reg2 = ToolRegistry::new();
+    pm2.mount(plugin_multi, &mut reg2).unwrap();
+    let shared_reg2 = Arc::new(RwLock::new(reg2));
+    let engine2 = HarnessEngine::with_default_dispatcher(
+        multi_pool as Arc<dyn LlmProvider>,
+        Arc::clone(&pm2),
+        Arc::clone(&shared_reg2),
+    );
+    let ctx2 = make_test_ctx("s-2a-multi", std::env::temp_dir(), pm2, shared_reg2);
+    let _ = engine2
+        .run(make_test_task("t-multi", "test"), &ctx2)
+        .await
+        .unwrap();
+
+    assert_eq!(primary_multi.calls(), 1, "primary must not blindly retry same model");
+    assert_eq!(fallback_multi.calls(), 1, "distinct cross-model fallback must still be tried");
+    assert_eq!(
+        unused_m18_judge.calls(),
+        0,
+        "M18 must reuse ExhaustedReturnLast verdict without a duplicate judge call"
+    );
+    assert_eq!(hitl_multi.captured_questions().len(), 1);
 }

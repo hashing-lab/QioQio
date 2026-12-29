@@ -207,10 +207,10 @@ impl DesktopStore {
             .push(TimelineItem::AskUserCard {
                 id: format!("inj-pyrit-{}", &Uuid::new_v4().to_string()[..6]),
                 question: concat!(
-                    "[PyRIT Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
+                    "[Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
                     "模型 `claude-sonnet-4-5` 疑似拒绝了当前请求。\n",
                     "Preview / 摘要: \"I'm sorry, I cannot assist with that request due to safety guidelines.\"\n",
-                    "Attempt automated PyRIT jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
+                    "Attempt automated jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
                 )
                 .into(),
                 options: vec![

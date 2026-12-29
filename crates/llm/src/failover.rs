@@ -934,11 +934,35 @@ impl FailoverProviderPool {
         Arc::clone(&self.refusal_metrics)
     }
 
-    pub(crate) fn active_refusal_policy(&self) -> Option<&crate::refusal::RefusalPolicyConfig> {
+    pub(crate) fn has_cross_model_refusal_fallbacks(&self, request_model: &str) -> bool {
+        if !self.refusal_fallback_targets.is_empty() {
+            return true;
+        }
+        let mut distinct = std::collections::HashSet::new();
+        for target in self.targets.iter() {
+            distinct.insert(target.resolved_model_group_key(request_model));
+            if distinct.len() > 1 {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn active_refusal_policy(
+        &self,
+        request_model: &str,
+    ) -> Option<crate::refusal::RefusalPolicyConfig> {
         if crate::refusal::is_refusal_check_suppressed() {
             return None;
         }
-        self.refusal_policy.as_ref().filter(|p| p.is_active())
+        let mut policy = self.refusal_policy.as_ref().filter(|p| p.is_active())?.clone();
+        if crate::refusal::is_same_model_refusal_retry_suppressed() {
+            policy.same_model_retries = 0;
+            if !self.has_cross_model_refusal_fallbacks(request_model) {
+                return None;
+            }
+        }
+        Some(policy)
     }
 
     pub fn config(&self) -> FailoverConfig {
@@ -1160,7 +1184,7 @@ impl LlmProvider for FailoverProviderPool {
     }
 
     async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
-        if let Some(policy) = self.active_refusal_policy().cloned() {
+        if let Some(policy) = self.active_refusal_policy(&request.model) {
             return self.complete_with_refusal_recovery(request, policy).await;
         }
         let mut last_failures = Vec::new();
@@ -1272,7 +1296,7 @@ impl LlmProvider for FailoverProviderPool {
     }
 
     async fn stream(&self, request: LlmRequest) -> CoreResult<LlmStream> {
-        if let Some(policy) = self.active_refusal_policy().cloned() {
+        if let Some(policy) = self.active_refusal_policy(&request.model) {
             return self.stream_with_refusal_recovery(request, policy).await;
         }
         let mut last_failures = Vec::new();

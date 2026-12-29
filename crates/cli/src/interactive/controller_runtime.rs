@@ -214,11 +214,21 @@ impl ActorState {
                     )
                 })
                 .unwrap_or_else(|| Arc::clone(prov));
-            m18.set_llm_provider(
-                unguarded,
-                crate::wiring::effective_model_for_role(&self.profile, &self.effective_default_role)
-                    .unwrap_or_else(|| self.profile.model.default_model.clone()),
-            );
+            let m18_model = crate::wiring::effective_model_for_role(
+                &self.profile,
+                &self.effective_default_role,
+            )
+            .unwrap_or_else(|| self.profile.model.default_model.clone());
+            m18.set_llm_provider(Arc::clone(&unguarded), m18_model.clone());
+            if let Some((judge_prov, judge_model)) = crate::wiring::llm::resolve_m18_refusal_judge(
+                &self.profile,
+                &unguarded,
+                &m18_model,
+                self.mock_script.is_some(),
+                Some(Arc::clone(&self.rate_limit_tracker)),
+            ) {
+                m18.set_refusal_judge(judge_prov, judge_model);
+            }
         }
 
         self.sync_untrusted_repo();
@@ -709,11 +719,21 @@ impl ActorState {
                     )
                 })
                 .unwrap_or_else(|| Arc::clone(prov));
-            m18.set_llm_provider(
-                unguarded,
-                crate::wiring::effective_model_for_role(&self.profile, &self.effective_default_role)
-                    .unwrap_or_else(|| self.profile.model.default_model.clone()),
-            );
+            let m18_model = crate::wiring::effective_model_for_role(
+                &self.profile,
+                &self.effective_default_role,
+            )
+            .unwrap_or_else(|| self.profile.model.default_model.clone());
+            m18.set_llm_provider(Arc::clone(&unguarded), m18_model.clone());
+            if let Some((judge_prov, judge_model)) = crate::wiring::llm::resolve_m18_refusal_judge(
+                &self.profile,
+                &unguarded,
+                &m18_model,
+                self.mock_script.is_some(),
+                Some(Arc::clone(&self.rate_limit_tracker)),
+            ) {
+                m18.set_refusal_judge(judge_prov, judge_model);
+            }
         }
 
         self.sync_untrusted_repo();
