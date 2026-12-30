@@ -68,6 +68,71 @@ pub(crate) fn resolve_builtin_skills_dir() -> Option<PathBuf> {
     None
 }
 
+/// Resolves the trusted built-in skill directories exposed to a Desktop hosted session
+/// for `profile`. Keeps `minimal` and general dev scenarios lean (4 baseline desktop skills)
+/// while unlocking specialized security/audit skills (and any explicit `force_enable` skills)
+/// when the active scenario enters `cyber`, `code-audit`, or `zero-day-audit`.
+pub(crate) fn hosted_builtin_skill_roots(profile: &ProfileConfig) -> Vec<PathBuf> {
+    let Some(root) = resolve_builtin_skills_dir() else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut push_sub = |sub: &str| {
+        let trimmed = sub.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+            || trimmed == "."
+            || trimmed == ".."
+        {
+            return;
+        }
+        let cand = root.join(trimmed);
+        if cand.is_dir() && !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    };
+    for base in [
+        "qioqio-desktop-ui",
+        "deep-research",
+        "task-monitor-web",
+        "grill-me",
+    ] {
+        push_sub(base);
+    }
+    for forced in &profile.plugins.config.m02_progressive_skills.force_enable {
+        push_sub(forced);
+    }
+    match profile.scenario.id.as_str() {
+        "cyber" | "pentest-ctf" => {
+            for name in [
+                "cyber",
+                "cyber-radix",
+                "cyber-session",
+                "cyber-container",
+                "ctf-pentest",
+                "code-audit",
+                "smart-contract-audit",
+                "zero-day-audit",
+            ] {
+                push_sub(name);
+            }
+        }
+        "code-audit" => {
+            for name in ["code-audit", "smart-contract-audit"] {
+                push_sub(name);
+            }
+        }
+        "zero-day-audit" => {
+            for name in ["zero-day-audit", "code-audit", "smart-contract-audit"] {
+                push_sub(name);
+            }
+        }
+        _ => {}
+    }
+    dirs
+}
+
 /// Resolves trusted isolated skill overlay directories from `QIOQIO_SKILL_OVERLAY_DIR`
 /// (colon/comma-separated) plus default `$QIOQIO_HOME/skill_overlays` when present on disk.
 pub(crate) fn resolve_skill_overlay_dirs() -> Vec<PathBuf> {

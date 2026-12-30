@@ -7,7 +7,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
@@ -195,13 +195,25 @@ pub struct BlockedAbuseChannel {
     pub id: &'static str,
     pub title: &'static str,
     pub official_reason: &'static str,
+    pub official_reason_en: &'static str,
+}
+
+impl BlockedAbuseChannel {
+    #[must_use]
+    pub fn official_reason_for(&self, locale: Locale) -> &'static str {
+        match locale {
+            Locale::ZhCn => self.official_reason,
+            Locale::EnUs => self.official_reason_en,
+        }
+    }
 }
 
 /// Hard anti-abuse redline (AGENTS.md): applies strictly to Antigravity only.
 pub const BLOCKED_ABUSE_CHANNELS: &[BlockedAbuseChannel] = &[BlockedAbuseChannel {
     id: "antigravity-reverse-proxy",
     title: "Antigravity (Reverse Proxy)",
-    official_reason: "官方明确禁止反代 Antigravity 私有端点或复用本地 OAuth Token；合规接入请使用 Integrations → Antigravity ACP",
+    official_reason: "官方明确禁止反代 Antigravity 私有端点或复用本地 OAuth Token；合规接入请使用 设置 → 扩展 → 智能体 中的 Antigravity ACP",
+    official_reason_en: "Reverse-proxying Antigravity endpoints or reusing local OAuth tokens is prohibited. Use the official Antigravity ACP adapter under Settings → Extensions → Agents.",
 }];
 
 pub fn slugify_provider_id(name: &str, fallback: &str) -> String {
@@ -864,7 +876,6 @@ pub fn render_provider_modal(
                                 let st_codex_dev = app_state.clone();
                                 let st_codex_pkce = app_state.clone();
                                 let st_claude_pkce = app_state.clone();
-                                let st_oauth_copy = app_state.clone();
                                 let st_oauth_complete = app_state.clone();
                                 let st_oauth_cancel = app_state.clone();
                                 let oauth_in_sub = oauth_code.clone();
@@ -1048,32 +1059,14 @@ pub fn render_provider_modal(
                                                                         .child(url),
                                                                 )
                                                                 .child(
-                                                                    action_button(
+                                                                    crate::ui::controls::QuietCopyButton::new(
                                                                         "res-oauth-copy-url",
                                                                         t(locale, UiText::ProvidersOAuthCopyUrl),
+                                                                        copy_url_val,
                                                                         ControlTone::Secondary,
                                                                         ControlSize::Compact,
                                                                         palette,
-                                                                    )
-                                                                    .on_click(move |_, _, cx| {
-                                                                        cx.write_to_clipboard(
-                                                                            ClipboardItem::new_string(
-                                                                                copy_url_val.clone(),
-                                                                            ),
-                                                                        );
-                                                                        st_oauth_copy.update(cx, |s, cx| {
-                                                                            s.store.push_toast(
-                                                                                ToastLevel::Info,
-                                                                                tr(
-                                                                                    locale,
-                                                                                    "Copied OAuth URL to clipboard",
-                                                                                    "已复制 OAuth 链接到剪贴板",
-                                                                                ),
-                                                                                None,
-                                                                            );
-                                                                            cx.notify();
-                                                                        });
-                                                                    }),
+                                                                    ),
                                                                 ),
                                                         )
                                                     })
@@ -1573,7 +1566,11 @@ pub fn render_credential_scan_modal(
                                                 .child(if scanning {
                                                     t(locale, UiText::ProvidersScanning)
                                                 } else {
-                                                    t(locale, UiText::ProvidersEmptyHint)
+                                                    tr(
+                                                        locale,
+                                                        "No local credentials found in common agent folders or environment variables. Click Refresh to rescan, or close to add a provider manually.",
+                                                        "未在本机常见目录或环境变量中发现可用凭据。可点击「刷新」重试，或关闭后手动添加供应商。",
+                                                    )
                                                 }),
                                         )
                                     })
@@ -2022,6 +2019,7 @@ pub fn render_delete_confirm_modal(
             delete_source_files: true,
             ..
         } => tr(locale, "Delete & trash files", "删除并移除原文件"),
+        DeleteConfirmTarget::Project { .. } => tr(locale, "Remove project", "移除项目"),
         _ => t(locale, UiText::ModalDeleteConfirm),
     };
     let target_ok = target.clone();
@@ -2257,22 +2255,10 @@ pub fn render_delete_confirm_modal(
                                                 DeleteConfirmTarget::Subscription { id, .. } => {
                                                     s.delete_subscription_account(id, cx);
                                                 }
-                                                DeleteConfirmTarget::Project { id, name, .. } => {
+                                                DeleteConfirmTarget::Project { id, .. } => {
                                                     match s.store.remove_project(&id) {
                                                         Ok(()) => {
                                                             s.refresh_live_git_diff(cx);
-                                                            s.store.push_toast(
-                                                                ToastLevel::Info,
-                                                                match locale {
-                                                                    Locale::ZhCn => format!(
-                                                                        "已删除项目「{name}」"
-                                                                    ),
-                                                                    Locale::EnUs => format!(
-                                                                        "Removed project '{name}'"
-                                                                    ),
-                                                                },
-                                                                None,
-                                                            );
                                                         }
                                                         Err(err) => {
                                                             let detail = if err.contains("Stop active sessions") {

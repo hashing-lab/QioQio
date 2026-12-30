@@ -975,7 +975,20 @@ pub(super) fn render_plan_card(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let segments = split_markdown_preserving_tables(markdown);
+    let trimmed_md = {
+        let mut lines = markdown.lines();
+        if let Some(first) = lines.next() {
+            let heading = first.trim_start_matches('#').trim();
+            if first.trim_start().starts_with('#') && heading.eq_ignore_ascii_case(title.trim()) {
+                lines.collect::<Vec<_>>().join("\n")
+            } else {
+                markdown.to_owned()
+            }
+        } else {
+            markdown.to_owned()
+        }
+    };
+    let segments = split_markdown_preserving_tables(trimmed_md.trim_start());
     let id_ok = id.to_string();
     let id_rev = id.to_string();
     let st_ok = app_state.clone();
@@ -1041,37 +1054,37 @@ pub(super) fn render_plan_card(
             ),
             MarkdownSegment::Table { .. } => div().into_any_element(),
         }))
-        .child(
-            v_flex()
-                .gap_1()
-                .p_3()
-                .rounded_xl()
-                .bg(palette.bg_canvas)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .children(steps.iter().map(|step| {
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Icon::new(if step.completed {
-                                LucideIcon::CircleCheck
-                            } else {
-                                LucideIcon::Clock
-                            })
-                            .size(palette.icon(13.0))
-                            .text_color(if step.completed {
-                                palette.success
-                            } else {
-                                palette.text_muted
-                            }),
-                        )
-                        .child(
-                            inline_label(step.title.clone(), palette.fonts.xs, palette)
-                                .text_color(palette.text_primary),
-                        )
-                })),
-        )
+        .when(!steps.is_empty(), |card| {
+            card.child(
+                v_flex()
+                    .gap_1p5()
+                    .pt_2p5()
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .children(steps.iter().map(|step| {
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(if step.completed {
+                                    LucideIcon::CircleCheck
+                                } else {
+                                    LucideIcon::Clock
+                                })
+                                .size(palette.icon(13.0))
+                                .text_color(if step.completed {
+                                    palette.success
+                                } else {
+                                    palette.text_muted
+                                }),
+                            )
+                            .child(
+                                inline_label(step.title.clone(), palette.fonts.xs, palette)
+                                    .text_color(palette.text_primary),
+                            )
+                    })),
+            )
+        })
         .when(status == PlanStatus::Pending, |this| {
             this.child(
                 interaction_footer()

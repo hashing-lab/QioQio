@@ -113,9 +113,11 @@ pub use remote_ipc::{
 };
 pub use remote_protocol::{
     MuxChannelKind, MuxOpenMetadata, PtyFrame, PtyOpenRequest, REMOTE_PROTOCOL_VERSION,
-    RemoteArch, RemoteControlRequest, RemoteControlResponse, RemoteDirEntry, RemoteGitFileEntry,
+    RemoteArch, RemoteBlackboardOp, RemoteControlRequest, RemoteControlResponse,
+    RemoteDesktopSessionInfo, RemoteDesktopSessionSpec, RemoteDirEntry, RemoteGitFileEntry,
     RemoteGitStatus, RemoteOsKind, RemotePath, RemoteServerAsset, RemoteServerInfo,
-    RemoteServerManifest, RemoteSessionSummary, RemoteTargetTriple, sha256_hex, verify_sha256_hex,
+    RemoteServerManifest, RemoteSessionFileKind, RemoteSessionSummary, RemoteTargetTriple,
+    sha256_hex, verify_sha256_hex,
 };
 pub use server::{DaemonHostConfig, DaemonSessionHost, LivePush, serve_connection, serve_frame_session};
 pub use ssh_bootstrap::{

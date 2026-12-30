@@ -243,11 +243,6 @@ impl DesktopStore {
                 self.assets.last_error = None;
                 self.refresh_assets_snapshot();
                 self.select_asset_in_scope(scope, Some(rec.id.clone()));
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Pasted image into Assets", "已粘贴图片到资产空间"),
-                    Some(rec.title.clone()),
-                );
                 Ok(rec)
             }
             Err(err) => {
@@ -683,11 +678,7 @@ impl DesktopStore {
             w.template_name = clean.clone();
             w.last_error = None;
         }
-        self.push_toast(
-            ToastLevel::Success,
-            tr(locale, "Import template saved", "导入映射模板已保存"),
-            Some(clean.clone()),
-        );
+        let _ = locale;
         Ok(clean)
     }
 
@@ -723,11 +714,7 @@ impl DesktopStore {
             wiz.last_error = None;
             wiz.session_gen = wiz.session_gen.wrapping_add(1);
         }
-        self.push_toast(
-            ToastLevel::Info,
-            tr(locale, "Loaded import template", "已加载映射模板"),
-            Some(clean),
-        );
+        let _ = (locale, clean);
         Ok(())
     }
 

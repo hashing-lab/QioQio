@@ -316,6 +316,11 @@ fn consume_metadata_once(
     }
 }
 
+enum TargetResolutionError {
+    PolicyDenied(String),
+    DnsFailed(String),
+}
+
 async fn resolve_and_validate_target(
     host: &str,
     port: u16,
@@ -323,17 +328,21 @@ async fn resolve_and_validate_target(
     once_domains: &RwLock<Vec<String>>,
     metadata_once: &std::sync::Mutex<std::collections::BTreeSet<String>>,
     metadata_bypass: &RwLock<std::collections::BTreeSet<String>>,
-) -> Result<SocketAddr, String> {
+) -> Result<SocketAddr, TargetResolutionError> {
     let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if clean.is_empty() || port == 0 {
-        return Err("empty host or invalid port".to_owned());
+        return Err(TargetResolutionError::PolicyDenied(
+            "empty host or invalid port".to_owned(),
+        ));
     }
     let metadata_approved =
         metadata_bypass_peek(metadata_once, metadata_bypass, clean).await;
     if metadata_approved {
         // Interactive HITL approved this metadata target; fall through to the policy checks.
     } else if is_cloud_metadata_host(clean) {
-        return Err(format!("cloud metadata target '{clean}' is blocked"));
+        return Err(TargetResolutionError::PolicyDenied(format!(
+            "cloud metadata target '{clean}' is blocked"
+        )));
     }
 
     let (allowed_domains, allowed_cidrs, allow_all) = {
@@ -347,7 +356,9 @@ async fn resolve_and_validate_target(
 
     if let Ok(ip) = clean.parse::<IpAddr>() {
         if is_cloud_metadata_ip(ip) && !metadata_approved {
-            return Err(format!("cloud metadata IP '{ip}' is blocked"));
+            return Err(TargetResolutionError::PolicyDenied(format!(
+                "cloud metadata IP '{ip}' is blocked"
+            )));
         }
         if allow_all || cidr_allowed(ip, &allowed_cidrs) || domain_allowed(clean, &allowed_domains)
         {
@@ -360,22 +371,35 @@ async fn resolve_and_validate_target(
             return Ok(SocketAddr::new(ip, port));
         }
         if allowed_domains.is_empty() && allowed_cidrs.is_empty() {
-            return Err("fail-closed: empty allowed_domains and allowed_cidrs".to_owned());
+            return Err(TargetResolutionError::PolicyDenied(
+                "fail-closed: empty allowed_domains and allowed_cidrs".to_owned(),
+            ));
         }
-        return Err(format!("IP '{ip}' is outside allowed_cidrs"));
+        return Err(TargetResolutionError::PolicyDenied(format!(
+            "IP '{ip}' is outside allowed_cidrs"
+        )));
     }
 
     if allow_all {
         let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
             .await
-            .map_err(|e| format!("DNS resolution failed for '{clean}': {e}"))?
+            .map_err(|e| {
+                TargetResolutionError::DnsFailed(format!(
+                    "DNS resolution failed for '{clean}': {e}"
+                ))
+            })?
             .collect();
         if addrs.is_empty() {
-            return Err(format!("DNS returned no addresses for '{clean}'"));
+            return Err(TargetResolutionError::DnsFailed(format!(
+                "DNS returned no addresses for '{clean}'"
+            )));
         }
         for addr in &addrs {
-            if is_cloud_metadata_ip(addr.ip()) {
-                return Err(format!("resolved metadata IP '{}' blocked", addr.ip()));
+            if is_cloud_metadata_ip(addr.ip()) && !metadata_approved {
+                return Err(TargetResolutionError::PolicyDenied(format!(
+                    "resolved metadata IP '{}' blocked",
+                    addr.ip()
+                )));
             }
         }
         if metadata_approved {
@@ -392,27 +416,41 @@ async fn resolve_and_validate_target(
             if consume_once_domain(clean, once_domains).await {
                 matched_once = true;
             } else {
-                return Err(format!("domain '{clean}' is outside allowed_domains"));
+                return Err(TargetResolutionError::PolicyDenied(format!(
+                    "domain '{clean}' is outside allowed_domains"
+                )));
             }
         } else if allowed_cidrs.is_empty() {
             if consume_once_domain(clean, once_domains).await {
                 matched_once = true;
             } else {
-                return Err("fail-closed: empty allowed_domains and allowed_cidrs".to_owned());
+                return Err(TargetResolutionError::PolicyDenied(
+                    "fail-closed: empty allowed_domains and allowed_cidrs".to_owned(),
+                ));
             }
         }
     }
 
+    let dns_err = |msg: String| {
+        if domain_explicitly_allowed && allowed_cidrs.is_empty() {
+            TargetResolutionError::DnsFailed(msg)
+        } else {
+            TargetResolutionError::PolicyDenied(msg)
+        }
+    };
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
         .await
-        .map_err(|e| format!("DNS resolution failed for '{clean}': {e}"))?
+        .map_err(|e| dns_err(format!("DNS resolution failed for '{clean}': {e}")))?
         .collect();
     if addrs.is_empty() {
-        return Err(format!("DNS returned no addresses for '{clean}'"));
+        return Err(dns_err(format!("DNS returned no addresses for '{clean}'")));
     }
     for addr in &addrs {
         if is_cloud_metadata_ip(addr.ip()) && !metadata_approved {
-            return Err(format!("resolved metadata IP '{}' blocked", addr.ip()));
+            return Err(TargetResolutionError::PolicyDenied(format!(
+                "resolved metadata IP '{}' blocked",
+                addr.ip()
+            )));
         }
     }
     if metadata_approved {
@@ -423,7 +461,10 @@ async fn resolve_and_validate_target(
         && let Some(disallowed) = addrs.iter().find(|a| !cidr_allowed(a.ip(), &allowed_cidrs))
         && !consume_once_domain(clean, once_domains).await
     {
-        return Err(format!("resolved IP '{}' outside allowed_cidrs", disallowed.ip()));
+        return Err(TargetResolutionError::PolicyDenied(format!(
+            "resolved IP '{}' outside allowed_cidrs",
+            disallowed.ip()
+        )));
     }
     Ok(addrs[0])
 }
@@ -460,7 +501,8 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
         let Some((host, port)) = split_host_port(target, 443) else { return send_http_err(&mut client, "400 Bad Request", "invalid CONNECT target").await; };
         let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass).await {
             Ok(a) => a,
-            Err(m) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
+            Err(TargetResolutionError::PolicyDenied(m)) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
+            Err(TargetResolutionError::DnsFailed(m)) => return send_http_err(&mut client, "502 Bad Gateway", &m).await,
         };
         let Some(mut upstream) = enforce_guard_and_connect(&mut client, cfg, &host, port, addr).await? else {
             return Ok(());
@@ -474,7 +516,8 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
     let Some((host, port, origin_path)) = parse_http_proxy_url(target) else { return send_http_err(&mut client, "400 Bad Request", "unsupported proxy URL").await; };
     let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass).await {
         Ok(a) => a,
-        Err(m) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
+        Err(TargetResolutionError::PolicyDenied(m)) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
+        Err(TargetResolutionError::DnsFailed(m)) => return send_http_err(&mut client, "502 Bad Gateway", &m).await,
     };
     let Some(mut upstream) = enforce_guard_and_connect(&mut client, cfg, &host, port, addr).await? else {
         return Ok(());

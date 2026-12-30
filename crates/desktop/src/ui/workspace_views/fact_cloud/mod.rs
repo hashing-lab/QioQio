@@ -20,19 +20,22 @@ use crate::state::FactCloudTab;
 fn render_kpi_pill(
     label: &str,
     value: usize,
-    fg: Hsla,
-    bg: Hsla,
+    dot_color: Hsla,
+    _bg: Hsla,
     palette: &DesktopPalette,
 ) -> AnyElement {
     h_flex()
-        .px_2p5()
-        .py_1()
+        .px_1p5()
+        .py_0p5()
         .gap_1p5()
         .items_center()
-        .rounded_full()
-        .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.32))
+        .child(
+            div()
+                .size(px(6.0))
+                .rounded_full()
+                .flex_shrink_0()
+                .bg(dot_color),
+        )
         .child(
             div()
                 .text_size(palette.fonts.micro)
@@ -41,9 +44,10 @@ fn render_kpi_pill(
         )
         .child(
             div()
+                .font_family(palette.mono_font_family)
                 .text_size(palette.fonts.xs)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(fg)
+                .text_color(palette.text_primary)
                 .child(format!("{value}")),
         )
         .into_any_element()
@@ -220,7 +224,23 @@ fn render_fact_cloud_surface(
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(pal.text_primary)
                                             .truncate()
-                                            .child(tr(locale, "Fact Cloud", "本地事实云")),
+                                            .child(
+                                                if let Some(ref host) =
+                                                    store.fact_cloud.remote_host
+                                                {
+                                                    match locale {
+                                                        Locale::EnUs => {
+                                                            format!("Remote Fact Cloud · {host}")
+                                                        }
+                                                        Locale::ZhCn => {
+                                                            format!("远端事实云 · {host}")
+                                                        }
+                                                    }
+                                                } else {
+                                                    tr(locale, "Fact Cloud", "本地事实云")
+                                                        .to_owned()
+                                                },
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -263,8 +283,7 @@ fn render_fact_cloud_surface(
                 .tooltip(tr(locale, "Refresh Fact Cloud", "刷新本地事实云"))
                 .on_click(move |_, _, cx| {
                     st_refresh.update(cx, |s, cx| {
-                        s.store.refresh_fact_cloud_snapshot();
-                        cx.notify();
+                        s.refresh_fact_cloud_live(cx);
                     });
                 }),
             )
@@ -290,11 +309,23 @@ fn render_fact_cloud_surface(
                             .text_size(pal.fonts.sm)
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
-                            .child(tr(
-                                locale,
-                                "OpenFact Local Fact Cloud (M15)",
-                                "OpenFact 本地事实云工作台 (M15)",
-                            )),
+                            .child(if let Some(ref host) = store.fact_cloud.remote_host {
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("OpenFact Remote Fact Cloud · {host} (M15)")
+                                    }
+                                    Locale::ZhCn => {
+                                        format!("OpenFact 远端事实云工作台 · {host} (M15)")
+                                    }
+                                }
+                            } else {
+                                tr(
+                                    locale,
+                                    "OpenFact Local Fact Cloud (M15)",
+                                    "OpenFact 本地事实云工作台 (M15)",
+                                )
+                                .to_owned()
+                            }),
                     )
                     .child(
                         div()
@@ -330,8 +361,8 @@ fn render_fact_cloud_surface(
                     .child(render_kpi_pill(
                         tr(locale, "Negatives", "负向界定"),
                         neg_cnt,
-                        pal.purple,
-                        pal.purple_soft,
+                        pal.text_secondary,
+                        pal.bg_canvas,
                         palette,
                     ))
                     .child(render_kpi_pill(
@@ -366,8 +397,7 @@ fn render_fact_cloud_surface(
                         .icon(Icon::new(LucideIcon::RotateCcw))
                         .on_click(move |_, _, cx| {
                             st_refresh.update(cx, |s, cx| {
-                                s.store.refresh_fact_cloud_snapshot();
-                                cx.notify();
+                                s.refresh_fact_cloud_live(cx);
                             });
                         }),
                     ),
@@ -421,8 +451,8 @@ fn render_fact_cloud_surface(
                                 row.child(render_kpi_pill(
                                     tr(locale, "Neg", "负向"),
                                     neg_cnt,
-                                    pal.purple,
-                                    pal.purple_soft,
+                                    pal.text_secondary,
+                                    pal.bg_canvas,
                                     palette,
                                 ))
                             })

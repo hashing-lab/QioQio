@@ -340,7 +340,7 @@ pub(super) fn build_mode_popover(
     let modes = [
         (
             WorkMode::Act,
-            LucideIcon::Hand,
+            LucideIcon::Shield,
             t(locale, UiText::ComposerModeAsk),
             t(locale, UiText::ComposerModeAskDesc),
         ),
@@ -358,16 +358,8 @@ pub(super) fn build_mode_popover(
         ),
     ];
 
-    let full_access_fg: gpui_kit::Hsla = if palette.is_dark {
-        rgb(0xF59E6C).into()
-    } else {
-        rgb(0x9A4B1E).into()
-    };
-    let full_access_bg: gpui_kit::Hsla = if palette.is_dark {
-        gpui_kit::rgba(0x9a4b1e33).into()
-    } else {
-        gpui_kit::rgba(0x9a4b1e14).into()
-    };
+    let full_access_fg: gpui_kit::Hsla = palette.warning;
+    let full_access_bg: gpui_kit::Hsla = palette.warning_soft;
 
     let (trigger_icon, trigger_fg, trigger_bg) = match current {
         WorkMode::Act => (LucideIcon::Shield, palette.text_secondary, None),

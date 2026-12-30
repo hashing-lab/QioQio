@@ -3,7 +3,9 @@
 
 use std::fmt;
 
-use qioqio_core::SessionStatus;
+use qioqio_core::{
+    BlackboardEntry, BlackboardEntryKind, BlackboardLayer, IntentClaim, SessionStatus,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -39,6 +41,30 @@ impl MuxChannelKind {
     }
 }
 
+/// Launch parameters for a Desktop `qioqio-harness chat --ui desktop-stdio` session
+/// hosted on a remote SSH server over `MuxChannelKind::Session`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDesktopSessionSpec {
+    pub workdir: RemotePath,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profile_overlay_tomls: Vec<String>,
+    #[serde(default)]
+    pub adaptive_plugins: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_env: Vec<(String, String)>,
+}
+
 /// Optional JSON metadata attached to a [`MuxChannelKind`] stream open handshake.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MuxOpenMetadata {
@@ -50,6 +76,8 @@ pub struct MuxOpenMetadata {
     pub profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pty: Option<PtyOpenRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_session: Option<RemoteDesktopSessionSpec>,
 }
 
 /// Operating system family of a remote SSH host.
@@ -324,8 +352,59 @@ pub enum PtyFrame {
     Error { message: String },
 }
 
+/// Session-scoped artifact file selectable via [`RemoteControlRequest::ReadSessionFile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteSessionFileKind {
+    EventsJsonl,
+    LlmTraceJsonl,
+    TodosJson,
+}
+
+/// Resolved remote Desktop session paths and presence probes returned by
+/// [`RemoteControlResponse::DesktopSessionInfo`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteDesktopSessionInfo {
+    pub session_dir: RemotePath,
+    pub facts_dir: RemotePath,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blackboard_path: Option<RemotePath>,
+    #[serde(default)]
+    pub has_events: bool,
+    #[serde(default)]
+    pub has_llm_trace: bool,
+    #[serde(default)]
+    pub has_facts_db: bool,
+}
+
+/// Structured Blackboard mutation executed on the remote host.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum RemoteBlackboardOp {
+    Write {
+        key: String,
+        layer: BlackboardLayer,
+        kind: BlackboardEntryKind,
+        value: serde_json::Value,
+        author: String,
+    },
+    Delete {
+        key: String,
+        author: String,
+    },
+    MoveLayer {
+        key: String,
+        layer: BlackboardLayer,
+        author: String,
+    },
+    ReleaseIntent {
+        key: String,
+        author: String,
+    },
+}
+
 /// Request sent by client over `MuxChannelKind::Control` or `MuxChannelKind::Workspace`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RemoteControlRequest {
     HostInfo,
@@ -362,6 +441,50 @@ pub enum RemoteControlRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session_id: Option<String>,
     },
+    DesktopSessionInfo {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<RemotePath>,
+    },
+    ReadBlackboard {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<RemotePath>,
+    },
+    MutateBlackboard {
+        thread_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<RemotePath>,
+        mutation: RemoteBlackboardOp,
+    },
+    ReadSessionFile {
+        thread_id: String,
+        file: RemoteSessionFileKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tail_bytes: Option<usize>,
+    },
+    RewindSession {
+        thread_id: String,
+        event_id: String,
+    },
+    CompactSession {
+        thread_id: String,
+        workdir: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_tokens: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+    },
+    FactCloudSnapshot {
+        #[serde(default = "default_fact_snapshot_limit")]
+        limit: usize,
+    },
+    FactCloudDetail {
+        fact_id: String,
+    },
+    FactCloudRevise {
+        request_json: String,
+    },
     Ping {
         ts_ms: u64,
     },
@@ -372,8 +495,12 @@ const fn default_read_max_bytes() -> usize {
     128 * 1024
 }
 
+const fn default_fact_snapshot_limit() -> usize {
+    250
+}
+
 /// Response returned by `qioqio-remote-server` for a [`RemoteControlRequest`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum RemoteControlResponse {
     HostInfo {
@@ -402,6 +529,51 @@ pub enum RemoteControlResponse {
     },
     OpenSession {
         session: RemoteSessionSummary,
+    },
+    DesktopSessionInfo {
+        info: RemoteDesktopSessionInfo,
+    },
+    BlackboardData {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        store_path: Option<RemotePath>,
+        backend: String,
+        #[serde(default)]
+        entries: Vec<BlackboardEntry>,
+        #[serde(default)]
+        intents: Vec<IntentClaim>,
+    },
+    BlackboardMutated {
+        store_path: RemotePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u64>,
+        #[serde(default)]
+        removed: bool,
+    },
+    SessionFile {
+        resolved_path: RemotePath,
+        content: String,
+        truncated: bool,
+        total_bytes: u64,
+    },
+    SessionRewound {
+        event_id: String,
+    },
+    SessionCompacted {
+        outcome_json: String,
+    },
+    FactCloudSnapshot {
+        facts_dir: RemotePath,
+        initialized: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot_json: Option<String>,
+    },
+    FactCloudDetail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail_json: Option<String>,
+    },
+    FactCloudRevise {
+        ok: bool,
+        message: String,
     },
     Pong {
         ts_ms: u64,

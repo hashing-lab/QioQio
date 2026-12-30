@@ -419,9 +419,15 @@ fn toast_dedup_increments_repeat_count_without_flooding() {
     let mut store = test_store();
     store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18082".into()));
     store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18082".into()));
-    store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18082".into()));
+    store.push_toast(ToastLevel::Warning, "Gateway offline", Some("port 18083".into()));
     assert_eq!(store.toasts.len(), 1);
     assert_eq!(store.toasts[0].repeat_count, 3);
+    assert_eq!(store.toasts[0].detail.as_deref(), Some("port 18083"));
+
+    // Distinct error details stay separate so no critical failure is hidden.
+    store.push_toast(ToastLevel::Error, "Save failed", Some("disk full".into()));
+    store.push_toast(ToastLevel::Error, "Save failed", Some("permission denied".into()));
+    assert_eq!(store.toasts.len(), 3);
 }
 
 #[test]
@@ -974,6 +980,7 @@ fn multi_request_turn_separates_last_request_from_turn_total_and_daemon_status_s
         final_text: Some("Tool finished".to_owned()),
         tokens_in: 642,
         tokens_out: 50,
+        cached_tokens: 0,
     });
     let view = store.active_thread().expect("thread").context_usage_view();
     assert_eq!(
@@ -1211,6 +1218,7 @@ fn daemon_historical_replay_backfills_card_without_rewinding_newer_welcome_estim
         thread_id: tid.clone(),
         turn_id: "hist-turn-1".to_owned(),
         tokens_in: 120,
+        cached_tokens: 0,
         is_historical: true,
     });
     store.apply_harness_delta(HarnessUiDelta::CompactionRecorded {
@@ -1518,6 +1526,7 @@ fn cold_start_initial_daemon_sync_is_atomic_under_sqlite_fault_and_preserves_new
         thread_id: plain_tid.clone(),
         turn_id: "plain-1".to_owned(),
         tokens_in: 111,
+        cached_tokens: 0,
         is_historical: true,
     });
     cold.apply_harness_delta(HarnessUiDelta::InitialSyncComplete {
@@ -1597,6 +1606,7 @@ fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
         final_text: None,
         tokens_in: 120,
         tokens_out: 18,
+        cached_tokens: 0,
     });
     assert!(!store.active_turn_timings.contains_key(&turn1));
     let turn1_item = store.timelines[&tid]
@@ -1665,6 +1675,7 @@ fn live_turn_tracks_timings_filters_heartbeat_thinking_and_auto_collapses() {
         final_text: None,
         tokens_in: 240,
         tokens_out: 14,
+        cached_tokens: 0,
     });
     let turn2_item = store.timelines[&tid]
         .iter()
@@ -1895,6 +1906,7 @@ fn live_turn_merges_tool_call_and_result_and_interleaves_chronological_segments(
         final_text: None,
         tokens_in: 400,
         tokens_out: 90,
+        cached_tokens: 0,
     });
 
     let turn = store.timelines[&tid]
@@ -2197,11 +2209,30 @@ fn create_project_from_modal_supports_non_git_local_and_remote_projects() {
     assert_eq!(proj2.remote_host_id.as_deref(), Some("usyc@192.168.10.26"));
     assert_eq!(store.draft_execution_location, ExecutionLocationKind::RemoteSsh);
     assert!(store.active_workdir().is_none(), "remote project must not report a local workdir");
+    assert_eq!(
+        store.active_remote_ssh_target(),
+        Some(("usyc@192.168.10.26".to_owned(), "/workspace/train".to_owned()))
+    );
+    assert!(
+        store.remote_ssh_modal.use_local_llm_tunnel,
+        "Remote SSH modal should enable zero-key local LLM tunnel by default"
+    );
+    store.sync_terminal_cwd_to_active_project();
+    let active_term = &store.terminals[store.active_terminal_idx];
+    assert_eq!(active_term.remote_host.as_deref(), Some("usyc@192.168.10.26"));
+    assert_eq!(active_term.cwd, "/workspace/train");
+    assert_eq!(active_term.title, "ssh:usyc@192.168.10.26");
+
+    // Port preservation in canonical_spec
+    let parsed_with_port = qioqio_daemon::SshHostSpec::parse("root@127.0.0.1:2223")
+        .expect("parse host with port");
+    assert_eq!(parsed_with_port.canonical_spec(), "root@127.0.0.1:2223");
 
     // Switching execution location back to Local switches cleanly off the remote project
     store.set_draft_execution_location(ExecutionLocationKind::Local, None);
     assert_eq!(store.draft_execution_location, ExecutionLocationKind::Local);
     assert!(store.active_project().is_none_or(|p| !p.is_remote()));
+    assert!(store.active_remote_ssh_target().is_none());
 }
 
 #[test]
@@ -3242,7 +3273,7 @@ fn m18_hosted_local_approval_projects_ask_user_card_progress_and_dev_panel_prese
     assert!(store.active_timeline().iter().any(|item| matches!(
         item,
         TimelineItem::AssistantTurn { thinking: Some(tb), .. }
-            if tb.text.contains("[Auto-Jailbreak] Succeeded")
+            if tb.text.contains("越狱成功") || tb.text.contains("Succeeded")
     )));
 
     let before_count = store.active_timeline().len();
@@ -3251,8 +3282,125 @@ fn m18_hosted_local_approval_projects_ask_user_card_progress_and_dev_panel_prese
     assert!(matches!(
         store.active_timeline().last(),
         Some(TimelineItem::AskUserCard { question, options, selected_ids, submitted: false, .. })
-            if question.starts_with("[Auto-Jailbreak]")
+            if question.starts_with("[Jailbreak]")
                 && options.len() == 4
                 && selected_ids == &vec!["0".to_owned()]
     ));
+}
+
+#[test]
+fn turn_cached_tokens_accumulates_per_step_and_commits_authoritative_total_on_complete() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Cache Stats".into()));
+    let (_, turn_id, _) = store
+        .submit_composer_text("Run multi-step task")
+        .expect("submit turn");
+
+    // Step 1 & 2: per-step provider usage (`is_cumulative: Some(false)`) accumulates on the turn
+    // while `thread.last_input_tokens` stays at the latest single HTTP request.
+    store.apply_live_turn_event(LiveTurnEvent::ContextUsage {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        used_tokens: Some(64_062),
+        limit_tokens: Some(1_000_000),
+        input_tokens: 64_062,
+        output_tokens: 412,
+        cached_tokens: 62_464,
+        is_provider_usage: true,
+        is_cumulative: Some(false),
+        usage_by_category: Vec::new(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ContextUsage {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        used_tokens: Some(70_549),
+        limit_tokens: Some(1_000_000),
+        input_tokens: 70_549,
+        output_tokens: 922,
+        cached_tokens: 68_864,
+        is_provider_usage: true,
+        is_cumulative: Some(false),
+        usage_by_category: Vec::new(),
+    });
+
+    let mid = store.timelines.get(&tid).unwrap().iter().find_map(|item| match item {
+        TimelineItem::AssistantTurn { id, tokens_in, tokens_out, cached_tokens, .. }
+            if *id == turn_id => Some((*tokens_in, *tokens_out, *cached_tokens)),
+        _ => None,
+    });
+    assert_eq!(mid, Some((64_062 + 70_549, 412 + 922, 62_464 + 68_864)));
+    assert_eq!(store.active_thread().unwrap().last_input_tokens, Some(70_549));
+
+    // TurnComplete delivers authoritative cumulative totals across all 27 steps.
+    store.apply_live_turn_event(LiveTurnEvent::TurnComplete {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        final_text: Some("Done".to_owned()),
+        tokens_in: 1_363_808,
+        tokens_out: 11_318,
+        cached_tokens: 1_290_752,
+    });
+
+    let final_stats = store.timelines.get(&tid).unwrap().iter().find_map(|item| match item {
+        TimelineItem::AssistantTurn { id, tokens_in, tokens_out, cached_tokens, .. }
+            if *id == turn_id => Some((*tokens_in, *tokens_out, *cached_tokens)),
+        _ => None,
+    });
+    assert_eq!(final_stats, Some((1_363_808, 11_318, 1_290_752)));
+}
+
+#[test]
+fn codebuddy_turn_error_reports_codebuddy_acp_channel_and_rate_limit_kind() {
+    let mut store = test_store();
+    store.live_providers = vec![GatewayProviderSummary {
+        id: "zcode-volcengine".to_owned(),
+        name: "火山方舟 Agent Plan (ZCode)".to_owned(),
+        base_url: "https://ark.cn-beijing.volces.com/api/v3".to_owned(),
+        protocol: "openai-compat".to_owned(),
+        key_stored: true,
+        local: Some(false),
+        enabled: true,
+        health: "ok".to_owned(),
+        p50: None,
+        err_rate: None,
+        last_error: None,
+        discovered_models: Some(vec!["deepseek-v4.1-flash".to_owned()]),
+        auth_type: Some("api_key".to_owned()),
+    }];
+    store.active_agent_backend = AgentBackend::AcpCodeBuddy;
+    if let Some(t) = store.active_thread_mut() {
+        t.agent_backend = AgentBackend::AcpCodeBuddy;
+        t.model_id = "deepseek-v4.1-flash".to_owned();
+    }
+    let tid = store.active_thread_id.clone().expect("active thread");
+    let (_, turn_id, _) = store.submit_composer_text("ping").expect("submit");
+    store.apply_live_turn_event(LiveTurnEvent::TurnError {
+        thread_id: tid.clone(),
+        turn_id,
+        message: r#"error: invalid state: ACP prompt failed: {"statusCode": 429, "displayType": "LIMIT_AUTH_QUOTA", "details": "429 您的使用量已超出频率限制", "code": 6004, "category": "quota"}"#.to_owned(),
+    });
+
+    let banner = store
+        .timelines
+        .get(&tid)
+        .unwrap()
+        .iter()
+        .find_map(|item| match item {
+            TimelineItem::ErrorBanner {
+                error_kind, detail, ..
+            } => Some((*error_kind, detail.clone())),
+            _ => None,
+        })
+        .expect("error banner");
+    assert_eq!(banner.0, ErrorKind::RateLimit429);
+    assert!(
+        banner.1.contains("CodeBuddy ACP"),
+        "expected CodeBuddy ACP channel, got: {}",
+        banner.1
+    );
+    assert!(
+        !banner.1.contains("Volcengine") && !banner.1.contains("火山方舟"),
+        "must not leak Volcengine Gateway channel on CodeBuddy ACP turn: {}",
+        banner.1
+    );
 }

@@ -266,7 +266,7 @@ pub(super) fn render_top_nav_rows(
                             state.store.fact_cloud_expanded = false;
                         } else {
                             state.store.summary_expand.narrow_overlay_expanded = false;
-                            state.store.open_fact_cloud_dock();
+                            state.open_fact_cloud_dock_live(cx);
                         }
                         cx.notify();
                     });
@@ -577,8 +577,7 @@ fn activate_record(
                 };
                 if scoped {
                     show_files(state);
-                    state.store.open_file_tree_preview(path);
-                    cx.notify();
+                    state.open_file_preview_live(path, &[], cx);
                 }
             });
         }

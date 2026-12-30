@@ -154,7 +154,7 @@ pub(super) fn render_speech_settings_section(
                                 .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Auto handles Chinese-English code-switching seamlessly.",
+                                    "Auto detects Chinese and English in the same sentence.",
                                     "「自动」适合中英文混说与技术术语听写。",
                                 )),
                         ),

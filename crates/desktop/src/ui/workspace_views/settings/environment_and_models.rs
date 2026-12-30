@@ -102,8 +102,8 @@ pub(super) fn render_settings_environment_tab(
                             ),
                             Some(tr(
                                 locale,
-                                "Honest live audit of runtime binaries, API keys / ACP agents, and CLI tools — with one-click repair.",
-                                "真实检测运行时依赖、API 密钥 / ACP Agent 与 CLI 工具状态，并支持一键修复。",
+                                "Checks local runtimes, credentials, and ACP agents.",
+                                "检测本地运行时、凭据与 ACP 智能体状态。",
                             )),
                             palette,
                         ),
@@ -198,27 +198,41 @@ pub(super) fn render_settings_environment_tab(
                 .child(
                     h_flex()
                         .gap_6()
-                        .pt_1()
-                        .child(metric_col(
-                            tr(locale, "Blocking", "阻塞"),
-                            &blocking.to_string(),
-                            palette,
-                        ))
-                        .child(metric_col(
-                            tr(locale, "Attention", "待关注"),
-                            &warnings.to_string(),
-                            palette,
-                        ))
-                        .child(metric_col(
-                            tr(locale, "Ready", "就绪"),
-                            &ready.to_string(),
-                            palette,
-                        ))
-                        .child(metric_col(
-                            tr(locale, "Optional missing", "可选缺失"),
-                            &optional_missing.to_string(),
-                            palette,
-                        )),
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(palette.border_subtle)
+                        .children(
+                            [
+                                (tr(locale, "Blocking", "阻塞"), blocking.to_string()),
+                                (tr(locale, "Attention", "待关注"), warnings.to_string()),
+                                (tr(locale, "Ready", "就绪"), ready.to_string()),
+                                (
+                                    tr(locale, "Optional missing", "可选缺失"),
+                                    optional_missing.to_string(),
+                                ),
+                            ]
+                            .into_iter()
+                            .map(|(lbl, val)| {
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(lbl),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(palette.fonts.lg)
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_primary)
+                                            .child(val),
+                                    )
+                            }),
+                        ),
                 ),
         )
         .child(Details::new(
@@ -256,29 +270,19 @@ pub(super) fn render_settings_environment_tab(
                             .child(cat.label_for(locale)),
                     )
                     .children(cat_items.into_iter().map(|item| {
-                        let (dot_color, badge_bg, badge_fg) =
-                            match item.severity {
-                                EnvCheckSeverity::Ready => (
-                                    palette.success,
-                                    palette.success_soft,
-                                    palette.success,
-                                ),
-                                EnvCheckSeverity::Blocking => (
-                                    palette.danger,
-                                    palette.danger_soft,
-                                    palette.danger,
-                                ),
-                                EnvCheckSeverity::Warning => (
-                                    palette.warning,
-                                    palette.warning_soft,
-                                    palette.warning,
-                                ),
-                                EnvCheckSeverity::OptionalMissing => (
-                                    palette.text_muted,
-                                    palette.bg_surface,
-                                    palette.text_muted,
-                                ),
-                            };
+                        let display_title = if locale == Locale::ZhCn
+                            && item.title == "Model & Agent Credentials"
+                        {
+                            "模型与智能体凭据".to_owned()
+                        } else {
+                            item.title.clone()
+                        };
+                        let status_tone = match item.severity {
+                            EnvCheckSeverity::Ready => palette.success,
+                            EnvCheckSeverity::Blocking => palette.danger,
+                            EnvCheckSeverity::Warning => palette.warning,
+                            EnvCheckSeverity::OptionalMissing => palette.text_muted,
+                        };
                         let is_busy = busy_id.as_deref()
                             == Some(item.id.as_str());
                         let item_id = item.id.clone();
@@ -300,7 +304,7 @@ pub(super) fn render_settings_environment_tab(
                                     .child(
                                         h_flex()
                                             .items_center()
-                                            .gap_2()
+                                            .gap_2p5()
                                             .when(cat == EnvCheckCategory::AcpAgents, |row| {
                                                 row.child(render_brand_icon(
                                                     BrandIcon::for_provider_or_model(&item.title),
@@ -310,30 +314,17 @@ pub(super) fn render_settings_environment_tab(
                                             })
                                             .child(
                                                 div()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
-                                                    .rounded_full()
-                                                    .flex_shrink_0()
-                                                    .bg(dot_color),
-                                            )
-                                            .child(
-                                                div()
                                                     .text_size(palette.fonts.sm)
                                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                     .text_color(palette.text_primary)
-                                                    .child(item.title),
+                                                    .child(display_title),
                                             )
-                                            .child(
-                                                div()
-                                                    .px_1p5()
-                                                    .py(px(1.0))
-                                                    .rounded_sm()
-                                                    .bg(badge_bg)
-                                                    .text_size(palette.fonts.micro)
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(badge_fg)
-                                                    .child(item.severity.label_for(locale)),
-                                            ),
+                                            .child(crate::ui::controls::status_label(
+                                                item.severity.label_for(locale),
+                                                palette.text_secondary,
+                                                status_tone,
+                                                palette,
+                                            )),
                                     )
                                     .when(!item.detail.is_empty(), |col| {
                                         col.child(Details::new(
@@ -847,7 +838,6 @@ pub(super) fn render_settings_models_tab(
             let ca_path_str = ca_status.cert_path.display().to_string();
             let ca_path_copy = ca_path_str.clone();
             let st_ca_init = app_state.clone();
-            let st_ca_copy = app_state.clone();
             v_flex()
                 .py_3p5()
                 .gap_3()
@@ -926,36 +916,18 @@ pub(super) fn render_settings_models_tab(
                             }),
                         )
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "set-net-ca-copy",
                                 tr(
                                     locale,
                                     "Copy CA Path",
                                     "复制证书路径",
                                 ),
+                                ca_path_copy,
                                 ControlTone::Ghost,
                                 ControlSize::Default,
                                 palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(
-                                        ClipboardItem::new_string(
-                                            ca_path_copy.clone(),
-                                        ),
-                                    );
-                                    st_ca_copy.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(
-                                                locale,
-                                                "CA path copied",
-                                                "已复制 CA 证书路径",
-                                            ),
-                                            Some(ca_path_copy.clone()),
-                                        );
-                                        cx.notify();
-                                    });
-                                }),
+                            ),
                         ),
                 )
         })
@@ -992,8 +964,8 @@ pub(super) fn render_settings_models_tab(
                                 .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Connect via native `ssh://[user@]host[:port]/path` or remote `ws://` / `wss://` daemon. Saved targets store URIs only; session tokens stay in memory.",
-                                    "支持原生 `ssh://[user@]host[:port]/path` 或远程 `ws://` / `wss://` 守护进程。已保存目标仅保留地址，会话令牌仅驻留内存。",
+                                    "Connect via native ssh://[user@]host[:port]/path or remote ws:// / wss:// daemon. Saved targets store URIs only; session tokens stay in memory.",
+                                    "支持原生 ssh://[user@]host[:port]/path 或远程 ws:// / wss:// 守护进程。已保存目标仅保留地址，会话令牌仅驻留内存。",
                                 )),
                         ),
                 )
@@ -1119,24 +1091,7 @@ pub(super) fn render_settings_models_tab(
                                         .unwrap_or("remote-daemon")
                                         .to_owned();
                                     st_ws_save.update(cx, |s, cx| {
-                                        if s.store.add_remote_daemon_profile(host_label, ws_url) {
-                                            s.store.push_toast(
-                                                ToastLevel::Success,
-                                                tr(
-                                                    locale,
-                                                    "Saved remote daemon target",
-                                                    "已保存远程守护进程目标",
-                                                ),
-                                                Some(
-                                                    tr(
-                                                        locale,
-                                                        "URL saved without plaintext token",
-                                                        "仅保存了 URL，未持久化明文令牌",
-                                                    )
-                                                    .into(),
-                                                ),
-                                            );
-                                        }
+                                        let _ = s.store.add_remote_daemon_profile(host_label, ws_url);
                                         cx.notify();
                                     });
                                 }),

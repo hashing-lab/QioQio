@@ -12,7 +12,6 @@ pub(super) fn render_settings_about_tab(
     let version_for_copy = version.clone();
     let pkg_name = env!("CARGO_PKG_NAME");
     let platform = format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
-    let st_copy = app_state.clone();
 
     v_flex()
         .gap_6()
@@ -94,27 +93,14 @@ pub(super) fn render_settings_about_tab(
                                 .test_support(),
                         )
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "set-about-copy-version",
                                 tr(locale, "Copy", "复制"),
+                                version_for_copy,
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Copy))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    version_for_copy.clone(),
-                                ));
-                                st_copy.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "Copied version", "已复制版本号"),
-                                        Some(version_for_copy.clone()),
-                                    );
-                                    cx.notify();
-                                });
-                            }),
+                            ),
                         ),
                 ),
         )

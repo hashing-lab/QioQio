@@ -80,16 +80,8 @@ fn dispatch_member_message_or_steer(
             .store
             .submit_room_member_steer(thread_id, member_id, Some(&raw));
         let loc = s.store.active_locale();
-        if ok {
-            s.store.push_toast(
-                ToastLevel::Info,
-                match loc {
-                    Locale::EnUs => format!("Steered @{member_handle}"),
-                    Locale::ZhCn => format!("已向 @{member_handle} 发送插话纠偏"),
-                },
-                None,
-            );
-        } else {
+        let _ = member_handle;
+        if !ok {
             s.store.push_toast(
                 ToastLevel::Warning,
                 tr(
@@ -511,12 +503,6 @@ pub fn render_room_member_inspector(
                                     .on_click(move |_, _, cx| {
                                         st_reset.update(cx, |s, cx| {
                                             s.store.reset_room_member(&tid_reset, &mid_reset);
-                                            let loc = s.store.active_locale();
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(loc, "Member context reset", "成员上下文已重置"),
-                                                None,
-                                            );
                                             cx.notify();
                                         });
                                     }),

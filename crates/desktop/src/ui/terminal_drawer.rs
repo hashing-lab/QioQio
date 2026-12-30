@@ -15,7 +15,6 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::ToastLevel;
 use crate::i18n::tr;
 use crate::infra::terminal::{
     TerminalGridPos, TerminalSelection, TerminalSpan, encode_keystroke_to_pty,
@@ -164,15 +163,22 @@ pub fn render_terminal_drawer(
                                         let Some(terminal) = store.terminals.get(idx) else {
                                             return Tooltip::new(tr(locale, "Terminal", "终端")).build(window, cx);
                                         };
-                                        let (label, path) = match terminal.live_shell_cwd() {
-                                            Some(path) => (
-                                                tr(locale, "Shell directory", "终端目录"),
-                                                path.to_string_lossy().into_owned(),
-                                            ),
-                                            None => (
-                                                tr(locale, "Start directory", "启动目录"),
-                                                terminal.cwd.clone(),
-                                            ),
+                                        let (label, path) = if let Some(ref host) = terminal.remote_host {
+                                            (
+                                                tr(locale, "Remote SSH", "远程 SSH"),
+                                                format!("{host}:{}", terminal.cwd),
+                                            )
+                                        } else {
+                                            match terminal.live_shell_cwd() {
+                                                Some(path) => (
+                                                    tr(locale, "Shell directory", "终端目录"),
+                                                    path.to_string_lossy().into_owned(),
+                                                ),
+                                                None => (
+                                                    tr(locale, "Start directory", "启动目录"),
+                                                    terminal.cwd.clone(),
+                                                ),
+                                            }
                                         };
                                         let path = path.replace(char::is_control, "�");
                                         Tooltip::new(format!("{label}: {path}")).build(window, cx)
@@ -502,11 +508,6 @@ pub fn render_terminal_drawer(
                                 ));
                                 st_key.update(cx, |s, cx| {
                                     s.store.terminal_selection = None;
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "Copied selection", "已复制选中内容"),
-                                        None,
-                                    );
                                     cx.notify();
                                 });
                                 cx.stop_propagation();
@@ -558,10 +559,8 @@ pub fn render_terminal_drawer(
                             cx.stop_propagation();
                             let sel_txt = selected_ctx.clone();
                             let out_txt = all_output_ctx.clone();
-                            let st_cp_sel = st_term_ctx.clone();
                             let st_paste = st_term_ctx.clone();
                             let st_sel_all = st_term_ctx.clone();
-                            let st_cp_all = st_term_ctx.clone();
                             let st_rst = st_term_ctx.clone();
                             let st_clr = st_term_ctx.clone();
                             let focus_after_paste = focus_ctx.clone();
@@ -579,18 +578,6 @@ pub fn render_terminal_drawer(
                                             cx.write_to_clipboard(ClipboardItem::new_string(
                                                 sel_txt.clone(),
                                             ));
-                                            st_cp_sel.update(cx, |s, cx| {
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    tr(
-                                                        locale,
-                                                        "Copied selection",
-                                                        "已复制选中内容",
-                                                    ),
-                                                    None,
-                                                );
-                                                cx.notify();
-                                            });
                                         }
                                     },
                                 )
@@ -642,18 +629,6 @@ pub fn render_terminal_drawer(
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             out_txt.clone(),
                                         ));
-                                        st_cp_all.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(
-                                                    locale,
-                                                    "Copied terminal output",
-                                                    "已复制终端输出",
-                                                ),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
                                     },
                                 )
                                 .item(

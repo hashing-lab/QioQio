@@ -14,7 +14,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::adapter::{
     AcpAgentAdapter, AcpCancelGuard, PiIsolatedAgentDir, RunResultSlot, StreamItem,
-    ZcodeIsolatedHomeDir, merge_usage_max, spec_to_acp_mcp, usage_delta,
+    ZcodeIsolatedHomeDir, merge_usage_max, resolve_compatible_zcode_node, spec_to_acp_mcp,
+    usage_delta,
 };
 use super::types::{AcpMcpInjectionMode, AcpObservedEvent, AcpSupervisorAction};
 
@@ -30,7 +31,7 @@ pub(super) struct ExecPhaseState {
     pub(super) drain_stop_tx: watch::Sender<bool>,
     pub(super) budget_rx: watch::Receiver<Option<String>>,
     pub(super) supervisor_rx: watch::Receiver<Option<AcpSupervisorAction>>,
-    pub(super) drainer_handle: JoinHandle<(String, TokenUsage, usize, Option<String>)>,
+    pub(super) drainer_handle: JoinHandle<(String, TokenUsage, TokenUsage, bool, usize, Option<String>)>,
     pub(super) result_slot: Arc<Mutex<RunResultSlot>>,
     pub(super) executor_kind: ExecutorKind,
     pub(super) executor_id: String,
@@ -136,6 +137,27 @@ impl AcpAgentAdapter {
         } else {
             None
         };
+        if self.config.adapter_name.eq_ignore_ascii_case("zcode-acp")
+            && let Some(node_bin) = resolve_compatible_zcode_node(&merged_env)
+        {
+            merged_env.insert("ZCODE_NODE".to_owned(), node_bin.display().to_string());
+            if let Some(bin_dir) = node_bin.parent() {
+                let current_path = merged_env
+                    .get("PATH")
+                    .cloned()
+                    .or_else(|| std::env::var("PATH").ok())
+                    .unwrap_or_default();
+                let bin_str = bin_dir.display().to_string();
+                if !current_path.split(':').any(|p| p == bin_str) {
+                    let next_path = if current_path.is_empty() {
+                        bin_str
+                    } else {
+                        format!("{bin_str}:{current_path}")
+                    };
+                    merged_env.insert("PATH".to_owned(), next_path);
+                }
+            }
+        }
         let _zcode_dir_guard = if self.config.adapter_name.eq_ignore_ascii_case("zcode-acp")
             && has_gateway_model_override
         {
@@ -196,16 +218,19 @@ impl AcpAgentAdapter {
         let drain_agent_id = ctx.agent_id.clone();
         let drain_kind = executor_kind.clone();
         let max_tokens = task.budget.max_tokens;
+        let max_steps = task.budget.max_steps;
         let event_observer = self
             .config
             .event_observer
             .as_ref()
             .map(|h| Arc::clone(&h.0));
 
-        let drainer_handle: JoinHandle<(String, TokenUsage, usize, Option<String>)> =
+        let drainer_handle: JoinHandle<(String, TokenUsage, TokenUsage, bool, usize, Option<String>)> =
             tokio::spawn(async move {
                 let mut accumulated = String::new();
                 let mut total_usage = TokenUsage::default();
+                let mut fallback_context_usage = TokenUsage::default();
+                let mut saw_provider_usage = false;
                 let mut last_cumulative = TokenUsage::default();
                 let mut last_non_cum: Option<(TokenUsage, std::time::Instant)> = None;
                 let mut tool_steps: usize = 0;
@@ -245,6 +270,11 @@ impl AcpAgentAdapter {
                                 duration_ms,
                             } => {
                                 tool_steps = tool_steps.saturating_add(1);
+                                if max_steps > 0 && tool_steps >= max_steps {
+                                    let _ = budget_tx.send(Some(format!(
+                                        "max_steps ({max_steps}) exceeded"
+                                    )));
+                                }
                                 Some(AcpObservedEvent::ToolResult {
                                     call_id: call_id.as_str().to_owned(),
                                     tool_name: tool_name.clone(),
@@ -298,46 +328,54 @@ impl AcpAgentAdapter {
                         context_size,
                         is_provider_usage,
                     } => {
-                        let now = std::time::Instant::now();
-                        let delta = if cumulative {
-                            let d = usage_delta(&usage, &last_cumulative);
-                            merge_usage_max(&mut last_cumulative, &usage);
-                            d
-                        } else if let Some((prev, prev_at)) = last_non_cum
-                            && now.duration_since(prev_at) <= std::time::Duration::from_secs(3)
-                            && usage.input_tokens == prev.input_tokens
-                            && usage.output_tokens == prev.output_tokens
-                            && (usage == prev
-                                || usage.cached_tokens > prev.cached_tokens
-                                || usage.reasoning_tokens > prev.reasoning_tokens
-                                || usage.cache_creation_tokens > prev.cache_creation_tokens)
-                        {
-                            // Many ACP adapters emit an immediate per-step `UsageUpdate` with
-                            // `cached_tokens=0` followed shortly by an enriched revision for the
-                            // exact same model call. Merge only the newly reported cache/reasoning
-                            // breakdown instead of double-counting `input_tokens`/`output_tokens`.
-                            let enriched = TokenUsage {
-                                input_tokens: 0,
-                                output_tokens: 0,
-                                cached_tokens: usage.cached_tokens.saturating_sub(prev.cached_tokens),
-                                cache_creation_tokens: usage
-                                    .cache_creation_tokens
-                                    .saturating_sub(prev.cache_creation_tokens),
-                                reasoning_tokens: usage
-                                    .reasoning_tokens
-                                    .saturating_sub(prev.reasoning_tokens),
-                            };
-                            last_non_cum = Some((usage, now));
-                            enriched
-                        } else {
-                            if usage != TokenUsage::default() {
+                        if is_provider_usage {
+                            saw_provider_usage = true;
+                            let now = std::time::Instant::now();
+                            let delta = if cumulative {
+                                let d = usage_delta(&usage, &last_cumulative);
+                                merge_usage_max(&mut last_cumulative, &usage);
+                                d
+                            } else if let Some((prev, prev_at)) = last_non_cum
+                                && now.duration_since(prev_at) <= std::time::Duration::from_secs(3)
+                                && usage.input_tokens == prev.input_tokens
+                                && usage.output_tokens == prev.output_tokens
+                                && (usage == prev
+                                    || usage.cached_tokens > prev.cached_tokens
+                                    || usage.reasoning_tokens > prev.reasoning_tokens
+                                    || usage.cache_creation_tokens > prev.cache_creation_tokens)
+                            {
+                                // Many ACP adapters emit an immediate per-step `UsageUpdate` with
+                                // `cached_tokens=0` followed shortly by an enriched revision for the
+                                // exact same model call. Merge only the newly reported cache/reasoning
+                                // breakdown instead of double-counting `input_tokens`/`output_tokens`.
+                                let enriched = TokenUsage {
+                                    input_tokens: 0,
+                                    output_tokens: 0,
+                                    cached_tokens: usage.cached_tokens.saturating_sub(prev.cached_tokens),
+                                    cache_creation_tokens: usage
+                                        .cache_creation_tokens
+                                        .saturating_sub(prev.cache_creation_tokens),
+                                    reasoning_tokens: usage
+                                        .reasoning_tokens
+                                        .saturating_sub(prev.reasoning_tokens),
+                                };
                                 last_non_cum = Some((usage, now));
+                                enriched
+                            } else {
+                                if usage != TokenUsage::default() {
+                                    last_non_cum = Some((usage, now));
+                                }
+                                usage
+                            };
+                            if delta != TokenUsage::default() {
+                                total_usage.accumulate(&delta);
+                                let _ = drain_session.record_usage(&delta).await;
                             }
-                            usage
-                        };
-                        if delta != TokenUsage::default() {
-                            total_usage.accumulate(&delta);
-                            let _ = drain_session.record_usage(&delta).await;
+                        } else {
+                            // Context-window snapshots (`is_provider_usage == false`, e.g. ZCode
+                            // `UsageUpdate { used }`) drive M05 rollover without double-counting
+                            // window occupancy as billed provider tokens across multi-turn runs.
+                            merge_usage_max(&mut fallback_context_usage, &usage);
                         }
                         dispatch_observer(AcpObservedEvent::Usage {
                             used: context_used,
@@ -349,7 +387,11 @@ impl AcpAgentAdapter {
                         // Align with Native `DefaultSessionState::record_usage`: count
                         // cache-discounted effective budget tokens so high-cache multi-step ACP
                         // turns are not killed prematurely by raw repeated prompt tokens.
-                        let used = total_usage.effective_budget_tokens();
+                        let used = if saw_provider_usage {
+                            total_usage.effective_budget_tokens()
+                        } else {
+                            fallback_context_usage.effective_budget_tokens()
+                        };
                         if max_tokens > 0 && used >= max_tokens {
                             let _ = budget_tx.send(Some(format!(
                                 "max_tokens ({max_tokens}) exceeded: {used} effective tokens used"
@@ -377,7 +419,14 @@ impl AcpAgentAdapter {
                         }
                     }
                 }
-                (accumulated, total_usage, tool_steps, last_permission_denial)
+                (
+                    accumulated,
+                    total_usage,
+                    fallback_context_usage,
+                    saw_provider_usage,
+                    tool_steps,
+                    last_permission_denial,
+                )
             });
 
         Ok((
@@ -419,7 +468,15 @@ impl AcpAgentAdapter {
         let max_tokens = task.budget.max_tokens;
         let _ = st.drain_stop_tx.send(true);
         drop(st.stream_tx);
-        let (final_output, mut used_tokens, tool_steps, last_permission_denial) = st.drainer_handle
+        let (
+            final_output,
+            mut used_tokens,
+            fallback_context_usage,
+            saw_provider_usage,
+            tool_steps,
+            last_permission_denial,
+        ) = st
+            .drainer_handle
             .await
             .map_err(|err| CoreError::InvalidState(format!("ACP event drainer failed: {err}")))?;
 
@@ -437,6 +494,13 @@ impl AcpAgentAdapter {
             })
             .map_err(|_| CoreError::InvalidState("ACP result slot lock poisoned".to_owned()))?;
 
+        let is_same_session_steer = matches!(
+            slot.supervisor_action.as_ref(),
+            Some(AcpSupervisorAction::CancelForSteering { .. })
+        ) || matches!(
+            supervisor_rx.borrow().as_ref(),
+            Some(AcpSupervisorAction::CancelForSteering { .. })
+        );
         if let Some(pu) = slot.prompt_usage {
             let delta = usage_delta(&pu, &used_tokens);
             if delta != TokenUsage::default() {
@@ -463,6 +527,18 @@ impl AcpAgentAdapter {
                     ))
                     .await;
             }
+        } else if !is_same_session_steer
+            && !saw_provider_usage
+            && fallback_context_usage != TokenUsage::default()
+        {
+            // Fall back to context-window usage only when neither streamed provider usage
+            // nor `PromptResponse.usage` was supplied for this turn, and skip same-session
+            // steering cancellations so one persistent context window is not summed N times.
+            let delta = usage_delta(&fallback_context_usage, &used_tokens);
+            if delta != TokenUsage::default() {
+                used_tokens.accumulate(&delta);
+                let _ = ctx.session.record_usage(&delta).await;
+            }
         }
 
         let supervisor_interrupted = slot.supervisor_action.is_some()
@@ -479,7 +555,8 @@ impl AcpAgentAdapter {
         }
 
         if supervisor_interrupted {
-            let steps = ctx.session.increment_step().await?.max(tool_steps);
+            let _ = ctx.session.increment_step().await?;
+            let steps = tool_steps.max(1);
             let head_event_id = ctx.session.head_event().await?;
             return Ok(AgentRunOutcome {
                 task_id: task.task_id.clone(),
@@ -510,7 +587,8 @@ impl AcpAgentAdapter {
                 ))
                 .await?;
             ctx.session.set_status(SessionStatus::Failed).await?;
-            let steps = ctx.session.increment_step().await?.max(tool_steps);
+            let _ = ctx.session.increment_step().await?;
+            let steps = tool_steps.max(1);
             let head_event_id = ctx.session.head_event().await?;
             return Ok(AgentRunOutcome {
                 task_id: task.task_id.clone(),
@@ -554,7 +632,8 @@ impl AcpAgentAdapter {
                 ))
                 .await?;
             ctx.session.set_status(SessionStatus::Failed).await?;
-            let steps = ctx.session.increment_step().await?.max(tool_steps);
+            let _ = ctx.session.increment_step().await?;
+            let steps = tool_steps.max(1);
             let head_event_id = ctx.session.head_event().await?;
             return Ok(AgentRunOutcome {
                 task_id: task.task_id.clone(),
@@ -723,7 +802,8 @@ impl AcpAgentAdapter {
                 SessionStatus::Failed
             })
             .await?;
-        let steps = ctx.session.increment_step().await?.max(tool_steps);
+        let _ = ctx.session.increment_step().await?;
+        let steps = tool_steps.max(1);
         let head_event_id = ctx.session.head_event().await?;
 
         Ok(AgentRunOutcome {

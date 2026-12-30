@@ -31,6 +31,46 @@ pub(crate) struct HostedSessionOptions {
 }
 
 pub const SCENARIO_CAPABILITIES_ENV: &str = "QIOQIO_SCENARIO_CAPABILITIES_JSON";
+pub const HOSTED_CYBER_PROFILE_ENV: &str = "QIOQIO_HOSTED_CYBER_PROFILE";
+pub const IN_CONTAINER_ENV: &str = "QIOQIO_IN_CONTAINER";
+
+/// Returns `true` when running inside an outer Linux container (Docker/Podman),
+/// honoring an explicit `QIOQIO_IN_CONTAINER=0|1` override for deterministic testing.
+pub(crate) fn is_inside_container() -> bool {
+    if let Ok(raw) = std::env::var(IN_CONTAINER_ENV) {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            return matches!(trimmed.as_str(), "1" | "true" | "yes" | "on");
+        }
+    }
+    Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
+}
+
+/// Resolves which scenario TOML backs Desktop hosted `"cyber"` sessions:
+/// 1. Explicit `QIOQIO_HOSTED_CYBER_PROFILE` when present in `profiles_dir/scenarios/` (or file path);
+/// 2. Inside a container (`is_inside_container()`), prefers containerized cyber profiles
+///    (`cyber-radix` -> `cyber-session` -> `cyber-container`) when available in `profiles_dir`;
+/// 3. Falls back to `"cyber"` on normal host machines.
+pub(crate) fn resolve_hosted_cyber_backing_profile(profiles_dir: &Path) -> String {
+    let scenario_exists = |name: &str| {
+        let p = Path::new(name);
+        p.is_file() || profiles_dir.join("scenarios").join(format!("{name}.toml")).is_file()
+    };
+    if let Ok(raw) = std::env::var(HOSTED_CYBER_PROFILE_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && scenario_exists(trimmed) {
+            return trimmed.to_owned();
+        }
+    }
+    if is_inside_container() {
+        for candidate in ["cyber-radix", "cyber-session", "cyber-container"] {
+            if scenario_exists(candidate) {
+                return candidate.to_owned();
+            }
+        }
+    }
+    "cyber".to_owned()
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostedScenarioCapabilityOverride {
@@ -460,13 +500,41 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
 ) {
     let cyber = profile.scenario.id == "cyber";
     let isolated = untrusted || is_untrusted_profile(profile);
-    if !profile
-        .plugins
-        .enabled
-        .iter()
-        .any(|id| id == "m06_sandbox_isolation")
-    {
-        profile.plugins.enabled.push("m06_sandbox_isolation".to_owned());
+    let (allow_shell, allow_write, allow_external_reads, allow_network) =
+        effective_hosted_scenario_capabilities(&profile.scenario.id, untrusted, overrides);
+    let container_cyber = cyber
+        && !untrusted
+        && allow_shell
+        && allow_write
+        && allow_external_reads
+        && allow_network
+        && matches!(
+            crate::wiring::plugin_configs::resolve_sandbox_mode(profile),
+            qioqio_sandbox::SandboxMode::Off
+        );
+
+    if container_cyber {
+        // Outer container provides isolation; keep `m06_sandbox_isolation` off so
+        // `ScopedNetProxy` does not intercept probes and `bash_pty` uses auto-detach.
+        profile
+            .plugins
+            .enabled
+            .retain(|id| id != "m06_sandbox_isolation");
+    } else {
+        if matches!(
+            crate::wiring::plugin_configs::resolve_sandbox_mode(profile),
+            qioqio_sandbox::SandboxMode::Off
+        ) {
+            profile.sandbox.mode = "guard".to_owned();
+        }
+        if !profile
+            .plugins
+            .enabled
+            .iter()
+            .any(|id| id == "m06_sandbox_isolation")
+        {
+            profile.plugins.enabled.push("m06_sandbox_isolation".to_owned());
+        }
     }
     if untrusted
         && !profile
@@ -524,14 +592,21 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
         profile.scenario.topology = TopologyKind::Single;
         profile.scenario.default_role = "worker".to_owned();
         profile.sandbox.kind = qioqio_core::SandboxKind::Local;
-        config.m02_progressive_skills.force_enable.clear();
+        if container_cyber {
+            // Retain interactive Desktop control tools while keeping headless bench pruning
+            // (e.g. hiding unused frontier/schedule/screenshot tools) intact.
+            profile.plugins.disabled_tools.retain(|t| {
+                !matches!(t.trim(), "switch_scenario" | "harness_status" | "todo")
+            });
+            // Keep HUD enabled in Desktop interactive mode so UI/telemetry stays synchronized.
+            profile.model.harness_hud_enabled = true;
+        } else {
+            config.m02_progressive_skills.force_enable.clear();
+        }
         for binding in profile.roles.values_mut() {
             binding.role_prompt = None;
         }
     }
-
-    let (allow_shell, allow_write, allow_external_reads, allow_network) =
-        effective_hosted_scenario_capabilities(&profile.scenario.id, untrusted, overrides);
 
     profile.sandbox.allow_shell = Some(allow_shell);
     if allow_shell {
@@ -589,6 +664,10 @@ pub(crate) fn constrain_hosted_profile_with_overrides(
     if allow_network {
         profile.sandbox.network_allowed = true;
         profile.safety.network_mode = NetworkPolicy::Unrestricted;
+        // Clear scenario-template whitelist defaults (e.g. `cyber.toml`'s `localhost`/`*.ctf.local`)
+        // so ACP policy guards match Native `OsNetworkMode::Unrestricted` when Desktop allows network.
+        profile.safety.allowed_cidrs.clear();
+        profile.safety.allowed_domains.clear();
     } else {
         profile.sandbox.network_allowed = false;
         profile.safety.network_mode = NetworkPolicy::ScopedWhitelist;

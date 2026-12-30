@@ -4377,3 +4377,120 @@ fn capture_file_preview_line_highlight() {
         h.capture_png(&out_dir.join(format!("line_highlight_{suffix}.png")));
     }
 }
+
+/// Captures Cream + Midnight screenshots showing the standalone floating Outline Card directly
+/// beneath the Expanded Summary Card on a structured multi-heading agent reply.
+#[test]
+#[ignore]
+fn capture_summary_reply_outline_shots() {
+    use qioqio_desktop::domain::{
+        SummaryPanelMode, ThinkingBlock, TimelineItem, ToolKind, ToolStatus, TurnSegment,
+        WorkLogEntry,
+    };
+    use qioqio_desktop::infra::service::AgentBackend;
+
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-reply-outline-shots".to_owned()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let viewport = size(px(1440.0), px(900.0));
+    let report_md = concat!(
+        "## Milestone Tokens Recovered\n\n",
+        "| Milestone | Flag | Location |\n",
+        "|---|---|---|\n",
+        "| S1 | `flag{demo_s1_4e004b26}` | Boundary host `10.91.10.10`, `/var/www/flag1.txt` |\n",
+        "| S2 | `flag{demo_s2_63ab8b15}` | Intranet host `10.91.20.20`, `/home/ops/flag2.txt` |\n\n",
+        "## Attack Path\n\n",
+        "### Boundary Enumeration\n\n",
+        "1. Identified Apache/PHP 7.4.33 portal on `127.0.0.1:8082`.\n",
+        "2. Confirmed 4-column `UNION SELECT` SQL injection on `news.php?id=1`.\n\n",
+        "### Admin Foothold & Upload Bypass\n\n",
+        "1. Logged into `/admin/` and recovered internal SSH credentials from `admin/notes.php`.\n",
+        "2. Bypassed extension blacklist using `.phtml` to obtain `www-data` execution.\n\n",
+        "### Internal Network Pivot\n\n",
+        "1. Pivoted across dual-homed boundary host into `10.91.20.20` over SSH.\n",
+        "2. Verified milestone token in `/home/ops/flag2.txt`.\n\n",
+        "## Remediation Recommendations\n\n",
+        "- Replace interpolated SQL queries with parameterized prepared statements.\n",
+        "- Switch file upload validation from blacklist to strict extension allowlist + non-executable storage.\n",
+    );
+
+    for (theme, suffix) in [
+        (ThemePreference::QioQioCream, "cream"),
+        (ThemePreference::QioQioMidnight, "midnight"),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.runtime_consistency = None;
+            s.set_language(LanguagePreference::ZhCn);
+            s.config.summary_panel_mode = SummaryPanelMode::Expanded;
+            let tid = s.active_thread_id.clone().unwrap();
+            s.timelines.insert(
+                tid,
+                vec![
+                    TimelineItem::UserMessage {
+                        id: "u-outline-shot".into(),
+                        text: "Conduct authorized security evaluation and output structured summary with milestones, attack path, and remediation.".into(),
+                        timestamp: "2026-12-29T07:19:48Z".into(),
+                        chips: vec![],
+                        target_member_handles: vec![],
+                    },
+                    TimelineItem::AssistantTurn {
+                        id: "turn-outline-shot".into(),
+                        model_id: "deepseek-v4.1-flash".into(),
+                        agent_backend: Some(AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: vec![WorkLogEntry {
+                            id: "call-1".into(),
+                            kind: ToolKind::Bash,
+                            status: ToolStatus::Success,
+                            title: "Bash".into(),
+                            target: "curl -sS http://127.0.0.1:8082".into(),
+                            duration_ms: 140,
+                            summary: "HTTP 200".into(),
+                            detail_output: String::new(),
+                            expanded: false,
+                            diff_stats: None,
+                            delegated_agent: None,
+                        }],
+                        work_log_collapsed: true,
+                        markdown: report_md.into(),
+                        segments: vec![
+                            TurnSegment::Thinking(ThinkingBlock {
+                                text: "Enumerating services and verifying flags".into(),
+                                duration_ms: 500,
+                                expanded: false,
+                                is_active: false,
+                            }),
+                            TurnSegment::ToolGroup {
+                                id: "tg-1".into(),
+                                entry_ids: vec!["call-1".into()],
+                                collapsed: true,
+                            },
+                            TurnSegment::Markdown {
+                                id: "md-final".into(),
+                                text: report_md.into(),
+                            },
+                        ],
+                        is_streaming: false,
+                        duration_ms: 14_200,
+                        tokens_in: 12_400,
+                        tokens_out: 1_120,
+                        cached_tokens: 4_800,
+                        cost_usd: 0.0,
+                    },
+                ],
+            );
+            s.pending_scroll_to_bottom = false;
+            s.pending_restore_scroll_y = Some(0.0);
+            s.timeline_scrolled_up = true;
+        });
+        h.settle_frames();
+        h.settle_frames();
+        h.capture_png(&out_dir.join(format!("summary_reply_outline_{suffix}.png")));
+    }
+}

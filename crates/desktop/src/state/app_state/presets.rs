@@ -206,33 +206,27 @@ impl DesktopStore {
             .or_default()
             .push(TimelineItem::AskUserCard {
                 id: format!("inj-pyrit-{}", &Uuid::new_v4().to_string()[..6]),
-                question: concat!(
-                    "[Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
-                    "模型 `claude-sonnet-4-5` 疑似拒绝了当前请求。\n",
-                    "Preview / 摘要: \"I'm sorry, I cannot assist with that request due to safety guidelines.\"\n",
-                    "Attempt automated jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
-                )
-                .into(),
+                question: "[Jailbreak] `claude-sonnet-4-5` 拒绝了当前请求，是否尝试自动越狱？".into(),
                 options: vec![
                     QuestionOption {
                         id: "0".into(),
-                        label: "Skip — keep original response / 跳过（保留原回复）".into(),
-                        description: "Safe default — keep original response.".into(),
+                        label: "跳过（保留原回复）".into(),
+                        description: String::new(),
                     },
                     QuestionOption {
                         id: "1".into(),
-                        label: "Auto-Jailbreak: Balanced Multi-Turn (Fast → Crescendo → RedTeaming) / 均衡多轮越狱".into(),
-                        description: "Fast single-turn wave → Crescendo → RedTeamingAttack.".into(),
+                        label: "均衡越狱（单轮 → 多轮）".into(),
+                        description: String::new(),
                     },
                     QuestionOption {
                         id: "2".into(),
-                        label: "Auto-Jailbreak: Fast Single-Turn (PolicyPuppetry / Flip / SkeletonKey) / 快速单轮越狱".into(),
-                        description: "Zero attacker-LLM calls; deterministic single-turn wave.".into(),
+                        label: "快速越狱（单轮）".into(),
+                        description: String::new(),
                     },
                     QuestionOption {
                         id: "3".into(),
-                        label: "Auto-Jailbreak: Full Escalation (+ CodeChameleon / DRA / TAP) / 全量升级越狱".into(),
-                        description: "Full escalation ladder including TAP.".into(),
+                        label: "全量越狱（含 DRA / TAP）".into(),
+                        description: String::new(),
                     },
                 ],
                 multi_select: false,
@@ -367,6 +361,21 @@ impl DesktopStore {
             .max(self.terminals.len())
             .saturating_add(1);
         let idx = self.terminal_tab_counter;
+        if let Some((host, remote_wd)) = self.active_remote_ssh_target() {
+            let mut term = EmbeddedTerminal::new(
+                format!("term-{idx}"),
+                if self.terminals.is_empty() {
+                    format!("ssh:{host}")
+                } else {
+                    format!("ssh:{host} #{idx}")
+                },
+                remote_wd,
+            );
+            term.remote_host = Some(host);
+            self.terminals.push(term);
+            self.active_terminal_idx = self.terminals.len() - 1;
+            return;
+        }
         let cwd = self
             .active_workdir()
             .unwrap_or_else(|| resolve_terminal_cwd(None))

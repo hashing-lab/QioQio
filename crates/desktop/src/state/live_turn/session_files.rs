@@ -35,6 +35,17 @@ pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary
     } else {
         None
     };
+    parse_session_events_jsonl(&raw, has_head_sidecar, sidecar_head.as_deref())
+}
+
+/// Parses an `events.jsonl` string (either from local disk or fetched from a remote SSH host)
+/// into compact UI-ready event tree summaries.
+#[must_use]
+pub fn parse_session_events_jsonl(
+    raw: &str,
+    has_head_sidecar: bool,
+    sidecar_head: Option<&str>,
+) -> Vec<SessionEventSummary> {
     let mut parent_of: std::collections::HashMap<String, Option<String>> =
         std::collections::HashMap::new();
     let mut children_count: std::collections::HashMap<String, usize> =
@@ -101,7 +112,7 @@ pub fn load_thread_session_events(session_dir: &Path) -> Vec<SessionEventSummary
         });
     }
     let resolved_head = if has_head_sidecar {
-        sidecar_head
+        sidecar_head.map(str::to_owned)
     } else {
         last_event_id
     };

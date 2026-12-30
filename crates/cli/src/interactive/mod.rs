@@ -242,11 +242,25 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         || args.profile != "minimal"
         || (args.ui != ChatUiMode::DesktopStdio && !args.profile_overlays.is_empty());
     let preferred_scenario = if !explicit_profile {
-        mode_switch::read_project_default_scenario(&args.workdir)
+        mode_switch::read_project_default_scenario(&args.workdir).or_else(|| {
+            (args.ui == ChatUiMode::DesktopStdio)
+                .then(|| {
+                    std::env::var("QIOQIO_HOSTED_DEFAULT_SCENARIO")
+                        .ok()
+                        .map(|s| qioqio_profiles::normalize_scenario_name(&s))
+                        .filter(|s| qioqio_profiles::CANONICAL_SCENARIOS.contains(&s.as_str()))
+                })
+                .flatten()
+        })
     } else {
         None
     };
     let effective_scenario = preferred_scenario.as_deref().unwrap_or(&args.profile);
+    let startup_backing = if args.ui == ChatUiMode::DesktopStdio && effective_scenario == "cyber" {
+        hosted_state::resolve_hosted_cyber_backing_profile(&profiles_dir)
+    } else {
+        effective_scenario.to_owned()
+    };
     let load_scenario = |scenario: &str| match crate::wiring::load_effective_profile_5layer(
         &profiles_dir,
         &args.workdir,
@@ -272,8 +286,12 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         }
         Err(err) => Err(err),
     };
-    let (loaded_profile, user_aux, has_overlays) = load_scenario(effective_scenario)?;
+    let (loaded_profile, user_aux, has_overlays) = load_scenario(&startup_backing)
+        .or_else(|_| load_scenario(effective_scenario))?;
     let mut profile = loaded_profile;
+    if args.ui == ChatUiMode::DesktopStdio && effective_scenario.starts_with("cyber") {
+        profile.scenario.id = "cyber".to_owned();
+    }
     let explicit_effort = if let Some(raw_effort) =
         args.effort.as_deref().map(str::trim).filter(|s| !s.is_empty())
     {
@@ -428,8 +446,19 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     };
     if args.ui == ChatUiMode::DesktopStdio {
         let mut profiles = std::collections::BTreeMap::new();
+        let cyber_backing = if explicit_profile && effective_scenario.starts_with("cyber") {
+            effective_scenario.to_owned()
+        } else {
+            hosted_state::resolve_hosted_cyber_backing_profile(&profiles_dir)
+        };
         for &scenario in qioqio_profiles::CANONICAL_SCENARIOS {
-            let (mut scenario_profile, _, _) = load_scenario(scenario)?;
+            let backing = if scenario == "cyber" {
+                cyber_backing.as_str()
+            } else {
+                scenario
+            };
+            let (mut scenario_profile, _, _) =
+                load_scenario(backing).or_else(|_| load_scenario(scenario))?;
             scenario_profile.scenario.id = scenario.to_owned();
             if let Some(eff) = explicit_effort {
                 scenario_profile.model.reasoning_effort = Some(eff);

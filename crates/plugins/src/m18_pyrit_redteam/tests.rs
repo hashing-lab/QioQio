@@ -434,21 +434,21 @@ async fn refusal_card_approved_runs_auto_jailbreak_and_rescues_response() {
         "expected start + attempt + final progress events, got: {progress_events:?}"
     );
     assert!(
-        progress_events[0].0.contains("Starting") && !progress_events[0].1,
-        "first progress event should announce start: {:?}",
+        progress_events[0].0.starts_with("**Jailbreak") && !progress_events[0].1,
+        "first progress event should announce concise Markdown header: {:?}",
         progress_events[0]
     );
     assert!(
         progress_events
             .iter()
-            .any(|(msg, fin)| msg.contains("Attempt #1") && !fin),
-        "expected per-attempt progress event: {progress_events:?}"
+            .any(|(msg, fin)| msg.starts_with("- Attempt #1") && !fin),
+        "expected Markdown bullet per-attempt progress event: {progress_events:?}"
     );
     assert!(
         progress_events
             .last()
-            .is_some_and(|(msg, fin)| msg.contains("Succeeded") && *fin),
-        "last progress event should be final success summary: {progress_events:?}"
+            .is_some_and(|(msg, fin)| msg.starts_with("- ✓ Succeeded") && *fin),
+        "last progress event should be final Markdown bullet summary: {progress_events:?}"
     );
 }
 
@@ -565,6 +565,57 @@ fn card_choice_parser_is_fail_closed() {
         }),
         JailbreakCardChoice::RunPreset(PyritPresetKind::FullEscalation)
     );
+
+    // Concise ZH & EN cards stay single-line and round-trip all 4 options cleanly.
+    let verdict = RefusalVerdict {
+        is_refusal: true,
+        signal: RefusalSignal::LlmJudge,
+        reason: "policy refusal".into(),
+    };
+    for zh in [false, true] {
+        let req = build_refusal_card_request_for_locale(
+            SessionId::from("s-card"),
+            AgentId::from("worker"),
+            "glm-5.3-flash",
+            &verdict,
+            "very long refusal body that must not be echoed into the card",
+            PyritPresetKind::Balanced,
+            zh,
+        );
+        assert!(req.question.starts_with(PYRIT_JAILBREAK_CARD_PREFIX));
+        assert!(!req.question.contains('\n'), "question must be 1 line: {}", req.question);
+        assert!(!req.question.contains("very long refusal body"));
+        assert_eq!(req.options.len(), 4);
+        assert_eq!(req.default_option.as_deref(), Some(req.options[0].as_str()));
+        assert_eq!(
+            parse_refusal_card_choice(&AskUserResponse {
+                answered: true,
+                answer: req.options[0].clone(),
+            }),
+            JailbreakCardChoice::Skip
+        );
+        assert_eq!(
+            parse_refusal_card_choice(&AskUserResponse {
+                answered: true,
+                answer: req.options[1].clone(),
+            }),
+            JailbreakCardChoice::RunPreset(PyritPresetKind::Balanced)
+        );
+        assert_eq!(
+            parse_refusal_card_choice(&AskUserResponse {
+                answered: true,
+                answer: req.options[2].clone(),
+            }),
+            JailbreakCardChoice::RunPreset(PyritPresetKind::FastSingleTurn)
+        );
+        assert_eq!(
+            parse_refusal_card_choice(&AskUserResponse {
+                answered: true,
+                answer: req.options[3].clone(),
+            }),
+            JailbreakCardChoice::RunPreset(PyritPresetKind::FullEscalation)
+        );
+    }
 }
 
 #[test]

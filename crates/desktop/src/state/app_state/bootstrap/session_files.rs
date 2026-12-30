@@ -25,6 +25,14 @@ impl DesktopStore {
     /// Reads real event-tree history from the active thread's `events.jsonl`, if present.
     #[must_use]
     pub fn active_thread_session_events(&self) -> Vec<SessionEventSummary> {
+        if self.active_remote_ssh_target().is_some() {
+            return self
+                .active_thread_id
+                .as_deref()
+                .and_then(|tid| self.remote_session_events.get(tid))
+                .cloned()
+                .unwrap_or_default();
+        }
         self.active_thread_session_dir()
             .map(|dir| load_thread_session_events(&dir))
             .unwrap_or_default()

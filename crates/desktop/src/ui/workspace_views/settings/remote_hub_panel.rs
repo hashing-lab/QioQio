@@ -12,12 +12,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use qioqio_daemon::{DeviceRole, PairChallengeStatus, PairChallengeView, RelayConnectionStatus};
 
-use crate::domain::ToastLevel;
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::state::remote_workspace::DesktopRemoteHubHandle;
@@ -613,7 +612,6 @@ fn render_pairing_hero_card(
         .into_iter()
         .find(|c| c.status == PairChallengeStatus::WaitingForClaim);
     let st_refresh = app_state.clone();
-    let st_copy = app_state.clone();
 
     let Some(ch) = active_qr else {
         return h_flex()
@@ -775,32 +773,14 @@ fn render_pairing_hero_card(
                             }),
                         )
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "remote-copy-pair-link",
                                 tr(locale, "Copy Link", "复制连接链接"),
+                                url_copy,
                                 ControlTone::Secondary,
                                 ControlSize::Default,
                                 palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Copy))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
-                                st_copy.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "Link Copied", "已复制连接链接"),
-                                        Some(
-                                            tr(
-                                                locale,
-                                                "Open or paste it on your phone or browser to connect",
-                                                "在手机或电脑浏览器中打开或粘贴即可连接",
-                                            )
-                                            .to_owned(),
-                                        ),
-                                    );
-                                    cx.notify();
-                                });
-                            }),
+                            ),
                         ),
                 )
                 .child(

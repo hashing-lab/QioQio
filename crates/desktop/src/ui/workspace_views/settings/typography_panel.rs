@@ -349,13 +349,13 @@ fn render_ui_font_preview(
                         .text_size(palette.fonts.body)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
-                        .child("让 AI 成为你的研发伙伴。Build something extraordinary with QioQio."),
+                        .child("检查并审阅本地变更，核对测试输出与终端日志。"),
                 )
                 .child(
                     div()
                         .text_size(palette.fonts.sm)
                         .text_color(palette.text_secondary)
-                        .child("正在使用 Claude Sonnet 执行代码审查 · Context usage: 42,831 / 200,000 tokens 🚀"),
+                        .child("Reviewing diff hunks in crates/desktop · Context usage: 42,831 / 200,000 tokens"),
                 ),
         )
         .child(

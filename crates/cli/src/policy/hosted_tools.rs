@@ -204,6 +204,12 @@ impl HostedTools {
                     return true;
                 }
             }
+            if spec.name == "python_repl"
+                && (!profile.sandbox.enable_python_repl
+                    || profile.sandbox.allow_shell == Some(false))
+            {
+                return false;
+            }
             if profile.sandbox.read_only_rootfs {
                 if matches!(
                     spec.name.as_str(),

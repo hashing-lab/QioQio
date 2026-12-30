@@ -23,7 +23,6 @@ use crate::ui::provider_modal::{
     render_credential_scan_modal, render_delete_confirm_modal, render_provider_modal,
 };
 use crate::ui::remote_ssh_modal::render_remote_ssh_modal;
-use crate::ui::settings_modal::render_settings_modal;
 use crate::ui::welcome_view::render_welcome_view;
 use crate::ui::workspace_views::{
     render_asset_editor_modal, render_large_asset_import_modal, render_mcp_add_modal,
@@ -36,7 +35,6 @@ use super::modals::{render_agent_switch_modal, render_undo_confirm_modal};
 
 pub struct OverlayState {
     command_palette_open: bool,
-    settings_open: bool,
     git_modal_open: bool,
     remote_ssh_modal_open: bool,
     remote_access_modal_open: bool,
@@ -66,7 +64,6 @@ impl OverlayState {
 
     pub fn covers_workspace(&self) -> bool {
         self.command_palette_open
-            || self.settings_open
             || self.git_modal_open
             || self.remote_ssh_modal_open
             || self.remote_access_modal_open
@@ -102,7 +99,6 @@ impl OverlayState {
     pub fn capture(store: &DesktopStore) -> Self {
         Self {
             command_palette_open: store.command_palette_open,
-            settings_open: store.settings_open,
             git_modal_open: store.git_modal_open,
             remote_ssh_modal_open: store.remote_ssh_modal.open,
             remote_access_modal_open: store.remote_access_modal_open,
@@ -142,7 +138,6 @@ impl DesktopShell {
     ) -> Div {
         let OverlayState {
             command_palette_open,
-            settings_open,
             git_modal_open,
             remote_ssh_modal_open,
             remote_access_modal_open,
@@ -177,9 +172,6 @@ impl DesktopShell {
                     window,
                     cx,
                 ))
-            })
-            .when(settings_open, |this| {
-                this.child(render_settings_modal(&self.app_state, palette, window, cx))
             })
             .when_some(pending_agent_switch, |this, pending| {
                 this.child(render_agent_switch_modal(

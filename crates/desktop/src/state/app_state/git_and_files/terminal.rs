@@ -7,9 +7,25 @@ impl AppState {
         self.store.sync_terminal_cwd_to_active_project();
         let idx = self.store.active_terminal_idx;
         let rt = self.store.runtime.clone();
+        let remote_pair = self
+            .store
+            .terminals
+            .get(idx)
+            .and_then(|term| {
+                term.remote_host
+                    .as_ref()
+                    .map(|host| (host.clone(), term.cwd.clone()))
+            })
+            .or_else(|| self.store.active_remote_ssh_target());
+        let remote_target = remote_pair
+            .map(|(host, cwd)| self.build_remote_ssh_turn_target(host, cwd, cx));
         let started = self.store.terminals.get_mut(idx).and_then(|term| {
             let term_id = term.id.clone();
-            term.start_pty_session(&rt).map(|rx| (term_id, rx))
+            let rx = match remote_target {
+                Some(target) => term.start_remote_pty_session(&rt, target),
+                None => term.start_pty_session(&rt),
+            };
+            rx.map(|rx| (term_id, rx))
         });
 
         if let Some((term_id, mut rx)) = started {

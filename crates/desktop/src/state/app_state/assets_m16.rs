@@ -1,6 +1,6 @@
 //! Live `M16` (`m16_asset_space`) status inspection & 1-click toggles for the Desktop Asset Space.
 
-use crate::domain::{ModuleScope, ToastLevel};
+use crate::domain::ModuleScope;
 use crate::i18n::{Locale, tr};
 
 use super::DesktopStore;
@@ -82,6 +82,7 @@ impl DesktopStore {
         let status = self.m16_asset_space_status();
         let next = !status.enabled;
         let (target_scope, pid, tid) = self.m16_target_context();
+        let _ = locale;
         self.set_module_override_value(
             target_scope,
             pid.as_deref(),
@@ -89,38 +90,10 @@ impl DesktopStore {
             M16_MODULE_ID,
             Some(next),
         );
-        if next {
-            self.push_toast(
-                ToastLevel::Success,
-                tr(locale, "Enabled M16 Asset Space", "已开启 M16 资产空间联动"),
-                Some(
-                    tr(
-                        locale,
-                        "Agent can query & link assets on the next turn.",
-                        "下一轮对话起 Agent 将自动挂载资产检索与写入能力。",
-                    )
-                    .to_owned(),
-                ),
-            );
-        } else {
-            self.push_toast(
-                ToastLevel::Info,
-                tr(locale, "Disabled M16 Asset Space", "已关闭 M16 资产空间联动"),
-                Some(
-                    tr(
-                        locale,
-                        "Manual browsing remains available; Agent tools paused.",
-                        "手动管理不受影响，Agent 侧资产工具已暂停。",
-                    )
-                    .to_owned(),
-                ),
-            );
-        }
     }
 
     /// Toggles `m16_asset_space.allow_agent_writes` between Read+Write and Read-Only mode.
     pub fn toggle_m16_agent_writes(&mut self) {
-        let locale = self.active_locale();
         let status = self.m16_asset_space_status();
         let next = !status.allow_agent_writes;
         let (target_scope, pid, tid) = self.m16_target_context();
@@ -130,15 +103,6 @@ impl DesktopStore {
             tid.as_deref(),
             M16_OPT_WRITES,
             Some(next),
-        );
-        self.push_toast(
-            ToastLevel::Info,
-            if next {
-                tr(locale, "M16 Agent mode: Read & Write", "M16 Agent 模式：允许读写")
-            } else {
-                tr(locale, "M16 Agent mode: Read-Only", "M16 Agent 模式：仅只读检索")
-            },
-            None,
         );
     }
 

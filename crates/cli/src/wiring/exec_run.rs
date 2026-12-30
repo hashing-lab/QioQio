@@ -920,8 +920,15 @@ pub(super) async fn exec_run_inner(
             .is_some_and(|b| b.executor == ExecutorKindTag::Acp)
     });
     let acp_outer_bridge = if has_acp_role {
+        let acp_model = profile
+            .roles
+            .get(&default_role)
+            .and_then(|b| b.model.as_deref())
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(&profile.model.default_model);
         let (thought_chars, thought_secs) = session_guard_cfg
             .as_ref()
+            .map(|cfg| cfg.effective_for_model(acp_model))
             .filter(|cfg| cfg.enabled)
             .map(|cfg| (cfg.focus.max_reasoning_chars, cfg.focus.max_reasoning_secs))
             .unwrap_or((0, 0));

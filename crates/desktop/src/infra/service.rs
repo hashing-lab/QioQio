@@ -1147,9 +1147,15 @@ pub fn discover_local_skills(workspace_root: Option<&Path>) -> Vec<LocalSkillInf
     out
 }
 
+fn is_yaml_block_scalar_indicator(val: &str) -> bool {
+    matches!(val, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
 fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut in_multiline_desc = false;
+    let mut desc_lines: Vec<String> = Vec::new();
     let mut lines = raw.lines();
     if lines.next().is_some_and(|l| l.trim() == "---") {
         for line in lines {
@@ -1157,18 +1163,38 @@ fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> (String, String) {
             if trimmed == "---" {
                 break;
             }
+            if in_multiline_desc {
+                let is_indented = line.starts_with(' ') || line.starts_with('\t');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_indented {
+                    desc_lines.push(trimmed.to_owned());
+                    continue;
+                }
+                in_multiline_desc = false;
+            }
             if let Some(val) = trimmed.strip_prefix("name:") {
                 let clean = val.trim().trim_matches('"').trim_matches('\'');
                 if !clean.is_empty() {
                     name = Some(clean.to_owned());
                 }
             } else if let Some(val) = trimmed.strip_prefix("description:") {
-                let clean = val.trim().trim_matches('"').trim_matches('\'');
-                if !clean.is_empty() {
-                    description = Some(clean.to_owned());
+                let val_trimmed = val.trim();
+                if is_yaml_block_scalar_indicator(val_trimmed) {
+                    in_multiline_desc = true;
+                    desc_lines.clear();
+                } else {
+                    let clean = val_trimmed.trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        description = Some(clean.to_owned());
+                    }
                 }
             }
         }
+    }
+    if description.is_none() && !desc_lines.is_empty() {
+        description = Some(desc_lines.join(" "));
     }
     (
         name.unwrap_or_else(|| fallback_name.to_owned()),
@@ -1202,6 +1228,22 @@ mod tests {
             Some(28082)
         );
         assert_eq!(parse_config_control_port("not-json"), None);
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_handles_yaml_block_scalars() {
+        let folded = "---\nname: demo-skill\ndescription: >-\n  First sentence of the skill.\n  Second sentence here.\n---\n# Body\n";
+        let (name, desc) = parse_skill_frontmatter(folded, "fallback");
+        assert_eq!(name, "demo-skill");
+        assert_eq!(desc, "First sentence of the skill. Second sentence here.");
+
+        let literal = "---\nname: gstack\ndescription: |\n  Use when auditing desktop flows.\n  Includes automated checks.\nauthor: test\n---\n";
+        let (name2, desc2) = parse_skill_frontmatter(literal, "fallback");
+        assert_eq!(name2, "gstack");
+        assert_eq!(
+            desc2,
+            "Use when auditing desktop flows. Includes automated checks."
+        );
     }
 
     #[test]

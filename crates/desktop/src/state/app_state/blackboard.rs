@@ -11,9 +11,9 @@ use crate::domain::{ModuleScope, RightDockTab, ToastLevel};
 use crate::i18n::{Locale, tr};
 use crate::state::blackboard::{
     BlackboardBackendKind, BlackboardKindFilter, BlackboardLayerFilter, BlackboardSnapshot,
-    BlackboardSubTab, delete_blackboard_entry, export_blackboard_dag_html_file,
-    load_blackboard_snapshot, move_blackboard_entry_layer, release_blackboard_intent,
-    resolve_existing_blackboard_store, write_blackboard_entry,
+    BlackboardSubTab, build_blackboard_snapshot_from_summaries, delete_blackboard_entry,
+    export_blackboard_dag_html_file, load_blackboard_snapshot, move_blackboard_entry_layer,
+    release_blackboard_intent, resolve_existing_blackboard_store, write_blackboard_entry,
 };
 
 /// Effective runtime activation state of the Shared Blackboard for a thread.
@@ -131,6 +131,19 @@ impl DesktopStore {
     /// change.
     #[must_use]
     pub fn active_blackboard_snapshot(&self) -> BlackboardSnapshot {
+        if self.active_remote_ssh_target().is_some() {
+            if let Some(tid) = self.active_thread_id.as_deref() {
+                if let Some(snap) = self.remote_blackboard_snapshots.get(tid) {
+                    return snap.clone();
+                }
+                if let Some(summaries) = self.local_blackboard.get(tid)
+                    && !summaries.is_empty()
+                {
+                    return build_blackboard_snapshot_from_summaries(&self.runtime, summaries);
+                }
+            }
+            return BlackboardSnapshot::default();
+        }
         let wd = self.active_workdir();
         let sd = self.active_thread_session_dir();
         let seq = self.blackboard_ui.mutation_seq;
@@ -257,6 +270,13 @@ impl DesktopStore {
         {
             return BlackboardActivation::M04Active;
         }
+        if self.active_remote_ssh_target().is_some() {
+            let snap = self.active_blackboard_snapshot();
+            if !snap.is_empty() {
+                return BlackboardActivation::StoreActive;
+            }
+            return BlackboardActivation::Standby;
+        }
         let wd = self.active_workdir();
         let sd = self.active_thread_session_dir();
         if resolve_existing_blackboard_store(wd.as_deref(), sd.as_deref()).is_some() {
@@ -295,22 +315,7 @@ impl DesktopStore {
                 Some(true),
             );
         }
-        self.push_toast(
-            ToastLevel::Success,
-            tr(
-                locale,
-                "Enabled M04 State Blackboard",
-                "已为当前会话启用 M04 状态黑板",
-            ),
-            Some(
-                tr(
-                    locale,
-                    "Applies to the next agent turn automatically.",
-                    "将在下一轮智能体运行时自动生效。",
-                )
-                .to_owned(),
-            ),
-        );
+        let _ = locale;
     }
 
     /// Writes or updates a structured Blackboard entry using real `SqliteWalStore`/`JsonlGitStore`.
@@ -343,20 +348,12 @@ impl DesktopStore {
             value,
             "user",
         ) {
-            Ok((_, ver)) => {
+            Ok((_, _ver)) => {
                 self.blackboard_ui.composer_open = false;
                 self.blackboard_ui.editing_key = None;
                 self.blackboard_ui.highlighted_key = Some(clean_key.to_owned());
                 self.blackboard_ui.expanded_key = Some(clean_key.to_owned());
                 self.blackboard_ui.invalidate();
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!(
-                        "{}: {clean_key} (v{ver})",
-                        tr(locale, "Blackboard saved", "已写入黑板")
-                    ),
-                    None,
-                );
                 true
             }
             Err(err) => {
@@ -384,14 +381,6 @@ impl DesktopStore {
                     self.blackboard_ui.editing_key = None;
                 }
                 self.blackboard_ui.invalidate();
-                self.push_toast(
-                    ToastLevel::Info,
-                    format!(
-                        "{}: {key}",
-                        tr(locale, "Removed blackboard entry", "已删除黑板条目")
-                    ),
-                    None,
-                );
                 true
             }
             Ok(false) => false,
@@ -419,22 +408,9 @@ impl DesktopStore {
             new_layer,
             "user",
         ) {
-            Ok(ver) => {
+            Ok(_ver) => {
                 self.blackboard_ui.highlighted_key = Some(key.to_owned());
                 self.blackboard_ui.invalidate();
-                let layer_name = match new_layer {
-                    BlackboardLayer::Core => "Core",
-                    BlackboardLayer::Working => "Working",
-                    BlackboardLayer::Archive => "Archive",
-                };
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!(
-                        "{}: {key} → {layer_name} (v{ver})",
-                        tr(locale, "Moved layer", "已切换层级")
-                    ),
-                    None,
-                );
                 true
             }
             Err(err) => {
@@ -456,14 +432,6 @@ impl DesktopStore {
         match release_blackboard_intent(&self.runtime, wd.as_deref(), sd.as_deref(), key, owner) {
             Ok(true) => {
                 self.blackboard_ui.invalidate();
-                self.push_toast(
-                    ToastLevel::Info,
-                    format!(
-                        "{}: {key}",
-                        tr(locale, "Released intent lock", "已释放意图租约锁")
-                    ),
-                    None,
-                );
                 true
             }
             Ok(false) => false,

@@ -14,8 +14,9 @@ use qioqio_daemon::{
 };
 use uuid::Uuid;
 
-use crate::domain::{Project, ToastLevel, WorkspaceStrategy};
+use crate::domain::{ExecutionLocationKind, NO_PROJECT_ID, Project, ToastLevel, WorkspaceStrategy};
 use crate::infra::config::DesktopConfig;
+use crate::state::live_turn::RemoteSshTurnTarget;
 use crate::state::remote_bridge::{DesktopRemoteBridge, DesktopRemoteCommand};
 use crate::state::remote_workspace::{
     DesktopRemoteHubHandle, RemoteHostStatus, remote_git_to_snapshot, remote_project_display_name,
@@ -60,9 +61,154 @@ impl DesktopStore {
         }
         tid
     }
+
+    /// Returns the local loopback `qioqiod` Gateway address eligible for reverse `LlmTunnel`.
+    #[must_use]
+    pub fn local_loopback_gateway_addr(&self) -> Option<SocketAddr> {
+        self.http_client
+            .gateway_config()
+            .and_then(|g| {
+                g.base_url
+                    .strip_prefix("http://")
+                    .and_then(|hp| hp.split('/').next())
+                    .and_then(|hp| hp.parse::<SocketAddr>().ok())
+            })
+            .filter(|addr| addr.ip().is_loopback())
+    }
+
+    /// Resolves `(host_spec, remote_workdir)` when `thread_id` targets a Remote SSH environment
+    /// (either via a bound remote SSH project or an explicit Remote SSH draft selection).
+    #[must_use]
+    pub fn remote_ssh_target_for_thread(&self, thread_id: &str) -> Option<(String, String)> {
+        let thread = self.threads.iter().find(|t| t.id == thread_id)?;
+        if thread.project_id == NO_PROJECT_ID {
+            if self.draft_execution_location == ExecutionLocationKind::RemoteSsh {
+                let host = self
+                    .draft_remote_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|h| !h.is_empty())?;
+                return Some((host.to_owned(), "~".to_owned()));
+            }
+            return None;
+        }
+        let proj = self.projects.iter().find(|p| p.id == thread.project_id)?;
+        let host = proj
+            .remote_host_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())?;
+        let path = proj.root_path.trim();
+        let remote_wd = if path.is_empty() { "~" } else { path };
+        Some((host.to_owned(), remote_wd.to_owned()))
+    }
+
+    /// Resolves `(host_spec, remote_workdir)` for the currently active thread / project.
+    #[must_use]
+    pub fn active_remote_ssh_target(&self) -> Option<(String, String)> {
+        if let Some(tid) = self.active_thread_id.as_deref() {
+            return self.remote_ssh_target_for_thread(tid);
+        }
+        if let Some(proj) = self.active_project()
+            && let Some(host) = proj
+                .remote_host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+        {
+            let path = proj.root_path.trim();
+            return Some((
+                host.to_owned(),
+                if path.is_empty() {
+                    "~".to_owned()
+                } else {
+                    path.to_owned()
+                },
+            ));
+        }
+        if self.draft_execution_location == ExecutionLocationKind::RemoteSsh
+            && let Some(host) = self
+                .draft_remote_host
+                .as_deref()
+                .map(str::trim)
+                .filter(|h| !h.is_empty())
+        {
+            return Some((host.to_owned(), "~".to_owned()));
+        }
+        None
+    }
 }
 
 impl AppState {
+    /// Builds a [`RemoteSshTurnTarget`] reusing any live pooled [`RemoteHostClient`] and wiring
+    /// a background cache-back callback whenever an auto-reconnect occurs.
+    pub(crate) fn build_remote_ssh_turn_target(
+        &self,
+        host_spec_raw: String,
+        remote_workdir: String,
+        cx: &mut Context<Self>,
+    ) -> RemoteSshTurnTarget {
+        let host_key = SshHostSpec::parse(&host_spec_raw)
+            .map(|h| h.canonical_spec())
+            .unwrap_or_else(|_| host_spec_raw.trim().to_owned());
+        let local_gw_addr = if self.store.remote_ssh_modal.use_local_llm_tunnel {
+            self.store.local_loopback_gateway_addr()
+        } else {
+            None
+        };
+        let existing_client = self
+            .store
+            .remote_workspace
+            .clients
+            .get(&host_key)
+            .or_else(|| self.store.remote_workspace.clients.get(host_spec_raw.trim()))
+            .filter(|c| !c.is_closed() && (local_gw_addr.is_none() || c.has_llm_tunnel()))
+            .cloned();
+        let explicit_bin = (!self.store.remote_ssh_modal.remote_binary.trim().is_empty())
+            .then(|| self.store.remote_ssh_modal.remote_binary.trim().to_owned());
+        let (tx, rx) = tokio::sync::oneshot::channel::<(String, Arc<RemoteHostClient>)>();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<(
+            String,
+            Arc<RemoteHostClient>,
+            Option<qioqio_daemon::RemoteServerInfo>,
+        )>();
+        let rt = self.store.runtime.clone();
+        rt.spawn(async move {
+            if let Ok((connected_key, client)) = rx.await {
+                let info = client.host_info().await.ok();
+                let _ = done_tx.send((connected_key, client, info));
+            }
+        });
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            if let Ok((connected_key, client, info)) = done_rx.await {
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(info) = info {
+                        this.store.remote_workspace.statuses.insert(
+                            connected_key.clone(),
+                            RemoteHostStatus::Connected { info, rtt_ms: 0 },
+                        );
+                    }
+                    this.store
+                        .remote_workspace
+                        .clients
+                        .insert(connected_key, client);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        RemoteSshTurnTarget {
+            host_spec: host_key,
+            remote_workdir,
+            client: existing_client,
+            local_llm_gateway_addr: local_gw_addr,
+            accept_new_host_key: self.store.remote_ssh_modal.accept_new_host_key,
+            remote_binary_override: explicit_bin,
+            on_connected: Some(Arc::new(std::sync::Mutex::new(Some(tx)))),
+        }
+    }
+
     /// Opens the "Open Remote Folder via SSH" GPUI modal.
     pub fn open_remote_ssh_modal(&mut self, cx: &mut Context<Self>) {
         self.store.remote_ssh_modal.open = true;
@@ -86,7 +232,7 @@ impl AppState {
                 return;
             }
         };
-        let host_key = host_spec.destination();
+        let host_key = host_spec.canonical_spec();
         self.store.remote_ssh_modal.host_spec = host_trimmed;
         self.store.remote_ssh_modal.loading = true;
         self.store.remote_ssh_modal.error = None;
@@ -94,21 +240,18 @@ impl AppState {
         let accept_new_host_key = self.store.remote_ssh_modal.accept_new_host_key;
         let explicit_bin = (!self.store.remote_ssh_modal.remote_binary.trim().is_empty())
             .then(|| self.store.remote_ssh_modal.remote_binary.trim().to_owned());
-        let existing_client = self.store.remote_workspace.clients.get(&host_key).cloned();
         let local_gw_addr = if use_tunnel {
-            self.store
-                .http_client
-                .gateway_config()
-                .and_then(|g| {
-                    g.base_url
-                        .strip_prefix("http://")
-                        .and_then(|hp| hp.split('/').next())
-                        .and_then(|hp| hp.parse::<SocketAddr>().ok())
-                })
-                .filter(|addr| addr.ip().is_loopback())
+            self.store.local_loopback_gateway_addr()
         } else {
             None
         };
+        let existing_client = self
+            .store
+            .remote_workspace
+            .clients
+            .get(&host_key)
+            .filter(|c| !c.is_closed() && (local_gw_addr.is_none() || c.has_llm_tunnel()))
+            .cloned();
         cx.notify();
 
         let rt = self.store.runtime.clone();
@@ -217,11 +360,12 @@ impl AppState {
             cx.notify();
             return;
         }
-        let host_key = host_spec.destination();
+        let host_key = host_spec.canonical_spec();
         let tid = self
             .store
             .add_remote_project(host_key.clone(), path_trimmed.clone());
         self.store.remote_ssh_modal.open = false;
+        self.store.sync_terminal_cwd_to_active_project();
         self.store.push_toast(
             ToastLevel::Success,
             "Opened Remote SSH Project",
@@ -229,40 +373,60 @@ impl AppState {
         );
         cx.notify();
 
-        // Refresh remote Git status & Diff into native DiffPanel if host is already connected.
+        // Refresh remote Git status, Diff, and top-level directory listing via the connected client.
         if let Some(client) = self.store.remote_workspace.clients.get(&host_key).cloned() {
             let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             rt.spawn(async move {
                 let wd = RemotePath::from(path_trimmed);
-                let status = match client
+                let files: Vec<String> = match client
+                    .control_request(RemoteControlRequest::ListDir {
+                        path: Some(wd.clone()),
+                        include_hidden: false,
+                    })
+                    .await
+                {
+                    Ok(RemoteControlResponse::ListDir { entries, .. }) => entries
+                        .into_iter()
+                        .map(|e| if e.is_dir { format!("{}/", e.name) } else { e.name })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                let snap = match client
                     .control_request(RemoteControlRequest::GitStatus {
                         workdir: wd.clone(),
                     })
                     .await
                 {
-                    Ok(RemoteControlResponse::GitStatus { status }) => status,
-                    _ => return,
+                    Ok(RemoteControlResponse::GitStatus { status }) => {
+                        let diff_text = match client
+                            .control_request(RemoteControlRequest::GitDiff {
+                                workdir: wd,
+                                path: None,
+                                staged: false,
+                                max_bytes: None,
+                            })
+                            .await
+                        {
+                            Ok(RemoteControlResponse::GitDiff { diff, .. }) => diff,
+                            _ => String::new(),
+                        };
+                        Some(remote_git_to_snapshot(&status, &diff_text))
+                    }
+                    _ => None,
                 };
-                let diff_text = match client
-                    .control_request(RemoteControlRequest::GitDiff {
-                        workdir: wd,
-                        path: None,
-                        staged: false,
-                        max_bytes: None,
-                    })
-                    .await
-                {
-                    Ok(RemoteControlResponse::GitDiff { diff, .. }) => diff,
-                    _ => String::new(),
-                };
-                let _ = tx.send(remote_git_to_snapshot(&status, &diff_text));
+                let _ = tx.send((snap, files));
             });
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
-                if let Ok(snap) = rx.await {
+                if let Ok((snap, files)) = rx.await {
                     let _ = weak.update(cx, |this, cx| {
-                        this.store.apply_git_snapshot(&tid, snap);
+                        if let Some(snap) = snap {
+                            this.store.apply_git_snapshot(&tid, snap);
+                        }
+                        if this.store.active_thread_id.as_deref() == Some(tid.as_str()) {
+                            this.store.workspace_files = files;
+                        }
                         cx.notify();
                     });
                 }
@@ -606,12 +770,6 @@ impl AppState {
                 relay.stop();
             }
             hub.state.trigger_shutdown();
-            let locale = self.store.active_locale();
-            self.store.push_toast(
-                ToastLevel::Info,
-                crate::i18n::tr(locale, "Remote Access Turned Off", "已关闭远程访问"),
-                None,
-            );
             cx.notify();
         }
     }

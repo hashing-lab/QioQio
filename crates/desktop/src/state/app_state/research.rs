@@ -654,11 +654,6 @@ impl AppState {
         }
 
         let _ = self.store.record_mid_run_steer_note(&tid, trimmed);
-        self.store.push_toast(
-            ToastLevel::Info,
-            tr(locale, "Steering sent to active run", "已向运行中回合发送纠偏"),
-            Some(trimmed.chars().take(90).collect()),
-        );
         cx.notify();
         true
     }

@@ -298,7 +298,7 @@ pub fn render_fact_cloud_live_section(
                             .icon(Icon::new(LucideIcon::LayoutDashboard))
                             .on_click(move |_, _, cx| {
                                 st_open_explorer.update(cx, |s, cx| {
-                                    s.store.open_fact_cloud_explorer(0.0);
+                                    s.open_fact_cloud_explorer_live(0.0, cx);
                                     cx.notify();
                                 });
                             }),

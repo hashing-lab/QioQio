@@ -31,7 +31,11 @@ pub(super) fn render_workspace_top_shelf(
     let store = &app_state.read(cx).store;
     let active_project = store.active_project();
     let is_no_project = active_project.is_none();
-    let exec_loc = store.draft_execution_location;
+    let exec_loc = if active_project.is_some_and(crate::domain::Project::is_remote) {
+        crate::domain::ExecutionLocationKind::RemoteSsh
+    } else {
+        store.draft_execution_location
+    };
     let remote_host = active_project
         .and_then(|p| p.remote_host_id.clone())
         .or_else(|| store.draft_remote_host.clone());

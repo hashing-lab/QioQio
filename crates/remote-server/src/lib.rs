@@ -4,6 +4,7 @@
 pub mod proxy;
 pub mod pty;
 pub mod server;
+pub mod session_artifacts;
 pub mod session_host;
 pub mod workspace;
 

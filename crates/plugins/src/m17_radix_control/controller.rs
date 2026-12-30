@@ -32,6 +32,34 @@ use super::{PLUGIN_ID, RadixControlConfig};
 
 const MAX_PASSIVE_FACT_RECALLS: usize = 4;
 
+/// Typed classification of steering directives produced by `M17` so external (ACP)
+/// supervisors can distinguish zero-cost advisory notes from hard-cancel-worthy signals
+/// without string-prefix heuristics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalSteeringKind {
+    CleanEpochYield,
+    PlatformHint,
+    AdvisorHypotheses,
+    GoalRejectionStreak,
+    TransientBackpressure,
+    RepeatedErrorStreak,
+    Stage2Transition,
+    RereadChurn,
+    ValidationPivot,
+    StagnationNudge {
+        stagnation_steps: usize,
+        repeat_count: usize,
+    },
+    PassiveFactRecall,
+    StopBlock,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalSteeringDirective {
+    pub kind: ExternalSteeringKind,
+    pub message: String,
+}
+
 fn is_nested_inside(candidate: &Path, root: &Path) -> bool {
     if root.as_os_str().is_empty() {
         return false;
@@ -277,11 +305,42 @@ pub async fn handle_before_model(
     ctx: &PluginContext,
     model_ctx: &mut ModelHookContext<'_>,
 ) -> CoreResult<HookDecision> {
+    let (decision, _) = handle_before_model_classified(
+        config,
+        shared,
+        advisor_llm,
+        advisor_model,
+        fact_recall,
+        pause_rx,
+        compaction_counter,
+        asset_sync,
+        ctx,
+        model_ctx,
+        None,
+    )
+    .await?;
+    Ok(decision)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_before_model_classified(
+    config: &RadixControlConfig,
+    shared: &Arc<RadixSharedState>,
+    advisor_llm: Option<&Arc<dyn LlmProvider>>,
+    advisor_model: Option<&str>,
+    fact_recall: Option<&Arc<dyn FactRecallProvider>>,
+    pause_rx: Option<&watch::Receiver<PauseState>>,
+    compaction_counter: Option<&CompactionFatigueCounter>,
+    asset_sync: Option<&Arc<dyn AssetSyncProvider>>,
+    ctx: &PluginContext,
+    model_ctx: &mut ModelHookContext<'_>,
+    min_stagnation_nudge_override: Option<usize>,
+) -> CoreResult<(HookDecision, Option<ExternalSteeringKind>)> {
     if let Some(decision) = run_pause_gate(config, shared, pause_rx, asset_sync, ctx).await? {
-        return Ok(decision);
+        return Ok((decision, Some(ExternalSteeringKind::StopBlock)));
     }
     if config.is_subagent {
-        return Ok(HookDecision::Continue);
+        return Ok((HookDecision::Continue, None));
     }
 
     let now_ms = shared.now_ms();
@@ -419,7 +478,10 @@ pub async fn handle_before_model(
             model_ctx
                 .messages
                 .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-            return Ok(HookDecision::Continue);
+            return Ok((
+                HookDecision::Continue,
+                Some(ExternalSteeringKind::CleanEpochYield),
+            ));
         }
     }
 
@@ -432,7 +494,10 @@ pub async fn handle_before_model(
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, hint_msg));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::PlatformHint),
+        ));
     }
 
     // Priority 1: Deliver newly arrived async advisor hypotheses.
@@ -470,7 +535,10 @@ pub async fn handle_before_model(
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::AdvisorHypotheses),
+        ));
     }
 
     // Priority 1.5a: Fast structural trigger on consecutive rejected goal submissions (>= 2).
@@ -497,7 +565,10 @@ pub async fn handle_before_model(
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::GoalRejectionStreak),
+        ));
     }
 
     // Priority 1.5b: Target saturation / transient error backpressure (>= 3 consecutive).
@@ -522,7 +593,10 @@ pub async fn handle_before_model(
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::TransientBackpressure),
+        ));
     }
 
     // Priority 1.5c: Repeated identical tool error fingerprint (>= 3 consecutive).
@@ -539,7 +613,10 @@ pub async fn handle_before_model(
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::RepeatedErrorStreak),
+        ));
     }
 
     // Once all target goals are verified solved, suppress exploration/stagnation nudges so
@@ -550,20 +627,25 @@ pub async fn handle_before_model(
     });
     if goals_already_satisfied {
         shared.stage2_notice_pending.store(false, Ordering::Release);
-        return Ok(HookDecision::Continue);
+        return Ok((HookDecision::Continue, None));
     }
 
     let task_ctx_hint = build_recall_task_context(model_ctx, shared);
 
     // Priority 2: Bare Stage-2 transition notice (does NOT set advisor_absorbed_ms).
     if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
-        let mut notice = build_stage2_notice(shared);
+        let has_advisor = advisor_llm.is_some()
+            && advisor_model.is_some_and(|m| !m.trim().is_empty());
+        let mut notice = build_stage2_notice(shared, has_advisor);
         append_fact_guidance(&mut notice, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
         let clipped = clip_chars(&notice, config.max_nudge_chars);
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::Stage2Transition),
+        ));
     }
 
     // Priority 2.5a: Repeated unchanged-file re-read churn -> nudge to persist verified notes
@@ -591,7 +673,10 @@ pub async fn handle_before_model(
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::RereadChurn),
+        ));
     }
 
     // Priority 2.5b: Prolonged passive read-only inspection without authoring/running a concrete
@@ -622,12 +707,19 @@ pub async fn handle_before_model(
             model_ctx
                 .messages
                 .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-            return Ok(HookDecision::Continue);
+            return Ok((
+                HookDecision::Continue,
+                Some(ExternalSteeringKind::ValidationPivot),
+            ));
         }
     }
 
     // Priority 3: Step-based stagnation damping nudge with exponential backoff when the
     // prioritized frontier snapshot has not changed since the previous nudge.
+    let effective_base_nudge = min_stagnation_nudge_override
+        .map_or(config.stagnation_steps_nudge, |ov| {
+            config.stagnation_steps_nudge.max(ov)
+        });
     let nudge_msg = shared.read_state(|state| {
         let stag = state.telemetry.stagnation_steps;
         let last_nudged = shared.last_nudged_stagnation_step.load(Ordering::Acquire);
@@ -638,30 +730,36 @@ pub async fn handle_before_model(
             Some(WorkPhase::AuthoringTest | WorkPhase::DebuggingExecution) => 2usize,
             _ => 1usize,
         };
-        let required_gap = config
-            .stagnation_steps_nudge
+        let required_gap = effective_base_nudge
             .saturating_mul(phase_mult)
             .saturating_mul(1usize << repeat_count.min(4));
-        if stag < config.stagnation_steps_nudge.saturating_mul(phase_mult)
+        if stag < effective_base_nudge.saturating_mul(phase_mult)
             || stag < last_nudged.saturating_add(required_gap)
         {
             return None;
         }
         Some((
             stag,
+            repeat_count,
             frontier_hash,
             build_stagnation_nudge(state, repeat_count),
         ))
     });
 
-    if let Some((stag, frontier_hash, mut msg)) = nudge_msg {
+    if let Some((stag, repeat_count, frontier_hash, mut msg)) = nudge_msg {
         shared.record_nudge_emitted(stag, frontier_hash);
         append_fact_guidance(&mut msg, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
         let clipped = clip_chars(&msg, config.max_nudge_chars);
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-        return Ok(HookDecision::Continue);
+        return Ok((
+            HookDecision::Continue,
+            Some(ExternalSteeringKind::StagnationNudge {
+                stagnation_steps: stag,
+                repeat_count,
+            }),
+        ));
     }
 
     // Priority 4: Event-driven compact Fact Cloud recall when newly observed component/semantic
@@ -686,13 +784,16 @@ pub async fn handle_before_model(
                 model_ctx
                     .messages
                     .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
-                return Ok(HookDecision::Continue);
+                return Ok((
+                    HookDecision::Continue,
+                    Some(ExternalSteeringKind::PassiveFactRecall),
+                ));
             }
         }
     }
 
     // KV-Cache Iron Rule: 100% silent on normal progress (ZERO message mutations).
-    Ok(HookDecision::Continue)
+    Ok((HookDecision::Continue, None))
 }
 
 fn build_recall_task_context(model_ctx: &ModelHookContext<'_>, shared: &RadixSharedState) -> String {
@@ -757,10 +858,15 @@ fn poll_platform_hint(shared: &RadixSharedState, max_chars: usize) -> Option<Str
     Some(clip_chars(&formatted, max_chars))
 }
 
-fn build_stage2_notice(shared: &RadixSharedState) -> String {
+fn build_stage2_notice(shared: &RadixSharedState, has_advisor: bool) -> String {
     shared.read_state(|state| {
+        let advisor_clause = if has_advisor {
+            " (async strategic advisor requested)"
+        } else {
+            ""
+        };
         let mut out = format!(
-            "[Radix Stage 2] No frontier delta for {}s; shifted to Stage 2 in-session (async strategic advisor requested). Pivot away from repeated actions.",
+            "[Radix Stage 2] No frontier delta for {}s; shifted to Stage 2 in-session{advisor_clause}. Pivot away from repeated actions.",
             state.telemetry.stagnation_secs
         );
         let top = state.prioritized_open_frontier(5);

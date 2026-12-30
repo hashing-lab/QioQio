@@ -30,7 +30,6 @@ pub(super) fn render_provider_inspector(
         .or_else(|| prov.discovered_models.clone())
         .unwrap_or_default();
     let copy_url = prov.base_url.clone();
-    let st_copy_url = app_state.clone();
     let (key_badge_bg, key_badge_fg, key_badge_label) = if prov.key_stored {
         (
             palette.success_soft,
@@ -191,30 +190,12 @@ pub(super) fn render_provider_inspector(
                                                 .text_color(palette.text_muted)
                                                 .child(tr(locale, "Endpoint URL", "端点地址")),
                                         )
-                                        .child(
-                                            icon_button(
-                                                "prov-insp-copy-url",
-                                                LucideIcon::Copy,
-                                                ControlSize::Compact,
-                                                palette,
-                                            )
-                                            .tooltip(tr(locale, "Copy URL", "复制地址"))
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui_kit::ClipboardItem::new_string(
-                                                        copy_url.clone(),
-                                                    ),
-                                                );
-                                                st_copy_url.update(cx, |s, cx| {
-                                                    s.store.push_toast(
-                                                        ToastLevel::Info,
-                                                        tr(locale, "Endpoint URL copied", "已复制端点地址"),
-                                                        None,
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        ),
+                                        .child(crate::ui::controls::QuietCopyIcon::new(
+                                            "prov-insp-copy-url",
+                                            copy_url,
+                                            tr(locale, "Copy URL", "复制地址"),
+                                            palette,
+                                        )),
                                 )
                                 .child(
                                     div()

@@ -2,6 +2,10 @@ use super::*;
 use crate::ui::code_view::render_selectable_terminal_text;
 use crate::ui::file_icons::{render_file_type_icon, strip_path_line_suffix};
 
+fn is_steer_work_log_entry(entry: &WorkLogEntry) -> bool {
+    entry.id.starts_with("steer-")
+}
+
 /// Formats a concise human-friendly action summary for a group of tool calls,
 /// mirroring lightweight disclosure headers (`Explored, ran command` / `运行了 2 条命令`).
 pub(crate) fn summarize_tool_group(
@@ -81,8 +85,13 @@ pub(crate) fn summarize_tool_group(
     let mut commands = 0usize;
     let mut subagents = 0usize;
     let mut blackboard_ops = 0usize;
+    let mut steer_ops = 0usize;
     let mut tools = 0usize;
     for entry in entries {
+        if is_steer_work_log_entry(entry) {
+            steer_ops += 1;
+            continue;
+        }
         match entry.kind {
             ToolKind::Read => reads += 1,
             ToolKind::Search => searches += 1,
@@ -115,6 +124,9 @@ pub(crate) fn summarize_tool_group(
             }
             if blackboard_ops > 0 {
                 parts.push(format!("更新了 {blackboard_ops} 条黑板"));
+            }
+            if steer_ops > 0 {
+                parts.push(format!("发送了 {steer_ops} 条纠偏"));
             }
             if tools > 0 {
                 parts.push(format!("调用了 {tools} 个工具"));
@@ -182,6 +194,19 @@ pub(crate) fn summarize_tool_group(
                     format!("Updated blackboard {blackboard_ops}×")
                 } else {
                     format!("updated blackboard {blackboard_ops}×")
+                });
+            }
+            if steer_ops == 1 {
+                parts.push(if parts.is_empty() {
+                    "Sent steer".to_owned()
+                } else {
+                    "sent steer".to_owned()
+                });
+            } else if steer_ops > 1 {
+                parts.push(if parts.is_empty() {
+                    format!("Sent {steer_ops} steers")
+                } else {
+                    format!("sent {steer_ops} steers")
                 });
             }
             if tools == 1 {
@@ -297,6 +322,11 @@ fn step_row_parts(entry: &WorkLogEntry, locale: Locale) -> StepRowParts {
             (Locale::ZhCn, false) => "已抓取",
             (Locale::EnUs, true) => "Fetching",
             (Locale::EnUs, false) => "Fetched",
+        }
+    } else if is_steer_work_log_entry(entry) {
+        match locale {
+            Locale::ZhCn => "运行中纠偏",
+            Locale::EnUs => "Steer",
         }
     } else { match (locale, entry.kind, is_running) {
         (Locale::ZhCn, ToolKind::Read, true) => "正在读取",
@@ -514,7 +544,12 @@ fn tool_icon(kind: ToolKind) -> LucideIcon {
 fn group_header_icon(entries: &[&WorkLogEntry]) -> LucideIcon {
     if entries.iter().all(|e| e.kind == ToolKind::Bash) {
         LucideIcon::SquareTerminal
-    } else if entries.iter().all(|e| e.kind == ToolKind::Blackboard) {
+    } else if entries.iter().all(|e| is_steer_work_log_entry(e)) {
+        LucideIcon::CornerDownRight
+    } else if entries
+        .iter()
+        .all(|e| e.kind == ToolKind::Blackboard && !is_steer_work_log_entry(e))
+    {
         LucideIcon::Database
     } else if entries
         .iter()
@@ -546,33 +581,14 @@ fn format_duration_hint(duration_ms: u64) -> Option<String> {
 }
 
 fn render_subtle_copy_button(
-    app_state: &Entity<AppState>,
+    _app_state: &Entity<AppState>,
     copy_id: String,
     copy_label: &'static str,
     payload: String,
-    locale: Locale,
+    _locale: Locale,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
-    let state = app_state.clone();
-    crate::ui::controls::icon_button(
-        ElementId::Name(copy_id.into()),
-        LucideIcon::Copy,
-        crate::ui::controls::ControlSize::Compact,
-        palette,
-    )
-        .size(px(22.0))
-        .flex_shrink_0()
-        .accessibility_label(copy_label)
-        .tooltip(copy_label)
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            cx.write_to_clipboard(ClipboardItem::new_string(payload.clone()));
-            state.update(cx, |s, cx| {
-                s.store
-                    .push_toast(ToastLevel::Info, tr(locale, "Copied", "已复制"), None);
-                cx.notify();
-            });
-        })
+    crate::ui::controls::QuietCopyIcon::new(copy_id, payload, copy_label, palette).side(px(22.0))
 }
 
 fn truncate_preview_output(raw: &str, max_lines: usize, max_chars: usize) -> String {
@@ -970,7 +986,7 @@ fn render_tool_step_row(
     let st_collapse_card = app_state.clone();
     let tid_collapse = turn_id.to_owned();
     let eid_collapse = entry.id.clone();
-    let is_blackboard = entry.kind == ToolKind::Blackboard;
+    let is_blackboard = entry.kind == ToolKind::Blackboard && !is_steer_work_log_entry(&entry);
     let bb_target_key = entry.target.trim().to_owned();
     let parts = step_row_parts(&entry, locale);
     let card_preview_path = parts.preview_file_path.clone();
@@ -1058,7 +1074,11 @@ fn render_tool_step_row(
                         } else if entry.title.eq_ignore_ascii_case("screenshot") {
                             LucideIcon::FileImage
                         } else {
-                            tool_icon(entry.kind)
+                            if is_steer_work_log_entry(&entry) {
+                                LucideIcon::CornerDownRight
+                            } else {
+                                tool_icon(entry.kind)
+                            }
                         })
                         .size(palette.icon(12.5))
                         .text_color(if is_failed {
@@ -1116,8 +1136,7 @@ fn render_tool_step_row(
                                 cx.stop_propagation();
                                 let p = open_path.clone();
                                 st_open.update(cx, |s, cx| {
-                                    s.store.open_path_in_right_dock(&p);
-                                    cx.notify();
+                                    s.open_path_in_right_dock_live(&p, cx);
                                 });
                             })
                             .child(div().flex_shrink_0().child(render_file_type_icon(
@@ -1250,9 +1269,9 @@ fn render_tool_step_row(
                                                                 cx.stop_propagation();
                                                                 let p = open_path.clone();
                                                                 st_icon.update(cx, |s, cx| {
-                                                                    s.store
-                                                                        .open_path_in_right_dock(&p);
-                                                                    cx.notify();
+                                                                    s.open_path_in_right_dock_live(
+                                                                        &p, cx,
+                                                                    );
                                                                 });
                                                             })
                                                     })
@@ -1320,8 +1339,7 @@ fn render_tool_step_row(
                                                         cx.stop_propagation();
                                                         let p = open_path.clone();
                                                         st_btn.update(cx, |s, cx| {
-                                                            s.store.open_path_in_right_dock(&p);
-                                                            cx.notify();
+                                                            s.open_path_in_right_dock_live(&p, cx);
                                                         });
                                                     }),
                                                 )
@@ -1444,4 +1462,38 @@ fn render_tool_step_row(
                     .test_support(),
             )
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::summarize_tool_group;
+    use crate::domain::{ToolKind, ToolStatus, WorkLogEntry};
+    use crate::i18n::Locale;
+
+    #[test]
+    fn work_log_summary_does_not_count_mid_run_steer_as_blackboard() {
+        let steer = WorkLogEntry {
+            id: "steer-abcd1234".to_owned(),
+            kind: ToolKind::Blackboard,
+            title: "纠偏".to_owned(),
+            target: "document.cookie".to_owned(),
+            status: ToolStatus::Success,
+            duration_ms: 0,
+            summary: "已发送运行中纠偏".to_owned(),
+            detail_output: "document.cookie".to_owned(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        };
+        let (zh, _, _) = summarize_tool_group(&[&steer], Locale::ZhCn);
+        assert!(zh.contains("发送了 1 条纠偏"), "got: {zh}");
+        assert!(!zh.contains("黑板"), "steer must not say 黑板: {zh}");
+
+        let (en, _, _) = summarize_tool_group(&[&steer], Locale::EnUs);
+        assert!(en.contains("Sent steer"), "got: {en}");
+        assert!(
+            !en.to_ascii_lowercase().contains("blackboard"),
+            "steer must not say blackboard: {en}"
+        );
+    }
 }

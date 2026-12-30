@@ -233,11 +233,7 @@ impl DesktopStore {
                         }
                     }
                 }
-                self.push_toast(
-                    ToastLevel::Success,
-                    format!("Attached to session {session_id}"),
-                    Some(format!("head_seq={head_seq}")),
-                );
+                let _ = (session_id, head_seq);
             }
             HarnessUiDelta::InitialSyncComplete { thread_id } => {
                 self.commit_initial_daemon_sync(&thread_id);
@@ -517,6 +513,7 @@ impl DesktopStore {
                 thread_id,
                 turn_id,
                 tokens_in,
+                cached_tokens,
                 is_historical,
             } => {
                 if is_historical
@@ -538,6 +535,7 @@ impl DesktopStore {
                             work_log_collapsed,
                             segments,
                             tokens_in: t_in,
+                            cached_tokens: t_cached,
                             duration_ms,
                             ..
                         } = item
@@ -554,6 +552,9 @@ impl DesktopStore {
                             }
                             if tokens_in > 0 {
                                 *t_in = tokens_in;
+                            }
+                            if cached_tokens > 0 {
+                                *t_cached = cached_tokens;
                             }
                             finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
                             break;
@@ -734,20 +735,7 @@ impl DesktopStore {
                     if let Some(deferred) = self.deferred_daemon_status.remove(&thread_id) {
                         self.apply_daemon_status_update(&thread_id, deferred);
                     }
-                    if !is_historical && inserted_new {
-                        self.push_toast(
-                            ToastLevel::Success,
-                            tr(
-                                locale,
-                                "Session context compacted by daemon owner",
-                                "权威会话运行时已完成上下文压缩",
-                            ),
-                            Some(format!(
-                                "est. {:.1}k active tokens",
-                                active_context_tokens_est as f64 / 1000.0
-                            )),
-                        );
-                    }
+                    let _ = (is_historical, inserted_new, active_context_tokens_est);
                     self.refresh_db_stats();
                 }
             }

@@ -871,11 +871,6 @@ impl DesktopStore {
                 self.assets.selected_asset_scope = Some(scope);
                 self.refresh_assets_snapshot();
                 self.select_asset_in_scope(scope, Some(record.id.clone()));
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Asset created", "资产已创建"),
-                    Some(record.title.clone()),
-                );
                 Ok(record)
             }
             Err(err) => {
@@ -968,11 +963,6 @@ impl DesktopStore {
                 self.assets.link_draft_src_id = None;
                 self.refresh_assets_snapshot();
                 self.recompute_assets_path();
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Asset link saved", "资产关联已保存"),
-                    Some(format!("{} · {}", link.rel, link.state.as_str())),
-                );
                 Ok(link)
             }
             Err(err) => {
@@ -1041,11 +1031,6 @@ impl DesktopStore {
                 }
                 self.refresh_assets_snapshot();
                 self.recompute_assets_path();
-                self.push_toast(
-                    ToastLevel::Info,
-                    tr(locale, "Asset link removed", "已删除资产关联"),
-                    None,
-                );
                 Ok(())
             }
             Err(err) => {
@@ -1593,11 +1578,6 @@ impl DesktopStore {
                 } else {
                     self.refresh_assets_snapshot();
                 }
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Asset imported", "资产已导入"),
-                    Some(record.title.clone()),
-                );
                 Ok(record)
             }
             Err(err) => {
@@ -1942,11 +1922,6 @@ impl DesktopStore {
                 {
                     self.select_asset_in_scope(scope, Some(updated.id.clone()));
                 }
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Asset updated", "资产已更新"),
-                    Some(updated.title.clone()),
-                );
                 Ok(updated)
             }
             Err(err) => {
@@ -1978,17 +1953,12 @@ impl DesktopStore {
         let res = std::process::Command::new("explorer").arg(path).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
         let res = std::process::Command::new("xdg-open").arg(path).spawn();
-        match res {
-            Ok(_) => self.push_toast(
-                ToastLevel::Info,
-                tr(locale, "Opened asset file", "已打开资产文件"),
-                Some(path.display().to_string()),
-            ),
-            Err(_) => self.push_toast(
+        if res.is_err() {
+            self.push_toast(
                 ToastLevel::Warning,
                 tr(locale, "Could not launch system viewer", "无法调用系统应用打开"),
                 Some(path.display().to_string()),
-            ),
+            );
         }
     }
 
@@ -2012,17 +1982,12 @@ impl DesktopStore {
         let res = std::process::Command::new("explorer").arg(&target).spawn();
         #[cfg(all(unix, not(target_os = "macos")))]
         let res = std::process::Command::new("xdg-open").arg(&target).spawn();
-        match res {
-            Ok(_) => self.push_toast(
-                ToastLevel::Info,
-                tr(locale, "Opened containing folder", "已打开所在文件夹"),
-                Some(target.display().to_string()),
-            ),
-            Err(_) => self.push_toast(
+        if res.is_err() {
+            self.push_toast(
                 ToastLevel::Warning,
                 tr(locale, "Folder path", "目录路径"),
                 Some(target.display().to_string()),
-            ),
+            );
         }
     }
 
@@ -2163,11 +2128,6 @@ impl DesktopStore {
         match res {
             Ok(promoted) => {
                 self.assets.last_error = None;
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Asset promoted", "资产已晋升"),
-                    Some(format!("{} -> {target_scope}", promoted.title)),
-                );
                 Ok(promoted)
             }
             Err(err) => {

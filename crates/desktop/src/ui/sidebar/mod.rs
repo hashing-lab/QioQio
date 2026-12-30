@@ -1014,7 +1014,6 @@ pub fn render_sidebar(
                                     timeline_scroll_y,
                                     false,
                                 );
-                                s.store.settings_open = false;
                                 if s.store.http_client.gateway_config().is_some() {
                                     s.refresh_gateway_control(cx);
                                 }

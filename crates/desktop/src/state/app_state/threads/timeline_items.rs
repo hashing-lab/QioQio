@@ -359,14 +359,6 @@ impl DesktopStore {
             let _ = bridge.resolve_hitl(card_id, approved, Some(decision.label().to_owned()));
         }
         self.set_active_status(next_status);
-        self.push_toast(
-            match decision {
-                ApprovalDecision::Deny => ToastLevel::Warning,
-                _ => ToastLevel::Success,
-            },
-            format!("Approval: {}", decision.label()),
-            None,
-        );
     }
 
     pub fn resolve_active_approval_key(&mut self, key: &str) -> bool {
@@ -488,7 +480,6 @@ impl DesktopStore {
             let _ = bridge.resolve_hitl(card_id, true, daemon_answer);
         }
         self.set_active_status(SessionStatus::Completed);
-        self.push_toast(ToastLevel::Success, "Submitted answer to agent", None);
     }
 
     /// Skips an unresolved `AskUserCard` without selecting a preset option, instructing the agent
@@ -731,14 +722,8 @@ impl DesktopStore {
         if approve {
             self.set_active_thread_work_mode_only(WorkMode::Act);
             self.set_active_status(SessionStatus::Completed);
-            self.push_toast(
-                ToastLevel::Success,
-                "Plan approved — switched to Act mode",
-                None,
-            );
         } else {
             self.set_active_status(SessionStatus::Idle);
-            self.push_toast(ToastLevel::Info, "Requested plan revision", None);
         }
     }
 
@@ -776,11 +761,6 @@ impl DesktopStore {
         self.timelines.insert(new_tid.clone(), forked_items);
         self.thread_backends.insert(new_tid.clone(), parent_backend);
         self.select_thread(&new_tid);
-        self.push_toast(
-            ToastLevel::Success,
-            "Forked thread",
-            Some("Branched conversation from selected reply".to_owned()),
-        );
         Some(new_tid)
     }
 
@@ -831,11 +811,6 @@ impl DesktopStore {
             }
             self.reconcile_active_reasoning_effort();
             self.pending_agent_switch = None;
-            self.push_toast(
-                ToastLevel::Info,
-                format!("Agent -> {}", target.display_name()),
-                None,
-            );
             return true;
         }
 

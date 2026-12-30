@@ -380,7 +380,6 @@ pub fn render_integrations_view_with_inputs(
                                                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                                                     cx.stop_propagation();
                                                     let st_t = st_ep_ctx.clone();
-                                                    let st_c = st_ep_ctx.clone();
                                                     let st_d = st_ep_ctx.clone();
                                                     let id_t = eid_ctx.clone();
                                                     let id_d = eid_ctx.clone();
@@ -415,18 +414,6 @@ pub fn render_integrations_view_with_inputs(
                                                                     hc.clone(),
                                                                 ),
                                                             );
-                                                            st_c.update(cx, |s, cx| {
-                                                                s.store.push_toast(
-                                                                    ToastLevel::Info,
-                                                                    tr(
-                                                                        int_locale,
-                                                                        "Copied endpoint hosts",
-                                                                        "已复制端点域名",
-                                                                    ),
-                                                                    None,
-                                                                );
-                                                                cx.notify();
-                                                            });
                                                         },
                                                     )
                                                     .separator()

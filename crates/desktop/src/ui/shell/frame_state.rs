@@ -1228,29 +1228,21 @@ impl DesktopShell {
         });
         self.modules_search_input.update(cx, |i, cx| {
             i.set_placeholder(
-                tr(locale, "Filter M01–M16...", "搜索模块 M01–M16…"),
+                tr(locale, "Filter M01–M18...", "搜索模块 M01–M18…"),
                 window,
                 cx,
             );
         });
         self.skills_search_input.update(cx, |i, cx| {
             i.set_placeholder(
-                tr(
-                    locale,
-                    "Search skills by name, description, or source...",
-                    "按名称、描述或来源搜索 Skill…",
-                ),
+                tr(locale, "Search skills...", "搜索 Skill…"),
                 window,
                 cx,
             );
         });
         self.mcp_search_input.update(cx, |i, cx| {
             i.set_placeholder(
-                tr(
-                    locale,
-                    "Search MCP servers by name, transport, or endpoint...",
-                    "按名称、传输方式或地址搜索 MCP 服务器…",
-                ),
+                tr(locale, "Search MCP servers...", "搜索 MCP 服务器…"),
                 window,
                 cx,
             );

@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum SegmentDisplayItem {
+pub(crate) enum SegmentDisplayItem {
     /// Render one visible segment directly by its index inside `visible_segments`.
     Single(usize),
     /// Render a contiguous run of `>= 2` inactive `Thinking`/`ToolGroup` segments as one fold.
@@ -133,7 +133,7 @@ pub(super) fn format_process_fold_summary(
 
 /// Plans top-level display blocks for visible segments in an `AssistantTurn`.
 #[must_use]
-pub(super) fn plan_turn_segment_display(
+pub(crate) fn plan_turn_segment_display(
     turn_id: &str,
     visible: &[(usize, TurnSegment)],
     work_log: &[WorkLogEntry],

@@ -805,7 +805,7 @@ fn execute_quick_search_action(
         QuickSearchAction::OpenFactCloud => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
-                s.store.open_fact_cloud_explorer(timeline_scroll_y);
+                s.open_fact_cloud_explorer_live(timeline_scroll_y, cx);
                 cx.notify();
             });
         }
@@ -949,6 +949,9 @@ fn execute_quick_search_action(
                     }
                 }
                 s.store.select_thread(&tid);
+                if s.store.remote_ssh_target_for_thread(&tid).is_some() {
+                    s.refresh_live_git_diff(cx);
+                }
                 cx.notify();
             });
         }

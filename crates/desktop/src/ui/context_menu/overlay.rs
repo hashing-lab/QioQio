@@ -198,6 +198,23 @@ fn render_leaf_item_row(
                 .font_weight(gpui_kit::FontWeight::NORMAL)
                 .text_color(text_color),
         )
+        .when(icon.is_some() && checked, |el| {
+            el.child(
+                div()
+                    .ml_2()
+                    .w(px(14.0))
+                    .h(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        Icon::new(LucideIcon::Check)
+                            .size(pal.icon(13.0))
+                            .text_color(pal.accent),
+                    ),
+            )
+        })
         .when_some(shortcut_owned, |el, sc| {
             let mut key = div()
                 .ml_4()

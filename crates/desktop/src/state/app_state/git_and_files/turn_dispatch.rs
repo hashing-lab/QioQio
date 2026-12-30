@@ -491,16 +491,6 @@ impl AppState {
                         work_mode_override: None,
                     },
                 );
-            let locale = self.store.active_locale();
-            self.store.push_toast(
-                ToastLevel::Info,
-                crate::i18n::tr(
-                    locale,
-                    "Interrupting current turn to send now",
-                    "正在打断当前回合，即将立即发送",
-                ),
-                None,
-            );
             cx.notify();
             return true;
         }
@@ -600,18 +590,26 @@ impl AppState {
                 return;
             }
 
-            // Priority 2: Real local `qioqio-harness` subprocess (never silently fall back to mock
-            // replies for real users; when no local project is open yet, run in a real scratch dir).
+            // Priority 2: Real local `qioqio-harness` subprocess OR Remote SSH `qioqio-remote-server`
+            // Mux v2 execution (never silently fall back to mock or local scratch dir for remote projects).
             let use_mock_only = self.store.config.use_in_memory_db
                 && std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_err();
             if !use_mock_only {
-                let harness_bin = self
-                    .store
-                    .resolved_harness_bin_override
-                    .clone()
-                    .filter(|p| p.is_file())
-                    .or_else(find_qioqio_harness_bin);
+                let remote_ssh_pair = self.store.remote_ssh_target_for_thread(&thread_id);
+                let harness_bin = if remote_ssh_pair.is_some() {
+                    Some(PathBuf::new())
+                } else {
+                    self.store
+                        .resolved_harness_bin_override
+                        .clone()
+                        .filter(|p| p.is_file())
+                        .or_else(find_qioqio_harness_bin)
+                };
                 if let Some(harness_bin) = harness_bin {
+                    let remote_ssh_target = remote_ssh_pair.map(|(host_spec, remote_wd)| {
+                        self.build_remote_ssh_turn_target(host_spec, remote_wd, cx)
+                    });
+                    let is_remote_turn = remote_ssh_target.is_some();
                     let target_thread = self
                         .store
                         .threads
@@ -628,18 +626,21 @@ impl AppState {
                                 .cloned()
                         })
                         .or_else(|| self.store.active_project().cloned());
-                    let workdir = self
-                        .store
-                        .workdir_for_thread(&thread_id)
-                        .unwrap_or_else(|| {
-                            DesktopConfig::ensure_session_scratch_dir(&thread_id)
-                                .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
-                        });
-                    if !workdir.exists()
-                        && workdir == DesktopConfig::session_scratch_dir(&thread_id)
-                    {
-                        let _ = std::fs::create_dir_all(&workdir);
-                    }
+                    let workdir = if is_remote_turn {
+                        PathBuf::new()
+                    } else {
+                        let wd = self
+                            .store
+                            .workdir_for_thread(&thread_id)
+                            .unwrap_or_else(|| {
+                                DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                                    .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
+                            });
+                        if !wd.exists() && wd == DesktopConfig::session_scratch_dir(&thread_id) {
+                            let _ = std::fs::create_dir_all(&wd);
+                        }
+                        wd
+                    };
                     let rt = self.store.runtime.clone();
                     let (raw_model_id, base_work_mode, active_effort, active_backend) =
                         target_thread
@@ -775,10 +776,12 @@ impl AppState {
                         "QIOQIO_SCHEDULE_THREAD_ID".to_owned(),
                         thread_id.clone(),
                     ));
-                    extra_env.push((
-                        "QIOQIO_SCHEDULE_SESSION_DIR".to_owned(),
-                        session_dir.display().to_string(),
-                    ));
+                    if !is_remote_turn {
+                        extra_env.push((
+                            "QIOQIO_SCHEDULE_SESSION_DIR".to_owned(),
+                            session_dir.display().to_string(),
+                        ));
+                    }
                     extra_env.push((
                         "QIOQIO_SCHEDULE_WORK_MODE".to_owned(),
                         match work_mode {
@@ -796,17 +799,20 @@ impl AppState {
                         }
                     }
                     extra_env.extend(self.store.collect_web_research_env_vars());
-                    let asset_proj_root = target_project
-                        .as_ref()
-                        .filter(|p| !p.is_remote())
-                        .and_then(|p| crate::infra::git::resolve_existing_dir(&p.root_path));
-                    let asset_proj_id = target_project.as_ref().map(|p| p.id.as_str());
-                    extra_env.extend(
-                        self.store
-                            .collect_asset_space_env_vars(asset_proj_root.as_deref(), asset_proj_id),
-                    );
+                    if !is_remote_turn {
+                        let asset_proj_root = target_project
+                            .as_ref()
+                            .filter(|p| !p.is_remote())
+                            .and_then(|p| crate::infra::git::resolve_existing_dir(&p.root_path));
+                        let asset_proj_id = target_project.as_ref().map(|p| p.id.as_str());
+                        extra_env.extend(self.store.collect_asset_space_env_vars(
+                            asset_proj_root.as_deref(),
+                            asset_proj_id,
+                        ));
+                    }
                     let executor = effective_backend.executor_flag().map(str::to_string);
-                    if self.store.config.auto_checkpoint
+                    if !is_remote_turn
+                        && self.store.config.auto_checkpoint
                         && detect_git_branch(&workdir).is_some()
                         && let Ok(cp) = git_create_checkpoint(&workdir)
                         && (cp.files_changed > 0 || cp.added > 0 || cp.removed > 0)
@@ -876,6 +882,7 @@ impl AppState {
                             mock_script: None,
                             adaptive_plugins,
                             extra_env,
+                            remote_ssh: remote_ssh_target,
                         },
                         work_mode,
                     );
@@ -891,6 +898,14 @@ impl AppState {
                             };
                             let schedule_updated =
                                 matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
+                            let bb_mutated = matches!(
+                                &ev,
+                                LiveTurnEvent::LocalOutput {
+                                    output: qioqio_daemon::local_session::LocalSessionOutput::LocalBlackboardMutation { .. }
+                                        | qioqio_daemon::local_session::LocalSessionOutput::LocalBlackboard { .. },
+                                    ..
+                                }
+                            );
                             let live_view_updated =
                                 matches!(ev, LiveTurnEvent::LiveViewUpdated { .. });
                             let preview_probe_text: Option<String> = match &ev {
@@ -936,6 +951,14 @@ impl AppState {
                             };
                             let ok = weak.update(cx, |this, cx| {
                                 this.store.apply_live_turn_event(ev);
+                                if bb_mutated
+                                    && this
+                                        .store
+                                        .remote_ssh_target_for_thread(&completed_tid)
+                                        .is_some()
+                                {
+                                    this.sync_remote_thread_artifacts(completed_tid.clone(), cx);
+                                }
                                 if live_view_updated {
                                     this.probe_active_thread_live_views(true, cx);
                                 }
@@ -994,6 +1017,17 @@ impl AppState {
                                 }
                                 if is_complete || is_cancelled {
                                     this.refresh_live_git_diff(cx);
+                                    if this
+                                        .store
+                                        .remote_ssh_target_for_thread(&completed_tid)
+                                        .is_some()
+                                    {
+                                        this.sync_remote_thread_artifacts(
+                                            completed_tid.clone(),
+                                            cx,
+                                        );
+                                        this.refresh_fact_cloud_live(cx);
+                                    }
                                     if this.drain_next_queued_for_thread(&completed_tid, cx) {
                                         return;
                                     }

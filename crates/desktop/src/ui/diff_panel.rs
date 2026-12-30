@@ -17,7 +17,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    DiffScope, DiffViewMode, FileChangeStatus, ToastLevel,
+    DiffScope, DiffViewMode, FileChangeStatus,
 };
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, app_state::ReviewLineAnchor};
@@ -427,7 +427,6 @@ pub fn render_diff_panel(
                         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                             cx.stop_propagation();
                             let st_s = st_ctx.clone();
-                            let st_c = st_ctx.clone();
                             let st_r = st_ctx.clone();
                             let fid = fid_ctx_stage.clone();
                             let p_copy = path_copy.clone();
@@ -455,14 +454,6 @@ pub fn render_diff_panel(
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             p_copy.clone(),
                                         ));
-                                        st_c.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied file path", "已复制文件路径"),
-                                                Some(p_copy.clone()),
-                                            );
-                                            cx.notify();
-                                        });
                                     },
                                 )
                                 .separator()

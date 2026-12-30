@@ -128,15 +128,6 @@ pub(super) fn render_settings_git_worktrees_tab(
                                         .on_click(move |_, _, cx| {
                                             st_wt_reset.update(cx, |s, cx| {
                                                 s.store.set_worktree_root_dir(None);
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    tr(
-                                                        locale,
-                                                        "Reset worktree directory to default",
-                                                        "已恢复默认 Worktree 存储目录",
-                                                    ),
-                                                    None,
-                                                );
                                                 cx.notify();
                                             });
                                         }),
@@ -172,18 +163,7 @@ pub(super) fn render_settings_git_worktrees_tab(
                                             {
                                                 let dir_str = dir.display().to_string();
                                                 let _ = weak.update(cx, |s, cx| {
-                                                    s.store.set_worktree_root_dir(Some(
-                                                        dir_str.clone(),
-                                                    ));
-                                                    s.store.push_toast(
-                                                        ToastLevel::Success,
-                                                        tr(
-                                                            locale,
-                                                            "Updated worktree directory",
-                                                            "已更新 Worktree 存储目录",
-                                                        ),
-                                                        Some(dir_str),
-                                                    );
+                                                    s.store.set_worktree_root_dir(Some(dir_str));
                                                     cx.notify();
                                                 });
                                             }
@@ -388,12 +368,22 @@ pub(super) fn render_settings_git_worktrees_tab(
                                                 .truncate()
                                                 .text_size(palette.fs(12.0))
                                                 .text_color(palette.text_muted)
-                                                .child(format!(
-                                                    "{} · {} {}",
-                                                    proj.root_path,
-                                                    thread_count,
-                                                    tr(locale, "threads", "个对话")
-                                                )),
+                                                .child(match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "{} · {} 个对话",
+                                                        proj.root_path, thread_count
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "{} · {} {}",
+                                                        proj.root_path,
+                                                        thread_count,
+                                                        if thread_count == 1 {
+                                                            "thread"
+                                                        } else {
+                                                            "threads"
+                                                        }
+                                                    ),
+                                                }),
                                         ),
                                 )
                                 .child(

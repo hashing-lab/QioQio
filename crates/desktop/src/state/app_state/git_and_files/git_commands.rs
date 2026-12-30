@@ -109,14 +109,6 @@ impl AppState {
                             this.store.branch_create_mode = false;
                             this.store.branch_switcher_query.clear();
                             this.refresh_live_git_diff(cx);
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                match locale {
-                                    Locale::EnUs => format!("Switched branch to {branch}"),
-                                    Locale::ZhCn => format!("已切换至分支 {branch}"),
-                                },
-                                None,
-                            );
                         }
                         Err(err) => {
                             this.store.push_toast(

@@ -10,20 +10,42 @@ use async_trait::async_trait;
 use qioqio_adapters::{AcpEventObserver, AcpObservedEvent, AcpSupervisorAction};
 use qioqio_core::{
     AgentRunOutcome, AgentStartContext, AgentTask, ChatMessage, EventEnvelope, EventPayload,
-    ExecutionContext, ExecutorKind, HarnessPlugin, ModelHookContext, PluginContext, ToolCallId,
-    ToolCallSpec, ToolContext,
+    ExecutionContext, ExecutorKind, HarnessPlugin, HookDecision, ModelHookContext, PluginContext,
+    StopContext, ToolCallId, ToolCallSpec, ToolContext,
 };
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
 use qioqio_plugins::m05_context_hygiene::{ContextHygienePlugin, digest as m05_digest};
 use qioqio_plugins::m15_fact_cloud::FactCloudPlugin;
 use qioqio_plugins::m16_asset_space::AssetSpacePlugin;
-use qioqio_plugins::m17_radix_control::RadixControlPlugin;
+use qioqio_plugins::m17_radix_control::{ExternalSteeringKind, RadixControlPlugin};
 use qioqio_plugins::state_bridge::DigestAnchorProvider;
 use qioqio_profiles::ProfileConfig;
 use serde_json::{Value, json};
 
 const DEFAULT_MAX_OUTER_INTERVENTIONS: usize = 12;
 const DEFAULT_ROLLOVER_MIN_TOOL_STEPS: usize = 2;
+const DEFAULT_STEER_COOLDOWN_SECS: u64 = 90;
+const DEFAULT_STEER_MIN_TOOL_STEPS: usize = 8;
+const DEFAULT_STEER_MIN_STAGNATION_STEPS: usize = 12;
+
+fn should_hard_cancel_for_directive(kind: ExternalSteeringKind) -> bool {
+    // Passive prior-session reference recall should enrich zero-cost Native `before_model`
+    // prompts rather than hard-cancelling a live streaming ACP turn.
+    !matches!(kind, ExternalSteeringKind::PassiveFactRecall)
+}
+
+fn summarize_steering_reason(steering_msg: &str) -> String {
+    let first_line = steering_msg
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("steering");
+    let mut excerpt: String = first_line.chars().take(160).collect();
+    if first_line.chars().count() > 160 {
+        excerpt.push('…');
+    }
+    format!("m17_radix_steering: {excerpt}")
+}
 
 /// Normalizes external ACP tool names (e.g., `Read`, `Bash`, `mcp__qioqio-harness__fact_search`)
 /// into canonical QioQio tool names so M17 passive observation and M05 inspected-file tracking
@@ -72,6 +94,9 @@ pub(crate) struct AcpOuterLoopConfig {
     pub thought_max_secs: u64,
     pub max_interventions: usize,
     pub rollover_min_tool_steps: usize,
+    pub steer_cooldown_secs: u64,
+    pub steer_min_tool_steps: usize,
+    pub steer_min_stagnation_steps: usize,
 }
 
 impl AcpOuterLoopConfig {
@@ -104,6 +129,15 @@ impl AcpOuterLoopConfig {
         let env_rollover_min_steps = std::env::var("QIOQIO_ACP_ROLLOVER_MIN_STEPS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok());
+        let env_steer_cooldown = std::env::var("QIOQIO_ACP_STEER_COOLDOWN_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let env_steer_min_steps = std::env::var("QIOQIO_ACP_STEER_MIN_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
+        let env_steer_min_stagnation = std::env::var("QIOQIO_ACP_STEER_MIN_STAGNATION_STEPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok());
         Self {
             compaction_max_tokens,
             thought_max_chars: env_thought_chars.unwrap_or(thought_max_chars),
@@ -111,6 +145,10 @@ impl AcpOuterLoopConfig {
             max_interventions: DEFAULT_MAX_OUTER_INTERVENTIONS,
             rollover_min_tool_steps: env_rollover_min_steps
                 .unwrap_or(DEFAULT_ROLLOVER_MIN_TOOL_STEPS),
+            steer_cooldown_secs: env_steer_cooldown.unwrap_or(DEFAULT_STEER_COOLDOWN_SECS),
+            steer_min_tool_steps: env_steer_min_steps.unwrap_or(DEFAULT_STEER_MIN_TOOL_STEPS),
+            steer_min_stagnation_steps: env_steer_min_stagnation
+                .unwrap_or(DEFAULT_STEER_MIN_STAGNATION_STEPS),
         }
     }
 }
@@ -121,6 +159,8 @@ struct SupervisorMutableState {
     user_goal: String,
     in_flight_calls: HashMap<String, (String, Value)>,
     tool_steps_since_rollover: usize,
+    tool_steps_since_steer: usize,
+    last_steer_at: Option<Instant>,
     rollover_count: usize,
     intervention_count: usize,
     thought_chars_in_burst: usize,
@@ -229,6 +269,8 @@ impl AcpOuterLoopBridge {
                 st.user_goal = task.prompt.clone();
                 st.in_flight_calls.clear();
                 st.tool_steps_since_rollover = 0;
+                st.tool_steps_since_steer = 0;
+                st.last_steer_at = None;
                 st.thought_chars_in_burst = 0;
                 st.thought_burst_started = None;
                 st.pending_action = None;
@@ -354,8 +396,11 @@ impl AcpOuterLoopBridge {
             st.pending_action = None;
             if is_rollover {
                 st.tool_steps_since_rollover = 0;
+                st.tool_steps_since_steer = 0;
                 st.last_context_used = 0;
                 st.rollover_count = st.rollover_count.saturating_add(1);
+            } else {
+                st.tool_steps_since_steer = 0;
             }
         }
     }
@@ -454,6 +499,37 @@ impl AcpOuterLoopBridge {
              Compacted Working State & Inspected Files Ledger:\n{summary}\n\n\
              Continue directly from this verified working state without re-reading unchanged files from scratch."
         )
+    }
+
+    /// Evaluates M17's Active SLAM stop gate when an external ACP agent concludes a turn
+    /// cleanly, returning retry feedback when verified goals remain unsatisfied and
+    /// high-priority frontier entries are still open.
+    pub(crate) async fn evaluate_on_stop(
+        &self,
+        ctx: &ExecutionContext,
+        outcome: &AgentRunOutcome,
+        stop_retry_count: usize,
+        max_stop_retries: usize,
+    ) -> Option<String> {
+        let m17 = self.radix_control.as_ref()?;
+        let pctx = Self::build_plugin_context(ctx);
+        let stop_ctx = StopContext {
+            stop_retry_count,
+            max_stop_retries,
+            last_response: (!outcome.final_output.trim().is_empty())
+                .then(|| outcome.final_output.clone()),
+            last_head_event_id: outcome.head_event_id.clone(),
+            work_dir: ctx.work_dir.clone(),
+            diagnostics: Vec::new(),
+        };
+        match m17.on_stop(&pctx, &stop_ctx).await {
+            Ok(HookDecision::Retry { feedback }) if !feedback.trim().is_empty() => Some(feedback),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "ACP outer-loop M17 on_stop hook failed");
+                None
+            }
+        }
     }
 
     /// Runs `after_agent` hooks on M17 (final asset sync & persistence) and M15 (triggers
@@ -558,11 +634,12 @@ impl AcpEventObserver for AcpOuterLoopBridge {
                 output,
                 ..
             } => {
-                let (ctx_opt, user_goal, call_spec, already_triggered) = {
+                let (ctx_opt, user_goal, call_spec, steer_blocked) = {
                     let Ok(mut st) = self.state.lock() else {
                         return AcpSupervisorAction::Continue;
                     };
                     st.tool_steps_since_rollover = st.tool_steps_since_rollover.saturating_add(1);
+                    st.tool_steps_since_steer = st.tool_steps_since_steer.saturating_add(1);
                     st.thought_chars_in_burst = 0;
                     st.thought_burst_started = None;
                     let (norm_name, arguments) = st
@@ -575,8 +652,14 @@ impl AcpEventObserver for AcpOuterLoopBridge {
                         arguments,
                         opaque_state: None,
                     };
+                    let cooldown_active = st.last_steer_at.is_some_and(|last| {
+                        (self.config.steer_cooldown_secs > 0
+                            && last.elapsed() < Duration::from_secs(self.config.steer_cooldown_secs))
+                            || st.tool_steps_since_steer < self.config.steer_min_tool_steps
+                    });
                     let blocked = st.pending_action.is_some()
-                        || st.intervention_count >= self.config.max_interventions;
+                        || st.intervention_count >= self.config.max_interventions
+                        || cooldown_active;
                     (st.runtime_ctx.clone(), st.user_goal.clone(), spec, blocked)
                 };
 
@@ -585,21 +668,28 @@ impl AcpEventObserver for AcpOuterLoopBridge {
                     let tctx = Self::build_tool_context(exec_ctx);
                     m17.observe_external_tool(&pctx, &tctx, &call_spec, &output)
                         .await;
-                    if !already_triggered
-                        && let Ok(Some(steering_msg)) =
-                            m17.evaluate_external_steering(&pctx, &user_goal).await
+                    let min_stag = (self.config.steer_min_stagnation_steps > 0)
+                        .then_some(self.config.steer_min_stagnation_steps);
+                    if !steer_blocked
+                        && let Ok(Some(directive)) = m17
+                            .evaluate_external_steering_typed(&pctx, &user_goal, min_stag)
+                            .await
+                        && should_hard_cancel_for_directive(directive.kind)
                     {
                         let action = AcpSupervisorAction::CancelForSteering {
-                            reason: "m17_radix_steering".to_owned(),
+                            reason: summarize_steering_reason(&directive.message),
                             prompt: format!(
-                                "[QioQio M17 Radix Steering]\n{steering_msg}\n\n\
-                                 Act on this guidance now rather than repeating passive reads."
+                                "[QioQio M17 Radix Steering]\n{}\n\n\
+                                 Act on this guidance now.",
+                                directive.message
                             ),
                         };
                         if let Ok(mut st) = self.state.lock()
                             && st.pending_action.is_none()
                         {
                             st.intervention_count = st.intervention_count.saturating_add(1);
+                            st.last_steer_at = Some(Instant::now());
+                            st.tool_steps_since_steer = 0;
                             st.pending_action = Some(action.clone());
                             return action;
                         }

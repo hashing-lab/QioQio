@@ -8,7 +8,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     Styled as _, div, px,
 };
 
@@ -35,7 +35,6 @@ pub(super) fn render_report_tab(
     let report_md = snapshot.report_markdown.clone();
     let has_report = report_md.as_deref().is_some_and(|s| !s.trim().is_empty());
 
-    let st_copy = app_state.clone();
     let st_export = app_state.clone();
     let st_expand = app_state.clone();
     let copy_body = report_md.clone().unwrap_or_default();
@@ -100,26 +99,15 @@ pub(super) fn render_report_tab(
                         .items_center()
                         .gap_1()
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "research-report-copy-btn",
                                 tr(locale, "Copy Markdown", "复制 Markdown"),
+                                copy_body,
                                 ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .icon(Icon::new(LucideIcon::Copy))
-                            .disabled(!has_report)
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(copy_body.clone()));
-                                st_copy.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        crate::domain::ToastLevel::Info,
-                                        tr(locale, "Copied research report", "已复制研究报告"),
-                                        None,
-                                    );
-                                    cx.notify();
-                                });
-                            }),
+                            .disabled(!has_report),
                         )
                         .child(
                             action_button(

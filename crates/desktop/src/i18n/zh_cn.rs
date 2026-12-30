@@ -186,7 +186,7 @@ impl DesktopCatalog for ZhCnCatalog {
             UiText::SettingsDevToolsLabel => "显示开发者工具",
             UiText::SettingsDevToolsDesc => "开启 5 标签页调试面板、模拟预设与 HTTP 追踪。",
 
-            UiText::WelcomeTitle => "欢迎使用 QioQio Code",
+            UiText::WelcomeTitle => "欢迎使用 QioQio",
             UiText::WelcomeSub => "正在为你配置本地多智能体桌面工作台。",
             UiText::WelcomeAgentsLabel => "智能体",
             UiText::WelcomeReady => "就绪",

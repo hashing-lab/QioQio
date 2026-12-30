@@ -34,6 +34,7 @@ use crate::ui::motion::{self, SessionDotKind};
 mod live_views;
 mod mission_queue;
 mod mission_queue_rows;
+pub(crate) mod outline;
 mod overview;
 mod overview_modals;
 mod overview_rows;
@@ -41,6 +42,10 @@ mod scenario_row;
 mod sections;
 mod todo_section;
 use live_views::render_live_views_section;
+pub use outline::{HeadingBoundsMap, HeadingBoundsStore, ReplyOutline};
+pub(crate) use outline::{
+    compute_active_outline_index, extract_latest_reply_outline, outline_heading_anchor_key,
+};
 use scenario_row::{render_pill_scenario_chip, render_scenario_row};
 use sections::*;
 use todo_section::render_todos_section;
@@ -170,6 +175,7 @@ pub fn build_summary_context_menu(
     let st_sched = app_state.clone();
     let st_next = app_state.clone();
     let st_ms = app_state.clone();
+    let st_outline = app_state.clone();
     let st_add_task = app_state.clone();
     let st_add_ms = app_state.clone();
     let st_add_live_view = app_state.clone();
@@ -441,6 +447,22 @@ pub fn build_summary_context_menu(
                 });
             },
         )
+        .item_full(
+            "sum-sec-toggle-outline",
+            tr(locale, "Outline", "目录"),
+            Some(LucideIcon::List),
+            None,
+            ContextMenuTone::Default,
+            false,
+            sections.outline,
+            move |_, cx| {
+                st_outline.update(cx, |s, cx| {
+                    s.store
+                        .toggle_summary_section(SummarySectionKind::Outline);
+                    cx.notify();
+                });
+            },
+        )
         .separator()
         .item(
             "sum-menu-refresh-diff",
@@ -554,11 +576,15 @@ pub(crate) fn timeline_has_turn_action(timeline: &[TimelineItem]) -> bool {
 }
 
 /// 渲染消息区右上角悬浮摘要层（当空对话或模式为 `Hidden` 时返回 `None`）。
+#[allow(clippy::too_many_arguments)]
 pub fn render_thread_summary_overlay(
     app_state: &Entity<AppState>,
     quick_add_input: &Entity<InputState>,
     layout: SummaryLayoutDecision,
     scroll: &ScrollHandle,
+    reply_outline: Option<&ReplyOutline>,
+    heading_bounds: &HeadingBoundsMap,
+    top_inset_px: f32,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &App,
@@ -597,6 +623,9 @@ pub fn render_thread_summary_overlay(
             &snapshot,
             action,
             scroll,
+            reply_outline,
+            heading_bounds,
+            top_inset_px,
             configured_mode,
             sections,
             !layout.reserve_right_gutter,
@@ -840,6 +869,9 @@ fn render_summary_card(
     snap: &ThreadSummarySnapshot,
     action: Option<TurnAction<'_>>,
     scroll: &ScrollHandle,
+    reply_outline: Option<&ReplyOutline>,
+    heading_bounds: &HeadingBoundsMap,
+    top_inset_px: f32,
     configured_mode: SummaryPanelMode,
     sections: SummarySectionVisibility,
     is_narrow_overlay: bool,
@@ -899,7 +931,13 @@ fn render_summary_card(
         + usize::from(show_artifacts)
         + usize::from(show_background);
     let budget = compute_row_budget(viewport_h, active_list_sections);
-    let body_max_h = (viewport_h - 140.0).max(200.0);
+    let active_outline = reply_outline.filter(|o| sections.outline && !o.headings.is_empty());
+    let (body_max_h, outline_body_max_h) = outline::compute_outline_height_budgets(
+        viewport_h,
+        active_outline.is_some(),
+        store.summary_expand.outline_collapsed,
+        active_outline.map_or(0, |o| o.headings.len()),
+    );
 
     let st_fold = app_state.clone();
     let st_more = app_state.clone();
@@ -1026,6 +1064,18 @@ fn render_summary_card(
                                 .text_color(palette.accent)
                                 .child("Worktree")
                                 .into_any_element()
+                        } else if let Some((remote_host, _)) = store.active_remote_ssh_target() {
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(palette.accent_soft)
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.accent)
+                                .child(format!("SSH · {remote_host}"))
+                                .into_any_element()
                         } else {
                             div()
                                 .flex_shrink_0()
@@ -1105,9 +1155,7 @@ fn render_summary_card(
 
     if show_task {
         body = body.child(bubble_divider(palette));
-        body = body.child(render_current_task_section(
-            app_state, snap, locale, palette,
-        ));
+        body = body.child(render_current_task_section(snap, locale, palette));
     }
 
     if let Some(mission_el) = mission_queue::render_mission_queue_section(
@@ -1211,7 +1259,8 @@ fn render_summary_card(
             .id("thread-summary-card")
             .w(px(SUMMARY_CARD_WIDTH_PX))
             .min_w_0()
-            .max_h_full()
+            .min_h_0()
+            .when(active_outline.is_none(), gpui_kit::Styled::max_h_full)
             .overflow_hidden(),
         palette,
     )
@@ -1315,8 +1364,35 @@ fn render_summary_card(
     .child(body)
     .test_support();
 
+    let stack_el: AnyElement = if let Some(reply_outline) = active_outline {
+        let outline_card = outline::render_reply_outline_card(
+            app_state,
+            reply_outline,
+            heading_bounds,
+            scroll,
+            configured_mode,
+            sections,
+            top_inset_px,
+            outline_body_max_h,
+            locale,
+            palette,
+            cx,
+        );
+        v_flex()
+            .w(px(SUMMARY_CARD_WIDTH_PX))
+            .min_w_0()
+            .max_h_full()
+            .min_h_0()
+            .gap_2()
+            .child(card)
+            .child(outline_card)
+            .into_any_element()
+    } else {
+        card.into_any_element()
+    };
+
     motion::animate_summary_card_enter(
-        card,
+        stack_el,
         ElementId::Name(format!("anim-summary-card-{anim_gen}").into()),
     )
     .into_any_element()

@@ -13,7 +13,7 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
-use crate::domain::{OpenWebTabMode, ToastLevel};
+use crate::domain::OpenWebTabMode;
 use crate::i18n::{Locale, tr};
 use crate::state::{
     AppState, CitationVerificationStatus, ResearchPanelSnapshot, ResearchSourceCard,
@@ -326,7 +326,6 @@ fn render_source_card(
                             let st_web = st_ctx.clone();
                             let href_web = ctx_href.clone();
                             let href_sys = ctx_href.clone();
-                            let st_copy = st_ctx.clone();
                             let href_copy = ctx_href.clone();
                             let menu = ContextMenuBuilder::new("research-source-menu")
                                 .item(
@@ -360,14 +359,6 @@ fn render_source_card(
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             href_copy.clone(),
                                         ));
-                                        st_copy.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied URL", "已复制链接"),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
                                     },
                                 );
                             open_context_menu(&st_ctx, ev.position, menu, window, cx);

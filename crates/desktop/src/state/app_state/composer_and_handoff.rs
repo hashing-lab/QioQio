@@ -12,26 +12,54 @@ mod turn_controls;
 
 use crate::domain::ErrorKind;
 
+fn contains_numeric_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(code) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphanumeric();
+        let end = abs + code.len();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + code.len();
+    }
+    false
+}
+
 /// Classifies a live harness / ACP turn error into a truthful `ErrorKind`, title, and
 /// actionable detail string instead of labeling arbitrary runtime failures as sandbox timeouts.
 pub(crate) fn classify_live_turn_error(message: &str) -> (ErrorKind, &'static str, String) {
     let lower = message.to_ascii_lowercase();
-    let is_auth_err = lower.contains("401")
-        || lower.contains("api key")
-        || lower.contains("auth")
-        || lower.contains("unauthorized")
-        || lower.contains("forbidden");
+    let is_rate_limit = contains_numeric_code(&lower, "429")
+        || lower.contains("rate limit")
+        || lower.contains("too many requests")
+        || lower.contains("频率限制")
+        || lower.contains("\"category\":\"quota\"")
+        || lower.contains("\"category\": \"quota\"");
+    let is_auth_err = !is_rate_limit
+        && (contains_numeric_code(&lower, "401")
+            || lower.contains("api key")
+            || lower.contains("api_key")
+            || lower.contains("unauthorized")
+            || lower.contains("forbidden")
+            || lower.contains("unauthenticated")
+            || lower.contains("authentication")
+            || lower.contains("auth expired")
+            || lower.contains("auth failed")
+            || lower.contains("auth error")
+            || lower.contains("invalid auth")
+            || lower.contains("login required")
+            || lower.contains("not logged in"));
     let cli_provider_hint = lower.contains("'codex-cli'")
         || lower.contains("'claude-code'")
         || lower.contains("'antigravity'");
 
-    let (kind, title) = if is_auth_err {
-        (ErrorKind::AuthExpired, "Provider API Key Required")
-    } else if lower.contains("429")
-        || lower.contains("rate limit")
-        || lower.contains("too many requests")
-    {
+    let (kind, title) = if is_rate_limit {
         (ErrorKind::RateLimit429, "Rate Limit Reached")
+    } else if is_auth_err {
+        (ErrorKind::AuthExpired, "Provider API Key Required")
     } else if lower.contains("context length")
         || lower.contains("context window")
         || lower.contains("maximum context")
@@ -93,5 +121,11 @@ mod tests {
             classify_live_turn_error("HTTP 401 unauthorized api key").0,
             ErrorKind::AuthExpired
         );
+        // CodeBuddy 429 quota payloads include `"displayType": "LIMIT_AUTH..."` and must
+        // stay classified as RateLimit429, never AuthExpired.
+        let codebuddy_429 = r#"error: invalid state: ACP prompt failed: {"statusCode": 429, "displayType": "LIMIT_AUTH_QUOTA", "details": "429 您的使用量已超出频率限制，将在 2026-12-29 17:52:16 UTC+8 重置", "code": 6004, "category": "quota"}"#;
+        let (kind, title, _) = classify_live_turn_error(codebuddy_429);
+        assert_eq!(kind, ErrorKind::RateLimit429);
+        assert_eq!(title, "Rate Limit Reached");
     }
 }

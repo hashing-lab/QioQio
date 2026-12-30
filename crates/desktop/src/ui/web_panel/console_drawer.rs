@@ -8,7 +8,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::domain::{ToastLevel, WebConsoleEntry, WebConsoleLevel, WebTabState};
+use crate::domain::{WebConsoleEntry, WebConsoleLevel, WebTabState};
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
@@ -120,18 +120,7 @@ pub(super) fn render_console_drawer(
                             .disabled(err_count == 0)
                             .on_click(move |_, _, cx| {
                                 st_send.update(cx, |s, cx| {
-                                    if s.store.send_web_console_errors_to_composer(&id_send).is_some()
-                                    {
-                                        s.store.push_toast(
-                                            ToastLevel::Success,
-                                            tr(
-                                                locale,
-                                                "Attached console errors to composer",
-                                                "已附带控制台错误到输入框",
-                                            ),
-                                            None,
-                                        );
-                                    }
+                                    let _ = s.store.send_web_console_errors_to_composer(&id_send);
                                     cx.notify();
                                 });
                             }),

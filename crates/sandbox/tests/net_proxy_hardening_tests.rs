@@ -443,3 +443,41 @@ async fn no_auto_scope_creep_on_upstream_redirects_and_links() {
     assert_eq!(ev.target, "evil.invalid:80");
     assert!(ev.reason.starts_with(HARNESS_POLICY_BLOCK_PREFIX));
 }
+
+#[tokio::test]
+async fn unrestricted_proxy_returns_502_on_dns_failure_without_policy_block_event() {
+    let proxy = ScopedNetProxy::start(ScopedNetworkPolicy {
+        allowed_domains: vec![],
+        allowed_cidrs: vec![],
+        allow_all: true,
+    })
+    .await
+    .expect("start unrestricted proxy");
+    let auth = b64(&format!("qioqio:{}", proxy.token()));
+    let mut blocked_rx = proxy.subscribe_blocked();
+
+    // RFC 2606 `.invalid` TLD is guaranteed non-existent (NXDOMAIN).
+    let resp = send_proxy_request(
+        proxy.port(),
+        &format!(
+            "CONNECT nonexistent-host-check.invalid:443 HTTP/1.1\r\nHost: nonexistent-host-check.invalid:443\r\nProxy-Authorization: Basic {auth}\r\n\r\n"
+        ),
+    )
+    .await;
+    let (head, body) = split_http_response(&resp);
+    assert!(
+        head.starts_with("HTTP/1.1 502"),
+        "DNS resolution failure should return 502 Bad Gateway, got: {resp}"
+    );
+    assert!(
+        !body.contains(HARNESS_POLICY_BLOCK_PREFIX),
+        "DNS failure must not be mislabeled as a harness policy block: {body}"
+    );
+    assert!(
+        matches!(
+            blocked_rx.try_recv(),
+            Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+        ),
+        "DNS failure must not emit a BlockedNetEvent policy alert"
+    );
+}

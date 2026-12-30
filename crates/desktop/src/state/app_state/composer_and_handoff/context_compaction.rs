@@ -480,29 +480,8 @@ impl DesktopStore {
                         Some(err.to_string()),
                     );
                 } else {
+                    let _ = inserted_new;
                     self.unpersisted_compaction_projections.remove(tid);
-                    if inserted_new {
-                        self.push_toast(
-                            ToastLevel::Success,
-                            match locale {
-                                Locale::EnUs => format!(
-                                    "Context compacted: {} → {} msgs (est. {:.1}k → {:.1}k tok)",
-                                    out.before_messages,
-                                    out.after_messages,
-                                    out.before_estimated_tokens as f64 / 1000.0,
-                                    out.after_estimated_tokens as f64 / 1000.0
-                                ),
-                                Locale::ZhCn => format!(
-                                    "上下文已压缩：{} → {} 条消息（约 {:.1}k → {:.1}k tok）",
-                                    out.before_messages,
-                                    out.after_messages,
-                                    out.before_estimated_tokens as f64 / 1000.0,
-                                    out.after_estimated_tokens as f64 / 1000.0
-                                ),
-                            },
-                            None,
-                        );
-                    }
                     self.refresh_db_stats();
                 }
             }
@@ -539,15 +518,6 @@ impl DesktopStore {
                         .any(|c| c.request_id.as_deref() == Some(req.as_str()))
                 {
                     self.reconcile_thread_projection_from_session_dir(tid, &session_dir);
-                    self.push_toast(
-                        ToastLevel::Info,
-                        tr(
-                            locale,
-                            "Recovered committed compaction from runtime log",
-                            "已从运行时日志同步此前提交的上下文压缩",
-                        ),
-                        None,
-                    );
                     return;
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid)

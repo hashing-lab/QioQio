@@ -96,15 +96,14 @@ impl DesktopStore {
         {
             match cmd {
                 "/plan" | "/act" | "/auto" => {
-                    let (mode, label) = match cmd {
-                        "/plan" => (WorkMode::Plan, "Switched to Plan mode"),
-                        "/act" => (WorkMode::Act, "Switched to Act mode"),
-                        _ => (WorkMode::Auto, "Switched to Auto mode"),
+                    let mode = match cmd {
+                        "/plan" => WorkMode::Plan,
+                        "/act" => WorkMode::Act,
+                        _ => WorkMode::Auto,
                     };
                     self.set_active_work_mode(mode);
                     let rest = text.strip_prefix(cmd).unwrap_or("").trim();
                     if rest.is_empty() && self.composer_chips.is_empty() {
-                        self.push_toast(ToastLevel::Info, label, None);
                         return None;
                     }
                     text = rest;
@@ -149,7 +148,6 @@ impl DesktopStore {
                     if let Some(tid) = self.active_thread_id.clone() {
                         self.timelines.insert(tid, Vec::new());
                     }
-                    self.push_toast(ToastLevel::Info, "Cleared active thread timeline", None);
                     return None;
                 }
                 _ => {}
@@ -211,21 +209,6 @@ impl DesktopStore {
                     schedule_run_id: None,
                     work_mode_override: None,
                 });
-            let locale = self.active_locale();
-            let toast_msg = if compacting_this_thread {
-                tr(
-                    locale,
-                    "Queued message until compaction finishes",
-                    "上下文压缩进行中，消息已排队等待执行",
-                )
-            } else {
-                tr(
-                    locale,
-                    "Queued follow-up message",
-                    "已将后续消息加入队列",
-                )
-            };
-            self.push_toast(ToastLevel::Info, toast_msg, None);
             return None;
         }
 

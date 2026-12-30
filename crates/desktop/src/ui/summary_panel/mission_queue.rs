@@ -249,7 +249,7 @@ pub(super) fn render_mission_queue_section(
                     .on_click(move |_, _, cx| {
                         st_facts.update(cx, |s, cx| {
                             s.store.summary_expand.narrow_overlay_expanded = false;
-                            s.store.open_fact_cloud_explorer(0.0);
+                            s.open_fact_cloud_explorer_live(0.0, cx);
                             cx.notify();
                         });
                     }),

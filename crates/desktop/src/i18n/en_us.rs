@@ -186,7 +186,7 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::SettingsDevToolsLabel => "Show Developer Tools",
             UiText::SettingsDevToolsDesc => "Enable the 5-tab Inspector, Mock Presets, and HTTP Trace drawer.",
 
-            UiText::WelcomeTitle => "Welcome to QioQio Code",
+            UiText::WelcomeTitle => "Welcome to QioQio",
             UiText::WelcomeSub => "Setting up your local multi-agent desktop workbench.",
             UiText::WelcomeAgentsLabel => "Agents",
             UiText::WelcomeReady => "Ready",

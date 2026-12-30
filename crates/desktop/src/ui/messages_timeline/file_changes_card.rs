@@ -265,7 +265,7 @@ pub(super) fn render_session_file_changes_card(
                                 s.store.activate_dock_item(DockItem::Tool(RightDockTab::Diff));
                                 s.refresh_live_git_diff(cx);
                             } else {
-                                s.store.open_file_tree_preview(&first);
+                                s.open_file_preview_live(&first, &[], cx);
                             }
                             cx.notify();
                         });
@@ -333,10 +333,10 @@ pub(super) fn render_session_file_changes_card(
                                                 s.store.activate_dock_item(DockItem::Tool(
                                                     RightDockTab::Diff,
                                                 ));
+                                                cx.notify();
                                             } else {
-                                                s.store.open_file_tree_preview(&rel);
+                                                s.open_file_preview_live(&rel, &[], cx);
                                             }
-                                            cx.notify();
                                         });
                                     })
                                     .child(

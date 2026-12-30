@@ -91,6 +91,7 @@ pub struct FactCloudExplorerState {
     pub selected_fact_id: Option<String>,
     pub selected_detail: Option<FactDetail>,
     pub snapshot: Option<FactUiSnapshot>,
+    pub remote_host: Option<String>,
     pub facts_dir: Option<PathBuf>,
     pub facts_dir_override: Option<PathBuf>,
     pub store_initialized: bool,
@@ -120,6 +121,7 @@ impl Default for FactCloudExplorerState {
             selected_fact_id: None,
             selected_detail: None,
             snapshot: None,
+            remote_host: None,
             facts_dir: None,
             facts_dir_override: None,
             store_initialized: false,
@@ -280,6 +282,22 @@ impl DesktopStore {
     }
 
     pub fn refresh_fact_cloud_snapshot(&mut self) {
+        if let Some((host, _)) = self.active_remote_ssh_target() {
+            if self.fact_cloud.remote_host.as_deref() != Some(host.as_str()) {
+                self.fact_cloud.remote_host = Some(host);
+                self.fact_cloud.facts_dir = None;
+                self.fact_cloud.store_initialized = false;
+                self.fact_cloud.snapshot = None;
+                self.fact_cloud.selected_fact_id = None;
+                self.fact_cloud.selected_detail = None;
+                self.fact_cloud.last_error = None;
+            }
+            return;
+        }
+        if self.fact_cloud.remote_host.take().is_some() {
+            self.fact_cloud.selected_fact_id = None;
+            self.fact_cloud.selected_detail = None;
+        }
         let dir = self
             .fact_cloud
             .facts_dir_override
@@ -355,12 +373,6 @@ impl DesktopStore {
             Ok(_) => {
                 self.refresh_fact_cloud_snapshot();
                 self.select_fact_cloud_fact(Some(fact_id.to_owned()));
-                let locale = self.config.language.resolve();
-                self.push_toast(
-                    ToastLevel::Success,
-                    tr(locale, "Fact updated", "事实已更新"),
-                    None,
-                );
             }
             Err(err) => {
                 self.fact_cloud.last_error = Some(err.to_string());

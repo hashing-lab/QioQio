@@ -148,12 +148,14 @@ impl DesktopStore {
             };
         }
 
+        let is_remote_ssh = self.remote_ssh_target_for_thread(thread_id).is_some();
         let live_mode_allowed = !self.config.use_in_memory_db
             || std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_ok();
-        let has_harness_bin = self
-            .live_turn_env_overrides
-            .iter()
-            .any(|(k, v)| k == "QIOQIO_HARNESS_BIN" && std::path::Path::new(v.trim()).is_file())
+        let has_harness_bin = is_remote_ssh
+            || self
+                .live_turn_env_overrides
+                .iter()
+                .any(|(k, v)| k == "QIOQIO_HARNESS_BIN" && std::path::Path::new(v.trim()).is_file())
             || find_qioqio_harness_bin().is_some();
         if !live_mode_allowed || !has_harness_bin {
             return SessionCompactionCapability {
@@ -178,6 +180,18 @@ impl DesktopStore {
             };
         }
         let sdir = self.thread_session_dir(thread_id);
+        let has_runtime_events = if is_remote_ssh {
+            self.remote_session_info
+                .get(thread_id)
+                .map(|info| info.has_events)
+                .unwrap_or_else(|| {
+                    self.timelines
+                        .get(thread_id)
+                        .is_some_and(|items| !items.is_empty())
+                })
+        } else {
+            sdir.join("events.jsonl").is_file()
+        };
 
         let blocked_reason = if is_streaming {
             Some(
@@ -190,12 +204,12 @@ impl DesktopStore {
             )
         } else if in_flight {
             Some(tr(locale, "Compaction already in progress.", "正在执行上下文压缩。").to_owned())
-        } else if !sdir.join("events.jsonl").is_file() {
+        } else if !has_runtime_events {
             Some(
                 tr(
                     locale,
-                    "No persisted runtime history (`events.jsonl`) recorded yet for this thread.",
-                    "当前会话尚未产生持久化运行时事件日志 (`events.jsonl`)。",
+                    "Send a message in this thread before compacting context.",
+                    "发送首条消息后即可压缩当前会话上下文。",
                 )
                 .to_owned(),
             )
@@ -207,8 +221,8 @@ impl DesktopStore {
             support: CompactionSupport::Supported,
             reason: tr(
                 locale,
-                "Compacts the active model context via `qioqio-harness compact` while preserving original history.",
-                "通过 `qioqio-harness compact` 压缩活动模型上下文，同时完整保留原始历史记录。",
+                "Compacts the active model context while preserving original conversation history.",
+                "压缩活动模型上下文，同时完整保留原始对话历史。",
             )
             .to_owned(),
             can_run_now: blocked_reason.is_none(),
@@ -299,6 +313,27 @@ impl AppState {
             return;
         }
 
+        if let Some((host_spec, remote_wd)) = self.store.remote_ssh_target_for_thread(&tid) {
+            let request_id =
+                existing_pending.unwrap_or_else(|| format!("compact-req-{}", Uuid::new_v4()));
+            if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == tid) {
+                t.pending_compaction_request_id = Some(request_id.clone());
+                let clone = t.clone();
+                let _ = self.store.db.upsert_thread(&clone);
+            }
+            self.store.compaction_in_flight = Some(tid.clone());
+            self.run_remote_compaction_for_thread(
+                tid,
+                host_spec,
+                remote_wd,
+                target_tokens,
+                request_id,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+
         let session_dir = self.store.thread_session_dir(&tid);
         if let Some(ref pending_req) = existing_pending
             && let Some(proj) =
@@ -316,17 +351,7 @@ impl AppState {
                 .iter()
                 .find(|t| t.id == tid)
                 .is_some_and(|t| t.pending_compaction_request_id.is_none());
-            if cleared {
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    tr(
-                        locale,
-                        "Synced previously committed compaction without duplicating checkpoint",
-                        "已同步此前提交的上下文压缩，未重复追加检查点",
-                    ),
-                    None,
-                );
-            } else {
+            if !cleared {
                 self.store.push_toast(
                     ToastLevel::Error,
                     tr(

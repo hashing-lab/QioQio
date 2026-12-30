@@ -814,7 +814,7 @@ fn overlay_occlusion_hides_viewport_across_palette_modal_context_menu_and_popove
     let occluded = |cx: &mut TestAppContext| -> bool {
         cx.update(|cx| {
             let store = &ui.app_state.read(cx).store;
-            let covers_workspace = store.command_palette_open || store.settings_open;
+            let covers_workspace = store.command_palette_open || store.git_modal_open;
             is_web_viewport_occluded(covers_workspace, store, cx)
         })
     };
@@ -835,13 +835,13 @@ fn overlay_occlusion_hides_viewport_across_palette_modal_context_menu_and_popove
     ui.assert_absent(cx, "cmd-palette-card");
     assert!(!occluded(cx), "closing Command Palette must clear occlusion");
 
-    // 2. Settings Modal
-    ui.store_update(cx, |s| s.settings_open = true);
-    assert!(ui.store_read(cx, |s| s.settings_open));
-    assert!(occluded(cx), "Settings modal must occlude web viewport");
+    // 2. Git Modal
+    ui.store_update(cx, |s| s.git_modal_open = true);
+    assert!(ui.store_read(cx, |s| s.git_modal_open));
+    assert!(occluded(cx), "Git modal must occlude web viewport");
     ui.press(cx, "escape");
-    assert!(!ui.store_read(cx, |s| s.settings_open));
-    assert!(!occluded(cx), "closing Settings modal must clear occlusion");
+    assert!(!ui.store_read(cx, |s| s.git_modal_open));
+    assert!(!occluded(cx), "closing Git modal must clear occlusion");
 
     // 3. ContextMenu (dock `+` menu)
     ui.click(cx, "dock-add-tab");

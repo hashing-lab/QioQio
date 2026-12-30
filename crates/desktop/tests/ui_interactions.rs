@@ -1339,16 +1339,21 @@ fn ui_hybrid_markdown_treesitter_code_copy_and_empty_hero_chips(cx: &mut TestApp
     let md = "Summary paragraph.\n\n```rust\nfn answer() -> usize { 42 }\n```\n\n| Key | Val |\n| --- | --- |\n| ok | yes |";
     let (_u, turn_id) = ui.seed_completed_turn(cx, "Show Rust snippet", md);
 
+    ui.store_update(cx, qioqio_desktop::state::DesktopStore::clear_toasts);
     let code_copy_id = ElementId::Name(format!("copy-code-{turn_id}-1").into());
     ui.assert_visible(cx, code_copy_id.clone());
     ui.click(cx, code_copy_id);
-    let expected_toast = match ui.store_read(cx, qioqio_desktop::state::DesktopStore::active_locale) {
-        qioqio_desktop::i18n::Locale::ZhCn => "已复制代码",
-        qioqio_desktop::i18n::Locale::EnUs => "Copied code",
-    };
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|c| c.text())
+            .as_deref()
+            .map(str::trim),
+        Some("fn answer() -> usize { 42 }"),
+        "clicking copy-code button must copy snippet to clipboard"
+    );
     assert!(
-        ui.store_read(cx, |s| s.toasts.iter().any(|t| t.title.contains(expected_toast))),
-        "clicking copy-code button must push localized info toast ({expected_toast})"
+        ui.store_read(cx, |s| s.toasts.is_empty()),
+        "copy-code uses inline check feedback instead of pushing a floating toast"
     );
 
     // Selectable code body (`code-sel-wrap-*`): Ctrl/Cmd+A -> Ctrl/Cmd+C copies clean code without line numbers
@@ -9104,6 +9109,33 @@ fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relay
         !openrouter_rows.iter().any(|r| r.id == "glm-5.3"),
         "OpenRouter rail must exclude direct BigModel glm-5.3"
     );
+
+    // CodeBuddy ACP with a model ID that also exists on a Volcengine Gateway provider must
+    // NOT surface a bogus `Volcengine` channel badge on the Composer model trigger.
+    ui.store_update(cx, |s| {
+        s.live_providers.push(GatewayProviderSummary {
+            id: "zcode-volcengine".to_owned(),
+            name: "火山方舟 Agent Plan (ZCode)".to_owned(),
+            base_url: "https://ark.cn-beijing.volces.com/api/v3".to_owned(),
+            protocol: "openai-compat".to_owned(),
+            key_stored: true,
+            local: Some(false),
+            enabled: true,
+            health: "ok".to_owned(),
+            p50: None,
+            err_rate: None,
+            last_error: None,
+            discovered_models: Some(vec!["deepseek-v4.1-flash".to_owned()]),
+            auth_type: Some("api_key".to_owned()),
+        });
+        s.active_agent_backend = qioqio_desktop::infra::service::AgentBackend::AcpCodeBuddy;
+        if let Some(t) = s.active_thread_mut() {
+            t.agent_backend = qioqio_desktop::infra::service::AgentBackend::AcpCodeBuddy;
+        }
+        s.set_active_model("deepseek-v4.1-flash");
+    });
+    ui.render(cx);
+    ui.assert_absent(cx, "cmp-model-channel-badge");
 }
 
 #[gpui_kit::test]
@@ -9356,6 +9388,7 @@ fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestA
             output_tokens: 1_200,
             cached_tokens: 0,
             is_provider_usage: true,
+            is_cumulative: Some(false),
             usage_by_category: vec![
                 ("systemPrompt".to_owned(), 15_000),
                 ("conversation".to_owned(), 45_000),

@@ -159,6 +159,9 @@ async fn thought_guard_triggers_steering_and_resets_on_tool_call() {
         thought_max_secs: 0,
         max_interventions: 4,
         rollover_min_tool_steps: 2,
+        steer_cooldown_secs: 0,
+        steer_min_tool_steps: 0,
+        steer_min_stagnation_steps: 0,
     };
     let bridge = AcpOuterLoopBridge::new(cfg, None, None, None, None, None);
 
@@ -210,6 +213,9 @@ async fn m05_rollover_triggers_on_provider_usage_and_emits_compaction_checkpoint
         thought_max_secs: 0,
         max_interventions: 4,
         rollover_min_tool_steps: 2,
+        steer_cooldown_secs: 0,
+        steer_min_tool_steps: 0,
+        steer_min_stagnation_steps: 0,
     };
     let bridge = AcpOuterLoopBridge::new(cfg, None, None, None, None, None);
     let mut task = make_task("worker", "audit main.rs");
@@ -302,6 +308,9 @@ async fn m17_shadow_observer_triggers_steering_on_passive_read_stagnation() {
         thought_max_secs: 0,
         max_interventions: 4,
         rollover_min_tool_steps: 2,
+        steer_cooldown_secs: 0,
+        steer_min_tool_steps: 0,
+        steer_min_stagnation_steps: 0,
     };
     let bridge = AcpOuterLoopBridge::new(cfg, None, None, None, None, Some(m17));
     let mut task = make_task("worker", "verify bug");
@@ -333,4 +342,79 @@ async fn m17_shadow_observer_triggers_steering_on_passive_read_stagnation() {
     }
     let prompt = steered.expect("expected M17 shadow observer to trigger CancelForSteering");
     assert!(prompt.contains("[QioQio M17 Radix Steering]"));
+}
+
+#[test]
+fn passive_fact_recall_does_not_trigger_hard_acp_cancel() {
+    assert!(!should_hard_cancel_for_directive(
+        ExternalSteeringKind::PassiveFactRecall
+    ));
+    assert!(should_hard_cancel_for_directive(
+        ExternalSteeringKind::StagnationNudge {
+            stagnation_steps: 12,
+            repeat_count: 0,
+        }
+    ));
+    assert!(should_hard_cancel_for_directive(
+        ExternalSteeringKind::Stage2Transition
+    ));
+    assert!(summarize_steering_reason("[Radix Stage 2] Pivot now\nline 2")
+        .starts_with("m17_radix_steering: [Radix Stage 2]"));
+}
+
+#[tokio::test]
+async fn m17_acp_min_stagnation_threshold_suppresses_early_nudge_until_reached() {
+    let tmp = TempDirGuard::new("qioqio-acp-m17-minstag");
+    let ctx = make_exec_ctx(tmp.path());
+    let rcfg = RadixControlConfig {
+        stagnation_steps_nudge: 3,
+        mapper_enabled: false,
+        trace_enabled: false,
+        state_path: Some(tmp.path().join("radix_state.json")),
+        ..RadixControlConfig::default()
+    };
+    let m17 = Arc::new(RadixControlPlugin::new(rcfg));
+    let cfg = AcpOuterLoopConfig {
+        compaction_max_tokens: 0,
+        thought_max_chars: 0,
+        thought_max_secs: 0,
+        max_interventions: 4,
+        rollover_min_tool_steps: 2,
+        steer_cooldown_secs: 0,
+        steer_min_tool_steps: 0,
+        steer_min_stagnation_steps: 8,
+    };
+    let bridge = AcpOuterLoopBridge::new(cfg, None, None, None, None, Some(m17));
+    let mut task = make_task("worker", "verify bug");
+    bridge.prepare_initial_task(&mut task, &ctx).await;
+
+    let mut triggered_step = None;
+    for i in 1..=10 {
+        let cid = format!("r{i}");
+        let args = json!({"path": format!("src/mod_{i}.rs")});
+        let _ = bridge
+            .on_event(AcpObservedEvent::ToolCall {
+                call_id: cid.clone(),
+                tool_name: "Read".to_owned(),
+                arguments: args,
+            })
+            .await;
+        let act = bridge
+            .on_event(AcpObservedEvent::ToolResult {
+                call_id: cid,
+                tool_name: "Read".to_owned(),
+                output: ToolOutput::ok(format!("// line {i}\nfn f{i}() {{}}")),
+                duration_ms: 3,
+            })
+            .await;
+        if matches!(act, AcpSupervisorAction::CancelForSteering { .. }) {
+            triggered_step = Some(i);
+            break;
+        }
+    }
+    assert_eq!(
+        triggered_step,
+        Some(8),
+        "ACP bridge must hold off hard cancel until steer_min_stagnation_steps (8) rather than firing at M17 native default (3)"
+    );
 }

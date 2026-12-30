@@ -106,7 +106,7 @@ pub(super) fn render_curations_and_aliases(
                         .on_click(move |_, _, cx| {
                             let id = fid.clone();
                             st_open.update(cx, |s, cx| {
-                                s.store.select_fact_cloud_fact(Some(id));
+                                s.select_fact_cloud_fact_live(Some(id), cx);
                                 cx.notify();
                             });
                         })

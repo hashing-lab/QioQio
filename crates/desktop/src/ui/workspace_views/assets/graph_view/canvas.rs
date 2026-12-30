@@ -122,12 +122,6 @@ fn build_graph_node_context_menu(
                     s.store
                         .add_composer_asset_chip(&detail.asset, local_path.as_deref());
                     s.store.close_assets_explorer();
-                    let loc = s.store.active_locale();
-                    s.store.push_toast(
-                        ToastLevel::Success,
-                        tr(loc, "Attached asset reference to composer", "已将资产引用添加到输入框"),
-                        Some(detail.asset.title),
-                    );
                 }
                 cx.notify();
             });

@@ -18,8 +18,8 @@ use crate::mux::{
 };
 use crate::remote_protocol::{
     MuxChannelKind, MuxOpenMetadata, PtyOpenRequest, REMOTE_PROTOCOL_VERSION, RemoteArch,
-    RemoteControlRequest, RemoteControlResponse, RemoteOsKind, RemotePath, RemoteServerInfo,
-    RemoteTargetTriple, sha256_hex, verify_sha256_hex,
+    RemoteControlRequest, RemoteControlResponse, RemoteDesktopSessionSpec, RemoteOsKind,
+    RemotePath, RemoteServerInfo, RemoteTargetTriple, sha256_hex, verify_sha256_hex,
 };
 use crate::ssh_tunnel::{SshTarget, posix_shell_quote};
 use crate::AttachOptions;
@@ -118,6 +118,17 @@ impl SshHostSpec {
         match &self.user {
             Some(u) => format!("{u}@{}", self.host),
             None => self.host.clone(),
+        }
+    }
+
+    /// Formats `[user@]host[:port]` preserving any explicit port so pool keys and persisted
+    /// projects keep custom SSH ports intact across reconnects.
+    #[must_use]
+    pub fn canonical_spec(&self) -> String {
+        let base = self.destination();
+        match self.port {
+            Some(port) => format!("{base}:{port}"),
+            None => base,
         }
     }
 }
@@ -913,6 +924,16 @@ impl RemoteHostClient {
         &self.mux
     }
 
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.mux.is_closed()
+    }
+
+    #[must_use]
+    pub fn has_llm_tunnel(&self) -> bool {
+        self._llm_tunnel_task.is_some()
+    }
+
     /// Sends a single [`RemoteControlRequest`] over a fresh `Control` stream and reads its reply.
     pub async fn control_request(
         &self,
@@ -955,6 +976,25 @@ impl RemoteHostClient {
                 MuxChannelKind::Pty,
                 MuxOpenMetadata {
                     pty: Some(req),
+                    ..MuxOpenMetadata::default()
+                },
+            )
+            .await
+    }
+
+    /// Opens a remote Desktop `qioqio-harness chat --ui desktop-stdio` session stream
+    /// over `MuxChannelKind::Session`.
+    pub async fn open_desktop_session(
+        &self,
+        spec: RemoteDesktopSessionSpec,
+    ) -> DaemonResult<MuxStream> {
+        self.mux
+            .open_stream(
+                MuxChannelKind::Session,
+                MuxOpenMetadata {
+                    workdir: Some(spec.workdir.clone()),
+                    profile: spec.profile.clone(),
+                    desktop_session: Some(spec),
                     ..MuxOpenMetadata::default()
                 },
             )

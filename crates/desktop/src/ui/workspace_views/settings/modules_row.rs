@@ -8,7 +8,7 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
         "m02_progressive_skills" => LucideIcon::FileText,
         "m03_deferred_tools" => LucideIcon::Layers,
         "m04_state_blackboard" => LucideIcon::Database,
-        "m05_context_hygiene" => LucideIcon::Sparkles,
+        "m05_context_hygiene" => LucideIcon::Minimize2,
         "m06_sandbox_isolation" => LucideIcon::Lock,
         "m07_deterministic_verifier" => LucideIcon::CircleCheck,
         "m08_clean_critic" => LucideIcon::Eye,
@@ -27,11 +27,12 @@ pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
 }
 
 fn format_options_badge(total: usize, overridden: usize, locale: Locale) -> String {
+    let unit = if total == 1 { "opt" } else { "opts" };
     match (locale, overridden) {
         (Locale::ZhCn, 0) => format!("{total} 项配置"),
         (Locale::ZhCn, n) => format!("{total} 项 · {n} 覆写"),
-        (Locale::EnUs, 0) => format!("{total} opts"),
-        (Locale::EnUs, n) => format!("{total} opts · {n}"),
+        (Locale::EnUs, 0) => format!("{total} {unit}"),
+        (Locale::EnUs, n) => format!("{total} {unit} · {n}"),
     }
 }
 

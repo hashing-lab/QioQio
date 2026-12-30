@@ -501,8 +501,7 @@ pub(super) fn render_orca_thread_row(
                             .on_click(move |_, window, cx| {
                                 let id = id_t.clone();
                                 st_t.update(cx, |s, cx| {
-                                    s.store.open_call_trace_for_thread(id, timeline_scroll_y);
-                                    cx.notify();
+                                    s.open_call_trace_live(id, Some(timeline_scroll_y), cx);
                                 });
                                 pop_trace.update(cx, |p, cx| p.dismiss(window, cx));
                             })
@@ -686,6 +685,9 @@ pub(super) fn render_orca_thread_row(
                 if !is_range {
                     s.store.sidebar_selection.set_anchor(&tid);
                     s.store.select_thread(&tid);
+                    if s.store.remote_ssh_target_for_thread(&tid).is_some() {
+                        s.refresh_live_git_diff(cx);
+                    }
                 }
                 cx.notify();
             });

@@ -552,14 +552,9 @@ impl DesktopStore {
             self.add_composer_asset_chip(rec, local_path.as_deref());
         }
         let count = records.len();
+        let _ = locale;
         self.clear_asset_multi_selection();
         self.close_assets_explorer();
-        let title = match locale {
-            Locale::ZhCn => format!("已将 {count} 项资产引用添加到输入框"),
-            Locale::EnUs if count == 1 => "Attached 1 asset reference to composer".to_owned(),
-            Locale::EnUs => format!("Attached {count} asset references to composer"),
-        };
-        self.push_toast(ToastLevel::Success, title, None);
         count
     }
 }

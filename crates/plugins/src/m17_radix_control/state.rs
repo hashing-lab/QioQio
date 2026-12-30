@@ -24,6 +24,30 @@ const MAX_VERIFIED_ASSETS: usize = 256;
 pub(crate) const MAX_OBSERVED_RECALL_CUES: usize = 24;
 const MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY: usize = 5;
 
+fn http_surface_to_tcp_key(surface: &str) -> Option<String> {
+    let (scheme, rest) = surface.split_once("://")?;
+    let default_port = if scheme.eq_ignore_ascii_case("http") {
+        80u16
+    } else if scheme.eq_ignore_ascii_case("https") {
+        443u16
+    } else {
+        return None;
+    };
+    let auth = rest.split('/').next().unwrap_or("");
+    let host_port = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
+    if host_port.is_empty() || host_port.starts_with('[') {
+        return None;
+    }
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok_and(|n| n > 0) => (h, p.to_owned()),
+        _ => (host_port, default_port.to_string()),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{}:{port}", host.to_ascii_lowercase()))
+}
+
 pub fn normalize_vantage(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
@@ -850,6 +874,14 @@ impl RadixState {
             }
             return (false, changed);
         }
+        if status == FrontierStatus::Unexplored
+            && let Some(tcp_hp) = surface.strip_prefix("tcp://")
+            && self.frontier.iter().any(|e| {
+                http_surface_to_tcp_key(&e.surface).as_deref() == Some(tcp_hp)
+            })
+        {
+            return (false, false);
+        }
         if self.frontier.len() >= MAX_FRONTIER_ENTRIES {
             return (false, false);
         }
@@ -1294,6 +1326,20 @@ impl RadixState {
                     && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
                 {
                     e.status = FrontierStatus::Explored;
+                }
+            }
+        }
+        if !is_transient
+            && let Some(tcp_hp) = http_surface_to_tcp_key(&obs.surface)
+        {
+            let tcp_surface = format!("tcp://{tcp_hp}");
+            for e in &mut self.frontier {
+                if e.surface == tcp_surface
+                    && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
+                {
+                    e.status = FrontierStatus::Explored;
+                    e.last_outcome_class = Some(obs.outcome_class);
+                    e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
                 }
             }
         }

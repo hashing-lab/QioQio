@@ -307,15 +307,6 @@ pub(super) fn render_web_research_settings_section(
                                             .collect();
                                     }
                                     s.store.save_web_research_settings(next);
-                                    s.store.push_toast(
-                                        ToastLevel::Success,
-                                        tr(
-                                            locale,
-                                            "Saved web research settings",
-                                            "已保存深度研究检索配置",
-                                        ),
-                                        None,
-                                    );
                                     cx.notify();
                                 });
                             }),

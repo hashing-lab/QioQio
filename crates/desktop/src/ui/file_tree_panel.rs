@@ -8,11 +8,11 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{ContextChipKind, ToastLevel};
+use crate::domain::ContextChipKind;
 use crate::i18n::{UiText, t, tr};
 use crate::state::{AppState, FileTreeSearchMode};
 use crate::theme::DesktopPalette;
@@ -569,12 +569,7 @@ pub fn render_file_tree_panel(
                                     .on_click(move |_, _, cx| {
                                         let key = dir_key.clone();
                                         st_dir.update(cx, |s, cx| {
-                                            if is_focused_dir {
-                                                s.store.open_directory_in_file_tree(&key);
-                                            } else if !s.store.file_tree_expanded_dirs.remove(&key) {
-                                                s.store.file_tree_expanded_dirs.insert(key);
-                                            }
-                                            cx.notify();
+                                            s.expand_remote_dir_live(key, is_focused_dir, cx);
                                         });
                                     })
                                     .child(
@@ -639,8 +634,7 @@ pub fn render_file_tree_panel(
                                     .on_click(move |_, _, cx| {
                                         let p = path_click.clone();
                                         st_file.update(cx, |s, cx| {
-                                            s.store.open_file_tree_preview(&p);
-                                            cx.notify();
+                                            s.open_file_preview_live(&p, &[], cx);
                                         });
                                     })
                                     .child(
@@ -704,7 +698,6 @@ fn render_file_document(
 
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let st_copy_file = app_state.clone();
     let st_mention = app_state.clone();
     let cmp_mention = composer_input.clone();
     let expanded = store.file_preview_expansion() == Some(true);
@@ -756,37 +749,17 @@ fn render_file_document(
                     }
                     s.store
                         .add_composer_chip(ContextChipKind::File, &basename, &detail);
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        t(s.store.active_locale(), UiText::FileTreeMentionBtn),
-                        Some(detail),
-                    );
                     cx.notify();
                 });
             }),
         )
         .when_some(copy_file_code, |row, copy_file_code| {
-            row.child(
-                icon_button(
-                    "ft-preview-copy",
-                    LucideIcon::Copy,
-                    ControlSize::Compact,
-                    palette,
-                )
-                .accessibility_label(copy_label)
-                .tooltip(copy_label)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy_file_code.clone()));
-                    st_copy_file.update(cx, |s, cx| {
-                        s.store.push_toast(
-                            ToastLevel::Info,
-                            tr(locale, "Copied preview content", "已复制预览内容"),
-                            None,
-                        );
-                        cx.notify();
-                    });
-                }),
-            )
+            row.child(crate::ui::controls::QuietCopyIcon::new(
+                "ft-preview-copy",
+                copy_file_code,
+                copy_label,
+                palette,
+            ))
         })
         .into_any_element();
     let path_for_motion = path;
@@ -857,7 +830,20 @@ fn render_file_document(
                         .into_any_element()
                 }
                 data => {
-                    let (id, title) = if matches!(data, Some(AttachmentPreviewData::Binary { .. }))
+                    let is_remote_loading = store
+                        .remote_file_preview_loading
+                        .as_deref()
+                        == Some(path_for_motion.as_str());
+                    let (id, title) = if is_remote_loading {
+                        (
+                            "ft-preview-loading",
+                            tr(
+                                locale,
+                                "Loading file over SSH…",
+                                "正在通过远程 SSH 读取文件…",
+                            ),
+                        )
+                    } else if matches!(data, Some(AttachmentPreviewData::Binary { .. }))
                     {
                         (
                             "ft-preview-binary",

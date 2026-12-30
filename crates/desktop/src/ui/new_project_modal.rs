@@ -18,7 +18,7 @@ use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::with_input_edit_context_menu;
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, icon_button, style_floating_bubble,
+    ControlSize, ControlTone, action_button, icon_button, style_dialog_panel,
 };
 use crate::ui::motion;
 
@@ -37,8 +37,8 @@ pub fn render_new_project_modal(
     let name_input = window.use_keyed_state("new-proj-name-in", cx, |window, cx| {
         InputState::new(window, cx).placeholder(tr(
             locale,
-            "e.g. Research Notes or my-app",
-            "例如：哥本哈根之旅 或 my-app",
+            "e.g. qioqio-harness or billing-service",
+            "例如：qioqio-harness 或 billing-service",
         ))
     });
     let was_open = window.use_keyed_state("new-proj-was-open", cx, |_, _| false);
@@ -61,15 +61,17 @@ pub fn render_new_project_modal(
     let st_clear_folder = app_state.clone();
     let st_submit = app_state.clone();
 
+    let st_cancel = app_state.clone();
     let was_open_bg = was_open.clone();
     let was_open_close = was_open.clone();
+    let was_open_cancel = was_open.clone();
     let was_open_submit = was_open.clone();
     let name_for_pick = name_input.clone();
     let name_for_submit = name_input.clone();
     let source_folder_submit = modal.source_folder.clone();
     let remote_host_submit = modal.remote_host.clone();
 
-    let card = style_floating_bubble(
+    let card = style_dialog_panel(
         v_flex()
             .id("new-proj-modal-card")
             .w(px(500.0))
@@ -80,7 +82,6 @@ pub fn render_new_project_modal(
             }),
         palette,
     )
-    .rounded(px(16.0))
     // 1. Header
     .child(
         h_flex()
@@ -383,34 +384,17 @@ pub fn render_new_project_modal(
                     }),
             ),
     )
-    // 4. Soft explanatory banner (matching reference screenshot)
+    // 4. Concise non-Git folder helper (flat text, no nested banner box)
     .child(
-        h_flex()
+        div()
             .w_full()
-            .min_w_0()
-            .px_3p5()
-            .py_3()
-            .gap_2p5()
-            .items_center()
-            .rounded_xl()
-            .bg(palette.bg_sidebar)
-            .child(
-                Icon::new(LucideIcon::Info)
-                    .size(palette.icon(15.0))
-                    .text_color(palette.text_secondary),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(palette.fonts.xs)
-                    .text_color(palette.text_secondary)
-                    .child(tr(
-                        locale,
-                        "Projects keep chats, files, and custom instructions organized in one place — no Git repository required.",
-                        "项目功能可将聊天、文件和自定义指令集中保存。可将其用于持续进行的工作，或仅用于保持内容整洁有序。",
-                    )),
-            ),
+            .text_size(palette.fonts.micro)
+            .text_color(palette.text_muted)
+            .child(tr(
+                locale,
+                "Attach a local or SSH folder (Git repository optional) to group threads and files.",
+                "可绑定本地或远程 SSH 目录（不强制 Git 仓库），用于归类会话与工作区文件。",
+            )),
     )
     // Validation error (if any)
     .when_some(modal.error.clone(), |col, err| {
@@ -436,6 +420,23 @@ pub fn render_new_project_modal(
             .justify_end()
             .items_center()
             .gap_2()
+            .child(
+                action_button(
+                    "new-proj-cancel",
+                    tr(locale, "Cancel", "取消"),
+                    ControlTone::Ghost,
+                    ControlSize::Default,
+                    palette,
+                )
+                .on_click(move |_: &ClickEvent, _, cx| {
+                    was_open_cancel.update(cx, |v, _| *v = false);
+                    st_cancel.update(cx, |s, cx| {
+                        s.store.new_project_modal.open = false;
+                        s.store.new_project_modal.error = None;
+                        cx.notify();
+                    });
+                }),
+            )
             .child(
                 action_button(
                     "new-proj-submit",

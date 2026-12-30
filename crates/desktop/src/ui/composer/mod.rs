@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardEntry, ElementId, Entity, ExternalPaths, Focusable as _, ImageFormat,
     InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, RenderOnce,
-    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgb,
+    ScrollHandle, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{ReasoningEffort, ToastLevel, WorkMode, catalog_models};
@@ -369,18 +369,31 @@ pub fn render_composer(
         .as_ref()
         .filter(|(short_tag, _)| is_relay_channel_for_model(&model_id, short_tag))
         .map(|(short_tag, _)| short_tag.clone());
-    let active_model_tooltip = active_model_channel.as_ref().map(|(short_tag, detail)| {
-        let ch_line = if detail.eq_ignore_ascii_case(short_tag) {
-            format!("{}: {short_tag}", tr(locale, "Channel", "渠道"))
-        } else {
-            format!("{}: {short_tag} ({detail})", tr(locale, "Channel", "渠道"))
-        };
-        if active_model_label.eq_ignore_ascii_case(&model_id) || model_id.trim().is_empty() {
-            format!("{active_model_label}\n{ch_line}")
-        } else {
-            format!("{active_model_label} ({model_id})\n{ch_line}")
-        }
-    });
+    let active_model_tooltip = active_model_channel
+        .as_ref()
+        .map(|(short_tag, detail)| {
+            if detail.eq_ignore_ascii_case(short_tag) {
+                format!("{}: {short_tag}", tr(locale, "Channel", "渠道"))
+            } else {
+                format!("{}: {short_tag} ({detail})", tr(locale, "Channel", "渠道"))
+            }
+        })
+        .or_else(|| {
+            (active_backend != AgentBackend::Native).then(|| {
+                format!(
+                    "{}: {} ACP",
+                    tr(locale, "Channel", "渠道"),
+                    active_backend.short_label()
+                )
+            })
+        })
+        .map(|ch_line| {
+            if active_model_label.eq_ignore_ascii_case(&model_id) || model_id.trim().is_empty() {
+                format!("{active_model_label}\n{ch_line}")
+            } else {
+                format!("{active_model_label} ({model_id})\n{ch_line}")
+            }
+        });
     let model_trigger_max_w = if compact_toolbar {
         layout.label_width
     } else if active_model_relay_tag.is_some() {
@@ -642,18 +655,7 @@ pub fn render_composer(
                                 return;
                             }
                             st_drop.update(cx, |s, cx| {
-                                let added = s.store.add_composer_files(&dropped);
-                                if added > 0 {
-                                    let loc = s.store.active_locale();
-                                    s.store.push_toast(
-                                        ToastLevel::Success,
-                                        match loc {
-                                            Locale::EnUs => format!("Attached {added} item(s)"),
-                                            Locale::ZhCn => format!("已添加 {added} 个附件"),
-                                        },
-                                        None,
-                                    );
-                                }
+                                let _ = s.store.add_composer_files(&dropped);
                                 cx.notify();
                             });
                         })
@@ -772,18 +774,7 @@ pub fn render_composer(
                                                 }
                                             }
                                             if !paths.is_empty() {
-                                                let added = s.store.add_composer_files(&paths);
-                                                if added > 0 {
-                                                    let loc = s.store.active_locale();
-                                                    s.store.push_toast(
-                                                        ToastLevel::Success,
-                                                        match loc {
-                                                            Locale::EnUs => format!("Attached {added} item(s)"),
-                                                            Locale::ZhCn => format!("已添加 {added} 个附件"),
-                                                        },
-                                                        None,
-                                                    );
-                                                }
+                                                let _ = s.store.add_composer_files(&paths);
                                             }
                                             cx.notify();
                                         });

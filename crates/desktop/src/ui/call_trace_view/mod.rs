@@ -17,13 +17,12 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, InteractiveElement as _, IntoElement,
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, ScrollHandle, Styled as _, Window, div, px,
 };
 
 use crate::domain::{
     CallTraceFilter, CallTraceItem, CallTraceViewMode, DialogueBlockKind, SessionCallTrace,
-    ToastLevel,
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
@@ -359,9 +358,7 @@ fn call_trace_json_dispatch(app_state: &Entity<AppState>) -> JsonViewerDispatch 
                 }
                 JsonViewerAction::ToggleString(k) => s.store.toggle_call_trace_json_string(k),
                 JsonViewerAction::ToggleSmartRaw(cid) => s.store.toggle_call_trace_smart_raw(cid),
-                JsonViewerAction::NotifyCopied { title, detail } => {
-                    s.store.push_toast(ToastLevel::Info, title, detail);
-                }
+                JsonViewerAction::NotifyCopied { .. } => {}
             }
             cx.notify();
         });
@@ -377,7 +374,6 @@ fn render_empty_trace_state(
     let expected_path = trace.trace_file_path.display().to_string();
     let expected_copy = expected_path.clone();
     let st_refresh = app_state.clone();
-    let st_copy = app_state.clone();
 
     v_flex()
         .id("trace-empty-state")
@@ -446,33 +442,26 @@ fn render_empty_trace_state(
                             .icon(Icon::new(LucideIcon::RefreshCw))
                             .on_click(move |_, _, cx| {
                                 st_refresh.update(cx, |s, cx| {
-                                    s.store.refresh_call_trace();
-                                    cx.notify();
+                                    if let Some(tid) =
+                                        s.store.trace_inspector.as_ref().map(|t| t.thread_id.clone())
+                                    {
+                                        s.open_call_trace_live(tid, None, cx);
+                                    } else {
+                                        s.store.refresh_call_trace();
+                                        cx.notify();
+                                    }
                                 });
                             }),
                         )
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "trace-empty-copy",
                                 tr(locale, "Copy expected path", "复制轨迹路径"),
+                                expected_copy,
                                 ControlTone::Ghost,
                                 ControlSize::Compact,
                                 pal,
-                            )
-                            .icon(Icon::new(LucideIcon::Copy))
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    expected_copy.clone(),
-                                ));
-                                st_copy.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "Copied trace path", "已复制轨迹路径"),
-                                        Some(expected_copy.clone()),
-                                    );
-                                    cx.notify();
-                                });
-                            }),
+                            ),
                         ),
                 ),
         )

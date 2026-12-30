@@ -13,8 +13,9 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config as TermConfig, TermMode};
 use alacritty_terminal::vte::ansi::{Color as AnsiColor, NamedColor, Processor};
+use base64::Engine as _;
 use rightkit_pty::{PtyCommand, PtySize};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
@@ -452,6 +453,7 @@ pub struct EmbeddedTerminal {
     pub id: String,
     pub title: String,
     pub cwd: String,
+    pub remote_host: Option<String>,
     cols: usize,
     rows: usize,
     term: Term<VoidListener>,
@@ -472,6 +474,7 @@ impl EmbeddedTerminal {
             id: id.into(),
             title: title.into(),
             cwd: cwd.into(),
+            remote_host: None,
             cols,
             rows,
             term: Term::new(TermConfig::default(), &dims, VoidListener),
@@ -748,6 +751,250 @@ impl EmbeddedTerminal {
             drop(writer);
             drop(child);
             read_task.abort();
+        });
+
+        self.pty = Some(PtySessionHandle {
+            ctrl_tx,
+            alive,
+            shell_name,
+            #[cfg(target_os = "linux")]
+            shell_pid,
+        });
+        Some(out_rx)
+    }
+
+    /// Starts a persistent interactive shell on a Remote SSH host over `qioqio-remote-server`
+    /// (`MuxChannelKind::Pty`), streaming remote VT100 bytes directly into `alacritty_terminal`.
+    pub fn start_remote_pty_session(
+        &mut self,
+        rt: &Arc<tokio::runtime::Runtime>,
+        target: crate::state::live_turn::RemoteSshTurnTarget,
+    ) -> Option<mpsc::UnboundedReceiver<Vec<u8>>> {
+        if self.has_live_pty() {
+            return None;
+        }
+        let host_label = target.host_spec.clone();
+        let remote_cwd = target.remote_workdir.clone();
+        self.remote_host = Some(host_label.clone());
+        self.cwd = remote_cwd.clone();
+        self.clear();
+
+        let shell_name = format!("ssh:{host_label}");
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<PtyControl>();
+        let (out_tx, out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let alive_task = alive.clone();
+        #[cfg(target_os = "linux")]
+        let shell_pid = Arc::new(AtomicU32::new(0));
+        let status_shared = Arc::new(Mutex::new(PtyStatus::Running {
+            shell: shell_name.clone(),
+        }));
+        self.pty_status = status_shared.clone();
+
+        let cols = self.cols.clamp(20, u16::MAX as usize) as u16;
+        let rows = self.rows.clamp(4, u16::MAX as usize) as u16;
+        let shell_name_task = shell_name.clone();
+
+        rt.spawn(async move {
+            use qioqio_daemon::{
+                PtyFrame, PtyOpenRequest, RemoteHostClient, RemoteInstallStrategy, RemotePath,
+                SshBootstrapConfig, SshHostSpec,
+            };
+
+            let host_spec = match SshHostSpec::parse(&target.host_spec) {
+                Ok(h) => h,
+                Err(err) => {
+                    alive_task.store(false, Ordering::SeqCst);
+                    let err_str = err.to_string();
+                    if let Ok(mut st) = status_shared.lock() {
+                        *st = PtyStatus::Failed {
+                            shell: shell_name_task,
+                            error: err_str.clone(),
+                        };
+                    }
+                    let _ = out_tx.send(
+                        format!("\x1b[31mInvalid SSH host: {err_str}\x1b[0m\r\n").into_bytes(),
+                    );
+                    return;
+                }
+            };
+            let canonical_key = host_spec.canonical_spec();
+            let needs_tunnel = target.local_llm_gateway_addr.is_some();
+            let reusable = target
+                .client
+                .filter(|c| !c.is_closed() && (!needs_tunnel || c.has_llm_tunnel()));
+
+            let client = if let Some(c) = reusable {
+                c
+            } else {
+                let _ = out_tx.send(
+                    format!("\x1b[90m[connecting to {canonical_key}…]\x1b[0m\r\n").into_bytes(),
+                );
+                let cfg = SshBootstrapConfig {
+                    remote_binary_override: target.remote_binary_override,
+                    local_llm_gateway_addr: target.local_llm_gateway_addr,
+                    accept_new_host_key: target.accept_new_host_key,
+                    ..SshBootstrapConfig::default()
+                };
+                match RemoteHostClient::connect_or_bootstrap(
+                    &host_spec,
+                    &cfg,
+                    &RemoteInstallStrategy::AutoPushLocal,
+                )
+                .await
+                {
+                    Ok(c) => {
+                        let arc = Arc::new(c);
+                        if let Some(slot) = &target.on_connected
+                            && let Ok(mut guard) = slot.lock()
+                            && let Some(sender) = guard.take()
+                        {
+                            let _ = sender.send((canonical_key.clone(), Arc::clone(&arc)));
+                        }
+                        arc
+                    }
+                    Err(err) => {
+                        alive_task.store(false, Ordering::SeqCst);
+                        let err_str = err.to_string();
+                        if let Ok(mut st) = status_shared.lock() {
+                            *st = PtyStatus::Failed {
+                                shell: shell_name_task,
+                                error: err_str.clone(),
+                            };
+                        }
+                        let _ = out_tx.send(
+                            format!(
+                                "\x1b[31mFailed connecting remote SSH PTY ({canonical_key}): {err_str}\x1b[0m\r\n"
+                            )
+                            .into_bytes(),
+                        );
+                        return;
+                    }
+                }
+            };
+
+            let stream = match client
+                .open_pty(PtyOpenRequest {
+                    cwd: RemotePath::from(remote_cwd.clone()),
+                    shell: None,
+                    cols,
+                    rows,
+                })
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    alive_task.store(false, Ordering::SeqCst);
+                    let err_str = err.to_string();
+                    if let Ok(mut st) = status_shared.lock() {
+                        *st = PtyStatus::Failed {
+                            shell: shell_name_task,
+                            error: err_str.clone(),
+                        };
+                    }
+                    let _ = out_tx.send(
+                        format!(
+                            "\x1b[31mFailed opening remote PTY at {canonical_key}:{remote_cwd}: {err_str}\x1b[0m\r\n"
+                        )
+                        .into_bytes(),
+                    );
+                    return;
+                }
+            };
+
+            let (rd, mut wr) = tokio::io::split(stream.into_async_io());
+            let mut lines = BufReader::new(rd).lines();
+            let mut graceful_exit = false;
+
+            loop {
+                tokio::select! {
+                    maybe_ctrl = ctrl_rx.recv() => {
+                        match maybe_ctrl {
+                            Some(PtyControl::Input(bytes)) => {
+                                let frame = PtyFrame::Input {
+                                    data_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+                                };
+                                if let Ok(mut raw) = serde_json::to_vec(&frame) {
+                                    raw.push(b'\n');
+                                    if wr.write_all(&raw).await.is_err() || wr.flush().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(PtyControl::Resize { cols, rows }) => {
+                                let frame = PtyFrame::Resize { cols, rows };
+                                if let Ok(mut raw) = serde_json::to_vec(&frame) {
+                                    raw.push(b'\n');
+                                    let _ = wr.write_all(&raw).await;
+                                    let _ = wr.flush().await;
+                                }
+                            }
+                            Some(PtyControl::Shutdown) | None => {
+                                break;
+                            }
+                        }
+                    }
+                    line_res = lines.next_line() => {
+                        match line_res {
+                            Ok(Some(line)) => {
+                                let Ok(frame) = serde_json::from_str::<PtyFrame>(line.trim()) else {
+                                    continue;
+                                };
+                                match frame {
+                                    PtyFrame::Output { data_b64 } => {
+                                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data_b64)
+                                            && out_tx.send(bytes).is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    PtyFrame::Exit { code } => {
+                                        graceful_exit = true;
+                                        if let Ok(mut st) = status_shared.lock() {
+                                            *st = PtyStatus::Exited {
+                                                shell: shell_name_task.clone(),
+                                                code,
+                                            };
+                                        }
+                                        let summary = match code {
+                                            Some(0) => "\r\n\x1b[90m[remote shell exited (0)]\x1b[0m\r\n".to_owned(),
+                                            Some(c) => format!("\r\n\x1b[33m[remote shell exited ({c})]\x1b[0m\r\n"),
+                                            None => "\r\n\x1b[90m[remote shell closed]\x1b[0m\r\n".to_owned(),
+                                        };
+                                        let _ = out_tx.send(summary.into_bytes());
+                                        break;
+                                    }
+                                    PtyFrame::Error { message } => {
+                                        graceful_exit = true;
+                                        if let Ok(mut st) = status_shared.lock() {
+                                            *st = PtyStatus::Failed {
+                                                shell: shell_name_task.clone(),
+                                                error: message.clone(),
+                                            };
+                                        }
+                                        let _ = out_tx.send(
+                                            format!("\r\n\x1b[31m[remote PTY error: {message}]\x1b[0m\r\n")
+                                                .into_bytes(),
+                                        );
+                                        break;
+                                    }
+                                    PtyFrame::Input { .. } | PtyFrame::Resize { .. } => {}
+                                }
+                            }
+                            Ok(None) | Err(_) => break,
+                        }
+                    }
+                }
+            }
+
+            let _ = wr.shutdown().await;
+            alive_task.store(false, Ordering::SeqCst);
+            if !graceful_exit
+                && let Ok(mut st) = status_shared.lock()
+                && matches!(*st, PtyStatus::Running { .. })
+            {
+                *st = PtyStatus::Idle;
+            }
         });
 
         self.pty = Some(PtySessionHandle {

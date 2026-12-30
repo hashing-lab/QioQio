@@ -125,15 +125,6 @@ impl DesktopStore {
             t.last_activity_ms = Utc::now().timestamp_millis();
             let _ = self.db.upsert_thread(t);
         }
-        let detail = if original_chips.is_empty() {
-            "Prompt restored to input box for editing".to_owned()
-        } else {
-            format!(
-                "Prompt and {} attachment(s) restored to input box",
-                original_chips.len()
-            )
-        };
-        self.push_toast(ToastLevel::Info, "Reverted to message", Some(detail));
         Some(RevertedPrompt {
             text: original_text,
             chips: original_chips,
@@ -286,9 +277,7 @@ impl DesktopStore {
         }
         self.invalidate_composer_suggestion(thread_id);
         self.refresh_db_stats();
-        if notify_toast {
-            self.push_toast(ToastLevel::Info, "Generation paused", None);
-        }
+        let _ = notify_toast;
     }
 
     pub fn stop_active_stream(&mut self) {

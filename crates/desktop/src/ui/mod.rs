@@ -30,7 +30,6 @@ pub mod remote_ssh_modal;
 pub mod research_panel;
 pub mod room;
 pub mod schedules_page;
-pub mod settings_modal;
 pub mod shell;
 mod shortcut_hints;
 pub mod sidebar;

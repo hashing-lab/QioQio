@@ -248,22 +248,22 @@ impl DesktopShell {
         let modules_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Filter M01–M16...",
-                "搜索模块 M01–M16…",
+                "Filter M01–M18...",
+                "搜索模块 M01–M18…",
             ))
         });
         let skills_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Search skills by name, description, or source...",
-                "按名称、描述或来源搜索 Skill…",
+                "Search skills...",
+                "搜索 Skill…",
             ))
         });
         let mcp_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Search MCP servers by name, transport, or endpoint...",
-                "按名称、传输方式或地址搜索 MCP 服务器…",
+                "Search MCP servers...",
+                "搜索 MCP 服务器…",
             ))
         });
         let file_tree_search_input = cx.new(|cx| {

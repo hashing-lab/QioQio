@@ -686,7 +686,9 @@ pub(crate) fn is_relay_channel_for_model(model_id: &str, short_tag: &str) -> boo
 }
 
 /// Resolves the active Gateway upstream channel `(short_tag, detail_source)` for `(backend, model_id)`.
-/// Returns `None` for non-Gateway / live ACP models or when no ready provider matches `model_id`.
+/// Returns `None` for direct/live ACP models (including `AcpAntigravity` and `AcpCodeBuddy`, which
+/// never proxy through `qioqiod`, as well as any model natively advertised by `backend`) or when no
+/// ready Gateway provider matches `model_id`.
 #[must_use]
 pub(crate) fn resolve_active_model_channel_info(
     store_snap: &crate::state::DesktopStore,
@@ -694,7 +696,20 @@ pub(crate) fn resolve_active_model_channel_info(
     model_id: &str,
 ) -> Option<(String, String)> {
     let mid = model_id.trim();
-    if mid.is_empty() || backend == AgentBackend::AcpAntigravity {
+    if mid.is_empty()
+        || matches!(
+            backend,
+            AgentBackend::AcpAntigravity | AgentBackend::AcpCodeBuddy
+        )
+    {
+        return None;
+    }
+    if backend != AgentBackend::Native
+        && store_snap
+            .dynamic_acp_models_for_backend(backend)
+            .iter()
+            .any(|c| c.value == mid)
+    {
         return None;
     }
     let ready_ids = ready_native_provider_ids(store_snap);
@@ -962,5 +977,104 @@ mod tests {
         assert!(row_matches_vendor_rail(&relayed_glm, "zhipu"));
         assert!(row_matches_vendor_rail(&relayed_glm, "openrouter"));
         assert!(!row_matches_vendor_rail(&relayed_glm, "openai"));
+    }
+
+    #[test]
+    fn direct_acp_models_never_resolve_to_gateway_provider_channel() {
+        use std::sync::Arc;
+
+        use crate::infra::logging::TracingRingBuffer;
+        use crate::state::{AcpConfigChoice, AcpDynamicConfigOption, DesktopStore};
+
+        let rt = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime"),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = DesktopStore::bootstrap(
+            rt,
+            dir.path().join("desktop.toml"),
+            dir.path().join("desktop.db"),
+            true,
+            TracingRingBuffer::new(),
+        );
+        store.live_providers = vec![sample_provider(
+            "zcode-volcengine",
+            "火山方舟 Agent Plan (ZCode)",
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "openai-compat",
+        )];
+        store.live_model_catalog = vec![qioqio_contract::api::Model {
+            id: "deepseek-v4.1-flash".to_owned(),
+            label: "DeepSeek-V4.1-Flash".to_owned(),
+            alias: None,
+            context: "256k".to_owned(),
+            providers: vec!["zcode-volcengine".to_owned()],
+            enabled: true,
+            api_family: None,
+            default_route: None,
+            provider_entries: None,
+        }];
+
+        // Native backend uses Gateway -> truthfully resolves to Volcengine.
+        assert_eq!(
+            resolve_active_model_channel_info(&store, AgentBackend::Native, "deepseek-v4.1-flash"),
+            Some((
+                "Volcengine".to_owned(),
+                "火山方舟 Agent Plan (ZCode)".to_owned(),
+            ))
+        );
+
+        // CodeBuddy ACP never proxies through qioqiod Gateway, even before live probe finishes.
+        assert_eq!(
+            resolve_active_model_channel_info(
+                &store,
+                AgentBackend::AcpCodeBuddy,
+                "deepseek-v4.1-flash"
+            ),
+            None
+        );
+
+        // Another ACP backend (e.g. ZCode) owning the same model ID natively also runs direct ACP.
+        store.acp_config_options.insert(
+            AgentBackend::AcpZcode,
+            vec![AcpDynamicConfigOption {
+                id: "model".to_owned(),
+                name: "Model".to_owned(),
+                category: Some("model".to_owned()),
+                current_value: Some("deepseek-v4.1-flash".to_owned()),
+                choices: vec![AcpConfigChoice {
+                    value: "deepseek-v4.1-flash".to_owned(),
+                    label: "DeepSeek-V4.1-Flash".to_owned(),
+                    group: None,
+                    description: None,
+                    meta: None,
+                }],
+            }],
+        );
+        assert_eq!(
+            resolve_active_model_channel_info(
+                &store,
+                AgentBackend::AcpZcode,
+                "deepseek-v4.1-flash"
+            ),
+            None
+        );
+
+        // Cross-agent Gateway model under Claude Code (not natively owned by Claude Code) still
+        // truthfully shows the Gateway channel.
+        assert_eq!(
+            resolve_active_model_channel_info(
+                &store,
+                AgentBackend::AcpClaudeCode,
+                "deepseek-v4.1-flash"
+            ),
+            Some((
+                "Volcengine".to_owned(),
+                "火山方舟 Agent Plan (ZCode)".to_owned(),
+            ))
+        );
     }
 }

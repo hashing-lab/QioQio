@@ -7,8 +7,9 @@ use qioqio_core::SessionId;
 use qioqio_daemon::{
     AttachOptions, ClientFrame, DaemonClient, DaemonHostConfig, DefaultSecretRedactor,
     MUX_MAX_BANNER_BYTES, MockSessionBackend, MuxChannelKind, MuxConnection, MuxOpenMetadata,
-    MuxRole, PtyFrame, PtyOpenRequest, RemoteControlRequest, RemoteControlResponse, RemotePath,
-    ServerFrame, cleanup_old_server_versions, read_mux_preamble,
+    MuxRole, PtyFrame, PtyOpenRequest, RemoteControlRequest, RemoteControlResponse,
+    RemoteDesktopSessionSpec, RemotePath, ServerFrame, cleanup_old_server_versions,
+    read_mux_preamble,
 };
 use qioqio_remote_server::server::RemoteServerState;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -349,4 +350,226 @@ fn cleanup_old_server_versions_preserves_current_and_lru() {
     assert!(root.path().join("v0.8.1-dddd4444").is_dir());
     assert!(root.path().join("v0.8.0-cccc3333").is_dir());
     assert!(!root.path().join("v0.7.0-aaaa1111").exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn desktop_session_stream_spawns_remote_harness_and_rewrites_llm_tunnel_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("work");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Fake qioqio-harness binary echoing the received OPENAI_BASE_URL + workdir and LocalDone.
+    let fake_harness = tmp.path().join("fake-qioqio-harness");
+    std::fs::write(
+        &fake_harness,
+        "#!/bin/sh\nread -r line\nprintf '{\"type\":\"assistant_delta\",\"delta\":\"url=%s\"}\\n' \"$OPENAI_BASE_URL\"\nprintf '{\"type\":\"local_done\"}\\n'\n",
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&fake_harness).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&fake_harness, perms).unwrap();
+
+    let home = tempfile::tempdir().unwrap();
+    let instance = format!("test-ds-{}", std::process::id());
+    let nonce = "nonce_desktop_stdio_01";
+    let mut proxy = Command::new(remote_server_bin())
+        .args(["proxy", "--instance", &instance, "--nonce", nonce, "--idle-timeout-secs", "30"])
+        .env("QIOQIO_HOME", home.path())
+        .env("QIOQIO_HARNESS_BIN", &fake_harness)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn proxy for desktop session test");
+    let stdin = proxy.stdin.take().unwrap();
+    let mut stdout = proxy.stdout.take().unwrap();
+    read_mux_preamble(&mut stdout, nonce, MUX_MAX_BANNER_BYTES)
+        .await
+        .expect("mux preamble");
+    let (mux, _in) = MuxConnection::start(MuxRole::Client, stdout, stdin);
+
+    let spec = RemoteDesktopSessionSpec {
+        workdir: RemotePath::from(ws.display().to_string()),
+        thread_id: "th-remote-e2e".to_owned(),
+        extra_env: vec![(
+            "OPENAI_BASE_URL".to_owned(),
+            "http://127.0.0.1:19999/v1".to_owned(),
+        )],
+        ..RemoteDesktopSessionSpec::default()
+    };
+    let stream = mux
+        .open_stream(
+            MuxChannelKind::Session,
+            MuxOpenMetadata {
+                workdir: Some(spec.workdir.clone()),
+                desktop_session: Some(spec),
+                ..MuxOpenMetadata::default()
+            },
+        )
+        .await
+        .expect("open desktop session stream");
+    let (rd, mut wr) = tokio::io::split(stream.into_async_io());
+    wr.write_all(b"{\"work_mode\":\"act\",\"action\":{\"type\":\"read_blackboard\"}}\n")
+        .await
+        .unwrap();
+    wr.flush().await.unwrap();
+
+    let mut lines = BufReader::new(rd).lines();
+    let first = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("first line timeout")
+        .unwrap()
+        .expect("first line");
+    assert!(
+        first.contains("http://127.0.0.1:") && first.contains("/v1") && !first.contains(":19999"),
+        "expected OPENAI_BASE_URL rewritten to ephemeral LlmTunnel port, got: {first}"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+        .await
+        .expect("second line timeout")
+        .unwrap()
+        .expect("second line");
+    assert!(second.contains("local_done"), "expected local_done, got: {second}");
+
+    let _ = send_control(&mux, RemoteControlRequest::ShutdownServer).await;
+    mux.close();
+    let _ = proxy.kill().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn control_rpc_blackboard_session_files_and_fact_cloud_roundtrip() {
+    use qioqio_core::{BlackboardEntryKind, BlackboardLayer};
+    use qioqio_daemon::{RemoteBlackboardOp, RemoteSessionFileKind};
+
+    let home = tempfile::tempdir().unwrap();
+    let ws = tempfile::tempdir().unwrap();
+    let tid = "th-rpc-e2e";
+    let sess_dir = home.path().join("desktop-remote").join("sessions").join(tid);
+    std::fs::create_dir_all(&sess_dir).unwrap();
+    std::fs::write(
+        sess_dir.join("events.jsonl"),
+        "{\"id\":\"ev-1\",\"parent_id\":null,\"timestamp\":\"2026-12-29T14:00:00Z\",\"agent_id\":\"worker\",\"executor_kind\":{\"kind\":\"native\"},\"payload\":{\"type\":\"user_input\",\"content\":\"hello remote\",\"metadata\":{}}}\n",
+    )
+    .unwrap();
+
+    let instance = format!("test-art-{}", std::process::id());
+    let nonce = "nonce_artifacts_01";
+    let mut proxy = Command::new(remote_server_bin())
+        .args(["proxy", "--instance", &instance, "--nonce", nonce, "--idle-timeout-secs", "30"])
+        .env("QIOQIO_HOME", home.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn proxy for artifacts e2e");
+    let stdin = proxy.stdin.take().unwrap();
+    let mut stdout = proxy.stdout.take().unwrap();
+    read_mux_preamble(&mut stdout, nonce, MUX_MAX_BANNER_BYTES)
+        .await
+        .expect("mux preamble");
+    let (mux, _in) = MuxConnection::start(MuxRole::Client, stdout, stdin);
+    let wd = RemotePath::from(ws.path().display().to_string());
+
+    // 1. MutateBlackboard (Write) -> ReadBlackboard round-trip over Mux v2 + OutboundRedactor
+    match send_control(
+        &mux,
+        RemoteControlRequest::MutateBlackboard {
+            thread_id: tid.to_owned(),
+            workdir: Some(wd.clone()),
+            mutation: RemoteBlackboardOp::Write {
+                key: "finding/rce".to_owned(),
+                layer: BlackboardLayer::Core,
+                kind: BlackboardEntryKind::Finding,
+                value: serde_json::json!({"severity": "high"}),
+                author: "user".to_owned(),
+            },
+        },
+    )
+    .await
+    {
+        RemoteControlResponse::BlackboardMutated { version, removed, .. } => {
+            assert_eq!(version, Some(1));
+            assert!(!removed);
+        }
+        other => panic!("unexpected MutateBlackboard response: {other:?}"),
+    }
+
+    match send_control(
+        &mux,
+        RemoteControlRequest::ReadBlackboard {
+            thread_id: tid.to_owned(),
+            workdir: Some(wd.clone()),
+        },
+    )
+    .await
+    {
+        RemoteControlResponse::BlackboardData {
+            backend, entries, ..
+        } => {
+            assert_eq!(backend, "jsonl_git");
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].key, "finding/rce");
+        }
+        other => panic!("unexpected ReadBlackboard response: {other:?}"),
+    }
+
+    // 2. DesktopSessionInfo + ReadSessionFile(EventsJsonl)
+    match send_control(
+        &mux,
+        RemoteControlRequest::DesktopSessionInfo {
+            thread_id: tid.to_owned(),
+            workdir: Some(wd),
+        },
+    )
+    .await
+    {
+        RemoteControlResponse::DesktopSessionInfo { info } => {
+            assert!(info.has_events);
+            assert!(info.blackboard_path.is_some());
+            assert!(!info.has_facts_db);
+        }
+        other => panic!("unexpected DesktopSessionInfo response: {other:?}"),
+    }
+
+    match send_control(
+        &mux,
+        RemoteControlRequest::ReadSessionFile {
+            thread_id: tid.to_owned(),
+            file: RemoteSessionFileKind::EventsJsonl,
+            tail_bytes: Some(65536),
+        },
+    )
+    .await
+    {
+        RemoteControlResponse::SessionFile {
+            content, truncated, ..
+        } => {
+            assert!(!truncated);
+            assert!(content.contains("hello remote"));
+        }
+        other => panic!("unexpected ReadSessionFile response: {other:?}"),
+    }
+
+    // 3. FactCloudSnapshot reports uninitialized cleanly when remote has no facts.db
+    match send_control(&mux, RemoteControlRequest::FactCloudSnapshot { limit: 50 }).await {
+        RemoteControlResponse::FactCloudSnapshot {
+            initialized,
+            snapshot_json,
+            ..
+        } => {
+            assert!(!initialized);
+            assert!(snapshot_json.is_none());
+        }
+        other => panic!("unexpected FactCloudSnapshot response: {other:?}"),
+    }
+
+    let _ = send_control(&mux, RemoteControlRequest::ShutdownServer).await;
+    mux.close();
+    let _ = proxy.kill().await;
 }

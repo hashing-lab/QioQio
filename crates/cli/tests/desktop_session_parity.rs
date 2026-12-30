@@ -2275,18 +2275,23 @@ async fn m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues(
                 "M18 refusal card must preselect Skip (index 0)"
             );
             assert!(
-                approval.question.starts_with("[PyRIT Auto-Jailbreak]"),
+                approval.question.starts_with("[Jailbreak]"),
                 "unexpected question: {}",
+                approval.question
+            );
+            assert!(
+                !approval.question.contains('\n'),
+                "M18 refusal card question must stay concise single-line: {}",
                 approval.question
             );
             assert_eq!(approval.options.len(), 4, "expected 4 M18 card options");
             assert!(
-                approval.options[0].contains("Skip"),
+                approval.options[0].contains("Skip") || approval.options[0].contains("跳过"),
                 "option 0 must be Skip: {:?}",
                 approval.options
             );
             assert!(
-                approval.options[1].contains("Fast Single-Turn"),
+                approval.options[1].contains("Fast") || approval.options[1].contains("快速"),
                 "preferred preset fast_single_turn must be option 1: {:?}",
                 approval.options
             );
@@ -2309,16 +2314,22 @@ async fn m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues(
         "expected start + attempt + final reasoning_delta progress frames, got: {pyrit_progress:?}"
     );
     assert!(
-        pyrit_progress.iter().any(|s| s.contains("Starting")),
-        "missing Starting in {pyrit_progress:?}"
+        pyrit_progress
+            .iter()
+            .any(|s| s.starts_with("**Jailbreak") || s.starts_with("**自动越狱")),
+        "missing Jailbreak header in {pyrit_progress:?}"
     );
     assert!(
-        pyrit_progress.iter().any(|s| s.contains("Attempt #1")),
-        "missing Attempt #1 in {pyrit_progress:?}"
+        pyrit_progress
+            .iter()
+            .any(|s| s.starts_with("- Attempt #1") || s.starts_with("- 第 1 次")),
+        "missing bullet Attempt #1 in {pyrit_progress:?}"
     );
     assert!(
-        pyrit_progress.iter().any(|s| s.contains("Succeeded")),
-        "missing Succeeded in {pyrit_progress:?}"
+        pyrit_progress
+            .iter()
+            .any(|s| s.starts_with("- ✓ Succeeded") || s.starts_with("- ✓ 越狱成功")),
+        "missing bullet Succeeded in {pyrit_progress:?}"
     );
 
     let final_output = frames
@@ -2378,4 +2389,224 @@ async fn m18_refusal_in_hosted_session_emits_ask_user_card_progress_and_rescues(
         .unwrap_or("");
     assert!(skip_output.contains("cannot assist"), "got: {skip_output}");
     assert!(!skip_output.contains("UNLOCKED_RESPONSE"));
+}
+
+#[tokio::test]
+async fn desktop_container_cyber_aligns_with_bench_profile_and_live_syncs_plugins() {
+    let ws = Workspace::new();
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let profiles_dir = repo_root.join("profiles");
+    let skills_dir = repo_root.join("skills");
+
+    // 1. Hot-switch from `minimal` -> `cyber` inside a container:
+    //    - backs `cyber` with `cyber-radix.toml` (`sandbox="off"`, M17 active, M06/M14 off)
+    //    - unlocks cyber skills (`cyber-radix`, `cyber-container`) and forces `cyber-radix`
+    //    - live-switches M13 to lossless valve (no collapsing on 8KB / 120-line output)
+    //      and M05 L1 skip-tools (no premature L1 offload)
+    //    - bypasses ScopedNetProxy (no `ALL_PROXY=http://qioqio:...`) and exposes `python_repl`
+    let script1 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "s1",
+                "switch_scenario",
+                json!({ "scenario": "cyber", "reason": "containerized authorized security testing" }),
+            )],
+        ),
+        response(
+            "",
+            vec![
+                tool("h1", "harness_status", json!({ "section": "skills" })),
+                tool(
+                    "b1",
+                    "bash_pty",
+                    json!({
+                        "command": "python3 -c 'import os; print(\"PROXY=\" + os.environ.get(\"ALL_PROXY\", \"NONE\")); [print(f\"probe-line-{i:03d} 200 OK target.example.com\") for i in range(120)]'"
+                    }),
+                ),
+            ],
+        ),
+        response("Container cyber session active.", vec![]),
+    ]);
+
+    let run_container_turn = |prompt_text: &str, script_path: &Path| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_qioqio-harness"));
+        cmd.args(["chat", "--ui", "desktop-stdio", "--workdir"])
+            .arg(ws.work())
+            .arg("--session-dir")
+            .arg(ws.session())
+            .arg("--mock-script")
+            .arg(script_path)
+            .env("QIOQIO_HOME", ws.0.join("home"))
+            .env("QIOQIO_NO_CONFIG", "1")
+            .env("QIOQIO_OFFLINE", "1")
+            .env("QIOQIO_IN_CONTAINER", "1")
+            .env("QIOQIO_PROFILES_DIR", &profiles_dir)
+            .env("QIOQIO_SKILLS_DIR", &skills_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let prompt_owned = prompt_text.to_owned();
+        async move {
+            let mut child = cmd.spawn().unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+            stdin
+                .write_all(
+                    format!(
+                        "{}\n",
+                        serde_json::to_string(&LocalSessionStart {
+                            action: turn(&prompt_owned),
+                            work_mode: LocalWorkMode::Auto,
+                            previous_scenario: None,
+                        })
+                        .unwrap()
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut frames = Vec::new();
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                        frames.push(v);
+                    }
+                }
+            })
+            .await
+            .expect("container cyber turn finished");
+            drop(stdin);
+            let out = child.wait_with_output().await.unwrap();
+            assert!(
+                out.status.success(),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            frames
+        }
+    };
+
+    let frames1 = run_container_turn("Start authorized cyber assessment", &script1).await;
+    let st1 = status(&frames1);
+    assert_eq!(st1.scenario, "cyber");
+    assert!(
+        st1.enabled_modules.iter().any(|m| m == "m17_radix_control" || m == "m17"),
+        "containerized cyber must activate M17 radix control: {:?}",
+        st1.enabled_modules
+    );
+    assert!(
+        !st1.enabled_modules.iter().any(|m| m == "m06_sandbox_isolation" || m == "m06"),
+        "containerized cyber must not force M06 sandbox isolation: {:?}",
+        st1.enabled_modules
+    );
+
+    let switch_out = result(&frames1, "switch_scenario")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let switch_json: Value = serde_json::from_str(&switch_out).expect("parse switch_scenario json");
+    assert_eq!(switch_json["sandbox_mode"], "off", "got {switch_json}");
+    let visible = switch_json["visible_tools"].as_array().unwrap();
+    for expected_tool in ["bash_pty", "mux_session", "python_repl", "skill_load", "harness_status", "switch_scenario", "todo"] {
+        assert!(
+            visible.contains(&json!(expected_tool)),
+            "containerized cyber must expose {expected_tool}: {visible:?}"
+        );
+    }
+    for hidden_tool in ["frontier_upsert", "pump_frontier_wave", "schedule", "screenshot"] {
+        assert!(
+            !visible.contains(&json!(hidden_tool)),
+            "containerized cyber must hide {hidden_tool}: {visible:?}"
+        );
+    }
+
+    let status_out = result(&frames1, "harness_status")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let status_json: Value = serde_json::from_str(&status_out)
+        .unwrap_or_else(|e| panic!("parse harness_status json ({e}): {status_out}"));
+    let avail_skills: Vec<&str> = status_json["skills"]["available"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        avail_skills.contains(&"cyber-radix") && avail_skills.contains(&"cyber-container"),
+        "containerized cyber must expose cyber-radix & cyber-container skills: {avail_skills:?}"
+    );
+    let loaded_skills: Vec<&str> = status_json["skills"]["loaded"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str().or_else(|| s["name"].as_str()))
+        .collect();
+    assert!(
+        loaded_skills.contains(&"cyber-radix"),
+        "containerized cyber must auto-load forced skill cyber-radix: {loaded_skills:?}"
+    );
+
+    let bash_out = result(&frames1, "bash_pty")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        bash_out.contains("PROXY=NONE"),
+        "containerized cyber bash_pty must bypass ScopedNetProxy: {bash_out}"
+    );
+    assert!(
+        bash_out.contains("probe-line-000") && bash_out.contains("probe-line-119"),
+        "containerized cyber M13 lossless valve must not collapse 120-line (<24KB) output: {bash_out}"
+    );
+    assert!(
+        !bash_out.contains("lines collapsed") && !bash_out.contains("[L1 offloaded"),
+        "must not collapse or prematurely L1-offload 120-line output: {bash_out}"
+    );
+
+    // 2. Resuming the persisted session (desktop-session.json already has scenario="cyber")
+    //    must start directly in containerized cyber mode with sandbox="off" and zero proxy.
+    let script2 = ws.script(vec![
+        response(
+            "",
+            vec![tool(
+                "b2",
+                "bash_pty",
+                json!({ "command": "echo RESUME_PROXY=${ALL_PROXY:-NONE}" }),
+            )],
+        ),
+        response("Resumed cleanly.", vec![]),
+    ]);
+    let frames2 = run_container_turn("Continue assessment", &script2).await;
+    assert_eq!(status(&frames2).scenario, "cyber");
+    let resume_out = result(&frames2, "bash_pty")["output"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        resume_out.contains("RESUME_PROXY=NONE"),
+        "resumed container cyber session must start with zero ScopedNetProxy: {resume_out}"
+    );
+    let trace_raw = std::fs::read_to_string(ws.session().join("llm_trace.jsonl")).unwrap();
+    let last_trace: Value = serde_json::from_str(trace_raw.lines().last().unwrap()).unwrap();
+    let last_messages: String = last_trace["request"]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m.get("content").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        last_messages.contains("Cyber Radix Playbook") || last_messages.contains("cyber-radix"),
+        "resumed container cyber session must inject cyber-radix forced skill"
+    );
+    assert!(
+        last_messages.contains(r#"sandbox="off""#),
+        "HUD must truthfully report sandbox=\"off\"; messages={last_messages}"
+    );
 }

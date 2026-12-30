@@ -1662,3 +1662,140 @@ async fn delegate_hitl_escalates_soft_m10_blocks_to_approval_card_and_honors_m10
         "strict_untrusted must stay fail-closed without prompting HITL"
     );
 }
+
+#[tokio::test]
+async fn hosted_cyber_acp_allows_public_curl_and_comment_headed_write_without_high_risk_escalation() {
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use qioqio_core::{CoreResult, SessionId};
+    use qioqio_plugins::m10_safety_guard::{
+        ApprovalRequest, ApprovalResponse, AskUserRequest, AskUserResponse, HitlApprover,
+    };
+    use qioqio_profiles::NetworkPolicy;
+
+    struct CaptureHitl(Arc<Mutex<Vec<String>>>);
+
+    #[async_trait]
+    impl HitlApprover for CaptureHitl {
+        async fn request_approval(&self, req: ApprovalRequest) -> CoreResult<ApprovalResponse> {
+            self.0.lock().unwrap().push(req.reason);
+            Ok(ApprovalResponse {
+                approved: true,
+                note: Some("approved".to_owned()),
+            })
+        }
+        async fn ask_user(&self, _req: AskUserRequest) -> CoreResult<AskUserResponse> {
+            Ok(AskUserResponse {
+                answered: true,
+                answer: "ok".to_owned(),
+            })
+        }
+    }
+
+    let tmp = TestTempDir::new("hosted_cyber_acp_auto");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let canon_ws = std::fs::canonicalize(&ws).unwrap();
+
+    // Simulate Desktop hosted `cyber` profile (starts with `cyber.toml` local-CTF whitelist).
+    let mut profile = ProfileConfig::default();
+    profile.scenario.id = "cyber".to_owned();
+    profile.sandbox.kind = SandboxKind::Local;
+    profile.sandbox.mode = "guard".to_owned();
+    profile.safety.network_mode = NetworkPolicy::ScopedWhitelist;
+    profile.safety.allowed_domains = vec!["localhost".to_owned(), "*.ctf.local".to_owned()];
+    profile.safety.allowed_cidrs = vec!["127.0.0.1/32".to_owned(), "10.0.0.0/8".to_owned()];
+    profile.plugins.enabled = vec!["m10_safety_guard".to_owned()];
+
+    crate::interactive::hosted_state::constrain_hosted_profile_with_overrides(
+        &mut profile,
+        false,
+        &BTreeMap::new(),
+    );
+    assert_eq!(profile.safety.network_mode, NetworkPolicy::Unrestricted);
+    assert!(profile.safety.allowed_domains.is_empty());
+    assert!(profile.safety.allowed_cidrs.is_empty());
+
+    let guard = AcpPolicyGuard::from_profile(&profile, &canon_ws).unwrap();
+    let reasons = Arc::new(Mutex::new(Vec::<String>::new()));
+    let hitl: Arc<dyn HitlApprover> = Arc::new(CaptureHitl(Arc::clone(&reasons)));
+    let sid = SessionId::from_string("s-cyber-acp");
+
+    // 1. Public `curl` and shell loop `https://$d/...` must stay Standard (not High-Risk).
+    for cmd in [
+        "curl -sS -m 15 -i \"https://v2-api.corporatetools.com/\" | head -c 3000",
+        "for d in example.com test.org; do curl -sS \"https://$d/robots.txt\"; done",
+    ] {
+        reasons.lock().unwrap().clear();
+        let req = AcpPermissionRequest {
+            session_id: "s".to_owned(),
+            tool_call_id: "curl-pub".to_owned(),
+            title: "Bash".to_owned(),
+            tool_name: Some("Bash".to_owned()),
+            tool_kind: Some("execute".to_owned()),
+            locations: Vec::new(),
+            raw_input: Some(json!({ "command": cmd })),
+            options: Vec::new(),
+        };
+        assert!(matches!(
+            guard.evaluate_delegate_hitl(req, "worker", &sid, &hitl).await,
+            AcpPermissionDecision::Approve { .. }
+        ));
+        let got = reasons.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert!(
+            !got[0].starts_with("High-risk action:"),
+            "public curl in unrestricted hosted cyber must not escalate to High-Risk: {got:?}"
+        );
+    }
+
+    // 2. Cloud metadata STILL escalates to High-Risk even in unrestricted hosted cyber.
+    reasons.lock().unwrap().clear();
+    let meta_req = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "curl-meta".to_owned(),
+        title: "Bash".to_owned(),
+        tool_name: Some("Bash".to_owned()),
+        tool_kind: Some("execute".to_owned()),
+        locations: Vec::new(),
+        raw_input: Some(json!({ "command": "curl http://169.254.169.254/latest/meta-data/" })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_delegate_hitl(meta_req, "worker", &sid, &hitl).await,
+        AcpPermissionDecision::Approve { .. }
+    ));
+    assert!(
+        reasons.lock().unwrap()[0].starts_with("High-risk action:"),
+        "cloud metadata must remain High-Risk"
+    );
+
+    // 3. CodeBuddy `Write` into workspace with `//` comment-headed multi-line source code must
+    //    NOT mistake `content` for an out-of-scope filesystem path.
+    reasons.lock().unwrap().clear();
+    let write_sol = AcpPermissionRequest {
+        session_id: "s".to_owned(),
+        tool_call_id: "write-sol".to_owned(),
+        title: "Write".to_owned(),
+        tool_name: Some("Write".to_owned()),
+        tool_kind: Some("edit".to_owned()),
+        locations: vec![canon_ws.join("Attacker.sol")],
+        raw_input: Some(json!({
+            "file_path": canon_ws.join("Attacker.sol").to_string_lossy().into_owned(),
+            "content": "// SPDX-License-Identifier: MIT\npragma solidity ^0.8.24;\ncontract A {}\n"
+        })),
+        options: Vec::new(),
+    };
+    assert!(matches!(
+        guard.evaluate_delegate_hitl(write_sol, "worker", &sid, &hitl).await,
+        AcpPermissionDecision::Approve { .. }
+    ));
+    let got = reasons.lock().unwrap().clone();
+    assert_eq!(got.len(), 1);
+    assert!(
+        !got[0].starts_with("High-risk action:"),
+        "workspace Write with `//` comment body must not escalate to High-Risk: {got:?}"
+    );
+}

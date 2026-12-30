@@ -32,17 +32,7 @@ fn spawn_path_picker(
     cx.spawn(async move |cx| match rx.await {
         Ok(Ok(Some(paths))) => {
             let _ = weak.update(cx, |s, cx| {
-                let added = s.store.add_composer_files_for_draft(draft_thread, &paths);
-                if added > 0 {
-                    s.store.push_toast(
-                        ToastLevel::Success,
-                        match locale {
-                            Locale::EnUs => format!("Attached {added} item(s)"),
-                            Locale::ZhCn => format!("已添加 {added} 个附件"),
-                        },
-                        None,
-                    );
-                }
+                let _ = s.store.add_composer_files_for_draft(draft_thread, &paths);
                 cx.notify();
             });
         }

@@ -330,14 +330,6 @@ impl DesktopStore {
                 self.create_thread(Some(id.clone()), None);
             }
             self.new_project_modal = NewProjectModalState::default();
-            self.push_toast(
-                ToastLevel::Success,
-                match self.active_locale() {
-                    crate::i18n::Locale::EnUs => format!("Created project `{display_name}`"),
-                    crate::i18n::Locale::ZhCn => format!("已创建项目「{display_name}」"),
-                },
-                Some(format!("{host}:{remote_path}")),
-            );
             return Ok(id);
         }
 
@@ -450,14 +442,6 @@ impl DesktopStore {
         self.refresh_local_skills();
         self.refresh_db_stats();
         self.new_project_modal = NewProjectModalState::default();
-        self.push_toast(
-            ToastLevel::Success,
-            match self.active_locale() {
-                crate::i18n::Locale::EnUs => format!("Created project `{display_name}`"),
-                crate::i18n::Locale::ZhCn => format!("已创建项目「{display_name}」"),
-            },
-            Some(root_str),
-        );
         Ok(proj_id)
     }
 

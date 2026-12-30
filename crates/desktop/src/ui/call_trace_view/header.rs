@@ -13,13 +13,13 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    CallTraceViewMode, SessionCallTrace, ToastLevel, TraceDisplayOptions, TraceSearchIndex,
+    CallTraceViewMode, SessionCallTrace, TraceDisplayOptions, TraceSearchIndex,
     TraceSourceKind, format_comma_u64, format_duration_compact, format_trace_tokens,
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, icon_button};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_trace_header(
@@ -44,8 +44,6 @@ pub(super) fn render_trace_header(
 ) -> AnyElement {
     let st_refresh = app_state.clone();
     let st_reveal = app_state.clone();
-    let st_copy_path = app_state.clone();
-    let st_copy_id = app_state.clone();
     let st_rail = app_state.clone();
     let st_search = app_state.clone();
     let st_disp = app_state.clone();
@@ -282,8 +280,14 @@ pub(super) fn render_trace_header(
                             )
                             .on_click(move |_, _, cx| {
                                 st_refresh.update(cx, |s, cx| {
-                                    s.store.refresh_call_trace();
-                                    cx.notify();
+                                    if let Some(tid) =
+                                        s.store.trace_inspector.as_ref().map(|t| t.thread_id.clone())
+                                    {
+                                        s.open_call_trace_live(tid, None, cx);
+                                    } else {
+                                        s.store.refresh_call_trace();
+                                        cx.notify();
+                                    }
                                 });
                             }),
                         ),
@@ -360,14 +364,6 @@ pub(super) fn render_trace_header(
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         tid_copy.clone(),
                                     ));
-                                    st_copy_id.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(locale, "Copied session ID", "已复制会话 ID"),
-                                            Some(tid_copy.clone()),
-                                        );
-                                        cx.notify();
-                                    });
                                 })
                                 .child(
                                     div()
@@ -384,41 +380,14 @@ pub(super) fn render_trace_header(
                                 .test_support(),
                         )
                         .child(
-                            h_flex()
-                                .id("trace-view-copy-path")
-                                .cursor_pointer()
-                                .items_center()
-                                .gap_1()
-                                .px_1p5()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .bg(pal.bg_surface)
-                                .hover(|s| s.bg(pal.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        path_for_copy.clone(),
-                                    ));
-                                    st_copy_path.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(locale, "Copied trace path", "已复制轨迹路径"),
-                                            Some(path_for_copy.clone()),
-                                        );
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Copy)
-                                        .size(pal.icon(10.5))
-                                        .text_color(pal.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_secondary)
-                                        .child(tr(locale, "Copy path", "复制路径")),
-                                )
-                                .test_support(),
+                            crate::ui::controls::QuietCopyButton::new(
+                                "trace-view-copy-path",
+                                tr(locale, "Copy path", "复制路径"),
+                                path_for_copy,
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                pal,
+                            ),
                         ),
                 ),
         )

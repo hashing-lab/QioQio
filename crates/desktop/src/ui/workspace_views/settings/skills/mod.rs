@@ -272,15 +272,6 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                             .on_click(move |_, _, cx| {
                                 st_rescan.update(cx, |s, cx| {
                                     s.store.refresh_local_skills();
-                                    let n = s.store.capabilities_ui.skills.len();
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        match locale {
-                                            Locale::ZhCn => format!("已刷新 {n} 个本地与外部 Skill"),
-                                            Locale::EnUs => format!("Refreshed {n} skill(s)"),
-                                        },
-                                        None,
-                                    );
                                     cx.notify();
                                 });
                             }),
@@ -612,14 +603,6 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                                                     &path,
                                                 );
                                                 s.store.primary_mode = PrimaryMode::Workspace;
-                                                s.store.push_toast(
-                                                    ToastLevel::Success,
-                                                    match locale {
-                                                        Locale::ZhCn => format!("已附加 ${name}"),
-                                                        Locale::EnUs => format!("Attached ${name}"),
-                                                    },
-                                                    Some(path),
-                                                );
                                                 cx.notify();
                                             });
                                         }),

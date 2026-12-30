@@ -416,8 +416,9 @@ fn ui_summary_panel_collapse_expand_accordion_and_sqlite_persistence(cx: &mut Te
     });
     ui.render(cx);
 
-    // Compact preview shows first 2 next steps and hides #3/#4 behind `sum-next-expand-toggle`
-    ui.assert_visible(cx, "sum-cur-done-t-live-1");
+    // Compact preview shows first 2 next steps and hides #3/#4 behind `sum-next-expand-toggle`.
+    // Todo status is agent-managed: no manual completion check button on current task.
+    ui.assert_absent(cx, "sum-cur-done-t-live-1");
     ui.assert_visible(cx, "sum-next-t-live-2");
     ui.assert_visible(cx, "sum-next-t-live-3");
     ui.assert_absent(cx, "sum-next-t-live-4");
@@ -1277,11 +1278,11 @@ fn ui_summary_panel_displays_switches_and_persists_live_scenario(cx: &mut TestAp
     ui.assert_visible(cx, "summary-scenario-row");
 }
 
-/// Verifies full Summary Panel Todo checklist UX:
-/// - Checking off pending items moves them into collapsible Completed group (`sum-todo-completed-toggle`)
-/// - Unchecking completed items restores them to Pending, delete (`sum-todo-del-*`) removes items
-/// - All-done state stays visible with green progress bar and `sum-todo-clear-done`
-/// - `/todo` slash commands (`add`, `done`, `clear done`, `clear`) & `replace_all: true` live updates
+/// Verifies Summary Panel Todo UX with agent-managed status & lifecycle:
+/// - Desktop exposes NO manual status-mutation or delete/clear controls
+///   (no checkboxes, complete buttons, promote buttons, row `X` delete, or `Clear` buttons)
+/// - Clicking todo rows and `/todo done|start|rm|clear` must NOT mutate or delete tasks
+/// - Agent `PlanUpdated` transitions move items to Completed / All-done / Cleared states cleanly
 /// - Hiding `Current Task` surfaces active `InProgress` item inline inside Todos (`sum-todo-active-*`)
 #[gpui_kit::test]
 fn ui_summary_panel_todo_checklist_completed_toggle_clear_and_slash_todo(cx: &mut TestAppContext) {
@@ -1343,11 +1344,21 @@ fn ui_summary_panel_todo_checklist_completed_toggle_clear_and_slash_todo(cx: &mu
     ui.assert_visible(cx, "sum-next-td-4");
     ui.assert_visible(cx, "sum-todo-completed-toggle");
     ui.assert_absent(cx, "sum-done-td-1");
+    // No manual status-mutation or delete/clear controls on Desktop todos or current task
+    ui.assert_absent(cx, "sum-cur-done-td-2");
+    ui.assert_absent(cx, "sum-next-toggle-td-3");
+    ui.assert_absent(cx, "sum-next-prom-td-3");
+    ui.assert_absent(cx, "sum-todo-del-td-3");
+    ui.assert_absent(cx, "sum-todo-del-td-4");
+    ui.assert_absent(cx, "sum-todo-clear-done");
 
-    // 2. Expand Completed group -> shows completed item -> click to uncheck back to Pending
+    // 2. Expand Completed group -> completed item is read-only (no uncheck checkbox, no delete button)
     ui.click(cx, "sum-todo-completed-toggle");
     ui.assert_visible(cx, "sum-done-td-1");
-    ui.click(cx, "sum-done-toggle-td-1");
+    ui.assert_absent(cx, "sum-done-toggle-td-1");
+    ui.assert_absent(cx, "sum-todo-del-td-1");
+    ui.click(cx, "sum-done-td-1");
+    ui.click(cx, "sum-next-td-3");
     assert_eq!(
         ui.store_read(cx, |s| s
             .thread_tasks
@@ -1357,61 +1368,90 @@ fn ui_summary_panel_todo_checklist_completed_toggle_clear_and_slash_todo(cx: &mu
             .find(|t| t.id == "td-1")
             .unwrap()
             .status),
+        TaskStepStatus::Completed
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s
+            .thread_tasks
+            .get(&tid)
+            .unwrap()
+            .iter()
+            .find(|t| t.id == "td-3")
+            .unwrap()
+            .status),
         TaskStepStatus::Pending
     );
 
-    // 3. Delete one pending item via inline `x` button
-    ui.click(cx, "sum-todo-del-td-3");
-    assert!(ui.store_read(cx, |s| !s
-        .thread_tasks
-        .get(&tid)
-        .unwrap()
-        .iter()
-        .any(|t| t.id == "td-3")));
-
-    // 4. Hiding Current Task section surfaces InProgress todo inline inside Todos
+    // 3. Hiding Current Task section surfaces InProgress todo inline without manual complete/delete buttons
     ui.store_update(cx, |s| {
         s.config.summary_sections.current_task = false;
     });
     ui.render(cx);
     ui.assert_absent(cx, "summary-sec-task");
     ui.assert_visible(cx, "sum-todo-active-td-2");
+    ui.assert_absent(cx, "sum-todo-active-done-td-2");
 
-    // 5. Complete every remaining item -> Todos section stays visible in all-done mode with Clear button
-    ui.click(cx, "sum-todo-active-done-td-2");
-    ui.click(cx, "sum-next-toggle-td-1");
-    ui.click(cx, "sum-next-toggle-td-4");
+    // 4. Agent runtime marks all items completed -> Todos section stays visible in all-done mode without Clear button
+    ui.store_update(cx, |s| {
+        s.apply_live_turn_event(LiveTurnEvent::PlanUpdated {
+            thread_id: tid.clone(),
+            turn_id: "turn-todo-2".into(),
+            tasks: vec![
+                ThreadTaskItem {
+                    id: "td-1".into(),
+                    thread_id: tid.clone(),
+                    title: "Done step".into(),
+                    status: TaskStepStatus::Completed,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 200,
+                },
+                ThreadTaskItem {
+                    id: "td-2".into(),
+                    thread_id: tid.clone(),
+                    title: "Active step".into(),
+                    status: TaskStepStatus::Completed,
+                    source: TaskSource::NativePlan,
+                    detail: String::new(),
+                    updated_at_ms: 200,
+                },
+                ThreadTaskItem {
+                    id: "td-4".into(),
+                    thread_id: tid.clone(),
+                    title: "Pending step B".into(),
+                    status: TaskStepStatus::Completed,
+                    source: TaskSource::User,
+                    detail: String::new(),
+                    updated_at_ms: 200,
+                },
+            ],
+            milestones: Vec::new(),
+            replace_all: true,
+        });
+    });
+    ui.render(cx);
     ui.assert_visible(cx, "summary-sec-next");
     ui.assert_visible(cx, "sum-done-td-1");
-    ui.assert_visible(cx, "sum-todo-clear-done");
+    ui.assert_visible(cx, "sum-todo-all-done");
+    ui.assert_absent(cx, "sum-todo-clear-done");
 
-    // 6. Click Clear done -> empties completed tasks and hides empty Todos section
-    ui.click(cx, "sum-todo-clear-done");
-    ui.assert_absent(cx, "summary-sec-next");
-    assert!(ui.store_read(cx, |s| s.thread_tasks.get(&tid).is_none_or(Vec::is_empty)));
-
-    // 7. `/todo` slash commands: add, done, clear done, and replace_all clear from runtime
+    // 5. `/todo` slash commands: `add` works; `done`/`start`/`rm`/`clear` must NOT mutate or delete tasks
     ui.app_state.update(cx, |s, cx| {
         s.submit_prompt_and_stream("/todo add Verify todo tool".into(), cx);
-        s.submit_prompt_and_stream("/todo add Capture screenshots".into(), cx);
-        s.submit_prompt_and_stream("/todo done 1".into(), cx);
+        s.submit_prompt_and_stream("/todo done 4".into(), cx);
+        s.submit_prompt_and_stream("/todo start 4".into(), cx);
+        s.submit_prompt_and_stream("/todo rm 1".into(), cx);
+        s.submit_prompt_and_stream("/todo clear done".into(), cx);
+        s.submit_prompt_and_stream("/todo clear".into(), cx);
     });
     ui.render(cx);
     let snap = ui.store_read(cx, |s| s.active_thread_summary().unwrap());
-    assert_eq!(snap.tasks_done, 1);
-    assert_eq!(snap.tasks_total, 2);
-    assert_eq!(snap.completed_todos.len(), 1);
+    assert_eq!(snap.tasks_done, 3);
+    assert_eq!(snap.tasks_total, 4);
+    assert_eq!(snap.completed_todos.len(), 3);
     assert_eq!(snap.next_steps.len(), 1);
 
-    ui.app_state.update(cx, |s, cx| {
-        s.submit_prompt_and_stream("/todo clear done".into(), cx);
-    });
-    ui.render(cx);
-    let snap2 = ui.store_read(cx, |s| s.active_thread_summary().unwrap());
-    assert_eq!(snap2.tasks_total, 1);
-    assert_eq!(snap2.completed_todos.len(), 0);
-
-    // Agent `todo(action="clear")` delivers `replace_all: true` with empty tasks -> clears all
+    // 6. Agent `todo(action="clear")` delivers `replace_all: true` with empty tasks -> clears all
     ui.store_update(cx, |s| {
         s.apply_live_turn_event(LiveTurnEvent::PlanUpdated {
             thread_id: tid.clone(),
@@ -2234,4 +2274,211 @@ fn ui_summary_subagents_clear_old_finished_entries_when_new_subagents_spawn(
 
     ui.assert_absent(cx, running_el);
     ui.assert_visible(cx, new_el);
+}
+
+#[gpui_kit::test]
+fn ui_reply_outline_card_positions_below_summary_jumps_to_headings_and_persists_toggle(
+    cx: &mut TestAppContext,
+) {
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // 1. Empty thread & plain reply without headings render no Outline card.
+    ui.assert_absent(cx, "thread-outline-card");
+    ui.seed_completed_turn(cx, "Quick check", "All checks passed with no headings.");
+    ui.render(cx);
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_absent(cx, "thread-outline-card");
+
+    // 2. Long multi-heading reply renders the Outline card cleanly beneath Summary Card.
+    let mut long_md = String::new();
+    let sections = [
+        ("## Milestone Tokens Recovered", "Recovered S1 and S2 flags across boundary and intranet."),
+        ("## Attack Path", "Step-by-step exploitation trace from external web host into intranet."),
+        ("### Boundary Enumeration", "Enumerated Apache/PHP portal and discovered SQL injection."),
+        ("### Network Pivot", "Used dual-homed foothold to pivot into 10.91.20.20 via SSH."),
+        ("## Remediation", "Parameterize SQL queries and restrict upload handler allowlist."),
+    ];
+    for (heading, lead) in sections {
+        long_md.push_str(heading);
+        long_md.push_str("\n\n");
+        long_md.push_str(lead);
+        long_md.push_str("\n\n");
+        for i in 0..10 {
+            long_md.push_str(&format!(
+                "- Detailed verification evidence item {i}: observed reproducible behavior on target endpoint.\n"
+            ));
+        }
+        long_md.push('\n');
+    }
+    let (_, turn_id) = ui.seed_completed_turn(cx, "Run full security audit", &long_md);
+    // Render twice so BaseTextView markdown layout & heading prepaint canvas bounds settle.
+    ui.render(cx);
+    cx.run_until_parked();
+    ui.render(cx);
+
+    ui.assert_visible(cx, "thread-summary-card");
+    ui.assert_visible(cx, "thread-outline-card");
+    ui.assert_visible(cx, "thread-outline-body");
+    for idx in 0..5 {
+        ui.assert_visible(cx, ElementId::Name(format!("outline-item-{idx}").into()));
+    }
+    ui.assert_absent(cx, "outline-item-5");
+
+    // Geometry: Outline card sits strictly beneath Summary Card, flush-aligned horizontally.
+    let sum_b = ui.bounds(cx, "thread-summary-card");
+    let out_b = ui.bounds(cx, "thread-outline-card");
+    assert!(
+        f32::from(out_b.top()) >= f32::from(sum_b.bottom()) + 4.0,
+        "outline card top ({:?}) must sit below summary card bottom ({:?})",
+        out_b.top(),
+        sum_b.bottom()
+    );
+    assert!(
+        (f32::from(out_b.left()) - f32::from(sum_b.left())).abs() <= 1.5
+            && (f32::from(out_b.size.width) - f32::from(sum_b.size.width)).abs() <= 1.5,
+        "outline card ({out_b:?}) must align width & x with summary card ({sum_b:?})"
+    );
+
+    let scroll_metrics = |cx: &mut TestAppContext| {
+        cx.read_entity(&ui.shell, |shell, _| shell.timeline_scroll_metrics())
+    };
+    let (_, max_y) = scroll_metrics(cx);
+    assert!(max_y > 300.0, "long reply must overflow vertically: max_y={max_y}");
+
+    // 3. Clicking heading #0 jumps upward toward top; clicking heading #3 jumps down below #0.
+    ui.click(cx, "outline-item-0");
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    ui.render(cx);
+    let (off_h0, _) = scroll_metrics(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| s.focused_outline_anchor_key.clone()),
+        Some(format!("{turn_id}:flat:0"))
+    );
+
+    ui.click(cx, "outline-item-3");
+    std::thread::sleep(std::time::Duration::from_millis(260));
+    ui.render(cx);
+    let (off_h3, _) = scroll_metrics(cx);
+    assert!(
+        off_h3 < off_h0 - 80.0,
+        "clicking deeper heading #3 must scroll further down than heading #0 (h0={off_h0}, h3={off_h3})"
+    );
+
+    // 4. Collapsing Outline card hides its list body while keeping header; clicking again restores.
+    ui.click(cx, "outline-collapse-toggle");
+    ui.assert_visible(cx, "thread-outline-card");
+    ui.assert_absent(cx, "thread-outline-body");
+    ui.click(cx, "outline-collapse-toggle");
+    ui.assert_visible(cx, "thread-outline-body");
+
+    // 5. Folding Summary Panel to Pill hides Outline card; expanding back restores it.
+    ui.click(cx, "summary-fold-pill");
+    ui.assert_absent(cx, "thread-outline-card");
+    ui.click(cx, "thread-summary-pill");
+    ui.assert_visible(cx, "thread-outline-card");
+
+    // 6. Toggling Outline off in Summary `...` menu hides it and persists to desktop.toml.
+    ui.click(cx, "summary-more-menu");
+    ui.assert_visible(cx, "ctx-item-sum-sec-toggle-outline");
+    ui.click(cx, "ctx-item-sum-sec-toggle-outline");
+    ui.assert_absent(cx, "thread-outline-card");
+    let cfg_path = ui.store_read(cx, |s| s.config_path.clone());
+    let reloaded = DesktopConfig::load_or_default(&cfg_path).expect("reload config");
+    assert!(!reloaded.summary_sections.outline);
+}
+
+#[gpui_kit::test]
+fn ui_reply_outline_tracks_only_latest_reply_and_excludes_folded_process_notes(
+    cx: &mut TestAppContext,
+) {
+    use qioqio_desktop::domain::{ThinkingBlock, ToolKind, ToolStatus, TurnSegment, WorkLogEntry};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+
+    // Turn 1 has 2 headings -> Outline card appears with 2 items.
+    ui.seed_completed_turn(
+        cx,
+        "First question",
+        "## Turn One Overview\n\nInitial findings.\n\n## Turn One Details\n\nMore notes.",
+    );
+    ui.render(cx);
+    ui.assert_visible(cx, "thread-outline-card");
+    ui.assert_visible(cx, "outline-item-0");
+    ui.assert_visible(cx, "outline-item-1");
+    ui.assert_absent(cx, "outline-item-2");
+
+    // Turn 2 mirrors `th-335e5c2a`: folded thinking/tools/intermediate note + final 2-heading result.
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
+    let final_md = "## Milestone Tokens Recovered\n\n| Milestone | Flag |\n|---|---|\n| S1 | `flag{1}` |\n\n## Attack Path\n\n1. Enumerated target.\n";
+    ui.store_update(cx, |s| {
+        let tl = s.timelines.get_mut(&tid).unwrap();
+        tl.push(TimelineItem::UserMessage {
+            id: "u-th-like".into(),
+            text: "Conduct benchmark evaluation".into(),
+            timestamp: "2026-12-29T07:19:48Z".into(),
+            chips: vec![],
+            target_member_handles: vec![],
+        });
+        tl.push(TimelineItem::AssistantTurn {
+            id: "turn-th-like".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            agent_backend: None,
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: vec![WorkLogEntry {
+                id: "call-1".into(),
+                kind: ToolKind::Bash,
+                status: ToolStatus::Success,
+                title: "Bash".into(),
+                target: "curl http://127.0.0.1:8082".into(),
+                duration_ms: 80,
+                summary: String::new(),
+                detail_output: String::new(),
+                expanded: false,
+                diff_stats: None,
+                delegated_agent: None,
+            }],
+            work_log_collapsed: true,
+            markdown: final_md.into(),
+            segments: vec![
+                TurnSegment::Thinking(ThinkingBlock {
+                    text: "Enumerating boundary host".into(),
+                    duration_ms: 300,
+                    expanded: false,
+                    is_active: false,
+                }),
+                TurnSegment::ToolGroup {
+                    id: "tg-1".into(),
+                    entry_ids: vec!["call-1".into()],
+                    collapsed: true,
+                },
+                TurnSegment::Markdown {
+                    id: "md-mid".into(),
+                    text: "## Intermediate Folded Note\n\nExcluded from final outline.".into(),
+                },
+                TurnSegment::Markdown {
+                    id: "md-final".into(),
+                    text: final_md.into(),
+                },
+            ],
+            is_streaming: false,
+            duration_ms: 5000,
+            tokens_in: 1200,
+            tokens_out: 300,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+    });
+    ui.render(cx);
+
+    ui.assert_visible(cx, "thread-outline-card");
+    ui.assert_visible(cx, "outline-item-0");
+    ui.assert_visible(cx, "outline-item-1");
+    ui.assert_absent(cx, "outline-item-2");
+
+    // Turn 3 has plain prose with no headings -> latest-reply outline hides cleanly.
+    ui.seed_completed_turn(cx, "Thanks!", "You're welcome.");
+    ui.render(cx);
+    ui.assert_absent(cx, "thread-outline-card");
 }

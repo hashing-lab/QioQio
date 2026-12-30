@@ -7,8 +7,8 @@ use uuid::Uuid;
 
 use crate::domain::{
     LiveViewEntry, LiveViewHealth, LiveViewId, LiveViewSource, OpenWebTabMode, RightDockTab,
-    ToastLevel, WebUrlError, is_loopback_http_url, normalize_live_view_url,
-    parse_user_live_view_input,
+    ToastLevel, WebTabId, WebUrlError, is_loopback_http_url, live_view_origin_key,
+    normalize_live_view_url, parse_user_live_view_input,
 };
 use crate::i18n::tr;
 use crate::state::live_turn::{
@@ -20,15 +20,39 @@ use super::*;
 
 const LIVE_VIEW_PROBE_INTERVAL_MS: i64 = 10_000;
 const LIVE_VIEW_PROBE_MAX_BYTES: usize = 64 * 1024;
+/// Delay before a passive `AutoDiscovered` Live View (never pinned/clicked by the user)
+/// automatically closes so transient URLs encountered during a run do not accumulate.
+pub const AUTO_DISCOVERED_LIVE_VIEW_IDLE_TTL_MS: i64 = 45_000;
+/// Faster auto-close delay once an `AutoDiscovered` endpoint stops responding (`Offline`).
+pub const AUTO_DISCOVERED_LIVE_VIEW_OFFLINE_TTL_MS: i64 = 15_000;
+/// Cap on simultaneous `AutoDiscovered` origins per thread (oldest evicted first).
+pub const MAX_AUTO_DISCOVERED_LIVE_VIEWS_PER_THREAD: usize = 3;
 
 impl DesktopStore {
     pub(super) fn restore_live_views_from_db(&mut self) {
         let Ok(entries) = self.db.load_all_live_views() else {
             return;
         };
+        let mut seen_auto_origins: HashMap<(String, String), (LiveViewId, i64)> = HashMap::new();
         for entry in entries {
+            if entry.source == LiveViewSource::AutoDiscovered
+                && let Some(origin) = live_view_origin_key(&entry.url)
+            {
+                let key = (entry.thread_id.clone(), origin);
+                if let Some((prev_id, prev_ts)) = seen_auto_origins.get(&key).cloned() {
+                    if entry.updated_at_ms > prev_ts {
+                        self.live_views.remove(&prev_id);
+                        let _ = self.db.delete_live_view(&prev_id);
+                    } else {
+                        let _ = self.db.delete_live_view(&entry.id);
+                        continue;
+                    }
+                }
+                seen_auto_origins.insert(key, (entry.id.clone(), entry.updated_at_ms));
+            }
             self.live_views.insert(entry.id.clone(), entry);
         }
+        self.prune_expired_auto_live_views(Utc::now().timestamp_millis());
     }
 
     #[must_use]
@@ -79,16 +103,31 @@ impl DesktopStore {
             .unwrap_or(0)
     }
 
-    pub(crate) fn mirror_thread_live_views_to_session(&self, thread_id: &str) {
+    pub(crate) fn is_live_view_dismissed(&self, thread_id: &str, url: &str) -> bool {
+        let Some(dismissed) = self.dismissed_live_view_urls.get(thread_id) else {
+            return false;
+        };
+        let norm = normalize_live_view_url(url).unwrap_or_else(|_| url.to_owned());
+        if dismissed.contains(&norm) {
+            return true;
+        }
+        live_view_origin_key(&norm).is_some_and(|origin| dismissed.contains(&origin))
+    }
+
+    pub(crate) fn mirror_thread_live_views_to_session(&mut self, thread_id: &str) {
         if self.config.use_in_memory_db {
             return;
         }
         let dir = self.thread_session_dir(thread_id);
         let entries = self.live_views_for_thread(thread_id);
         save_session_live_views(&dir, &entries);
+        if let Some(mtime) = session_live_views_mtime_ms(&dir) {
+            self.session_live_views_mtime_ms
+                .insert(thread_id.to_owned(), mtime);
+        }
     }
 
-    fn open_web_tab_for_live_view(&mut self, entry: &LiveViewEntry) {
+    fn open_web_tab_for_live_view(&mut self, entry: &LiveViewEntry) -> Option<(WebTabId, bool)> {
         let existing_id = self
             .web_tabs
             .values()
@@ -106,15 +145,46 @@ impl DesktopStore {
                 let _ = self.db.upsert_web_tab(tab);
             }
             self.activate_web_tab(&tab_id);
+            return Some((tab_id, false));
+        }
+        let before_count = self.web_tabs.len();
+        if let Ok(tab_id) = self.open_web_url(&entry.url, OpenWebTabMode::ReuseMatchingUrl) {
+            let created_new = self.web_tabs.len() > before_count;
+            if let Some(tab) = self.web_tabs.get_mut(&tab_id)
+                && !entry.is_fallback_title()
+                && tab_has_fallback_title(tab)
+            {
+                tab.title = entry.display_title().to_owned();
+                let _ = self.db.upsert_web_tab(tab);
+            }
+            return Some((tab_id, created_new));
+        }
+        None
+    }
+
+    fn evict_excess_auto_live_views(&mut self, thread_id: &str, keep_id: &str) {
+        let mut auto_entries: Vec<(LiveViewId, i64)> = self
+            .live_views
+            .values()
+            .filter(|v| {
+                v.thread_id == thread_id
+                    && v.source == LiveViewSource::AutoDiscovered
+                    && v.id != keep_id
+            })
+            .map(|v| (v.id.clone(), v.updated_at_ms))
+            .collect();
+        let allowed_others = MAX_AUTO_DISCOVERED_LIVE_VIEWS_PER_THREAD.saturating_sub(1);
+        if auto_entries.len() <= allowed_others {
             return;
         }
-        if let Ok(tab_id) = self.open_web_url(&entry.url, OpenWebTabMode::ReuseMatchingUrl)
-            && let Some(tab) = self.web_tabs.get_mut(&tab_id)
-            && !entry.is_fallback_title()
-            && tab_has_fallback_title(tab)
-        {
-            tab.title = entry.display_title().to_owned();
-            let _ = self.db.upsert_web_tab(tab);
+        auto_entries.sort_by_key(|(_, ts)| *ts);
+        let to_evict = auto_entries.len() - allowed_others;
+        for (evict_id, _) in auto_entries.into_iter().take(to_evict) {
+            self.live_views.remove(&evict_id);
+            let _ = self.db.delete_live_view(&evict_id);
+            if let Some(tab_id) = self.auto_opened_live_view_tabs.remove(&evict_id) {
+                self.close_web_tab(&tab_id);
+            }
         }
     }
 
@@ -132,10 +202,14 @@ impl DesktopStore {
         open_hint: Option<bool>,
     ) -> Result<(LiveViewEntry, bool), WebUrlError> {
         let normalized_url = normalize_live_view_url(raw_url)?;
+        let origin_key = live_view_origin_key(&normalized_url);
         if source != LiveViewSource::AutoDiscovered
             && let Some(dismissed) = self.dismissed_live_view_urls.get_mut(thread_id)
         {
             dismissed.remove(&normalized_url);
+            if let Some(ref ok) = origin_key {
+                dismissed.remove(ok);
+            }
         }
 
         let clean_title = title.map(str::trim).filter(|s| !s.is_empty());
@@ -147,11 +221,22 @@ impl DesktopStore {
             .live_views
             .values()
             .find(|v| v.thread_id == thread_id && v.url == normalized_url)
+            .or_else(|| {
+                if source != LiveViewSource::AutoDiscovered {
+                    return None;
+                }
+                let ok = origin_key.as_deref()?;
+                self.live_views.values().find(|v| {
+                    v.thread_id == thread_id && live_view_origin_key(&v.url).as_deref() == Some(ok)
+                })
+            })
             .map(|v| v.id.clone());
 
         let entry = if let Some(id) = existing_id {
             let existing = self.live_views.get_mut(&id).expect("existing live view");
-            existing.updated_at_ms = now_ms;
+            if source != LiveViewSource::AutoDiscovered {
+                existing.updated_at_ms = now_ms;
+            }
             if let Some(t) = clean_title
                 && (matches!(source, LiveViewSource::Agent | LiveViewSource::User)
                     || existing.is_fallback_title())
@@ -163,6 +248,7 @@ impl DesktopStore {
             }
             if source != LiveViewSource::AutoDiscovered {
                 existing.source = source;
+                self.auto_opened_live_view_tabs.remove(&id);
             }
             if initial_health != LiveViewHealth::Unknown {
                 existing.health = initial_health;
@@ -196,7 +282,10 @@ impl DesktopStore {
                 },
             };
             let _ = self.db.upsert_live_view(&entry);
-            self.live_views.insert(id, entry.clone());
+            self.live_views.insert(id.clone(), entry.clone());
+            if source == LiveViewSource::AutoDiscovered {
+                self.evict_excess_auto_live_views(thread_id, &id);
+            }
             entry
         };
 
@@ -210,8 +299,13 @@ impl DesktopStore {
                         && was_empty_for_thread
                 }
             };
-        if should_open {
-            self.open_web_tab_for_live_view(&entry);
+        if should_open
+            && let Some((tab_id, created_new)) = self.open_web_tab_for_live_view(&entry)
+            && source == LiveViewSource::AutoDiscovered
+            && created_new
+        {
+            self.auto_opened_live_view_tabs
+                .insert(entry.id.clone(), tab_id);
         }
         Ok((entry, should_open))
     }
@@ -294,19 +388,76 @@ impl DesktopStore {
         let Some(removed) = self.live_views.remove(view_id) else {
             return false;
         };
+        self.auto_opened_live_view_tabs.remove(view_id);
         let _ = self.db.delete_live_view(view_id);
-        self.dismissed_live_view_urls
+        let dismissed = self
+            .dismissed_live_view_urls
             .entry(removed.thread_id.clone())
-            .or_default()
-            .insert(removed.url);
+            .or_default();
+        if removed.source == LiveViewSource::AutoDiscovered
+            && let Some(origin) = live_view_origin_key(&removed.url)
+        {
+            dismissed.insert(origin);
+        }
+        dismissed.insert(removed.url);
         self.mirror_thread_live_views_to_session(&removed.thread_id);
         true
     }
 
+    /// Auto-closes expired passive `AutoDiscovered` Live Views (and any right-dock Web tab
+    /// they auto-opened) once their delay elapses, leaving explicit `User` and `Agent` views intact.
+    pub fn prune_expired_auto_live_views(&mut self, now_ms: i64) -> usize {
+        let expired: Vec<(LiveViewId, ThreadId)> = self
+            .live_views
+            .values()
+            .filter(|v| {
+                if v.source != LiveViewSource::AutoDiscovered {
+                    return false;
+                }
+                let ttl_ms = if v.health == LiveViewHealth::Offline {
+                    AUTO_DISCOVERED_LIVE_VIEW_OFFLINE_TTL_MS
+                } else {
+                    AUTO_DISCOVERED_LIVE_VIEW_IDLE_TTL_MS
+                };
+                if now_ms.saturating_sub(v.updated_at_ms) < ttl_ms {
+                    return false;
+                }
+                // Preserve if the user is currently viewing it in a tab they explicitly opened/navigated.
+                if self.is_live_view_currently_viewing(v)
+                    && !self.auto_opened_live_view_tabs.contains_key(&v.id)
+                {
+                    return false;
+                }
+                true
+            })
+            .map(|v| (v.id.clone(), v.thread_id.clone()))
+            .collect();
+
+        if expired.is_empty() {
+            return 0;
+        }
+
+        let mut affected_threads: HashSet<ThreadId> = HashSet::new();
+        for (id, tid) in &expired {
+            self.live_views.remove(id);
+            let _ = self.db.delete_live_view(id);
+            if let Some(tab_id) = self.auto_opened_live_view_tabs.remove(id) {
+                self.close_web_tab(&tab_id);
+            }
+            affected_threads.insert(tid.clone());
+        }
+        for tid in affected_threads {
+            self.mirror_thread_live_views_to_session(&tid);
+        }
+        expired.len()
+    }
+
     /// Opens or focuses the Live View inside the right-dock Web panel; clicking the
     /// currently visible Live View collapses the right dock while preserving the entry.
+    /// Explicitly clicking an `AutoDiscovered` Live View to open it pins it as `User`
+    /// so delayed auto-close will not dismiss a view the user chose to inspect.
     pub fn toggle_live_view_in_web_dock(&mut self, view_id: &str) -> bool {
-        let Some(entry) = self.live_views.get(view_id).cloned() else {
+        let Some(mut entry) = self.live_views.get(view_id).cloned() else {
             return false;
         };
         if self.is_live_view_currently_viewing(&entry) {
@@ -314,6 +465,17 @@ impl DesktopStore {
             self.web_expanded = false;
             false
         } else {
+            if entry.source == LiveViewSource::AutoDiscovered {
+                entry.source = LiveViewSource::User;
+                entry.updated_at_ms = Utc::now().timestamp_millis();
+                if let Some(stored) = self.live_views.get_mut(view_id) {
+                    stored.source = LiveViewSource::User;
+                    stored.updated_at_ms = entry.updated_at_ms;
+                }
+                self.auto_opened_live_view_tabs.remove(view_id);
+                let _ = self.db.upsert_live_view(&entry);
+                self.mirror_thread_live_views_to_session(&entry.thread_id);
+            }
             self.open_web_tab_for_live_view(&entry);
             true
         }
@@ -355,18 +517,17 @@ impl DesktopStore {
         let Ok(norm) = normalize_live_view_url(url) else {
             return;
         };
-        if self
-            .dismissed_live_view_urls
-            .get(thread_id)
-            .is_some_and(|set| set.contains(&norm))
-        {
+        if self.is_live_view_dismissed(thread_id, &norm) {
             return;
         }
-        if self
-            .live_views
-            .values()
-            .any(|v| v.thread_id == thread_id && v.url == norm)
-        {
+        let origin_key = live_view_origin_key(&norm);
+        if self.live_views.values().any(|v| {
+            v.thread_id == thread_id
+                && (v.url == norm
+                    || origin_key
+                        .as_deref()
+                        .is_some_and(|ok| live_view_origin_key(&v.url).as_deref() == Some(ok)))
+        }) {
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
@@ -377,7 +538,7 @@ impl DesktopStore {
             title: title.map(str::trim).unwrap_or_default().to_owned(),
             subtitle: String::new(),
             url: norm,
-            source: LiveViewSource::AutoDiscovered,
+            source: LiveViewSource::User,
             position: self.next_live_view_position(thread_id),
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
@@ -390,14 +551,24 @@ impl DesktopStore {
     }
 
     pub(crate) fn delete_live_views_for_thread(&mut self, thread_id: &str) {
+        let removed_ids: Vec<LiveViewId> = self
+            .live_views
+            .iter()
+            .filter(|(_, v)| v.thread_id == thread_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for id in &removed_ids {
+            self.auto_opened_live_view_tabs.remove(id);
+        }
         self.live_views.retain(|_, v| v.thread_id != thread_id);
         self.dismissed_live_view_urls.remove(thread_id);
+        self.auto_opened_web_urls.remove(thread_id);
         self.session_live_views_mtime_ms.remove(thread_id);
         let _ = self.db.delete_live_views_for_thread(thread_id);
     }
 
     /// Merges any new/updated entries written to `<session_dir>/live_views.json` by an external
-    /// tool or CLI process without overriding local dismissals.
+    /// tool or CLI process without overriding local dismissals or resurrecting expired auto views.
     pub fn sync_session_live_views_if_changed(&mut self, thread_id: &str) {
         if self.config.use_in_memory_db {
             return;
@@ -411,14 +582,15 @@ impl DesktopStore {
         }
         self.session_live_views_mtime_ms
             .insert(thread_id.to_owned(), mtime);
+        let now_ms = Utc::now().timestamp_millis();
         let loaded = load_session_live_views(thread_id, &dir);
-        let dismissed: HashSet<String> = self
-            .dismissed_live_view_urls
-            .get(thread_id)
-            .cloned()
-            .unwrap_or_default();
         for item in loaded {
-            if dismissed.contains(&item.url) {
+            if self.is_live_view_dismissed(thread_id, &item.url) {
+                continue;
+            }
+            if item.source == LiveViewSource::AutoDiscovered
+                && now_ms.saturating_sub(item.updated_at_ms) >= AUTO_DISCOVERED_LIVE_VIEW_IDLE_TTL_MS
+            {
                 continue;
             }
             let _ = self.register_live_view_for_thread(
@@ -626,12 +798,14 @@ impl AppState {
                             && entry.title != t
                         {
                             entry.title = t;
-                            entry.updated_at_ms = checked_ms;
                             let cloned = entry.clone();
                             let _ = this.store.db.upsert_live_view(&cloned);
                             changed = true;
                         }
                     }
+                }
+                if this.store.prune_expired_auto_live_views(checked_ms) > 0 {
+                    changed = true;
                 }
                 if changed {
                     cx.notify();
@@ -817,5 +991,142 @@ mod tests {
         assert_eq!(loaded[0].title, "Disk Monitor");
         assert_eq!(loaded[0].subtitle, "Persisted via file");
         assert_eq!(loaded[0].url, "http://127.0.0.1:7070/");
+    }
+
+    #[test]
+    fn auto_discovered_live_views_dedup_by_origin_cap_and_auto_close_after_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = test_store(&dir);
+        let tid = store.active_thread_id.clone().unwrap();
+
+        // 1. Multiple subpaths & loopback aliases on the same port deduplicate into 1 entry.
+        let (v1, opened) = store
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:8082/",
+                Some("Portal"),
+                None,
+                LiveViewSource::AutoDiscovered,
+                LiveViewHealth::Online,
+                None,
+            )
+            .unwrap();
+        assert!(opened);
+        assert!(store.right_dock_open);
+        assert_eq!(store.active_thread_web_tabs().len(), 1);
+
+        let (v1_dup_a, _) = store
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:8082/login.php",
+                None,
+                None,
+                LiveViewSource::AutoDiscovered,
+                LiveViewHealth::Online,
+                None,
+            )
+            .unwrap();
+        let (v1_dup_b, _) = store
+            .register_live_view_for_thread(
+                &tid,
+                "http://localhost:8082/admin/upload.php",
+                None,
+                None,
+                LiveViewSource::AutoDiscovered,
+                LiveViewHealth::Online,
+                None,
+            )
+            .unwrap();
+        assert_eq!(v1_dup_a.id, v1.id);
+        assert_eq!(v1_dup_b.id, v1.id);
+        assert_eq!(store.active_thread_live_views().len(), 1);
+
+        // 2. Before TTL delay, auto-discovered entry stays open.
+        assert_eq!(
+            store.prune_expired_auto_live_views(v1.updated_at_ms + AUTO_DISCOVERED_LIVE_VIEW_IDLE_TTL_MS - 1),
+            0
+        );
+        assert_eq!(store.active_thread_live_views().len(), 1);
+
+        // 3. After TTL delay, auto-discovered entry AND its auto-opened Web tab close cleanly.
+        assert_eq!(
+            store.prune_expired_auto_live_views(v1.updated_at_ms + AUTO_DISCOVERED_LIVE_VIEW_IDLE_TTL_MS),
+            1
+        );
+        assert!(store.active_thread_live_views().is_empty());
+        assert!(store.active_thread_web_tabs().is_empty());
+        assert!(!store.right_dock_open);
+
+        // 4. Offline auto-discovered entry closes on the shorter offline delay,
+        //    while explicit Agent / User-pinned views never auto-close.
+        let (agent_v, _) = store
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:8788/",
+                Some("Run Monitor"),
+                None,
+                LiveViewSource::Agent,
+                LiveViewHealth::Online,
+                Some(false),
+            )
+            .unwrap();
+        let (offline_auto, _) = store
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:9001/",
+                None,
+                None,
+                LiveViewSource::AutoDiscovered,
+                LiveViewHealth::Offline,
+                Some(false),
+            )
+            .unwrap();
+        let (pinned_auto, _) = store
+            .register_live_view_for_thread(
+                &tid,
+                "http://127.0.0.1:9002/",
+                None,
+                None,
+                LiveViewSource::AutoDiscovered,
+                LiveViewHealth::Online,
+                Some(false),
+            )
+            .unwrap();
+        // Clicking the auto-discovered entry in Summary Panel promotes/pins it to User.
+        assert!(store.toggle_live_view_in_web_dock(&pinned_auto.id));
+        assert_eq!(
+            store.live_views.get(&pinned_auto.id).unwrap().source,
+            LiveViewSource::User
+        );
+
+        let far_future = offline_auto.updated_at_ms + AUTO_DISCOVERED_LIVE_VIEW_OFFLINE_TTL_MS;
+        assert_eq!(store.prune_expired_auto_live_views(far_future), 1);
+        assert!(!store.live_views.contains_key(&offline_auto.id));
+        assert!(store.live_views.contains_key(&agent_v.id));
+        assert!(store.live_views.contains_key(&pinned_auto.id));
+
+        // 5. Concurrent auto-discovered origins are capped at MAX_AUTO_DISCOVERED_LIVE_VIEWS_PER_THREAD.
+        for port in [9101, 9102, 9103, 9104] {
+            let (entry, _) = store
+                .register_live_view_for_thread(
+                    &tid,
+                    &format!("http://127.0.0.1:{port}/"),
+                    None,
+                    None,
+                    LiveViewSource::AutoDiscovered,
+                    LiveViewHealth::Online,
+                    Some(false),
+                )
+                .unwrap();
+            if let Some(stored) = store.live_views.get_mut(&entry.id) {
+                stored.updated_at_ms = i64::from(port);
+            }
+        }
+        let auto_count = store
+            .active_thread_live_views()
+            .into_iter()
+            .filter(|v| v.source == LiveViewSource::AutoDiscovered)
+            .count();
+        assert_eq!(auto_count, MAX_AUTO_DISCOVERED_LIVE_VIEWS_PER_THREAD);
     }
 }

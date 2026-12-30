@@ -122,7 +122,7 @@ pub fn render_surface_picker(
                                             s.refresh_local_blackboard(cx);
                                         }
                                         "fact-cloud" => {
-                                            s.store.open_fact_cloud_dock();
+                                            s.open_fact_cloud_dock_live(cx);
                                         }
                                         "research" => {
                                             s.store.open_research_panel(None);

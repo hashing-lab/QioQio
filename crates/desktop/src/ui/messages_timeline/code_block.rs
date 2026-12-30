@@ -176,7 +176,6 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
     let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
     let rendered =
         path_links::rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
-    let st_tbl = app_state.clone();
     let st_link = app_state.clone();
     let pal = *palette;
     let tip_root = project_root.map(str::to_owned);
@@ -246,42 +245,15 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
         })
         .table_actions(move |table: &TableData, _, _| {
             let md = table.markdown.clone();
-            let st_cp = st_tbl.clone();
             h_flex().w_full().justify_end().child(
-                h_flex()
-                    .id("copy-table-btn")
-                    .cursor_pointer()
-                    .h(px(22.0))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .rounded_md()
-                    .hover(move |s| s.bg(pal.bg_row_hover))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
-                        st_cp.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied table", "已复制表格"),
-                                None,
-                            );
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(LucideIcon::Copy)
-                            .size(pal.icon(11.0))
-                            .text_color(pal.text_muted),
-                    )
-                    .child(
-                        inline_label(
-                            tr(locale, "Copy table", "复制表格"),
-                            pal.fonts.micro,
-                            &pal,
-                        )
-                        .text_color(pal.text_muted),
-                    )
-                    .test_support(),
+                crate::ui::controls::QuietCopyButton::new(
+                    "copy-table-btn",
+                    tr(locale, "Copy table", "复制表格"),
+                    md,
+                    ControlTone::Ghost,
+                    ControlSize::Compact,
+                    &pal,
+                ),
             )
         })
 }
@@ -318,7 +290,6 @@ pub(crate) fn render_searchable_markdown_chunk(
         window,
         cx,
     );
-    let st_tbl = app_state.clone();
     let st_link = app_state.clone();
     let pal = *palette;
     let tip_root = project_root.map(str::to_owned);
@@ -391,42 +362,15 @@ pub(crate) fn render_searchable_markdown_chunk(
         })
         .table_actions(move |table: &TableData, _, _| {
             let md = table.markdown.clone();
-            let st_cp = st_tbl.clone();
             h_flex().w_full().justify_end().child(
-                h_flex()
-                    .id("copy-table-btn")
-                    .cursor_pointer()
-                    .h(px(22.0))
-                    .px_2()
-                    .gap_1()
-                    .items_center()
-                    .rounded_md()
-                    .hover(move |s| s.bg(pal.bg_row_hover))
-                    .on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
-                        st_cp.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied table", "已复制表格"),
-                                None,
-                            );
-                            cx.notify();
-                        });
-                    })
-                    .child(
-                        Icon::new(LucideIcon::Copy)
-                            .size(pal.icon(11.0))
-                            .text_color(pal.text_muted),
-                    )
-                    .child(
-                        inline_label(
-                            tr(locale, "Copy table", "复制表格"),
-                            pal.fonts.micro,
-                            &pal,
-                        )
-                        .text_color(pal.text_muted),
-                    )
-                    .test_support(),
+                crate::ui::controls::QuietCopyButton::new(
+                    "copy-table-btn",
+                    tr(locale, "Copy table", "复制表格"),
+                    md,
+                    ControlTone::Ghost,
+                    ControlSize::Compact,
+                    &pal,
+                ),
             )
         })
 }
@@ -499,6 +443,13 @@ fn handle_markdown_link_click(
         .store
         .active_workdir()
         .map(|p| p.to_string_lossy().into_owned())
+        .or_else(|| {
+            app_state
+                .read(cx)
+                .store
+                .active_remote_ssh_target()
+                .map(|(_, wd)| wd)
+        })
         .or_else(|| click_root.map(str::to_owned));
     if let Some(target) =
         path_links::parse_workspace_link_url(url, active_root.as_deref(), &workspace_files_snap)
@@ -510,14 +461,12 @@ fn handle_markdown_link_click(
                     line_ranges,
                     ..
                 } => {
-                    s.store
-                        .open_file_tree_preview_with_lines(&rel_path, &line_ranges);
+                    s.open_file_preview_live(&rel_path, &line_ranges, cx);
                 }
                 path_links::WorkspacePathTarget::Directory { rel_dir } => {
-                    s.store.open_directory_in_file_tree(&rel_dir);
+                    s.expand_remote_dir_live(rel_dir, true, cx);
                 }
             }
-            cx.notify();
         });
         return;
     }
@@ -528,7 +477,6 @@ fn handle_markdown_link_click(
                 let st_web = app_state.clone();
                 let url_web = url.to_owned();
                 let url_sys = url.to_owned();
-                let st_copy = app_state.clone();
                 let url_copy = url.to_owned();
                 let menu = ContextMenuBuilder::new("markdown-link-menu")
                     .item(
@@ -559,14 +507,6 @@ fn handle_markdown_link_click(
                         Some(LucideIcon::Copy),
                         move |_, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(url_copy.clone()));
-                            st_copy.update(cx, |s, cx| {
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    tr(locale, "Copied URL", "已复制链接"),
-                                    None,
-                                );
-                                cx.notify();
-                            });
                         },
                     );
                 open_context_menu(app_state, ev.position(), menu, window, cx);

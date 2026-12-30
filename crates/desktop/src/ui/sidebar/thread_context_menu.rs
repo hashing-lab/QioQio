@@ -3,7 +3,6 @@ use crate::ui::thread_confirmation::{ThreadAction, confirm_thread_action, reques
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::{App, ClipboardItem, Entity, Pixels, Point, Window};
 
-use crate::domain::ToastLevel;
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, ThreadCopyTargets};
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
@@ -21,10 +20,7 @@ fn append_copy_items(
     let trace_path = targets.trace_path.display().to_string();
     let session_id = targets.session_id.clone();
 
-    let st_proj = app_state.clone();
-    let st_sess = app_state.clone();
-    let st_log = app_state.clone();
-    let st_trace = app_state.clone();
+    let _ = app_state;
 
     builder
         .item_full(
@@ -40,14 +36,6 @@ fn append_copy_items(
                     return;
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
-                st_proj.update(cx, |s, cx| {
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        tr(locale, "Copied project path", "已复制项目路径"),
-                        Some(path.clone()),
-                    );
-                    cx.notify();
-                });
             },
         )
         .item(
@@ -56,14 +44,6 @@ fn append_copy_items(
             Some(LucideIcon::FolderOpen),
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(session_path.clone()));
-                st_sess.update(cx, |s, cx| {
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        tr(locale, "Copied session path", "已复制会话路径"),
-                        Some(session_path.clone()),
-                    );
-                    cx.notify();
-                });
             },
         )
         .item(
@@ -72,14 +52,6 @@ fn append_copy_items(
             Some(LucideIcon::FileText),
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(log_path.clone()));
-                st_log.update(cx, |s, cx| {
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        tr(locale, "Copied log path", "已复制日志路径"),
-                        Some(log_path.clone()),
-                    );
-                    cx.notify();
-                });
             },
         )
         .item(
@@ -97,14 +69,6 @@ fn append_copy_items(
             Some(LucideIcon::Activity),
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(trace_path.clone()));
-                st_trace.update(cx, |s, cx| {
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        tr(locale, "Copied call trace path", "已复制轨迹路径"),
-                        Some(trace_path.clone()),
-                    );
-                    cx.notify();
-                });
             },
         )
 }
@@ -235,8 +199,7 @@ pub(super) fn build_thread_context_menu(
             move |_, cx| {
                 let id = id_trace.clone();
                 st_trace.update(cx, |s, cx| {
-                    s.store.open_call_trace_for_thread(id, timeline_scroll_y);
-                    cx.notify();
+                    s.open_call_trace_live(id, Some(timeline_scroll_y), cx);
                 });
             },
         )

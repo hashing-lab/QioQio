@@ -60,8 +60,7 @@ pub(super) fn render_fact_card(
         .on_click(move |_, _, cx| {
             let id = fact_id.clone();
             st_sel.update(cx, |s, cx| {
-                s.store.select_fact_cloud_fact(Some(id));
-                cx.notify();
+                s.select_fact_cloud_fact_live(Some(id), cx);
             });
         })
         .child(
@@ -82,26 +81,22 @@ pub(super) fn render_fact_card(
         .when_some(fact.untested_gap.clone(), |col, gap| {
             col.child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(pal.warning_soft)
-                    .border_1()
-                    .border_color(pal.warning.opacity(0.32))
+                    .pl_2()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(pal.warning.opacity(0.6))
                     .text_size(pal.fonts.micro)
-                    .text_color(pal.warning)
+                    .text_color(pal.text_secondary)
                     .child(format!("untested_gap: {gap}")),
             )
         })
         .when_some(drift, |col, warn| {
             col.child(
                 div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(pal.danger_soft)
-                    .border_1()
-                    .border_color(pal.danger.opacity(0.35))
+                    .pl_2()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(pal.danger)
                     .font_family(pal.mono_font_family)
                     .text_size(pal.fonts.micro)
                     .text_color(pal.danger)
@@ -111,32 +106,41 @@ pub(super) fn render_fact_card(
         .child(
             h_flex()
                 .w_full()
-                .gap_1()
+                .gap_1p5()
+                .items_center()
                 .flex_wrap()
                 .pt_0p5()
-                .child(badge_pill(&fact.vault, pal.text_secondary, pal.bg_canvas, &pal))
-                .child(badge_pill(
-                    fact.kind.as_str(),
-                    pal.accent,
-                    pal.accent_soft,
-                    &pal,
-                ))
-                .child(badge_pill(
-                    fact.verification_status.as_str(),
-                    status_fg,
-                    pal.bg_canvas,
-                    &pal,
-                ))
+                .child(
+                    div()
+                        .font_family(pal.mono_font_family)
+                        .text_size(pal.fonts.micro)
+                        .text_color(pal.text_muted)
+                        .child(format!("{} · {}", fact.vault, fact.kind.as_str())),
+                )
+                .child(
+                    div()
+                        .font_family(pal.mono_font_family)
+                        .text_size(pal.fonts.micro)
+                        .text_color(status_fg)
+                        .child(fact.verification_status.as_str().to_owned()),
+                )
                 .when(is_staged, |row| {
-                    row.child(badge_pill(
-                        tr(locale, "staged", "待审"),
-                        pal.warning,
-                        pal.warning_soft,
-                        &pal,
-                    ))
+                    row.child(
+                        div()
+                            .text_size(pal.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(pal.warning)
+                            .child(format!("· {}", tr(locale, "staged", "待审"))),
+                    )
                 })
                 .when(is_contested, |row| {
-                    row.child(badge_pill("CONTESTED", pal.danger, pal.danger_soft, &pal))
+                    row.child(
+                        div()
+                            .text_size(pal.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(pal.danger)
+                            .child(format!("· {}", tr(locale, "contested", "争议"))),
+                    )
                 }),
         )
         .when(!fact.surface.trim().is_empty(), |col| {
@@ -150,21 +154,6 @@ pub(super) fn render_fact_card(
             )
         })
         .test_support()
-        .into_any_element()
-}
-
-fn badge_pill(text: &str, fg: Hsla, bg: Hsla, pal: &DesktopPalette) -> AnyElement {
-    div()
-        .px_1p5()
-        .py(px(1.0))
-        .rounded_sm()
-        .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.28))
-        .font_family(pal.mono_font_family)
-        .text_size(pal.fonts.micro)
-        .text_color(fg)
-        .child(text.to_owned())
         .into_any_element()
 }
 
@@ -186,16 +175,7 @@ fn render_board_column(
         .id(id)
         .when(compact, gpui_kit::Styled::w_full)
         .when(!compact, |el| el.flex_1().min_w(px(250.0)))
-        .p_2p5()
         .gap_2()
-        .rounded_xl()
-        .bg(if compact {
-            pal.bg_canvas
-        } else {
-            pal.bg_sidebar
-        })
-        .border_1()
-        .border_color(pal.border_subtle)
         .child(
             h_flex()
                 .w_full()
@@ -205,18 +185,26 @@ fn render_board_column(
                 .border_b_1()
                 .border_color(pal.border_subtle)
                 .child(
-                    div()
-                        .text_size(pal.fonts.xs)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(accent)
-                        .child(title.to_owned()),
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .size(px(6.5))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(accent),
+                        )
+                        .child(
+                            div()
+                                .text_size(pal.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(pal.text_primary)
+                                .child(title.to_owned()),
+                        ),
                 )
                 .child(
                     div()
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded_sm()
-                        .bg(pal.bg_surface)
                         .font_family(pal.mono_font_family)
                         .text_size(pal.fonts.micro)
                         .text_color(pal.text_muted)
@@ -303,7 +291,7 @@ pub(super) fn render_facts_board(
         (
             "fc-col-negatives",
             tr(locale, "Bounded Negatives", "有界负向界定"),
-            palette.purple,
+            palette.text_secondary,
             &negatives,
         ),
         (

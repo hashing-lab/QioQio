@@ -134,7 +134,6 @@ pub(super) fn collapsible_section_header_row(
 }
 
 pub(super) fn render_current_task_section(
-    app_state: &Entity<AppState>,
     snap: &ThreadSummarySnapshot,
     locale: Locale,
     palette: &DesktopPalette,
@@ -150,9 +149,10 @@ pub(super) fn render_current_task_section(
         None
     };
 
-    let editable_id = cur.editable_task_id.clone();
-    let st_done = app_state.clone();
-    let done_tip = tr(locale, "Mark task complete", "标记为已完成");
+    let row_tip = match locale {
+        Locale::EnUs => format!("{} · In Progress (managed by Agent)", cur.title),
+        Locale::ZhCn => format!("{} · 进行中（由 Agent 管理）", cur.title),
+    };
 
     v_flex()
         .id("summary-sec-task")
@@ -167,6 +167,7 @@ pub(super) fn render_current_task_section(
         ))
         .child(
             h_flex()
+                .id("summary-cur-task-row")
                 .w_full()
                 .min_w_0()
                 .px_2()
@@ -179,6 +180,7 @@ pub(super) fn render_current_task_section(
                 } else {
                     palette.bg_row_hover.opacity(0.65)
                 })
+                .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
                 .child(
                     div()
                         .mt(px(4.0))
@@ -217,33 +219,7 @@ pub(super) fn render_current_task_section(
                                     .child(sub),
                             )
                         }),
-                )
-                .when_some(editable_id, |row, tid| {
-                    row.child(
-                        h_flex()
-                            .id(ElementId::Name(format!("sum-cur-done-{tid}").into()))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .size(px(20.0))
-                            .rounded_sm()
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(palette.bg_row_active))
-                            .tooltip(move |window, cx| Tooltip::new(done_tip).build(window, cx))
-                            .on_click(move |_, _, cx| {
-                                st_done.update(cx, |s, cx| {
-                                    s.store.toggle_task_status(&tid);
-                                    cx.notify();
-                                });
-                            })
-                            .child(
-                                Icon::new(LucideIcon::Check)
-                                    .size(palette.icon(12.0))
-                                    .text_color(palette.success),
-                            )
-                            .test_support(),
-                    )
-                }),
+                ),
         )
         .test_support()
         .into_any_element()

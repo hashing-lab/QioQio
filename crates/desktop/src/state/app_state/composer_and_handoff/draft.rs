@@ -172,14 +172,6 @@ impl DesktopStore {
         let out_path = dir.join(filename);
         std::fs::write(&out_path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
         let added = self.add_composer_files(&[out_path]);
-        if added > 0 {
-            let locale = self.active_locale();
-            self.push_toast(
-                ToastLevel::Success,
-                tr(locale, "Pasted image from clipboard", "已粘贴剪贴板图片"),
-                None,
-            );
-        }
         Ok(added)
     }
 

@@ -24,7 +24,7 @@ use crate::theme::DesktopPalette;
 use crate::ui::context_menu::with_textarea_edit_context_menu;
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, action_button, bubble_menu_row, icon_button,
-    inline_label, style_floating_bubble,
+    inline_label, style_dialog_panel, style_floating_bubble,
 };
 use crate::ui::motion;
 
@@ -37,7 +37,7 @@ struct FeedbackEditorState {
 fn category_icon(cat: FeedbackCategory) -> LucideIcon {
     match cat {
         FeedbackCategory::Bug => LucideIcon::Bug,
-        FeedbackCategory::Feature => LucideIcon::Sparkles,
+        FeedbackCategory::Feature => LucideIcon::Star,
         FeedbackCategory::UxPolish => LucideIcon::SlidersHorizontal,
         FeedbackCategory::Other => LucideIcon::MessageCircle,
     }
@@ -123,18 +123,7 @@ fn spawn_feedback_file_picker(app_state: Entity<AppState>, locale: Locale, cx: &
         Ok(Ok(Some(paths))) => {
             let _ = weak.update(cx, |s, cx| {
                 s.store.feedback_modal.add_menu_open = false;
-                let (added, skipped) = s.store.add_feedback_attachments(&paths, false);
-                if added > 0 && skipped == 0 {
-                    let loc = s.store.active_locale();
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        match loc {
-                            Locale::EnUs => format!("Added {added} attachment(s)"),
-                            Locale::ZhCn => format!("已添加 {added} 个附件"),
-                        },
-                        None,
-                    );
-                }
+                let _ = s.store.add_feedback_attachments(&paths, false);
                 cx.notify();
             });
         }
@@ -389,7 +378,7 @@ pub fn render_feedback_modal(
 
     let count_label = format!("{att_count} / {FEEDBACK_MAX_ATTACHMENTS}");
 
-    let card = style_floating_bubble(
+    let card = style_dialog_panel(
         v_flex()
             .id("feedback-modal-card")
             .relative()
@@ -427,7 +416,6 @@ pub fn render_feedback_modal(
             }),
         palette,
     )
-    .rounded_2xl()
     // 1. Header
     .child(
         h_flex()

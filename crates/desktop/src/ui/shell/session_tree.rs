@@ -22,18 +22,39 @@ pub(super) fn render_session_tree_panel(
         .active_thread()
         .map(|t| t.title.clone())
         .unwrap_or_else(|| tr(locale, "No active thread", "暂无活动对话").to_owned());
-    let strategy_label = store
-        .active_thread()
-        .map(|t| t.workspace_strategy.short_badge_for(locale))
-        .unwrap_or_else(|| tr(locale, "Local", "本地").to_owned());
-    let workdir_label = store
-        .active_workdir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| tr(locale, "No local project attached", "未关联本地项目").to_owned());
-    let session_dir_label = store
-        .active_thread_session_dir()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "—".to_owned());
+    let remote_target = store.active_remote_ssh_target();
+    let strategy_label = if remote_target.is_some() {
+        tr(locale, "Remote SSH", "远程 SSH").to_owned()
+    } else {
+        store
+            .active_thread()
+            .map(|t| t.workspace_strategy.short_badge_for(locale))
+            .unwrap_or_else(|| tr(locale, "Local", "本地").to_owned())
+    };
+    let workdir_label = if let Some((ref host, ref remote_path)) = remote_target {
+        format!("{host}:{remote_path}")
+    } else {
+        store
+            .active_workdir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| tr(locale, "No local project attached", "未关联本地项目").to_owned())
+    };
+    let session_dir_label = if let Some((ref host, _)) = remote_target {
+        store
+            .active_thread_id
+            .as_deref()
+            .and_then(|tid| store.remote_session_info.get(tid))
+            .map(|info| format!("{host}:{}", info.session_dir.as_str()))
+            .unwrap_or_else(|| {
+                let tid = store.active_thread_id.as_deref().unwrap_or("session");
+                format!("{host}:desktop-remote/sessions/{tid}")
+            })
+    } else {
+        store
+            .active_thread_session_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "—".to_owned())
+    };
     let st_refresh = app_state.clone();
     let st_wt_merge = app_state.clone();
     let st_wt_clean = app_state.clone();
@@ -284,8 +305,7 @@ pub(super) fn render_session_tree_panel(
                             .on_click(move |_, _, cx| {
                                 let target = eid.clone();
                                 st_rw.update(cx, |s, cx| {
-                                    s.store.rewind_active_thread_to_event(&target);
-                                    cx.notify();
+                                    s.rewind_active_thread_live(&target, cx);
                                 });
                             }),
                         )

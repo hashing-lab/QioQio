@@ -53,6 +53,7 @@ impl DesktopStore {
                 self.sync_cli_todos_if_empty(thread_id);
                 self.sync_session_live_views_if_changed(thread_id);
             }
+            self.prune_expired_auto_live_views(Utc::now().timestamp_millis());
             self.summary_expand.quick_add_target = None;
             self.close_workspace_shelf_popovers();
             self.sync_draft_execution_location_from_active_thread();
@@ -64,6 +65,8 @@ impl DesktopStore {
             self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
             self.focused_timeline_item_id = None;
             self.active_timeline_dot_idx = None;
+            self.focused_outline_anchor_key = None;
+            self.active_outline_heading_idx = None;
             self.timeline_scrolled_up = false;
             self.pending_scroll_to_bottom = true;
             self.pending_restore_scroll_y = None;
@@ -74,6 +77,7 @@ impl DesktopStore {
                 self.reset_assets_transient_selection();
             }
             self.refresh_local_skills();
+            self.refresh_fact_cloud_snapshot();
             self.refresh_db_stats();
         }
     }
@@ -258,10 +262,24 @@ impl DesktopStore {
     }
 
     pub(super) fn sync_terminal_cwd_to_active_project(&mut self) {
+        if let Some((host, remote_wd)) = self.active_remote_ssh_target() {
+            if let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
+                && !term.has_live_pty()
+            {
+                term.remote_host = Some(host.clone());
+                term.cwd = remote_wd;
+                term.title = format!("ssh:{host}");
+            }
+            return;
+        }
         if let Some(dir) = self.active_workdir()
             && let Some(term) = self.terminals.get_mut(self.active_terminal_idx)
             && !term.has_live_pty()
         {
+            term.remote_host = None;
+            if term.title.starts_with("ssh:") {
+                term.title = default_shell_name();
+            }
             let dir_str = dir.display().to_string();
             if term.cwd != dir_str {
                 term.set_cwd(dir_str);
@@ -404,11 +422,6 @@ impl DesktopStore {
 
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
-        self.push_toast(
-            ToastLevel::Success,
-            format!("Opened project `{name}`"),
-            Some(root_str),
-        );
     }
 
     pub fn toggle_onboarding_agent(&mut self, agent_name: &str) {
@@ -680,7 +693,7 @@ impl DesktopStore {
     /// Archives a thread non-destructively (removing it from active sidebar groups while keeping
     /// full history restorable). Active streams are stopped safely before archiving.
     pub fn archive_thread(&mut self, thread_id: &str) {
-        self.archive_thread_with_feedback(thread_id, true);
+        self.archive_thread_with_feedback(thread_id, false);
     }
 
     pub(crate) fn archive_threads(&mut self, ids: &[ThreadId]) {
@@ -935,11 +948,6 @@ impl DesktopStore {
         });
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
-        self.push_toast(
-            ToastLevel::Success,
-            format!("Added project `{name}`"),
-            Some("Mock repository attached to sidebar".into()),
-        );
     }
 
     pub(super) fn update_active_thread(&mut self, f: impl FnOnce(&mut Thread)) {

@@ -13,7 +13,7 @@ pub use sticky_goal::{
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -84,6 +84,7 @@ impl Default for ContextHygieneConfig {
 pub struct ContextHygienePlugin {
     meta: PluginMetadata,
     config: ContextHygieneConfig,
+    live_l1_skip_tools: StdRwLock<BTreeSet<String>>,
     compiled_patterns: Vec<Regex>,
     spill_seq: AtomicU64,
     digest_anchor_providers: Vec<Arc<dyn DigestAnchorProvider>>,
@@ -104,6 +105,7 @@ impl ContextHygienePlugin {
                 }
             })
             .collect();
+        let live_l1_skip_tools = StdRwLock::new(config.l1_skip_tools.clone());
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -113,11 +115,20 @@ impl ContextHygienePlugin {
                 description: "L1 tool output spill-to-disk, L2 policy-pinned compaction, and L3 state reset / tree rollback helper.".to_owned(),
             },
             config,
+            live_l1_skip_tools,
             compiled_patterns,
             spill_seq: AtomicU64::new(0),
             digest_anchor_providers: Vec::new(),
             spill_registry: None,
             compaction_counter: None,
+        }
+    }
+
+    /// Updates the live set of tool names whose L1 spilling is delegated to another plugin
+    /// (such as M13 in `lossless_valve_mode`) without rebuilding the plugin.
+    pub fn set_l1_skip_tools(&self, tools: BTreeSet<String>) {
+        if let Ok(mut guard) = self.live_l1_skip_tools.write() {
+            *guard = tools;
         }
     }
 
@@ -266,7 +277,11 @@ impl HarnessPlugin for ContextHygienePlugin {
             return Ok(out);
         }
 
-        if self.config.l1_skip_tools.contains(&call.name) {
+        if self
+            .live_l1_skip_tools
+            .read()
+            .is_ok_and(|skip| skip.contains(&call.name))
+        {
             return Ok(out);
         }
 

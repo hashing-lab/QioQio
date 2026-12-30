@@ -104,7 +104,18 @@ async fn main() -> ExitCode {
             instance,
             nonce,
             idle_timeout_secs,
-        } => run_stdio_proxy(&instance, &nonce, idle_timeout_secs).await,
+        } => {
+            let res = run_stdio_proxy(&instance, &nonce, idle_timeout_secs).await;
+            // Exit immediately after proxy teardown so Tokio's blocking `stdin` reader thread
+            // cannot wedge shutdown when the remote `serve` daemon closes the IPC side first.
+            match res {
+                Ok(()) => std::process::exit(0),
+                Err(err) => {
+                    eprintln!("qioqio-remote-server error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
     };
 
     match result {

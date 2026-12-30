@@ -143,14 +143,7 @@ impl AppState {
                             this.store.branch_switcher_query.clear();
                             this.store.sync_terminal_cwd_to_active_project();
                             this.refresh_live_git_diff(cx);
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                match locale {
-                                    Locale::EnUs => format!("Worktree ready ({branch})"),
-                                    Locale::ZhCn => format!("已创建 Worktree（{branch}）"),
-                                },
-                                Some(short_path),
-                            );
+                            let _ = short_path;
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -217,16 +210,9 @@ impl AppState {
         self.store.env_ssh_submenu_open = false;
         self.store.branch_create_mode = false;
         self.store.branch_switcher_query.clear();
+        let _ = short_path;
         self.store.sync_terminal_cwd_to_active_project();
         self.refresh_live_git_diff(cx);
-        self.store.push_toast(
-            ToastLevel::Success,
-            match locale {
-                Locale::EnUs => format!("Switched to worktree ({branch_label})"),
-                Locale::ZhCn => format!("已切换至 Worktree（{branch_label}）"),
-            },
-            Some(short_path),
-        );
         cx.notify();
     }
 
@@ -250,17 +236,9 @@ impl AppState {
         self.store.env_ssh_submenu_open = false;
         self.store.branch_create_mode = false;
         self.store.branch_switcher_query.clear();
+        let _ = locale;
         self.store.sync_terminal_cwd_to_active_project();
         self.refresh_live_git_diff(cx);
-        self.store.push_toast(
-            ToastLevel::Info,
-            crate::i18n::tr(
-                locale,
-                "Switched to main checkout",
-                "已切回主工作目录",
-            ),
-            None,
-        );
         cx.notify();
     }
 
@@ -332,14 +310,6 @@ impl AppState {
                             this.store.branch_create_mode = false;
                             this.store.branch_switcher_query.clear();
                             this.refresh_live_git_diff(cx);
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                match locale {
-                                    Locale::EnUs => format!("Created & checked out {created}"),
-                                    Locale::ZhCn => format!("已创建并检出分支 {created}"),
-                                },
-                                None,
-                            );
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -411,15 +381,7 @@ impl AppState {
                             }
                             this.store.sync_terminal_cwd_to_active_project();
                             this.refresh_live_git_diff(cx);
-                            let label = branch.unwrap_or_else(|| shorten_display_path(&wt_path));
-                            this.store.push_toast(
-                                ToastLevel::Info,
-                                match locale {
-                                    Locale::EnUs => format!("Removed worktree ({label})"),
-                                    Locale::ZhCn => format!("已移除 Worktree（{label}）"),
-                                },
-                                None,
-                            );
+                            let _ = branch;
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -700,13 +662,9 @@ impl AppState {
                     this.store.worktree_op_in_flight = false;
                     match result {
                         Ok(()) => {
+                            let _ = branch;
                             this.store.remove_task_worktree_record(&thread_id, &task_id);
                             this.refresh_live_git_diff(cx);
-                            this.store.push_toast(
-                                ToastLevel::Info,
-                                format!("Discarded task worktree ({branch})"),
-                                None,
-                            );
                         }
                         Err(err) => {
                             this.store.push_toast(

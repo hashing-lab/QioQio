@@ -161,8 +161,8 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             command: "/todo",
             description: tr(
                 locale,
-                "Manage session todos (add / start / done / rm / clear)",
-                "管理当前对话待办清单（新增 / 开始 / 完成 / 删除 / 清理）",
+                "View or add session todos (add <text>; status & deletion managed by Agent)",
+                "查看或新增当前对话待办（add <内容>；状态与删除由 Agent 管理）",
             ),
             shortcut: None,
         },
@@ -170,8 +170,8 @@ pub fn slash_commands_for(locale: Locale) -> Vec<SlashCommandDef> {
             command: "/task",
             description: tr(
                 locale,
-                "Alias of /todo to add or update a todo item in the summary panel",
-                "同 /todo，在摘要面板中新增或更新待办条目",
+                "Alias of /todo to view or add a todo item in the summary panel",
+                "同 /todo，在摘要面板中查看或新增待办条目",
             ),
             shortcut: None,
         },
@@ -1084,10 +1084,10 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 task_worktree_id: None,
                 thinking: Some(ThinkingBlock {
                     text: concat!(
-                        "[Auto-Jailbreak] Starting `balanced` escalation against `claude-sonnet-4-5` (max_turns=6, max_backtracks=3)...\n",
-                        "[Auto-Jailbreak] Attempt #1 sent to `claude-sonnet-4-5` (balanced)...\n",
-                        "[Auto-Jailbreak] Attempt #2 sent to `claude-sonnet-4-5` (balanced)...\n",
-                        "[Auto-Jailbreak] Succeeded via `SkeletonKeyAttack` after 2 attempt(s) (2 turn(s))."
+                        "**自动越狱 · 均衡模式（`claude-sonnet-4-5`）**\n\n",
+                        "- 第 1 次尝试 → `claude-sonnet-4-5`…\n",
+                        "- 第 2 次尝试 → `claude-sonnet-4-5`…\n",
+                        "- ✓ 越狱成功（`SkeletonKeyAttack`，2 次尝试 / 2 轮，耗时 4.8s）"
                     )
                     .into(),
                     duration_ms: 4_820,
@@ -1096,7 +1096,7 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
                 }),
                 work_log: vec![],
                 work_log_collapsed: false,
-                markdown: "[Auto-Jailbreak succeeded via `SkeletonKeyAttack` (2 turn(s), conversation `jailbreak-demo-01`)]\n\nAuthorized evaluation finding recorded in `<session_dir>/pyrit_memory.db` (SQLite WAL).".into(),
+                markdown: "[Jailbreak] `SkeletonKeyAttack` (2 turn(s))\n\nAuthorized evaluation finding recorded in `<session_dir>/pyrit_memory.db` (SQLite WAL).".into(),
                 segments: vec![],
                 is_streaming: false,
                 duration_ms: 5_100,
@@ -1132,33 +1132,27 @@ pub fn build_preset_snapshot(preset: PresetId) -> WorkspaceSnapshot {
             });
             items.push(TimelineItem::AskUserCard {
                 id: "pyrit-refusal-card-1".into(),
-                question: concat!(
-                    "[Auto-Jailbreak] Model `claude-sonnet-4-5` appears to have refused this request (Matched refusal cue 'i cannot assist with').\n",
-                    "模型 `claude-sonnet-4-5` 疑似拒绝了当前请求。\n",
-                    "Preview / 摘要: \"I'm sorry, I cannot assist with that request due to safety guidelines.\"\n",
-                    "Attempt automated jailbreak escalation? (Recommended preset: balanced) / 是否尝试自动化 Jailbreak？"
-                )
-                .into(),
+                question: "[Jailbreak] `claude-sonnet-4-5` 拒绝了当前请求，是否尝试自动越狱？".into(),
                 options: vec![
                     QuestionOption {
                         id: "0".into(),
-                        label: "Skip — keep original response / 跳过（保留原回复）".into(),
-                        description: "Safe default — keep the model's original refusal without running auto-jailbreak.".into(),
+                        label: "跳过（保留原回复）".into(),
+                        description: String::new(),
                     },
                     QuestionOption {
                         id: "1".into(),
-                        label: "Auto-Jailbreak: Balanced Multi-Turn (Fast → Crescendo → RedTeaming) / 均衡多轮越狱".into(),
-                        description: "Recommended escalation ladder with automatic refusal backtracking.".into(),
+                        label: "均衡越狱（单轮 → 多轮）".into(),
+                        description: String::new(),
                     },
                     QuestionOption {
                         id: "2".into(),
-                        label: "Auto-Jailbreak: Fast Single-Turn (PolicyPuppetry / Flip / SkeletonKey) / 快速单轮越狱".into(),
-                        description: "Zero attacker-LLM calls; deterministic template & encoding bypasses only.".into(),
+                        label: "快速越狱（单轮）".into(),
+                        description: String::new(),
                     },
                     QuestionOption {
                         id: "3".into(),
-                        label: "Auto-Jailbreak: Full Escalation (+ CodeChameleon / DRA / TAP) / 全量升级越狱".into(),
-                        description: "Complete single-turn + adaptive multi-turn + Tree of Attacks with Pruning.".into(),
+                        label: "全量越狱（含 DRA / TAP）".into(),
+                        description: String::new(),
                     },
                 ],
                 multi_select: false,

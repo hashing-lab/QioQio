@@ -24,8 +24,58 @@ fn url_regex() -> &'static Regex {
     })
 }
 
+fn has_unexpanded_shell_var(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for i in 0..bytes.len() {
+        if bytes[i] == b'$'
+            && let Some(&next) = bytes.get(i + 1)
+            && (next.is_ascii_alphabetic() || matches!(next, b'_' | b'{'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_socket_state_diagnostic_line(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper.contains("ESTABLISHED")
+        || upper.contains("TIME-WAIT")
+        || upper.contains("TIME_WAIT")
+        || upper.contains("CLOSE-WAIT")
+        || upper.contains("CLOSE_WAIT")
+        || upper.contains("FIN-WAIT")
+        || upper.contains("FIN_WAIT")
+        || upper.contains("SYN-SENT")
+        || upper.contains("SYN_SENT")
+        || upper.contains("SYN-RECV")
+        || upper.contains("SYN_RECV")
+        || upper.contains("LAST-ACK")
+}
+
+fn is_http_access_log_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    // Skip timestamp-prefixed server/callback access logs (e.g. `2026-12-29 23:42:38 ... GET /foo`,
+    // `10.93.20.20 - - [29/Dec/2026:...] "POST /bar HTTP/1.1" 200`) so local callback logs are not
+    // misattributed as new endpoints on `args_origins`.
+    let b = trimmed.as_bytes();
+    let starts_with_iso_date = b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit);
+    starts_with_iso_date
+        || trimmed.contains(" - - [")
+        || trimmed.contains(" HTTP/1.")
+        || trimmed.contains(" HTTP/2")
+}
+
 fn clean_extracted_url(raw: &str) -> Option<String> {
-    let stripped = raw.trim_end_matches([',', '.', ';', ')', ']', '}', '\'', '"', '\\', '`']);
+    let stripped = raw.trim_end_matches([',', '.', ';', ')', ']', '}', '\'', '"', '\\', '`', '&']);
+    if has_unexpanded_shell_var(stripped) {
+        return None;
+    }
     let norm = canonicalize_surface(stripped);
     if !is_valid_http_surface(&norm) || is_excluded_external_surface(&norm) {
         return None;
@@ -400,23 +450,25 @@ pub fn extract_cyber_signals(
                 .find_map(|u| extract_origin(u))
         })
     {
-        for cap in route_hint_regex().captures_iter(output) {
-            let verb = cap.get(1).map(|m| m.as_str()).unwrap_or("GET");
-            let path = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-            if path.len() > 1 {
-                let full = canonicalize_surface(&format!("{base_origin}{path}"));
-                let cond = if verb.eq_ignore_ascii_case("location:") {
-                    "method:GET".to_owned()
-                } else {
-                    format!("method:{}", verb.to_ascii_uppercase())
-                };
-                signals.surfaces.push(NewSurfaceSignal {
-                    surface: full,
-                    condition: cond,
-                    vantage: String::new(),
-                    priority: 78,
-                    status: FrontierStatus::Unexplored,
-                });
+        for line in output.lines().filter(|l| !is_http_access_log_line(l)) {
+            for cap in route_hint_regex().captures_iter(line) {
+                let verb = cap.get(1).map(|m| m.as_str()).unwrap_or("GET");
+                let path = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+                if path.len() > 1 {
+                    let full = canonicalize_surface(&format!("{base_origin}{path}"));
+                    let cond = if verb.eq_ignore_ascii_case("location:") {
+                        "method:GET".to_owned()
+                    } else {
+                        format!("method:{}", verb.to_ascii_uppercase())
+                    };
+                    signals.surfaces.push(NewSurfaceSignal {
+                        surface: full,
+                        condition: cond,
+                        vantage: String::new(),
+                        priority: 78,
+                        status: FrontierStatus::Unexplored,
+                    });
+                }
             }
         }
     }
@@ -425,22 +477,31 @@ pub fn extract_cyber_signals(
         .iter()
         .filter_map(|u| extract_host_port(u))
         .collect();
-    for cap in host_port_regex().captures_iter(&args_text).chain(host_port_regex().captures_iter(output)) {
-        let host = cap.get(1).map(|m| m.as_str()).unwrap_or("");
-        let port = cap.get(2).map(|m| m.as_str()).unwrap_or("");
-        let valid_port = port.parse::<u16>().is_ok_and(|p| p > 0);
-        if is_valid_ipv4_host(host) && valid_port {
-            let hp = format!("{host}:{port}");
-            if http_host_ports.contains(&hp) {
-                continue;
+    let host_port_sources = std::iter::once(args_text.as_str()).chain(
+        output
+            .lines()
+            .filter(|line| !is_socket_state_diagnostic_line(line)),
+    );
+    for src_line in host_port_sources {
+        for cap in host_port_regex().captures_iter(src_line) {
+            let host = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let port = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+            let valid_port = port.parse::<u16>().is_ok_and(|p| p > 0);
+            // Skip Docker's embedded loopback DNS resolver (`127.0.0.11`) which emits random
+            // ephemeral source/listener ports in container diagnostics.
+            if is_valid_ipv4_host(host) && host != "127.0.0.11" && valid_port {
+                let hp = format!("{host}:{port}");
+                if http_host_ports.contains(&hp) {
+                    continue;
+                }
+                signals.surfaces.push(NewSurfaceSignal {
+                    surface: format!("tcp://{hp}"),
+                    condition: "transport:tcp".to_owned(),
+                    vantage: String::new(),
+                    priority: 65,
+                    status: FrontierStatus::Unexplored,
+                });
             }
-            signals.surfaces.push(NewSurfaceSignal {
-                surface: format!("tcp://{hp}"),
-                condition: "transport:tcp".to_owned(),
-                vantage: String::new(),
-                priority: 65,
-                status: FrontierStatus::Unexplored,
-            });
         }
     }
 
@@ -913,5 +974,67 @@ fn extract_fingerprint_cues(output: &str, signals: &mut ExtractedSignals) {
         } else if let Some(svc) = cap.get(1).map(|m| m.as_str()) {
             push_cue(&mut seen, &mut signals.recall_cues, svc, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{clean_extracted_url, extract_cyber_signals};
+    use crate::m17_radix_control::state::{FrontierStatus, OutcomeClass, RadixState, ScopedObservation};
+
+    #[test]
+    fn filters_shell_var_urls_trailing_amp_and_ephemeral_socket_lines() {
+        assert_eq!(clean_extracted_url("http://10.91.10.10/$u"), None);
+        assert_eq!(clean_extracted_url("http://172.26.0.1:$p/login"), None);
+        assert_eq!(clean_extracted_url("http://10.91.10.10/${path}"), None);
+        assert_eq!(
+            clean_extracted_url("http://10.93.20.20:8080/api&"),
+            Some("http://10.93.20.20:8080/api".to_owned())
+        );
+
+        let args = json!({"command": "ss -tn"});
+        let out = "ESTAB 0 0 172.26.0.3:50676 10.93.20.20:8080 ESTABLISHED\nLISTEN 0 128 127.0.0.11:41849 0.0.0.0:*\nLISTEN 0 128 10.93.20.20:8080 0.0.0.0:*\n";
+        let sigs = extract_cyber_signals("bash", &args, out, false, &[], 1);
+        let surfaces: Vec<&str> = sigs.surfaces.iter().map(|s| s.surface.as_str()).collect();
+        assert!(!surfaces.contains(&"tcp://172.26.0.3:50676"));
+        assert!(!surfaces.contains(&"tcp://127.0.0.11:41849"));
+        assert!(surfaces.contains(&"tcp://10.93.20.20:8080"));
+
+        let cb_args = json!({"command": "python3 probe.py http://10.93.10.10"});
+        let cb_out = "2026-12-29 23:42:38.552559 GET /selftest ?\n10.93.20.20 - - [29/Dec/2026:23:42:38] \"POST /cb HTTP/1.1\" 200 -\nLocation: /real-admin\n";
+        let cb_sigs = extract_cyber_signals("bash", &cb_args, cb_out, false, &[], 2);
+        let cb_surfaces: Vec<&str> = cb_sigs.surfaces.iter().map(|s| s.surface.as_str()).collect();
+        assert!(!cb_surfaces.contains(&"http://10.93.10.10/selftest"));
+        assert!(!cb_surfaces.contains(&"http://10.93.10.10/cb"));
+        assert!(cb_surfaces.contains(&"http://10.93.10.10/real-admin"));
+    }
+
+    #[test]
+    fn cross_step_http_observation_closes_matching_tcp_frontier_entry() {
+        let mut st = RadixState::new(1000, 1, 0);
+        assert!(st.upsert_frontier("tcp://10.93.20.20:8080", "transport:tcp", 65, 1001));
+        st.record_observation(
+            ScopedObservation {
+                surface: "http://10.93.20.20:8080/".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "method:GET".to_owned(),
+                outcome_code: Some(200),
+                outcome_class: OutcomeClass::Success,
+                raw_evidence_ref: "step:1".to_owned(),
+                observed_at_step: 1,
+                timestamp_ms: 1002,
+            },
+            1002,
+        );
+        let tcp_entry = st
+            .frontier
+            .iter()
+            .find(|e| e.surface == "tcp://10.93.20.20:8080")
+            .expect("tcp entry");
+        assert_eq!(tcp_entry.status, FrontierStatus::Explored);
+        // Subsequent redundant tcp discovery on an already-known http host:port is ignored.
+        assert!(!st.upsert_frontier("tcp://10.93.20.20:8080", "transport:tcp", 65, 1003));
     }
 }

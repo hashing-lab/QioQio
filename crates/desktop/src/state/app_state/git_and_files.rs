@@ -149,11 +149,6 @@ impl AppState {
             let _ = self.store.db.upsert_thread(t);
         }
         self.store.primary_mode = PrimaryMode::Workspace;
-        self.store.push_toast(
-            ToastLevel::Success,
-            format!("Switched to {} in new session", req.to_backend.display_name()),
-            Some("Session handoff event recorded with compressed context".to_owned()),
-        );
         let maybe_job = self.store.submit_session_handoff(&req, &handoff_prompt);
         cx.notify();
         if let Some(job) = maybe_job {
@@ -161,13 +156,91 @@ impl AppState {
         }
     }
 
-    /// Inspects the active project's real local Git repository on a background thread and updates
-    /// `DiffPanel` hunks, file counts, branch name, local branches, worktrees, and `@file` index.
+    /// Inspects the active project's real local Git repository (or connected Remote SSH host)
+    /// on a background thread and updates `DiffPanel` hunks, file counts, branch name, local
+    /// branches, worktrees, and `@file` index.
     pub fn refresh_live_git_diff(&self, cx: &mut Context<Self>) {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
         };
         let Some(dir) = self.store.active_workdir() else {
+            if let Some((host_spec, remote_wd)) = self.store.active_remote_ssh_target() {
+                let params = self.remote_connect_params(&host_spec);
+                let rt = self.store.runtime.clone();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rt.spawn(async move {
+                    let Ok((host_key, client, host_info)) =
+                        crate::state::app_state::remote_ssh_ops::connect_or_reuse_remote_client(
+                            params,
+                        )
+                        .await
+                    else {
+                        return;
+                    };
+                    let wd = qioqio_daemon::RemotePath::from(remote_wd);
+                    let files: Vec<String> = match client
+                        .control_request(qioqio_daemon::RemoteControlRequest::ListDir {
+                            path: Some(wd.clone()),
+                            include_hidden: false,
+                        })
+                        .await
+                    {
+                        Ok(qioqio_daemon::RemoteControlResponse::ListDir { entries, .. }) => {
+                            entries
+                                .into_iter()
+                                .map(|e| if e.is_dir { format!("{}/", e.name) } else { e.name })
+                                .collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    let snap = match client
+                        .control_request(qioqio_daemon::RemoteControlRequest::GitStatus {
+                            workdir: wd.clone(),
+                        })
+                        .await
+                    {
+                        Ok(qioqio_daemon::RemoteControlResponse::GitStatus { status }) => {
+                            let diff_text = match client
+                                .control_request(qioqio_daemon::RemoteControlRequest::GitDiff {
+                                    workdir: wd,
+                                    path: None,
+                                    staged: false,
+                                    max_bytes: None,
+                                })
+                                .await
+                            {
+                                Ok(qioqio_daemon::RemoteControlResponse::GitDiff {
+                                    diff, ..
+                                }) => diff,
+                                _ => String::new(),
+                            };
+                            Some(crate::state::remote_workspace::remote_git_to_snapshot(
+                                &status, &diff_text,
+                            ))
+                        }
+                        _ => None,
+                    };
+                    let _ = tx.send((host_key, client, host_info, snap, files));
+                });
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    if let Ok((host_key, client, host_info, snap, files)) = rx.await {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.cache_remote_client(host_key, client, host_info);
+                            if let Some(snap) = snap {
+                                this.store.apply_git_snapshot(&tid, snap);
+                            }
+                            if this.store.active_thread_id.as_deref() == Some(tid.as_str()) {
+                                this.store.workspace_files = files;
+                            }
+                            this.sync_remote_thread_artifacts(tid.clone(), cx);
+                            this.refresh_fact_cloud_live(cx);
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
             return;
         };
         let repo_root_hint = self
@@ -262,17 +335,9 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
+                            let _ = (was_staged, path_for_toast);
                             this.store.toggle_hunk_staged(&file_id, &hunk_id);
                             this.refresh_live_git_diff(cx);
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                if was_staged {
-                                    "Unstaged hunk"
-                                } else {
-                                    "Staged hunk"
-                                },
-                                Some(path_for_toast),
-                            );
                         }
                         Err(err) => {
                             this.store.push_toast(

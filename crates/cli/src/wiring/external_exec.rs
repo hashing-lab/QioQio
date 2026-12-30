@@ -481,10 +481,58 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
     let mut total_steps = 0usize;
     let mut total_usage = qioqio_core::TokenUsage::default();
     let mut attempt = 0usize;
+    let mut m17_stop_retries = 0usize;
     let mut outer_interventions = 0usize;
     let mut perm_deny_retries = 0usize;
+    let run_started = std::time::Instant::now();
+    let initial_max_wall_secs = current_task.budget.max_wall_secs;
+    let initial_max_steps = current_task.budget.max_steps;
 
     let mut outcome = loop {
+        if initial_max_wall_secs > 0 {
+            let elapsed = run_started.elapsed().as_secs();
+            if elapsed >= initial_max_wall_secs {
+                let reason = format!("max_wall_secs ({initial_max_wall_secs}) exceeded");
+                let _ = exec_ctx
+                    .session
+                    .set_status(qioqio_core::SessionStatus::Failed)
+                    .await;
+                break AgentRunOutcome {
+                    task_id: current_task.task_id.clone(),
+                    agent_id: exec_ctx.agent_id.clone(),
+                    executor_kind: exec_kind.clone(),
+                    final_output: String::new(),
+                    steps: total_steps,
+                    usage: total_usage,
+                    head_event_id: exec_ctx.session.head_event().await.ok().flatten(),
+                    verified: false,
+                    termination: RunTermination::BudgetExceeded { reason },
+                };
+            }
+            current_task.budget.max_wall_secs = initial_max_wall_secs.saturating_sub(elapsed).max(1);
+        }
+        if initial_max_steps > 0 {
+            if total_steps >= initial_max_steps {
+                let reason = format!("max_steps ({initial_max_steps}) exceeded");
+                let _ = exec_ctx
+                    .session
+                    .set_status(qioqio_core::SessionStatus::Failed)
+                    .await;
+                break AgentRunOutcome {
+                    task_id: current_task.task_id.clone(),
+                    agent_id: exec_ctx.agent_id.clone(),
+                    executor_kind: exec_kind.clone(),
+                    final_output: String::new(),
+                    steps: total_steps,
+                    usage: total_usage,
+                    head_event_id: exec_ctx.session.head_event().await.ok().flatten(),
+                    verified: false,
+                    termination: RunTermination::BudgetExceeded { reason },
+                };
+            }
+            current_task.budget.max_steps = initial_max_steps.saturating_sub(total_steps).max(1);
+        }
+
         let exec_res = exec.execute(current_task.clone(), &exec_ctx).await;
         let mut attempt_outcome = match exec_res {
             Ok(out) => out,
@@ -500,6 +548,18 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
         total_usage.accumulate(&attempt_outcome.usage);
         attempt_outcome.steps = total_steps;
         attempt_outcome.usage = total_usage;
+        if let RunTermination::BudgetExceeded { ref mut reason } = attempt_outcome.termination {
+            if initial_max_wall_secs > 0 && reason.starts_with("max_wall_secs (") {
+                *reason = format!(
+                    "max_wall_secs ({initial_max_wall_secs}) exceeded (elapsed {}s)",
+                    run_started.elapsed().as_secs()
+                );
+            } else if initial_max_steps > 0 && reason.starts_with("max_steps (") {
+                *reason = format!(
+                    "max_steps ({initial_max_steps}) exceeded (total_steps={total_steps})"
+                );
+            }
+        }
 
         if is_acp
             && let Some(bridge) = outer_bridge
@@ -657,6 +717,41 @@ pub(crate) async fn execute_external_with_guards_and_bridge(
                 .session
                 .set_status(qioqio_core::SessionStatus::Failed)
                 .await;
+        }
+
+        if is_acp
+            && attempt_outcome.verified
+            && !user_cancelled
+            && let Some(bridge) = outer_bridge
+            && let Some(feedback) = bridge
+                .evaluate_on_stop(&exec_ctx, &attempt_outcome, m17_stop_retries, 3)
+                .await
+        {
+            m17_stop_retries = m17_stop_retries.saturating_add(1);
+            let _ = exec_ctx
+                .session
+                .append_event(EventEnvelope::new(
+                    None,
+                    attempt_outcome.agent_id.clone(),
+                    attempt_outcome.executor_kind.clone(),
+                    EventPayload::HookDecision {
+                        stage: HookStage::OnStop,
+                        plugin_id: "m17_radix_control".to_owned(),
+                        decision: "retry".to_owned(),
+                        reason: Some(feedback.chars().take(160).collect()),
+                    },
+                ))
+                .await;
+            bridge.begin_next_turn(&exec_ctx, false);
+            current_task
+                .metadata
+                .insert("persistent_session".to_owned(), json!(true));
+            current_task.metadata.remove("acp_force_new_session");
+            current_task.prompt = feedback.clone();
+            current_task
+                .metadata
+                .insert("raw_user_prompt".to_owned(), json!(feedback));
+            continue;
         }
 
         if run_m07 && attempt_outcome.verified {

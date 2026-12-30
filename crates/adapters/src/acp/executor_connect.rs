@@ -355,43 +355,93 @@ pub(super) fn extract_explicit_effort(task: &AgentTask) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn extract_config_option_values(opt: &SessionConfigOption) -> Vec<String> {
+fn extract_config_option_entries(opt: &SessionConfigOption) -> Vec<(String, Option<String>)> {
     let raw = serde_json::to_value(opt).unwrap_or_else(|_| json!({}));
-    let mut values = Vec::new();
+    let mut entries = Vec::new();
+    let push_item = |item: &serde_json::Value, out: &mut Vec<(String, Option<String>)>| {
+        if let Some(val) = item.get("value").and_then(serde_json::Value::as_str) {
+            let name = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push((val.to_owned(), name));
+        }
+    };
     if let Some(options) = raw.get("options").and_then(serde_json::Value::as_array) {
         for item in options {
             if let Some(group_items) = item.get("options").and_then(serde_json::Value::as_array) {
                 for choice in group_items {
-                    if let Some(val) = choice.get("value").and_then(serde_json::Value::as_str) {
-                        values.push(val.to_owned());
-                    }
+                    push_item(choice, &mut entries);
                 }
-            } else if let Some(val) = item.get("value").and_then(serde_json::Value::as_str) {
-                values.push(val.to_owned());
+            } else {
+                push_item(item, &mut entries);
             }
         }
     }
-    values
+    entries
+}
+
+fn extract_config_option_values(opt: &SessionConfigOption) -> Vec<String> {
+    extract_config_option_entries(opt)
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect()
 }
 
 fn find_model_config(
     config_options: Option<&[SessionConfigOption]>,
-) -> (SessionConfigId, Vec<String>) {
+) -> (SessionConfigId, Vec<(String, Option<String>)>) {
     if let Some(opts) = config_options {
         if let Some(opt) = opts
             .iter()
             .find(|o| matches!(o.category, Some(SessionConfigOptionCategory::Model)))
         {
-            return (opt.id.clone(), extract_config_option_values(opt));
+            return (opt.id.clone(), extract_config_option_entries(opt));
         }
         if let Some(opt) = opts
             .iter()
             .find(|o| o.id.0.as_ref().eq_ignore_ascii_case("model"))
         {
-            return (opt.id.clone(), extract_config_option_values(opt));
+            return (opt.id.clone(), extract_config_option_entries(opt));
         }
     }
     (SessionConfigId::new("model"), Vec::new())
+}
+
+fn match_advertised_model(
+    requested: &str,
+    entries: &[(String, Option<String>)],
+) -> Option<String> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || entries.is_empty() {
+        return None;
+    }
+    // 1. Exact case-insensitive match on option `value`.
+    if let Some((val, _)) = entries
+        .iter()
+        .find(|(v, _)| v.trim().eq_ignore_ascii_case(trimmed))
+    {
+        return Some(val.clone());
+    }
+    // 2. Exact case-insensitive match on display `name` (e.g. `GLM-5.3-Flash`).
+    if let Some((val, _)) = entries.iter().find(|(_, name)| {
+        name.as_deref()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(trimmed))
+    }) {
+        return Some(val.clone());
+    }
+    // 3. Provider-qualified suffix match after `\` or `/` (e.g. `account:...\GLM-5.3-Flash`).
+    if !trimmed.contains(['\\', '/'])
+        && let Some((val, _)) = entries.iter().find(|(v, _)| {
+            v.rsplit_once(['\\', '/'])
+                .is_some_and(|(_, tail)| tail.trim().eq_ignore_ascii_case(trimmed))
+        })
+    {
+        return Some(val.clone());
+    }
+    None
 }
 
 fn find_thought_level_config(
@@ -478,33 +528,25 @@ pub(super) fn resolve_session_config_updates(
     explicit_model: Option<&str>,
     explicit_effort: Option<&str>,
 ) -> ResolvedAcpConfigUpdates {
-    let (model_id, model_values) = find_model_config(config_options);
+    let (model_id, model_entries) = find_model_config(config_options);
     let thought_cfg = find_thought_level_config(config_options);
 
     let mut inferred_effort: Option<String> = None;
     let resolved_model = explicit_model.map(|raw| {
         let trimmed = raw.trim();
-        let exact_known = model_values.is_empty()
-            || model_values
-                .iter()
-                .any(|v| v.trim().eq_ignore_ascii_case(trimmed));
-        if !exact_known
+        if let Some(canonical) = match_advertised_model(trimmed, &model_entries) {
+            return (model_id.clone(), canonical);
+        }
+        if !model_entries.is_empty()
             && let Some((base, suffix)) = trimmed.rsplit_once('-')
-            && let Some(canonical_base) = model_values
-                .iter()
-                .find(|v| v.trim().eq_ignore_ascii_case(base))
+            && let Some(canonical_base) = match_advertised_model(base, &model_entries)
             && let Some((_, ref thought_vals)) = thought_cfg
             && resolve_thought_level_value(suffix, thought_vals).is_some()
         {
             inferred_effort = Some(suffix.to_owned());
-            return (model_id.clone(), canonical_base.clone());
+            return (model_id.clone(), canonical_base);
         }
-        let canonical = model_values
-            .iter()
-            .find(|v| v.trim().eq_ignore_ascii_case(trimmed))
-            .cloned()
-            .unwrap_or_else(|| trimmed.to_owned());
-        (model_id.clone(), canonical)
+        (model_id.clone(), trimmed.to_owned())
     });
 
     let requested_effort = explicit_effort
@@ -905,7 +947,18 @@ pub(super) fn dispatch_session_notification(
                     entry.name = tool_name;
                 }
             }
-            if is_terminal || tcu.fields.raw_output.is_some() {
+            let is_explicitly_non_terminal = matches!(
+                status,
+                Some(ToolCallStatus::Pending | ToolCallStatus::InProgress)
+            );
+            let has_nonempty_untyped_output = !is_explicitly_non_terminal
+                && status.is_none()
+                && tcu
+                    .fields
+                    .raw_output
+                    .as_ref()
+                    .is_some_and(|v| !format_raw_output_value(v).trim().is_empty());
+            if is_terminal || has_nonempty_untyped_output {
                 let tracked = notif_active_tools
                     .lock()
                     .ok()
@@ -1094,6 +1147,7 @@ pub(super) fn dispatch_session_notification(
                 "size": usage.size,
                 "context_used": context_used,
                 "is_provider_usage": is_provider_usage,
+                "cumulative": cumulative,
                 "input_tokens": stream_usage.input_tokens,
                 "output_tokens": stream_usage.output_tokens,
                 "cached_tokens": stream_usage.cached_tokens,
@@ -1124,6 +1178,26 @@ pub(super) fn dispatch_session_notification(
     }
 }
 
+async fn await_cancelled_prompt_usage<F>(
+    prompt_fut: F,
+    grace: Duration,
+    inner_slot: &Arc<Mutex<RunResultSlot>>,
+) where
+    F: std::future::Future<
+        Output = Result<
+            agent_client_protocol::v1::schema::PromptResponse,
+            agent_client_protocol::Error,
+        >,
+    >,
+{
+    if let Ok(Ok(prompt_resp)) = tokio::time::timeout(grace, prompt_fut).await
+        && let Some(prompt_usage) = parse_prompt_response_usage(&prompt_resp)
+        && let Ok(mut guard) = inner_slot.lock()
+    {
+        guard.prompt_usage = Some(prompt_usage);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_prompt_turn(
     cx: &ConnectionTo<Agent>,
@@ -1145,7 +1219,7 @@ pub(super) async fn run_prompt_turn(
         biased;
         _ = inner_token.cancelled() => {
             let _ = cx.send_notification_to(Agent, CancelNotification::new(acp_session_id.clone()));
-            let _ = tokio::time::timeout(Duration::from_millis(grace_ms), &mut prompt_fut).await;
+            await_cancelled_prompt_usage(&mut prompt_fut, Duration::from_millis(grace_ms), inner_slot).await;
             if let Ok(mut guard) = inner_slot.lock() {
                 guard.cancelled = true;
             }
@@ -1157,7 +1231,7 @@ pub(super) async fn run_prompt_turn(
             }
         } => {
             let _ = cx.send_notification_to(Agent, CancelNotification::new(acp_session_id.clone()));
-            let _ = tokio::time::timeout(Duration::from_millis(grace_ms), &mut prompt_fut).await;
+            await_cancelled_prompt_usage(&mut prompt_fut, Duration::from_millis(grace_ms), inner_slot).await;
             if let Ok(mut guard) = inner_slot.lock() {
                 guard.wall_timed_out = true;
             }
@@ -1174,7 +1248,7 @@ pub(super) async fn run_prompt_turn(
         } => {
             let reason = budget_rx.borrow().clone();
             let _ = cx.send_notification_to(Agent, CancelNotification::new(acp_session_id.clone()));
-            let _ = tokio::time::timeout(Duration::from_millis(grace_ms), &mut prompt_fut).await;
+            await_cancelled_prompt_usage(&mut prompt_fut, Duration::from_millis(grace_ms), inner_slot).await;
             if let Ok(mut guard) = inner_slot.lock() {
                 guard.token_budget_reason = reason;
             }
@@ -1195,7 +1269,7 @@ pub(super) async fn run_prompt_turn(
             // tearing down its aborted stream before a follow-up steering prompt is sent on the
             // same session (CodeBuddy 2.192.0 needs ~200-500ms after cancel to clear abort state).
             let cancel_wait = Duration::from_millis(grace_ms.max(2_500));
-            let _ = tokio::time::timeout(cancel_wait, &mut prompt_fut).await;
+            await_cancelled_prompt_usage(&mut prompt_fut, cancel_wait, inner_slot).await;
             tokio::time::sleep(Duration::from_millis(600)).await;
             if let Ok(mut guard) = inner_slot.lock() {
                 guard.supervisor_action = action;
@@ -2383,5 +2457,133 @@ mod auth_error_tests {
         assert_eq!(usage_val["size"], 300000);
         assert_eq!(usage_val["usage_by_category"]["systemPrompt"], 12000);
         assert_eq!(usage_val["usage_by_category"]["skills"], 1000);
+    }
+
+    #[test]
+    fn in_progress_tool_call_updates_with_raw_output_do_not_emit_premature_tool_results() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+        use agent_client_protocol::v1::schema::SessionNotification;
+        use qioqio_core::EventPayload;
+        use tokio::sync::mpsc;
+        use super::{ActiveToolMap, StreamItem, dispatch_session_notification};
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let active: ActiveToolMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let start: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_z1",
+                "title": "Bash: sleep 4 && echo done",
+                "kind": "execute",
+                "status": "in_progress",
+                "rawInput": { "command": "sleep 4 && echo done" }
+            }
+        }))
+        .unwrap();
+        let hb1: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_z1",
+                "status": "in_progress",
+                "rawOutput": ""
+            }
+        }))
+        .unwrap();
+        let hb2: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_z1",
+                "status": "in_progress",
+                "rawOutput": {}
+            }
+        }))
+        .unwrap();
+        let done: SessionNotification = serde_json::from_value(json!({
+            "sessionId": "s1",
+            "update": {
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "call_z1",
+                "status": "completed",
+                "rawOutput": "done\n"
+            }
+        }))
+        .unwrap();
+
+        for notif in [start, hb1, hb2, done] {
+            dispatch_session_notification(notif, &tx, "zcode-acp", &active);
+        }
+
+        let mut tool_calls = 0usize;
+        let mut tool_results: Vec<(String, String)> = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            match item {
+                StreamItem::Event(EventPayload::ToolCall { .. }) => tool_calls += 1,
+                StreamItem::Event(EventPayload::ToolResult {
+                    tool_name, output, ..
+                }) => tool_results.push((tool_name, output.content)),
+                _ => {}
+            }
+        }
+
+        assert_eq!(tool_calls, 1);
+        assert_eq!(
+            tool_results.len(),
+            1,
+            "in_progress heartbeats with rawOutput must not emit duplicate ToolResult events"
+        );
+        assert_eq!(tool_results[0].0, "Bash: sleep 4 && echo done");
+        assert_eq!(tool_results[0].1.trim(), "done");
+    }
+
+    #[test]
+    fn resolve_session_config_updates_matches_provider_qualified_model_name_and_suffix() {
+        use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigOption};
+        use super::resolve_session_config_updates;
+
+        let model_opt: SessionConfigOption = serde_json::from_value(json!({
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "account:bigmodel-individual-coding-plan\\GLM-5.4",
+            "options": [
+                {
+                    "value": "account:bigmodel-individual-coding-plan\\GLM-5.4",
+                    "name": "GLM-5.4"
+                },
+                {
+                    "value": "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash",
+                    "name": "GLM-5.3-Flash"
+                }
+            ]
+        }))
+        .unwrap();
+        let resolved = resolve_session_config_updates(
+            Some(&[model_opt]),
+            Some("glm-5.3-flash"),
+            None,
+        );
+        assert_eq!(
+            resolved.model,
+            Some((
+                SessionConfigId::new("model"),
+                "account:bigmodel-individual-coding-plan\\GLM-5.3-Flash".to_owned(),
+            ))
+        );
+    }
+
+    #[test]
+    fn parse_node_major_minor_handles_v_prefix() {
+        use super::super::adapter::parse_node_major_minor;
+
+        assert_eq!(parse_node_major_minor("v24.22.2\n"), Some((24, 22)));
+        assert_eq!(parse_node_major_minor("v20.11.0"), Some((20, 11)));
+        assert_eq!(parse_node_major_minor("22.16.0"), Some((22, 16)));
+        assert_eq!(parse_node_major_minor("invalid"), None);
     }
 }

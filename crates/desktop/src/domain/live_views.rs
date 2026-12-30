@@ -112,6 +112,29 @@ pub fn normalize_live_view_url(raw: &str) -> Result<String, WebUrlError> {
     Ok(parsed.to_string())
 }
 
+/// Returns a canonical origin key (`scheme://host:port`) used to deduplicate
+/// auto-discovered Live Views for the same local service across subpaths and
+/// equivalent loopback hostnames (`localhost`, `127.0.0.1`, `[::1]`, `0.0.0.0`, `[::]`).
+#[must_use]
+pub fn live_view_origin_key(raw: &str) -> Option<String> {
+    let normalized = normalize_live_view_url(raw).ok()?;
+    let parsed = url::Url::parse(&normalized).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let canonical_host = if matches!(
+        host.as_str(),
+        "127.0.0.1" | "localhost" | "::1" | "[::1]" | "0.0.0.0" | "::" | "[::]"
+    ) {
+        "127.0.0.1"
+    } else {
+        host.as_str()
+    };
+    let port = parsed.port_or_known_default()?;
+    Some(format!("{}://{}:{}", parsed.scheme(), canonical_host, port))
+}
+
 /// Returns `true` when `raw` is an `http://` or `https://` URL pointing at a local
 /// loopback or wildcard-bound host.
 #[must_use]
@@ -166,6 +189,26 @@ mod tests {
         assert_eq!(
             normalize_live_view_url("localhost:5173").unwrap(),
             "http://localhost:5173/"
+        );
+        assert_eq!(
+            live_view_origin_key("http://127.0.0.1:8082/").as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
+        assert_eq!(
+            live_view_origin_key("http://localhost:8082/login.php").as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
+        assert_eq!(
+            live_view_origin_key("http://0.0.0.0:8082/news.php?id=1").as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
+        assert_eq!(
+            live_view_origin_key("http://[::1]:8082/uploads/pwn.txt").as_deref(),
+            Some("http://127.0.0.1:8082")
+        );
+        assert_ne!(
+            live_view_origin_key("http://127.0.0.1:8082/"),
+            live_view_origin_key("http://127.0.0.1:8788/")
         );
         assert!(matches!(
             normalize_live_view_url("file:///etc/passwd"),

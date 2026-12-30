@@ -836,9 +836,6 @@ pub(super) fn render_providers_tab(
             let curl_cmd = format!(
                 "curl -s {proxy_base}/v1/models -H \"Authorization: Bearer {proxy_token}\""
             );
-            let st_copy_oai = app_state.clone();
-            let st_copy_ant = app_state.clone();
-            let st_copy_curl = app_state.clone();
 
             v_flex()
                 .id("res-local-proxy-panel")
@@ -889,82 +886,34 @@ pub(super) fn render_providers_tab(
                         .gap_2()
                         .flex_wrap()
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "res-proxy-copy-openai",
                                 t(locale, UiText::ProvidersProxyCopyOpenAi),
+                                openai_env,
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(
-                                    ClipboardItem::new_string(openai_env.clone()),
-                                );
-                                st_copy_oai.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        ToastLevel::Success,
-                                        tr(
-                                            locale,
-                                            "Copied OpenAI proxy env vars",
-                                            "已复制 OpenAI 代理环境变量",
-                                        ),
-                                        None,
-                                    );
-                                    cx.notify();
-                                });
-                            }),
+                            ),
                         )
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "res-proxy-copy-anthropic",
                                 t(locale, UiText::ProvidersProxyCopyAnthropic),
+                                anthropic_env,
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(
-                                    ClipboardItem::new_string(anthropic_env.clone()),
-                                );
-                                st_copy_ant.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        ToastLevel::Success,
-                                        tr(
-                                            locale,
-                                            "Copied Anthropic proxy env vars",
-                                            "已复制 Anthropic 代理环境变量",
-                                        ),
-                                        None,
-                                    );
-                                    cx.notify();
-                                });
-                            }),
+                            ),
                         )
                         .child(
-                            action_button(
+                            crate::ui::controls::QuietCopyButton::new(
                                 "res-proxy-copy-curl",
                                 t(locale, UiText::ProvidersProxyCopyCurl),
+                                curl_cmd,
                                 ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(
-                                        ClipboardItem::new_string(curl_cmd.clone()),
-                                    );
-                                    st_copy_curl.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(
-                                                locale,
-                                                "Copied curl test command",
-                                                "已复制 curl 测试命令",
-                                            ),
-                                            None,
-                                        );
-                                        cx.notify();
-                                    });
-                                }),
+                            ),
                         ),
                 )
                 .test_support()
@@ -1013,9 +962,9 @@ pub(super) fn render_providers_tab(
                                 )
                                 .child(
                                     div()
-                                        .text_size(palette.fs(12.0))
+                                        .text_size(palette.fonts.xs)
                                         .text_color(palette.text_muted)
-                                        .child(ch.official_reason),
+                                        .child(ch.official_reason_for(locale)),
                                 ),
                         )
                         .child(

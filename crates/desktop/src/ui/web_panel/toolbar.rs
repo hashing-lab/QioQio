@@ -171,14 +171,7 @@ pub(super) fn render_web_toolbar(
                 .tooltip(quote_tip)
                 .on_click(move |_, _, cx| {
                     st_quote.update(cx, |s, cx| {
-                        let ok = s.store.quote_web_url_to_composer(&id_quote);
-                        if ok {
-                            s.store.push_toast(
-                                crate::domain::ToastLevel::Success,
-                                tr(locale, "Quoted web URL in composer", "已引用网页链接到输入框"),
-                                None,
-                            );
-                        }
+                        let _ = s.store.quote_web_url_to_composer(&id_quote);
                         cx.notify();
                     });
                 }),
@@ -210,13 +203,7 @@ pub(super) fn render_web_toolbar(
             .tooltip(send_con_tip)
             .on_click(move |_, _, cx| {
                 st_send_con.update(cx, |s, cx| {
-                    if s.store.send_web_console_errors_to_composer(&id_send_con).is_some() {
-                        s.store.push_toast(
-                            crate::domain::ToastLevel::Success,
-                            tr(locale, "Attached console errors to composer", "已附带控制台错误到输入框"),
-                            None,
-                        );
-                    } else {
+                    if s.store.send_web_console_errors_to_composer(&id_send_con).is_none() {
                         s.store.push_toast(
                             crate::domain::ToastLevel::Info,
                             tr(locale, "No console errors to attach", "当前没有可附带的控制台错误"),

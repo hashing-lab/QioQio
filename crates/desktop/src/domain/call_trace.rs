@@ -379,8 +379,29 @@ pub fn load_session_call_trace(session_dir: &Path, is_acp: bool) -> SessionCallT
     let events_file_path = qioqio_core::canonical_event_log_path(&raw_events_path, false)
         .unwrap_or(raw_events_path);
 
-    let full_llm_calls = parse_llm_trace_file(&trace_file_path);
-    let event_envelopes = parse_events_file(&events_file_path);
+    let trace_raw = fs::read_to_string(&trace_file_path).unwrap_or_default();
+    let events_raw = fs::read_to_string(&events_file_path).unwrap_or_default();
+    load_session_call_trace_from_strings(
+        &trace_raw,
+        &events_raw,
+        trace_file_path,
+        events_file_path,
+        is_acp,
+    )
+}
+
+/// Parses `llm_trace.jsonl` and `events.jsonl` strings (from local disk or fetched over
+/// Remote-SSH) into a unified [`SessionCallTrace`].
+#[must_use]
+pub fn load_session_call_trace_from_strings(
+    trace_raw: &str,
+    events_raw: &str,
+    trace_file_path: PathBuf,
+    events_file_path: PathBuf,
+    is_acp: bool,
+) -> SessionCallTrace {
+    let full_llm_calls = parse_llm_trace_str(trace_raw);
+    let event_envelopes = parse_events_str(events_raw);
 
     let mut items: Vec<(DateTime<Utc>, usize, CallTraceItem)> = Vec::new();
     let mut order = 0usize;
@@ -454,10 +475,7 @@ pub fn load_session_call_trace(session_dir: &Path, is_acp: bool) -> SessionCallT
     trace
 }
 
-fn parse_llm_trace_file(path: &Path) -> Vec<LlmCallTraceEntry> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+fn parse_llm_trace_str(raw: &str) -> Vec<LlmCallTraceEntry> {
     let mut out = Vec::new();
     for (idx, line) in raw.lines().enumerate() {
         let trimmed = line.trim();
@@ -503,10 +521,7 @@ fn parse_llm_trace_file(path: &Path) -> Vec<LlmCallTraceEntry> {
     out
 }
 
-fn parse_events_file(path: &Path) -> Vec<EventEnvelope> {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return Vec::new();
-    };
+fn parse_events_str(raw: &str) -> Vec<EventEnvelope> {
     raw.lines()
         .filter_map(|line| {
             let trimmed = line.trim();

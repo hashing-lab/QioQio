@@ -31,6 +31,7 @@ pub async fn connect_or_spawn_persistent_server(
         paths.instance_id.clone(),
         "--idle-timeout-secs".to_owned(),
         idle_timeout_secs.to_string(),
+        "--enable-llm-tunnel".to_owned(),
     ];
     let _pid = spawn_detached_server(&exe, &args, &paths.log_file)?;
 

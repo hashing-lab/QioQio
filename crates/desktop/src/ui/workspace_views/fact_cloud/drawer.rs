@@ -345,12 +345,6 @@ pub(super) fn render_fact_detail_drawer(
                         st_insert.update(cx, |s, cx| {
                             s.store.primary_mode = PrimaryMode::Workspace;
                             s.store.fact_cloud_expanded = false;
-                            let loc = s.store.config.language.resolve();
-                            s.store.push_toast(
-                                ToastLevel::Success,
-                                tr(loc, "Inserted fact into chat composer", "已将事实引用插入对话输入框"),
-                                None,
-                            );
                             cx.notify();
                         });
                     }),
@@ -372,14 +366,14 @@ pub(super) fn render_fact_detail_drawer(
                                 .on_click(move |_, _, cx| {
                                     let id = id_approve.clone();
                                     st_approve.update(cx, |s, cx| {
-                                        s.store.curate_fact_cloud(
+                                        s.curate_fact_cloud_live(
                                             &id,
                                             ReviseAction::ApproveStaged {
                                                 mark_verified: true,
                                             },
                                             "Approved from Desktop Fact Cloud Explorer",
+                                            cx,
                                         );
-                                        cx.notify();
                                     });
                                 }),
                             )
@@ -395,12 +389,12 @@ pub(super) fn render_fact_detail_drawer(
                             .on_click(move |_, _, cx| {
                                 let id = id_verify.clone();
                                 st_verify.update(cx, |s, cx| {
-                                    s.store.curate_fact_cloud(
+                                    s.curate_fact_cloud_live(
                                         &id,
                                         ReviseAction::Verify { evidence: None },
                                         "Verified from Desktop Fact Cloud Explorer",
+                                        cx,
                                     );
-                                    cx.notify();
                                 });
                             }),
                         )
@@ -415,15 +409,15 @@ pub(super) fn render_fact_detail_drawer(
                             .on_click(move |_, _, cx| {
                                 let id = id_promote.clone();
                                 st_promote.update(cx, |s, cx| {
-                                    s.store.curate_fact_cloud(
+                                    s.curate_fact_cloud_live(
                                         &id,
                                         ReviseAction::Promote {
                                             target_vault: "global".to_owned(),
                                             visibility: None,
                                         },
                                         "Promoted to global from Desktop Fact Cloud Explorer",
+                                        cx,
                                     );
-                                    cx.notify();
                                 });
                             }),
                         )
@@ -438,12 +432,12 @@ pub(super) fn render_fact_detail_drawer(
                             .on_click(move |_, _, cx| {
                                 let id = id_retract.clone();
                                 st_retract.update(cx, |s, cx| {
-                                    s.store.curate_fact_cloud(
+                                    s.curate_fact_cloud_live(
                                         &id,
                                         ReviseAction::Retract,
                                         "Retracted from Desktop Fact Cloud Explorer",
+                                        cx,
                                     );
-                                    cx.notify();
                                 });
                             }),
                         ),

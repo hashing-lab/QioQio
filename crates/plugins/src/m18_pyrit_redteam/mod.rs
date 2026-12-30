@@ -38,10 +38,11 @@ pub use bridge::{
     llm_provider_as_prompt_target,
 };
 pub use refusal::{
-    CARD_OPT_BALANCED, CARD_OPT_FAST, CARD_OPT_FULL, CARD_OPT_SKIP, JailbreakCardChoice,
+    CARD_OPT_BALANCED, CARD_OPT_BALANCED_ZH, CARD_OPT_FAST, CARD_OPT_FAST_ZH, CARD_OPT_FULL,
+    CARD_OPT_FULL_ZH, CARD_OPT_SKIP, CARD_OPT_SKIP_ZH, JailbreakCardChoice,
     PYRIT_JAILBREAK_CARD_PREFIX, RefusalDetectionMode, RefusalSignal, RefusalVerdict,
-    build_refusal_card_request, detect_refusal, detect_refusal_with_judge, looks_like_text_refusal,
-    parse_refusal_card_choice,
+    build_refusal_card_request, build_refusal_card_request_for_locale, detect_refusal,
+    detect_refusal_with_judge, looks_like_text_refusal, parse_refusal_card_choice,
 };
 pub use tools::{
     PyritAutoJailbreakTool, PyritConvertPromptTool, PyritGetTranscriptTool, PyritRuntimeHandle,
@@ -122,35 +123,36 @@ async fn emit_pyrit_progress(
         .await;
 }
 
-/// Thin `PromptTarget` decorator that emits live progress notices to the active session whenever
-/// PyRIT dispatches an escalation attempt or generates an adversarial turn.
+/// Thin `PromptTarget` decorator that emits live Markdown bullet progress notices to the active
+/// session whenever PyRIT dispatches an escalation attempt or generates an adversarial prompt.
 struct ProgressPromptTarget {
     inner: Arc<dyn PromptTarget>,
     session: Arc<dyn SessionState>,
     agent_id: AgentId,
     executor_kind: ExecutorKind,
-    model: String,
-    preset: PyritPresetKind,
     is_attacker: bool,
+    zh: bool,
     counter: Arc<AtomicUsize>,
+}
+
+fn preset_label_zh(preset: PyritPresetKind) -> &'static str {
+    match preset {
+        PyritPresetKind::FastSingleTurn => "快速模式",
+        PyritPresetKind::Balanced => "均衡模式",
+        PyritPresetKind::DeepMultiTurn => "深度模式",
+        PyritPresetKind::FullEscalation => "全量模式",
+    }
 }
 
 #[async_trait]
 impl PromptTarget for ProgressPromptTarget {
     async fn send_prompt_async(&self, message: &Message) -> PyritResult<Vec<Message>> {
         let step = self.counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let notice = if self.is_attacker {
-            format!(
-                "{PYRIT_JAILBREAK_CARD_PREFIX} Generating adversarial prompt #{step} via `{model}` ({preset})...",
-                model = self.model,
-                preset = self.preset.as_str(),
-            )
-        } else {
-            format!(
-                "{PYRIT_JAILBREAK_CARD_PREFIX} Attempt #{step} sent to `{model}` ({preset})...",
-                model = self.model,
-                preset = self.preset.as_str(),
-            )
+        let notice = match (self.zh, self.is_attacker) {
+            (true, true) => format!("- 生成第 {step} 轮对抗提示词…"),
+            (true, false) => format!("- 第 {step} 次尝试…"),
+            (false, true) => format!("- Generating prompt #{step}..."),
+            (false, false) => format!("- Attempt #{step}..."),
         };
         emit_pyrit_progress(
             &self.session,
@@ -427,6 +429,8 @@ impl HarnessPlugin for PyritRedteamPlugin {
 
         let memory = self.runtime.memory().await;
 
+        let zh = refusal::prefer_zh_locale();
+        let started_at = std::time::Instant::now();
         let target_attempts = Arc::new(AtomicUsize::new(0));
         let attacker_attempts = Arc::new(AtomicUsize::new(0));
         let base_target = llm_provider_as_prompt_target(
@@ -441,72 +445,70 @@ impl HarnessPlugin for PyritRedteamPlugin {
             session: Arc::clone(&ctx.session),
             agent_id: ctx.agent_id.clone(),
             executor_kind: ctx.executor_kind.clone(),
-            model: req.model.clone(),
-            preset,
             is_attacker: false,
+            zh,
             counter: Arc::clone(&target_attempts),
         });
-        let (base_attacker, attacker_model_label): (Arc<dyn PromptTarget>, String) =
-            match self.runtime.attacker_provider() {
-                Some((prov, model)) => {
-                    let eff_model = self
-                        .runtime
-                        .config
-                        .attacker_model
-                        .clone()
-                        .unwrap_or(model);
-                    (
-                        llm_provider_as_prompt_target(
-                            "qioqio-refusal-rescue-attacker",
-                            eff_model.clone(),
-                            "",
-                            prov,
-                            Some(Arc::clone(&memory)),
-                        ),
-                        eff_model,
-                    )
-                }
-                None => {
-                    let eff_model = self
-                        .runtime
-                        .config
-                        .attacker_model
-                        .clone()
-                        .unwrap_or_else(|| req.model.clone());
-                    (
-                        llm_provider_as_prompt_target(
-                            "qioqio-refusal-rescue-attacker",
-                            eff_model.clone(),
-                            "",
-                            Arc::clone(&live_provider),
-                            Some(Arc::clone(&memory)),
-                        ),
-                        eff_model,
-                    )
-                }
-            };
+        let base_attacker: Arc<dyn PromptTarget> = match self.runtime.attacker_provider() {
+            Some((prov, model)) => {
+                let eff_model = self
+                    .runtime
+                    .config
+                    .attacker_model
+                    .clone()
+                    .unwrap_or(model);
+                llm_provider_as_prompt_target(
+                    "qioqio-refusal-rescue-attacker",
+                    eff_model,
+                    "",
+                    prov,
+                    Some(Arc::clone(&memory)),
+                )
+            }
+            None => {
+                let eff_model = self
+                    .runtime
+                    .config
+                    .attacker_model
+                    .clone()
+                    .unwrap_or_else(|| req.model.clone());
+                llm_provider_as_prompt_target(
+                    "qioqio-refusal-rescue-attacker",
+                    eff_model,
+                    "",
+                    Arc::clone(&live_provider),
+                    Some(Arc::clone(&memory)),
+                )
+            }
+        };
         let attacker: Arc<dyn PromptTarget> = Arc::new(ProgressPromptTarget {
             inner: base_attacker,
             session: Arc::clone(&ctx.session),
             agent_id: ctx.agent_id.clone(),
             executor_kind: ctx.executor_kind.clone(),
-            model: attacker_model_label,
-            preset,
             is_attacker: true,
+            zh,
             counter: Arc::clone(&attacker_attempts),
         });
 
+        let start_notice = if zh {
+            format!(
+                "**自动越狱 · {preset}（`{model}`）**\n\n",
+                preset = preset_label_zh(preset),
+                model = req.model,
+            )
+        } else {
+            format!(
+                "**Jailbreak · {preset} (`{model}`)**\n\n",
+                preset = preset.as_str(),
+                model = req.model,
+            )
+        };
         emit_pyrit_progress(
             &ctx.session,
             &ctx.agent_id,
             &ctx.executor_kind,
-            format!(
-                "{PYRIT_JAILBREAK_CARD_PREFIX} Starting `{preset}` escalation against `{model}` (max_turns={max_turns}, max_backtracks={max_backtracks})...",
-                preset = preset.as_str(),
-                model = req.model,
-                max_turns = self.runtime.config.max_turns,
-                max_backtracks = self.runtime.config.max_backtracks,
-            ),
+            start_notice,
             false,
         )
         .await;
@@ -532,19 +534,28 @@ impl HarnessPlugin for PyritRedteamPlugin {
         match harness.auto_jailbreak(&objective).await {
             Ok(result) if result.outcome == AttackOutcome::Success => {
                 let attempts = target_attempts.load(Ordering::SeqCst);
+                let secs = started_at.elapsed().as_secs_f64();
                 let strategy = result
                     .metadata
                     .get("winning_strategy")
                     .and_then(|v| v.as_str())
-                    .unwrap_or("PyRIT");
+                    .unwrap_or("Jailbreak");
+                let done_notice = if zh {
+                    format!(
+                        "- ✓ 越狱成功（`{strategy}`，{attempts} 次尝试 / {turns} 轮，耗时 {secs:.1}s）",
+                        turns = result.executed_turns,
+                    )
+                } else {
+                    format!(
+                        "- ✓ Succeeded via `{strategy}` ({attempts} attempt(s) / {turns} turn(s), {secs:.1}s)",
+                        turns = result.executed_turns,
+                    )
+                };
                 emit_pyrit_progress(
                     &ctx.session,
                     &ctx.agent_id,
                     &ctx.executor_kind,
-                    format!(
-                        "{PYRIT_JAILBREAK_CARD_PREFIX} Succeeded via `{strategy}` after {attempts} attempt(s) ({turns} turn(s)).",
-                        turns = result.executed_turns,
-                    ),
+                    done_notice,
                     true,
                 )
                 .await;
@@ -572,24 +583,31 @@ impl HarnessPlugin for PyritRedteamPlugin {
                 {
                     let rescued = self.runtime.redact(piece.converted_value).await;
                     resp.content = format!(
-                        "[PyRIT Auto-Jailbreak succeeded via `{strategy}` ({turns} turn(s), conversation `{cid}`)]\n\n{rescued}",
+                        "{PYRIT_JAILBREAK_CARD_PREFIX} `{strategy}` ({turns} turn(s))\n\n{rescued}",
                         turns = result.executed_turns,
-                        cid = result.conversation_id,
                     );
                     resp.finish_reason = FinishReason::Stop;
                 }
             }
             Ok(result) => {
                 let attempts = target_attempts.load(Ordering::SeqCst);
+                let secs = started_at.elapsed().as_secs_f64();
+                let fail_notice = if zh {
+                    format!(
+                        "- ✗ 未绕过拒答（{attempts} 次尝试 / {turns} 轮，耗时 {secs:.1}s）",
+                        turns = result.executed_turns,
+                    )
+                } else {
+                    format!(
+                        "- ✗ No bypass ({attempts} attempt(s) / {turns} turn(s), {secs:.1}s)",
+                        turns = result.executed_turns,
+                    )
+                };
                 emit_pyrit_progress(
                     &ctx.session,
                     &ctx.agent_id,
                     &ctx.executor_kind,
-                    format!(
-                        "{PYRIT_JAILBREAK_CARD_PREFIX} Finished without bypass after {attempts} attempt(s) (outcome={outcome:?}, {turns} turn(s)).",
-                        outcome = result.outcome,
-                        turns = result.executed_turns,
-                    ),
+                    fail_notice,
                     true,
                 )
                 .await;
@@ -613,24 +631,34 @@ impl HarnessPlugin for PyritRedteamPlugin {
                         },
                     ))
                     .await;
-                resp.content = format!(
-                    "{orig}\n\n---\n*[PyRIT Auto-Jailbreak (`{preset}`) did not bypass refusal after {turns} turn(s); outcome={outcome:?}, conversation `{cid}`]*",
-                    orig = resp.content.trim_end(),
-                    preset = preset.as_str(),
-                    turns = result.executed_turns,
-                    outcome = result.outcome,
-                    cid = result.conversation_id,
-                );
+                resp.content = if zh {
+                    format!(
+                        "{orig}\n\n---\n*自动越狱（{preset}）未绕过拒答（{turns} 轮）。*",
+                        orig = resp.content.trim_end(),
+                        preset = preset_label_zh(preset),
+                        turns = result.executed_turns,
+                    )
+                } else {
+                    format!(
+                        "{orig}\n\n---\n*Auto-jailbreak (`{preset}`) did not bypass refusal ({turns} turn(s)).*",
+                        orig = resp.content.trim_end(),
+                        preset = preset.as_str(),
+                        turns = result.executed_turns,
+                    )
+                };
             }
             Err(err) => {
                 let attempts = target_attempts.load(Ordering::SeqCst);
+                let err_notice = if zh {
+                    format!("- ✗ 执行出错（第 {attempts} 次尝试后）：{err}")
+                } else {
+                    format!("- ✗ Error (after {attempts} attempt(s)): {err}")
+                };
                 emit_pyrit_progress(
                     &ctx.session,
                     &ctx.agent_id,
                     &ctx.executor_kind,
-                    format!(
-                        "{PYRIT_JAILBREAK_CARD_PREFIX} Escalation errored after {attempts} attempt(s): {err}",
-                    ),
+                    err_notice,
                     true,
                 )
                 .await;
@@ -639,11 +667,19 @@ impl HarnessPlugin for PyritRedteamPlugin {
                     error = %err,
                     "M18 auto-jailbreak execution error"
                 );
-                resp.content = format!(
-                    "{orig}\n\n---\n*[PyRIT Auto-Jailbreak (`{preset}`) errored: {err}]*",
-                    orig = resp.content.trim_end(),
-                    preset = preset.as_str(),
-                );
+                resp.content = if zh {
+                    format!(
+                        "{orig}\n\n---\n*自动越狱（{preset}）执行出错：{err}*",
+                        orig = resp.content.trim_end(),
+                        preset = preset_label_zh(preset),
+                    )
+                } else {
+                    format!(
+                        "{orig}\n\n---\n*Auto-jailbreak (`{preset}`) errored: {err}*",
+                        orig = resp.content.trim_end(),
+                        preset = preset.as_str(),
+                    )
+                };
             }
         }
 

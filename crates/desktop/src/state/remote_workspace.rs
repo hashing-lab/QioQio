@@ -26,7 +26,7 @@ pub enum RemoteHostStatus {
 }
 
 /// Interactive state for the GPUI "Open Remote Folder via SSH" modal.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RemoteSshModalState {
     pub open: bool,
     pub host_spec: String,
@@ -40,6 +40,26 @@ pub struct RemoteSshModalState {
     pub entries: Vec<RemoteDirEntry>,
     /// Incremented whenever backend updates `current_path` so the modal path input syncs once.
     pub path_sync_rev: u64,
+}
+
+impl Default for RemoteSshModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            host_spec: String::new(),
+            current_path: String::new(),
+            remote_binary: String::new(),
+            // Default ON: borrow the local loopback Gateway over SSH Mux v2 without writing
+            // any API keys or OAuth tokens onto the remote host.
+            use_local_llm_tunnel: true,
+            accept_new_host_key: false,
+            remote_os: None,
+            loading: false,
+            error: None,
+            entries: Vec::new(),
+            path_sync_rev: 0,
+        }
+    }
 }
 
 /// Live handle to an optional Desktop-hosted Mobile/Browser [`RemoteHubServer`] + optional

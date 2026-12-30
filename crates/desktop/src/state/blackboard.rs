@@ -606,6 +606,88 @@ fn build_snapshot_from_blackboard(
     }
 }
 
+/// Maps a remote backend tag (`"sqlite_wal"`, `"jsonl_git"`, `"legacy_jsonl"`) to `BlackboardBackendKind`.
+#[must_use]
+pub fn backend_kind_from_remote_str(raw: &str) -> BlackboardBackendKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "sqlite_wal" | "sqlite" => BlackboardBackendKind::SqliteWal,
+        "jsonl_git" | "jsonl" => BlackboardBackendKind::JsonlGit,
+        "legacy_jsonl" => BlackboardBackendKind::LegacyJsonl,
+        _ => BlackboardBackendKind::None,
+    }
+}
+
+/// Builds a full [`BlackboardSnapshot`] (including Frontier Matrix, Attempt/Deliverable Ledger,
+/// Asset Leases, Prefix Damping, and Causal DAG) from in-memory entries & intents fetched over
+/// Remote-SSH without touching the local filesystem.
+#[must_use]
+pub fn build_blackboard_snapshot_from_entries(
+    rt: &Runtime,
+    backend: BlackboardBackendKind,
+    store_path: Option<PathBuf>,
+    entries: Vec<BlackboardEntry>,
+    intents: Vec<IntentClaim>,
+) -> BlackboardSnapshot {
+    if entries.is_empty() && intents.is_empty() {
+        return BlackboardSnapshot {
+            backend,
+            store_path,
+            ..BlackboardSnapshot::default()
+        };
+    }
+    let mem = InMemoryBlackboardStore::new();
+    let board_res = rt.block_on(async {
+        for entry in entries {
+            let _ = mem.write(entry).await;
+        }
+        for claim in intents {
+            let _ = mem.claim_intent(claim).await;
+        }
+        build_blackboard_snapshot(&mem).await
+    });
+    match board_res {
+        Ok(board) => build_snapshot_from_blackboard(backend, store_path, board),
+        Err(err) => BlackboardSnapshot {
+            backend,
+            store_path,
+            load_error: Some(err.to_string()),
+            ..BlackboardSnapshot::default()
+        },
+    }
+}
+
+/// Builds a best-effort [`BlackboardSnapshot`] from lightweight `LocalBlackboard` summaries
+/// pushed over `desktop-stdio` when a full remote RPC snapshot has not yet arrived.
+#[must_use]
+pub fn build_blackboard_snapshot_from_summaries(
+    rt: &Runtime,
+    summaries: &[crate::state::BlackboardEntrySummary],
+) -> BlackboardSnapshot {
+    if summaries.is_empty() {
+        return BlackboardSnapshot::default();
+    }
+    let now = Utc::now();
+    let entries: Vec<BlackboardEntry> = summaries
+        .iter()
+        .map(|s| BlackboardEntry {
+            key: s.key.clone(),
+            layer: parse_layer_str(&s.status),
+            kind: s.kind.unwrap_or(BlackboardEntryKind::Finding),
+            value: parse_blackboard_value_input(&s.preview),
+            author: AgentId::from_string(s.owner.clone()),
+            updated_at: now,
+            version: 1,
+        })
+        .collect();
+    build_blackboard_snapshot_from_entries(
+        rt,
+        BlackboardBackendKind::JsonlGit,
+        None,
+        entries,
+        Vec::new(),
+    )
+}
+
 /// Loads the full Blackboard snapshot from real `SqliteWalStore` or `JsonlGitStore`,
 /// falling back gracefully to legacy flat-JSONL parsing if needed.
 #[must_use]

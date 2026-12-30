@@ -51,6 +51,10 @@ async fn llm_tunnel_routes_remote_http_to_local_loopback_gateway_and_blocks_non_
             let n = sock.read(&mut req_buf).await.unwrap_or(0);
             let req = String::from_utf8_lossy(&req_buf[..n]);
             assert!(req.contains("GET /v1/models"));
+            assert!(
+                req.contains(&format!("Host: {gw_addr}\r\n")),
+                "expected LlmTunnel to rewrite loopback Host header to {gw_addr}, got:\n{req}"
+            );
             let resp = "HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"tunnel\":\"live\"}";
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.flush().await;

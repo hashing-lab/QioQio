@@ -146,8 +146,8 @@ fn qa_boundary_toast_levels_and_sticky_error(cx: &mut gpui_kit::TestAppContext) 
     assert_eq!(ui.store_read(cx, |s| s.toasts.len()), 4, "all four levels register");
 
     // Unit-style truth check straight from src/domain/models.rs semantics.
-    assert_eq!(ToastLevel::Info.auto_dismiss_ms(), Some(4_500));
-    assert_eq!(ToastLevel::Warning.auto_dismiss_ms(), Some(6_500));
+    assert_eq!(ToastLevel::Info.auto_dismiss_ms(), Some(2_800));
+    assert_eq!(ToastLevel::Warning.auto_dismiss_ms(), Some(4_500));
     assert!(
         ToastLevel::Error.auto_dismiss_ms().is_none(),
         "Error toasts must be sticky (no auto-dismiss)"

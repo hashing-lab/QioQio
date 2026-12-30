@@ -8597,10 +8597,13 @@ name = "qioqio-remote-server"
 version = "0.8.0"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "clap",
  "qioqio-core",
  "qioqio-daemon",
+ "qioqio-facts",
  "rightkit-pty",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

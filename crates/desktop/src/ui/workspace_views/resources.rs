@@ -287,7 +287,6 @@ pub fn render_resources_view(
                                                     .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                                                         cx.stop_propagation();
                                                         let st_t = st_ctx.clone();
-                                                        let st_c = st_ctx.clone();
                                                         let st_d = st_ctx.clone();
                                                         let id_t = rid_ctx.clone();
                                                         let id_c = rid_ctx.clone();
@@ -326,18 +325,6 @@ pub fn render_resources_view(
                                                                         id_c.clone(),
                                                                     ),
                                                                 );
-                                                                st_c.update(cx, |s, cx| {
-                                                                    s.store.push_toast(
-                                                                        ToastLevel::Info,
-                                                                        tr(
-                                                                            locale,
-                                                                            "Copied rule ID",
-                                                                            "已复制规则 ID",
-                                                                        ),
-                                                                        None,
-                                                                    );
-                                                                    cx.notify();
-                                                                });
                                                             },
                                                         )
                                                         .when(!is_default, |m| {

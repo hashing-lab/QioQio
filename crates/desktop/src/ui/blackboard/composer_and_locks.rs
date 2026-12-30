@@ -214,14 +214,13 @@ pub(super) fn render_entry_composer(
                         let key_str = key_in_sub.read(cx).value().to_string();
                         let val_str = val_in_sub.read(cx).value().to_string();
                         let ok = st_save.update(cx, |s, cx| {
-                            let res = s.store.save_blackboard_entry(
+                            s.save_blackboard_entry_live(
                                 &key_str,
                                 &val_str,
                                 draft_layer,
                                 draft_kind,
-                            );
-                            cx.notify();
-                            res
+                                cx,
+                            )
                         });
                         if ok {
                             key_in_sub.update(cx, |i, cx| i.set_value("", window, cx));
@@ -359,8 +358,7 @@ pub(super) fn render_intent_locks_banner(
                                     )
                                     .on_click(move |_, _, cx| {
                                         st_rel.update(cx, |s, cx| {
-                                            s.store.release_blackboard_lock(&k_rel, &owner_rel);
-                                            cx.notify();
+                                            s.release_blackboard_lock_live(&k_rel, &owner_rel, cx);
                                         });
                                     }),
                                 ),

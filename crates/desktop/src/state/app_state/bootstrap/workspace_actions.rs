@@ -311,13 +311,16 @@ impl DesktopStore {
         let id = Uuid::new_v4().to_string();
         let title_s = title.into();
         tracing::info!(?level, title = %title_s, "toast notification");
-        if let Some(pos) = self
-            .toasts
-            .iter()
-            .position(|t| t.level == level && t.title == title_s && t.detail == detail)
-        {
+        // Coalesce repeated toasts: exact match for Error (never hide distinct failures),
+        // and same `(level, title)` for non-Error toasts so rapid status bursts update in place.
+        if let Some(pos) = self.toasts.iter().position(|t| {
+            t.level == level
+                && t.title == title_s
+                && (level != ToastLevel::Error || t.detail == detail)
+        }) {
             let mut existing = self.toasts.remove(pos);
             existing.repeat_count = existing.repeat_count.saturating_add(1);
+            existing.detail = detail;
             existing.id = id;
             self.toasts.push(existing);
             return;
@@ -375,15 +378,12 @@ impl DesktopStore {
         self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
         self.focused_timeline_item_id = None;
         self.active_timeline_dot_idx = None;
+        self.focused_outline_anchor_key = None;
+        self.active_outline_heading_idx = None;
         self.timeline_scrolled_up = false;
         self.pending_scroll_to_bottom = true;
         self.refresh_db_stats();
         tracing::info!(preset = preset.title(), "loaded mock preset");
-        self.push_toast(
-            ToastLevel::Info,
-            format!("Preset: {}", preset.title()),
-            Some(preset.description().to_string()),
-        );
     }
 
     /// Loads developer showcase mock data into the workbench (gated behind `QIOQIO_DEV_MOCK=1` in UI).
@@ -418,6 +418,8 @@ impl DesktopStore {
         self.selected_diff_file_id = None;
         self.focused_timeline_item_id = None;
         self.active_timeline_dot_idx = None;
+        self.focused_outline_anchor_key = None;
+        self.active_outline_heading_idx = None;
         self.timeline_scrolled_up = false;
         self.nav_history.clear();
         self.nav_index = 0;
@@ -427,11 +429,6 @@ impl DesktopStore {
         self.last_mission_control_frame = None;
         self.clear_asset_showcase_overrides();
         self.refresh_db_stats();
-        self.push_toast(
-            ToastLevel::Info,
-            "Workspace Reset",
-            Some("Cleared mock data; ready for real local projects.".into()),
-        );
     }
 
     /// Records dynamically discovered ACP `configOptions` for the given executor id (or active backend).

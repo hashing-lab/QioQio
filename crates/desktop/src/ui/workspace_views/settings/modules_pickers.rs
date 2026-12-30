@@ -288,7 +288,7 @@ pub(super) fn build_modules_preset_picker(
         return select_trigger(
             "set-modules-preset-btn",
             Some(
-                Icon::new(LucideIcon::Sparkles)
+                Icon::new(LucideIcon::SlidersHorizontal)
                     .size(pal.controls.icon_sm)
                     .text_color(pal.text_muted)
                     .into_any_element(),
@@ -315,7 +315,7 @@ pub(super) fn build_modules_preset_picker(
         .trigger(select_trigger(
             "set-modules-preset-btn",
             Some(
-                Icon::new(LucideIcon::Sparkles)
+                Icon::new(LucideIcon::SlidersHorizontal)
                     .size(pal.controls.icon_sm)
                     .text_color(pal.accent)
                     .into_any_element(),

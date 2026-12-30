@@ -293,8 +293,7 @@ pub fn render_blackboard_panel(
                                     ))
                                     .on_click(move |_, _, cx| {
                                         st_refresh.update(cx, |s, cx| {
-                                            s.store.refresh_blackboard_snapshot();
-                                            cx.notify();
+                                            s.refresh_blackboard_live(cx);
                                         });
                                     }),
                                 ),
@@ -628,7 +627,7 @@ fn render_empty_hero(
                             ControlSize::Default,
                             palette,
                         )
-                        .icon(Icon::new(LucideIcon::Sparkles))
+                        .icon(Icon::new(LucideIcon::Database))
                         .on_click(move |_, _, cx| {
                             st_enable.update(cx, |s, cx| {
                                 s.store.enable_m04_for_active_thread();

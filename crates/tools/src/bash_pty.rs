@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
@@ -37,19 +38,25 @@ struct BashPtyArgs {
     background: bool,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct BashPtyTool {
-    unsandboxed_fallback: bool,
+    unsandboxed_fallback: Arc<AtomicBool>,
     local_background_detach: bool,
-    mux_detach: Option<(Arc<MuxSessionManager>, AutoDetachConfig)>,
+    mux_detach: Option<(Arc<MuxSessionManager>, Arc<StdRwLock<AutoDetachConfig>>)>,
+}
+
+impl Default for BashPtyTool {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for BashPtyTool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BashPtyTool")
-            .field("unsandboxed_fallback", &self.unsandboxed_fallback)
+            .field("unsandboxed_fallback", &self.unsandboxed_fallback())
             .field("local_background_detach", &self.local_background_detach)
-            .field("mux_detach", &self.mux_detach.as_ref().map(|(_, cfg)| cfg))
+            .field("mux_detach", &self.auto_detach_config())
             .finish()
     }
 }
@@ -57,7 +64,7 @@ impl fmt::Debug for BashPtyTool {
 impl BashPtyTool {
     pub fn new() -> Self {
         Self {
-            unsandboxed_fallback: false,
+            unsandboxed_fallback: Arc::new(AtomicBool::new(false)),
             local_background_detach: false,
             mux_detach: None,
         }
@@ -66,9 +73,15 @@ impl BashPtyTool {
     /// Opt-in unconfined PTY execution when `ToolContext.sandbox` is `None` (used only
     /// when `SandboxMode::Off` is explicitly selected, e.g. `--no-sandbox` or inside an
     /// outer container sandbox).
-    pub fn with_unsandboxed_fallback(mut self, enabled: bool) -> Self {
-        self.unsandboxed_fallback = enabled;
+    pub fn with_unsandboxed_fallback(self, enabled: bool) -> Self {
+        self.unsandboxed_fallback.store(enabled, Ordering::Relaxed);
         self
+    }
+
+    /// Live-updates whether `bash_pty` runs directly in the outer container/host PTY
+    /// without going through `ToolContext.sandbox` (only enabled for `SandboxMode::Off`).
+    pub fn set_unsandboxed_fallback(&self, enabled: bool) {
+        self.unsandboxed_fallback.store(enabled, Ordering::Relaxed);
     }
 
     /// Allows `background: true` to detach through `mux_detach` even when a local host
@@ -86,16 +99,27 @@ impl BashPtyTool {
         mux: Arc<MuxSessionManager>,
         config: AutoDetachConfig,
     ) -> Self {
-        self.mux_detach = Some((mux, config));
+        self.mux_detach = Some((mux, Arc::new(StdRwLock::new(config))));
         self
     }
 
+    /// Live-updates `AutoDetachConfig` on scenario hot-switches.
+    pub fn set_auto_detach_config(&self, config: AutoDetachConfig) {
+        if let Some((_, lock)) = &self.mux_detach
+            && let Ok(mut guard) = lock.write()
+        {
+            *guard = config;
+        }
+    }
+
     pub fn unsandboxed_fallback(&self) -> bool {
-        self.unsandboxed_fallback
+        self.unsandboxed_fallback.load(Ordering::Relaxed)
     }
 
     pub fn auto_detach_config(&self) -> Option<AutoDetachConfig> {
-        self.mux_detach.as_ref().map(|(_, cfg)| *cfg)
+        self.mux_detach
+            .as_ref()
+            .and_then(|(_, lock)| lock.read().ok().map(|g| *g))
     }
 }
 
@@ -238,6 +262,7 @@ impl Tool for BashPtyTool {
         let mut merged_env = ctx.env.clone();
         merged_env.extend(parsed.env);
 
+        let unsandboxed_now = self.unsandboxed_fallback();
         let allow_local_bg_detach = parsed.background
             && self.local_background_detach
             && self.mux_detach.is_some()
@@ -248,6 +273,7 @@ impl Tool for BashPtyTool {
 
         if let Some(provider) = &ctx.sandbox
             && !allow_local_bg_detach
+            && !unsandboxed_now
         {
             if parsed.background {
                 return Err(ToolError::InvalidInput {
@@ -308,8 +334,12 @@ impl Tool for BashPtyTool {
         }
 
         let cancel = ctx.cancel.clone();
-        let pty_res = if (self.unsandboxed_fallback || allow_local_bg_detach)
-            && let Some((mux, detach_cfg)) = &self.mux_detach
+        let live_detach = self
+            .mux_detach
+            .as_ref()
+            .and_then(|(mux, lock)| lock.read().ok().map(|g| (mux, *g)));
+        let pty_res = if (unsandboxed_now || allow_local_bg_detach)
+            && let Some((mux, detach_cfg)) = live_detach
             && (parsed.background || detach_cfg.sync_detach_ms > 0)
         {
             match mux
@@ -320,7 +350,7 @@ impl Tool for BashPtyTool {
                     timeout_ms,
                     max_output_bytes,
                     parsed.background,
-                    *detach_cfg,
+                    detach_cfg,
                     cancel,
                     Some(ctx.session_id.as_str()),
                 )
@@ -378,7 +408,7 @@ impl Tool for BashPtyTool {
                 }
                 .into());
             }
-            let os_res = if self.unsandboxed_fallback {
+            let os_res = if unsandboxed_now {
                 run_local_unsandboxed_pty(
                     parsed.command,
                     resolved_cwd,

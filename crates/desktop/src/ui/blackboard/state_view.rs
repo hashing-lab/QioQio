@@ -11,12 +11,11 @@ use gpui_kit::component::input::Input;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement as _,
+    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement as _,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use qioqio_core::{BlackboardEntry, BlackboardLayer};
 
-use crate::domain::ToastLevel;
 use crate::i18n::{Locale, tr};
 use crate::state::blackboard::{
     format_blackboard_value_pretty, format_blackboard_value_preview, format_relative_age,
@@ -343,7 +342,6 @@ fn render_entry_card(
 
     let st_toggle = app_state.clone();
     let key_toggle = entry.key.clone();
-    let st_copy = app_state.clone();
     let st_edit = app_state.clone();
     let st_move = app_state.clone();
     let st_del = app_state.clone();
@@ -543,33 +541,14 @@ fn render_entry_card(
                                         h_flex()
                                             .gap_1()
                                             .child(
-                                                action_button(
-                                                    ElementId::Name(
-                                                        format!("bb-copy-{}", entry.key).into(),
-                                                    ),
+                                                crate::ui::controls::QuietCopyButton::new(
+                                                    format!("bb-copy-{}", entry.key),
                                                     tr(locale, "Copy", "复制"),
+                                                    pretty_for_copy,
                                                     ControlTone::Ghost,
                                                     ControlSize::Compact,
                                                     palette,
-                                                )
-                                                .icon(Icon::new(LucideIcon::Copy))
-                                                .on_click(move |_, _, cx| {
-                                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                                        pretty_for_copy.clone(),
-                                                    ));
-                                                    st_copy.update(cx, |s, cx| {
-                                                        s.store.push_toast(
-                                                            ToastLevel::Info,
-                                                            tr(
-                                                                locale,
-                                                                "Copied blackboard value",
-                                                                "已复制黑板内容",
-                                                            ),
-                                                            None,
-                                                        );
-                                                        cx.notify();
-                                                    });
-                                                }),
+                                                ),
                                             )
                                             .child(
                                                 action_button(
@@ -618,10 +597,9 @@ fn render_entry_card(
                                                 .icon(Icon::new(LucideIcon::ArrowUp))
                                                 .on_click(move |_, _, cx| {
                                                     st_move.update(cx, |s, cx| {
-                                                        s.store.move_blackboard_entry(
-                                                            &key_move, next_layer,
+                                                        s.move_blackboard_entry_live(
+                                                            &key_move, next_layer, cx,
                                                         );
-                                                        cx.notify();
                                                     });
                                                 }),
                                             ),
@@ -639,8 +617,7 @@ fn render_entry_card(
                                         .icon(Icon::new(LucideIcon::Trash))
                                         .on_click(move |_, _, cx| {
                                             st_del.update(cx, |s, cx| {
-                                                s.store.remove_blackboard_entry(&key_del);
-                                                cx.notify();
+                                                s.remove_blackboard_entry_live(&key_del, cx);
                                             });
                                         }),
                                     ),

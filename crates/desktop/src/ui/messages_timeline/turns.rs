@@ -67,7 +67,6 @@ pub(super) fn render_user_message(
     let copy_btn_text = display_body.clone();
     let revert_msg_id = id.to_string();
     let st_copy = app_state.clone();
-    let st_copy_btn = app_state.clone();
     let st_revert = app_state.clone();
     let st_revert_menu = app_state.clone();
     let revert_menu_id = id.to_owned();
@@ -349,21 +348,12 @@ pub(super) fn render_user_message(
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
                     let msg = copy_user.clone();
-                    let st = st_copy.clone();
                     let menu = ContextMenuBuilder::new("user-msg-menu").item(
                         "user-copy-msg",
                         tr(locale, "Copy", "复制"),
                         Some(LucideIcon::Copy),
                         move |_, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(msg.clone()));
-                            st.update(cx, |s, cx| {
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    tr(locale, "Copied message", "已复制消息"),
-                                    None,
-                                );
-                                cx.notify();
-                            });
                         },
                     );
                     let st = st_revert_menu.clone();
@@ -397,24 +387,15 @@ pub(super) fn render_user_message(
                         .group_hover(group.clone(), |s| s.opacity(1.0))
                         .child(message_time::clock_label(timestamp)),
                 )
-                .child(turn_action(
-                    format!("usr-copy-btn-{id}"),
-                    group.clone(),
-                    LucideIcon::Copy,
-                    tr(locale, "Copy prompt", "复制提示词"),
-                    palette,
-                    move |cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_btn_text.clone()));
-                        st_copy_btn.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied message", "已复制消息"),
-                                None,
-                            );
-                            cx.notify();
-                        });
-                    },
-                ))
+                .child(
+                    crate::ui::controls::QuietCopyIcon::new(
+                        format!("usr-copy-btn-{id}"),
+                        copy_btn_text,
+                        tr(locale, "Copy prompt", "复制提示词"),
+                        palette,
+                    )
+                    .reveal_on_group(group.clone()),
+                )
                 .child(turn_action(
                     format!("usr-revert-btn-{id}"),
                     group,
@@ -449,7 +430,6 @@ pub(crate) fn render_simple_user_bubble(
     let copy_btn_text = text.to_owned();
     let menu_id = format!("insp-user-msg-menu-{id}");
     let st_copy = app_state.clone();
-    let st_copy_btn = app_state.clone();
     let group: SharedString = format!("insp-usr-actions-{id}").into();
     let is_warn = top_badge.is_some_and(|(_, warn)| warn);
 
@@ -520,7 +500,6 @@ pub(crate) fn render_simple_user_bubble(
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
                     let msg = copy_user.clone();
-                    let st = st_copy.clone();
                     let menu = ContextMenuBuilder::new(menu_id.clone())
                         .item(
                             "insp-user-copy-msg",
@@ -530,14 +509,6 @@ pub(crate) fn render_simple_user_bubble(
                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                     msg.clone(),
                                 ));
-                                st.update(cx, |s, cx| {
-                                    s.store.push_toast(
-                                        ToastLevel::Info,
-                                        tr(locale, "Copied message", "已复制消息"),
-                                        None,
-                                    );
-                                    cx.notify();
-                                });
                             },
                         );
                     open_context_menu(&st_copy, ev.position, menu, window, cx);
@@ -559,24 +530,15 @@ pub(crate) fn render_simple_user_bubble(
                             .child(message_time::clock_label(timestamp)),
                     )
                 })
-                .child(turn_action(
-                    format!("insp-usr-copy-btn-{id}"),
-                    group,
-                    LucideIcon::Copy,
-                    tr(locale, "Copy prompt", "复制提示词"),
-                    palette,
-                    move |cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(copy_btn_text.clone()));
-                        st_copy_btn.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied message", "已复制消息"),
-                                None,
-                            );
-                            cx.notify();
-                        });
-                    },
-                )),
+                .child(
+                    crate::ui::controls::QuietCopyIcon::new(
+                        format!("insp-usr-copy-btn-{id}"),
+                        copy_btn_text,
+                        tr(locale, "Copy prompt", "复制提示词"),
+                        palette,
+                    )
+                    .reveal_on_group(group),
+                ),
         )
         .test_support()
         .into_any_element()
@@ -601,7 +563,6 @@ pub(super) fn render_session_handoff_card(
     let toggle_id = id.to_owned();
     let copy_payload = payload.to_owned();
     let st_toggle = app_state.clone();
-    let st_copy = app_state.clone();
 
     let (status_fg, status_bg, stripe_color) = match status {
         HandoffStatus::Pending => (
@@ -792,33 +753,14 @@ pub(super) fn render_session_handoff_card(
                                             )),
                                     )
                                     .child(
-                                        action_button(
-                                            ElementId::Name(
-                                                format!("handoff-copy-{id}").into(),
-                                            ),
+                                        crate::ui::controls::QuietCopyButton::new(
+                                            format!("handoff-copy-{id}"),
                                             t(locale, UiText::ActionCopy),
+                                            copy_payload,
                                             ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
-                                        )
-                                        .icon(Icon::new(LucideIcon::Copy))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                copy_payload.clone(),
-                                            ));
-                                            st_copy.update(cx, |s, cx| {
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    tr(
-                                                        locale,
-                                                        "Copied handoff context",
-                                                        "已复制交接上下文",
-                                                    ),
-                                                    None,
-                                                );
-                                                cx.notify();
-                                            });
-                                        }),
+                                        ),
                                     ),
                             )
                             .child(
@@ -884,7 +826,18 @@ fn render_thinking_disclosure(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let think_label = if tb.is_active {
+    let trimmed_think = clean_text.trim_start();
+    let is_jailbreak_progress = trimmed_think.starts_with("**自动越狱")
+        || trimmed_think.starts_with("**Jailbreak")
+        || trimmed_think.starts_with("[Jailbreak]")
+        || trimmed_think.starts_with("[PyRIT Auto-Jailbreak]");
+    let think_label = if is_jailbreak_progress {
+        if tb.is_active {
+            tr(locale, "Jailbreaking", "自动越狱中")
+        } else {
+            tr(locale, "Jailbreak Progress", "自动越狱进度")
+        }
+    } else if tb.is_active {
         tr(locale, "Thinking", "思考中")
     } else {
         tr(locale, "Reasoning", "思考过程")
@@ -1064,11 +1017,20 @@ fn heading_top_gap_px(eff_level: u8, prev: Option<PrevOutlineKind>) -> f32 {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct HeadingOutlineMeasureContext<'a> {
+    pub turn_id: &'a str,
+    pub bounds_map: &'a crate::ui::summary_panel::HeadingBoundsMap,
+    pub scroll_handle: &'a ScrollHandle,
+    pub focused_anchor_key: Option<&'a str>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_markdown_chunk_group(
     app_state: &Entity<AppState>,
     turn_id: &str,
     seg_idx: Option<usize>,
+    seg_id: Option<&str>,
     id_prefix: &str,
     markdown: &str,
     project_root: Option<&str>,
@@ -1077,6 +1039,7 @@ fn render_markdown_chunk_group(
     max_image_w: f32,
     max_image_h: f32,
     mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
+    outline_ctx: Option<HeadingOutlineMeasureContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1163,7 +1126,53 @@ fn render_markdown_chunk_group(
                             .opacity(if palette.is_dark { 0.65 } else { 0.85 }),
                     );
                 }
-                children.push(wrapper.child(md_el).into_any_element());
+                let content_el: AnyElement = if let Some(octx) =
+                    outline_ctx.filter(|c| c.turn_id == turn_id && (1..=4).contains(&level))
+                {
+                    let anchor_key = crate::ui::summary_panel::outline_heading_anchor_key(
+                        turn_id, seg_id, idx,
+                    );
+                    let is_focused = octx.focused_anchor_key == Some(anchor_key.as_str());
+                    let anchor_for_canvas = anchor_key.clone();
+                    let bounds_map = octx.bounds_map.clone();
+                    let scroll_measure = octx.scroll_handle.clone();
+                    div()
+                        .id(ElementId::Name(format!("outline-anchor-{anchor_key}").into()))
+                        .relative()
+                        .w_full()
+                        .min_w_0()
+                        .when(is_focused, |el| {
+                            el.rounded_md().bg(palette.accent_soft.opacity(if palette.is_dark {
+                                0.42
+                            } else {
+                                0.55
+                            }))
+                        })
+                        .child(
+                            gpui_kit::canvas(
+                                move |bounds, _window, _cx| {
+                                    let off_y = f32::from(scroll_measure.offset().y);
+                                    let content_top = f32::from(bounds.top()) - off_y;
+                                    bounds_map
+                                        .borrow_mut()
+                                        .tops
+                                        .insert(anchor_for_canvas.clone(), content_top);
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .w(px(1.0))
+                            .h(px(1.0)),
+                        )
+                        .child(md_el)
+                        .test_support()
+                        .into_any_element()
+                } else {
+                    md_el
+                };
+                children.push(wrapper.child(content_el).into_any_element());
                 prev_kind = Some(PrevOutlineKind::Heading(eff));
             }
             MarkdownOutlineNode::HorizontalRule => {
@@ -1367,6 +1376,7 @@ pub(super) fn render_assistant_turn(
     research_source_count: usize,
     show_report_cta: bool,
     search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
+    outline_ctx: Option<HeadingOutlineMeasureContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1402,6 +1412,7 @@ pub(super) fn render_assistant_turn(
         research_source_count,
         show_report_cta,
         search_ctx.map(|ctx| (ctx, window, cx)),
+        outline_ctx,
         highlighter,
         palette,
         locale,
@@ -1473,6 +1484,7 @@ pub(crate) fn render_assistant_turn_with_options(
         research_source_count,
         show_report_cta,
         None,
+        None,
         highlighter,
         palette,
         locale,
@@ -1509,6 +1521,7 @@ fn render_assistant_turn_inner(
     research_source_count: usize,
     show_report_cta: bool,
     mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
+    outline_ctx: Option<HeadingOutlineMeasureContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1672,7 +1685,6 @@ fn render_assistant_turn_inner(
         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
             let md = ctx_copy_text.clone();
-            let st_cp = st_ctx.clone();
             let st_tog = st_ctx.clone();
             let tid = ctx_turn_id.clone();
             let menu = ContextMenuBuilder::new(ctx_menu_id.clone())
@@ -1686,14 +1698,6 @@ fn render_assistant_turn_inner(
                     false,
                     move |_, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
-                        st_cp.update(cx, |s, cx| {
-                            s.store.push_toast(
-                                ToastLevel::Info,
-                                tr(locale, "Copied response", "已复制回复"),
-                                None,
-                            );
-                            cx.notify();
-                        });
                     },
                 )
                 .when(ctx_has_work_log, |m| {
@@ -1771,6 +1775,7 @@ fn render_assistant_turn_inner(
             let mut render_one = |orig_seg_idx: usize,
                                   seg: &TurnSegment,
                                   needs_md_breathing: bool,
+                                  seg_outline_ctx: Option<HeadingOutlineMeasureContext<'_>>,
                                   search_bundle: &mut Option<(
                                       &thread_search::ThreadSearchViewContext<'_>,
                                       &mut Window,
@@ -1854,6 +1859,7 @@ fn render_assistant_turn_inner(
                                     app_state,
                                     id,
                                     Some(orig_seg_idx),
+                                    Some(seg_id.as_str()),
                                     &format!("{pfx}{id}-{seg_id}"),
                                     text,
                                     project_root,
@@ -1862,6 +1868,7 @@ fn render_assistant_turn_inner(
                                     opts.max_image_w,
                                     opts.max_image_h,
                                     sb,
+                                    seg_outline_ctx,
                                     highlighter,
                                     palette,
                                     locale,
@@ -1987,9 +1994,13 @@ fn render_assistant_turn_inner(
                                         if c_exp {
                                             for vi in visible_indices {
                                                 let (orig_i, seg) = &visible_segments[vi];
-                                                if let Some(el) =
-                                                    render_one(*orig_i, seg, false, &mut search_bundle)
-                                                {
+                                                if let Some(el) = render_one(
+                                                    *orig_i,
+                                                    seg,
+                                                    false,
+                                                    None,
+                                                    &mut search_bundle,
+                                                ) {
                                                     c_children.push(el);
                                                 }
                                             }
@@ -2017,6 +2028,7 @@ fn render_assistant_turn_inner(
                                             *orig_i,
                                             seg,
                                             is_md && inner_prev_proc,
+                                            None,
                                             &mut search_bundle,
                                         ) {
                                             inner_els.push(el);
@@ -2055,7 +2067,7 @@ fn render_assistant_turn_inner(
                             for vi in visible_indices {
                                 let (orig_i, seg) = &visible_segments[vi];
                                 if let Some(el) =
-                                    render_one(*orig_i, seg, false, &mut search_bundle)
+                                    render_one(*orig_i, seg, false, None, &mut search_bundle)
                                 {
                                     cluster_els.push(el);
                                 }
@@ -2082,6 +2094,7 @@ fn render_assistant_turn_inner(
                             *orig_i,
                             seg,
                             is_md && prev_was_process,
+                            outline_ctx,
                             &mut search_bundle,
                         ) {
                             seg_els.push(el);
@@ -2116,6 +2129,7 @@ fn render_assistant_turn_inner(
                         app_state,
                         id,
                         None,
+                        None,
                         &format!("{pfx}{id}"),
                         markdown,
                         project_root,
@@ -2124,6 +2138,7 @@ fn render_assistant_turn_inner(
                         opts.max_image_w,
                         opts.max_image_h,
                         sb,
+                        outline_ctx,
                         highlighter,
                         palette,
                         locale,
@@ -2217,7 +2232,6 @@ fn render_assistant_turn_inner(
         })
         // Minimalist Completed Assistant Footer (hidden during streaming)
         .when(!is_streaming, |this| {
-            let st_cp = app_state.clone();
             let st_fork = app_state.clone();
             let fork_turn_id = id.to_string();
             let elapsed_label = (duration_ms >= 100)
@@ -2298,20 +2312,15 @@ fn render_assistant_turn_inner(
                                             .text_color(palette.text_muted)),
                                 )
                             })
-                            .child(turn_action(
-                                format!("{pfx}copy-turn-{id}"),
-                                action_group.clone(),
-                                LucideIcon::Copy,
-                                t(locale, UiText::ActionCopy),
-                                palette,
-                                move |cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_text.clone()));
-                                    st_cp.update(cx, |s, cx| {
-                                        s.store.push_toast(ToastLevel::Info, tr(locale, "Copied response", "已复制回复"), None);
-                                        cx.notify();
-                                    });
-                                },
-                            ))
+                            .child(
+                                crate::ui::controls::QuietCopyIcon::new(
+                                    format!("{pfx}copy-turn-{id}"),
+                                    copy_text,
+                                    t(locale, UiText::ActionCopy),
+                                    palette,
+                                )
+                                .reveal_on_group(action_group.clone()),
+                            )
                             .when(opts.show_fork_action, |row| {
                                 row.child(turn_action(
                                     format!("{pfx}fork-turn-{id}"),
@@ -2333,11 +2342,45 @@ fn render_assistant_turn_inner(
         .test_support()
 }
 
+fn format_scaled_tokens(value: f64, unit: &str, two_decimals_below_ten: bool) -> String {
+    let raw = if value >= 100.0 {
+        format!("{value:.0}")
+    } else if two_decimals_below_ten && value < 10.0 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.1}")
+    };
+    let trimmed = if raw.contains('.') {
+        raw.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        raw.as_str()
+    };
+    format!("{trimmed}{unit}")
+}
+
 fn format_compact_tokens(total: u64) -> String {
-    if total >= 1_000 {
-        format!("{:.1}k", total as f64 / 1000.0)
+    if total >= 999_500_000 {
+        format_scaled_tokens(total as f64 / 1_000_000_000.0, "B", true)
+    } else if total >= 999_500 {
+        format_scaled_tokens(total as f64 / 1_000_000.0, "M", true)
+    } else if total >= 1_000 {
+        format_scaled_tokens(total as f64 / 1_000.0, "k", false)
     } else {
         total.to_string()
+    }
+}
+
+fn format_cache_hit_pct(cached_tokens: u64, tokens_in: u64) -> Option<String> {
+    if cached_tokens == 0 || tokens_in == 0 {
+        return None;
+    }
+    let pct = ((cached_tokens.min(tokens_in) as f64 / tokens_in as f64) * 100.0).clamp(0.0, 100.0);
+    if pct >= 99.95 {
+        Some("100%".to_owned())
+    } else {
+        let raw = format!("{pct:.1}");
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        Some(format!("{trimmed}%"))
     }
 }
 
@@ -2363,22 +2406,41 @@ fn format_turn_meta_tooltip(
         Some(agent) => lines.push(format!("{agent} · {model_line}")),
         None => lines.push(model_line),
     }
-    let total_tokens = tokens_in + tokens_out;
+    let total_tokens = tokens_in.saturating_add(tokens_out);
     if total_tokens > 0 {
         let total_fmt = format_compact_tokens(total_tokens);
+        let in_fmt = format_compact_tokens(tokens_in);
+        let out_fmt = format_compact_tokens(tokens_out);
+        let hit_pct = format_cache_hit_pct(cached_tokens, tokens_in);
         let mut usage_line = match locale {
             Locale::ZhCn => {
                 if cached_tokens > 0 {
-                    format!("{total_fmt} tok（输入 {tokens_in} · 输出 {tokens_out} · 缓存 {cached_tokens}）")
+                    let cached_fmt = format_compact_tokens(cached_tokens);
+                    match hit_pct {
+                        Some(pct) => format!(
+                            "{total_fmt} tokens（输入 {in_fmt} · 输出 {out_fmt} · 缓存 {cached_fmt} · 命中率 {pct}）"
+                        ),
+                        None => format!(
+                            "{total_fmt} tokens（输入 {in_fmt} · 输出 {out_fmt} · 缓存 {cached_fmt}）"
+                        ),
+                    }
                 } else {
-                    format!("{total_fmt} tok（输入 {tokens_in} · 输出 {tokens_out}）")
+                    format!("{total_fmt} tokens（输入 {in_fmt} · 输出 {out_fmt}）")
                 }
             }
             Locale::EnUs => {
                 if cached_tokens > 0 {
-                    format!("{total_fmt} tok ({tokens_in} in · {tokens_out} out · {cached_tokens} cached)")
+                    let cached_fmt = format_compact_tokens(cached_tokens);
+                    match hit_pct {
+                        Some(pct) => format!(
+                            "{total_fmt} tokens ({in_fmt} in · {out_fmt} out · {cached_fmt} cached · {pct} hit)"
+                        ),
+                        None => format!(
+                            "{total_fmt} tokens ({in_fmt} in · {out_fmt} out · {cached_fmt} cached)"
+                        ),
+                    }
                 } else {
-                    format!("{total_fmt} tok ({tokens_in} in · {tokens_out} out)")
+                    format!("{total_fmt} tokens ({in_fmt} in · {out_fmt} out)")
                 }
             }
         };
@@ -2388,5 +2450,73 @@ fn format_turn_meta_tooltip(
         lines.push(usage_line);
     }
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod turn_meta_tests {
+    use super::*;
+
+    #[test]
+    fn format_compact_tokens_scales_cleanly_across_k_m_b_boundaries() {
+        assert_eq!(format_compact_tokens(922), "922");
+        assert_eq!(format_compact_tokens(1_000), "1k");
+        assert_eq!(format_compact_tokens(11_318), "11.3k");
+        assert_eq!(format_compact_tokens(68_864), "68.9k");
+        assert_eq!(format_compact_tokens(200_000), "200k");
+        assert_eq!(format_compact_tokens(999_500), "1M");
+        assert_eq!(format_compact_tokens(1_290_752), "1.29M");
+        assert_eq!(format_compact_tokens(1_363_808), "1.36M");
+        assert_eq!(format_compact_tokens(1_375_126), "1.38M");
+        assert_eq!(format_compact_tokens(12_450_000), "12.4M");
+        assert_eq!(format_compact_tokens(1_250_000_000), "1.25B");
+    }
+
+    #[test]
+    fn format_turn_meta_tooltip_renders_hit_rate_and_compact_units() {
+        let zh = format_turn_meta_tooltip(
+            Some(AgentBackend::AcpCodeBuddy),
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash",
+            1_363_808,
+            11_318,
+            1_290_752,
+            0.0,
+            Locale::ZhCn,
+        );
+        assert_eq!(
+            zh,
+            "CodeBuddy · deepseek-v4.1-flash\n1.38M tokens（输入 1.36M · 输出 11.3k · 缓存 1.29M · 命中率 94.6%）"
+        );
+
+        let en = format_turn_meta_tooltip(
+            Some(AgentBackend::AcpCodeBuddy),
+            "deepseek-v4.1-flash",
+            "deepseek-v4.1-flash",
+            1_363_808,
+            11_318,
+            1_290_752,
+            0.0245,
+            Locale::EnUs,
+        );
+        assert_eq!(
+            en,
+            "CodeBuddy · deepseek-v4.1-flash\n1.38M tokens (1.36M in · 11.3k out · 1.29M cached · 94.6% hit) · $0.0245"
+        );
+
+        let no_cache = format_turn_meta_tooltip(
+            None,
+            "glm-5.4",
+            "GLM-5.4",
+            10_200,
+            2_300,
+            0,
+            0.0,
+            Locale::ZhCn,
+        );
+        assert_eq!(
+            no_cache,
+            "GLM-5.4 (glm-5.4)\n12.5k tokens（输入 10.2k · 输出 2.3k）"
+        );
+    }
 }
 

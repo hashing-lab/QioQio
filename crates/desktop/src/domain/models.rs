@@ -1372,8 +1372,8 @@ impl ToastLevel {
     #[must_use]
     pub const fn auto_dismiss_ms(self) -> Option<u64> {
         match self {
-            Self::Info | Self::Success => Some(4_500),
-            Self::Warning => Some(6_500),
+            Self::Info | Self::Success => Some(2_800),
+            Self::Warning => Some(4_500),
             Self::Error => None,
         }
     }

@@ -13,7 +13,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton, ObjectFit,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, div, img,
-    px, rgba,
+    px,
 };
 
 use crate::domain::{ContextChip, ContextChipKind};
@@ -530,8 +530,8 @@ fn render_composer_image_card(
                 .right(px(3.0))
                 .size(px(18.0))
                 .rounded_full()
-                .bg(rgba(0x111318cc))
-                .hover(|s| s.bg(rgba(0x111318f0)))
+                .bg(palette.lightbox_scrim())
+                .hover(|s| s.bg(palette.modal_scrim()))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -550,7 +550,7 @@ fn render_composer_image_card(
                 .child(
                     Icon::new(LucideIcon::X)
                         .size(px(10.0))
-                        .text_color(rgba(0xffffffff)),
+                        .text_color(gpui_kit::white()),
                 )
                 .test_support(),
         )

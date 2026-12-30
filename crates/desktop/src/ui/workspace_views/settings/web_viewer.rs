@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use super::super::*;
-use crate::domain::{ToastLevel, WebBackendKind};
+use crate::domain::WebBackendKind;
 
 pub(super) fn render_web_viewer_settings_section(
     app_state: &Entity<AppState>,
@@ -168,7 +168,7 @@ pub(super) fn render_web_viewer_settings_section(
                                     .child(
                                         action_button(
                                             "web-settings-browser-apply",
-                                            tr(locale, "Apply", "应用"),
+                                            tr(locale, "Save path", "保存路径"),
                                             ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,
@@ -181,15 +181,6 @@ pub(super) fn render_web_viewer_settings_section(
                                                     (!trimmed.is_empty()).then_some(trimmed);
                                                 s.store.sync_web_viewer_settings();
                                                 let _ = s.store.config.save(&s.store.config_path);
-                                                s.store.push_toast(
-                                                    ToastLevel::Success,
-                                                    tr(
-                                                        locale,
-                                                        "Updated custom Chromium path",
-                                                        "已更新 Chromium 路径",
-                                                    ),
-                                                    None,
-                                                );
                                                 cx.notify();
                                             });
                                         }),

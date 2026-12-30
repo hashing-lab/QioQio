@@ -268,15 +268,29 @@ pub(super) fn render_focused_tab_header(
 fn activate(app: &Entity<AppState>, item: &DockItem, cx: &mut App) {
     app.update(cx, |s, cx| {
         s.store.selected_room_inspector = None;
-        s.store.activate_dock_item(item.clone());
         match item {
-            DockItem::Tool(RightDockTab::Files | RightDockTab::Diff) => s.refresh_live_git_diff(cx),
+            DockItem::File(path) => {
+                let lines = s.store.dock_file_highlight_lines(path).to_vec();
+                s.open_file_preview_live(path, &lines, cx);
+                return;
+            }
+            DockItem::Tool(RightDockTab::Files | RightDockTab::Diff) => {
+                s.store.activate_dock_item(item.clone());
+                s.refresh_live_git_diff(cx);
+            }
             DockItem::Tool(
                 RightDockTab::Blackboard | RightDockTab::Research | RightDockTab::SessionTree,
             ) => {
-                s.refresh_local_blackboard(cx)
+                s.store.activate_dock_item(item.clone());
+                s.refresh_local_blackboard(cx);
             }
-            _ => {}
+            DockItem::Tool(RightDockTab::FactCloud) => {
+                s.store.activate_dock_item(item.clone());
+                s.refresh_fact_cloud_live(cx);
+            }
+            _ => {
+                s.store.activate_dock_item(item.clone());
+            }
         }
         cx.notify();
     });

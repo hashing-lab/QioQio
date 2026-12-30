@@ -115,6 +115,7 @@ pub enum HarnessUiDelta {
         thread_id: String,
         turn_id: String,
         tokens_in: u64,
+        cached_tokens: u64,
         is_historical: bool,
     },
     CompactionRecorded {
@@ -534,6 +535,7 @@ pub fn translate_server_frame_with_baseline(
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         tokens_in: usage.input_tokens,
+                        cached_tokens: usage.cached_tokens,
                         is_historical,
                     });
                     out
@@ -595,6 +597,7 @@ pub fn translate_server_frame_with_baseline(
                             thread_id: thread_id.to_owned(),
                             turn_id: turn_id.to_owned(),
                             tokens_in: 0,
+                            cached_tokens: 0,
                             is_historical,
                         });
                     }

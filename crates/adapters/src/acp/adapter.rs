@@ -666,6 +666,111 @@ impl Drop for ZcodeIsolatedHomeDir {
     }
 }
 
+pub(super) fn parse_node_major_minor(version_output: &str) -> Option<(u32, u32)> {
+    let trimmed = version_output.trim().trim_start_matches(['v', 'V']);
+    let mut parts = trimmed.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next()?.parse::<u32>().ok()?;
+    Some((major, minor))
+}
+
+fn probe_node_version(bin: &Path) -> Option<(u32, u32)> {
+    if !bin.is_file() {
+        return None;
+    }
+    let out = std::process::Command::new(bin)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_node_major_minor(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn find_first_on_path(bin_name: &str, path_val: &str) -> Option<PathBuf> {
+    for dir in std::env::split_paths(path_val) {
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Auto-discovers a Node.js >= 22.16 binary for `zcode-acp` when `ZCODE_NODE` is not set
+/// and the default `node` on `PATH` is missing or too old (missing `node:sqlite`).
+pub(super) fn resolve_compatible_zcode_node(
+    merged_env: &BTreeMap<String, String>,
+) -> Option<PathBuf> {
+    if merged_env
+        .get("ZCODE_NODE")
+        .is_some_and(|s| !s.trim().is_empty())
+        || std::env::var_os("ZCODE_NODE").is_some_and(|s| !s.is_empty())
+    {
+        return None;
+    }
+    let min_ver = (22u32, 16u32);
+    let effective_path = merged_env
+        .get("PATH")
+        .cloned()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    if let Some(current_node) = find_first_on_path("node", &effective_path)
+        && let Some(ver) = probe_node_version(&current_node)
+        && ver >= min_ver
+    {
+        return None;
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let home = merged_env
+        .get("HOME")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        });
+    if let Some(home) = home {
+        let nvm_root = home.join(".nvm/versions/node");
+        if let Ok(entries) = std::fs::read_dir(nvm_root) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("bin/node"));
+            }
+        }
+        let fnm_root = home.join(".fnm/node-versions");
+        if let Ok(entries) = std::fs::read_dir(fnm_root) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("installation/bin/node"));
+            }
+        }
+        let volta_root = home.join(".volta/tools/image/node");
+        if let Ok(entries) = std::fs::read_dir(volta_root) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("bin/node"));
+            }
+        }
+    }
+    for sys in ["/usr/local/bin/node", "/usr/bin/node"] {
+        candidates.push(PathBuf::from(sys));
+    }
+
+    let mut best: Option<((u32, u32), PathBuf)> = None;
+    for cand in candidates {
+        if let Some(ver) = probe_node_version(&cand)
+            && ver >= min_ver
+            && best.as_ref().is_none_or(|(bver, _)| ver > *bver)
+        {
+            best = Some((ver, cand));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
 pub(super) fn spec_to_acp_mcp(spec: &AcpMcpServerSpec) -> McpServer {
     match spec.transport {
         AcpMcpTransport::Stdio => {

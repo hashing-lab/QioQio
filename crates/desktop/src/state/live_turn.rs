@@ -89,6 +89,7 @@ pub enum LiveTurnEvent {
         output_tokens: u64,
         cached_tokens: u64,
         is_provider_usage: bool,
+        is_cumulative: Option<bool>,
         usage_by_category: Vec<(String, u64)>,
     },
     PlanUpdated {
@@ -122,6 +123,7 @@ pub enum LiveTurnEvent {
         final_text: Option<String>,
         tokens_in: u64,
         tokens_out: u64,
+        cached_tokens: u64,
     },
     TurnError {
         thread_id: String,
@@ -501,7 +503,41 @@ pub fn find_qioqio_harness_bin() -> Option<PathBuf> {
     None
 }
 
-/// Parameters for spawning a real local `qioqio-harness` streaming turn.
+/// One-shot callback slot returning a freshly connected `(canonical_host_key, RemoteHostClient)`
+/// back to `AppState` so the Desktop host pool caches auto-reconnected SSH clients.
+pub type RemoteClientConnectedSlot = Arc<
+    std::sync::Mutex<
+        Option<tokio::sync::oneshot::Sender<(String, Arc<qioqio_daemon::RemoteHostClient>)>>,
+    >,
+>;
+
+/// Target metadata for executing a Desktop turn or action over a persistent
+/// `qioqio-remote-server` Mux v2 SSH channel instead of spawning a local subprocess.
+#[derive(Clone)]
+pub struct RemoteSshTurnTarget {
+    pub host_spec: String,
+    pub remote_workdir: String,
+    pub client: Option<Arc<qioqio_daemon::RemoteHostClient>>,
+    pub local_llm_gateway_addr: Option<std::net::SocketAddr>,
+    pub accept_new_host_key: bool,
+    pub remote_binary_override: Option<String>,
+    pub on_connected: Option<RemoteClientConnectedSlot>,
+}
+
+impl std::fmt::Debug for RemoteSshTurnTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RemoteSshTurnTarget")
+            .field("host_spec", &self.host_spec)
+            .field("remote_workdir", &self.remote_workdir)
+            .field("has_client", &self.client.is_some())
+            .field("local_llm_gateway_addr", &self.local_llm_gateway_addr)
+            .field("accept_new_host_key", &self.accept_new_host_key)
+            .field("remote_binary_override", &self.remote_binary_override)
+            .finish()
+    }
+}
+
+/// Parameters for spawning a real local or Remote-SSH `qioqio-harness` streaming turn.
 #[derive(Clone, Debug)]
 pub struct LiveTurnRequest {
     pub harness_bin: PathBuf,
@@ -519,6 +555,7 @@ pub struct LiveTurnRequest {
     pub mock_script: Option<PathBuf>,
     pub adaptive_plugins: bool,
     pub extra_env: Vec<(String, String)>,
+    pub remote_ssh: Option<RemoteSshTurnTarget>,
 }
 
 /// Helper checking whether `dir` is a valid real project directory eligible for live execution.

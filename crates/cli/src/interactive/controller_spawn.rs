@@ -338,8 +338,23 @@ async fn spawn_controller_with_role_llms(
         Some((_, _, store)) => store,
         None => open_blackboard_store(bb_backend, &bb_path)?,
     };
-    let (sandbox_provider, merge_queue, proxy_source) =
-        build_sandbox_provider_with_proxy(&profile, &workspace_root);
+    let sandbox_active = !matches!(
+        crate::wiring::plugin_configs::resolve_sandbox_mode(&profile),
+        qioqio_sandbox::SandboxMode::Off
+    ) && profile
+        .plugins
+        .effective_enabled()
+        .iter()
+        .any(|id| id == "m06_sandbox_isolation");
+    let (sandbox_provider, merge_queue, proxy_source) = if sandbox_active {
+        build_sandbox_provider_with_proxy(&profile, &workspace_root)
+    } else {
+        (
+            None,
+            None,
+            crate::wiring::plugin_configs::SandboxProxySource::None,
+        )
+    };
     let (proxy_reg_tx, proxy_reg_rx): (_, ProxyObserverRx) = mpsc::unbounded_channel();
     let executor_registry = Arc::new(ExecutorRegistry::new());
     let exe_path = std::env::current_exe().ok();
@@ -507,6 +522,13 @@ async fn spawn_controller_with_role_llms(
     let (scenario_tx, scenario_rx) = mpsc::unbounded_channel();
     scenario_switch.bind_plan_plugin(Arc::clone(&plan_plugin));
     scenario_switch.bind_event_sender(scenario_tx.clone());
+    {
+        let sb_for_switch = Arc::clone(&persistent_sandbox);
+        scenario_switch.bind_sandbox_mode_sync(Arc::new(move |mode| {
+            let _ = sb_for_switch.set_sandbox_mode(mode);
+        }));
+    }
+    scenario_switch.sync_live_plugins(&profile);
     scenario_switch.set_user_locked(match &hosted {
         Some(state) => state.snapshot()?.locked,
         None => saved_cli.as_ref().is_some_and(|saved| saved.locked),

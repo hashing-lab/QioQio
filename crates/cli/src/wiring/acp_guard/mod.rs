@@ -270,13 +270,14 @@ impl AcpPolicyGuard {
         }
         let has_explicit_network_allowlist = !profile.safety.allowed_domains.is_empty()
             || !profile.safety.allowed_cidrs.is_empty();
-        let guard_public_default = is_permissive_sandbox
+        let unrestricted_permissive = is_permissive_sandbox
             && profile.sandbox.network_allowed
-            && !has_explicit_network_allowlist
-            && matches!(
-                profile.safety.network_mode,
-                NetworkPolicy::Offline | NetworkPolicy::Unrestricted
-            );
+            && profile.safety.network_mode == NetworkPolicy::Unrestricted;
+        let guard_public_default = unrestricted_permissive
+            || (is_permissive_sandbox
+                && profile.sandbox.network_allowed
+                && !has_explicit_network_allowlist
+                && profile.safety.network_mode == NetworkPolicy::Offline);
         let enforce_network_scope = !is_permissive_sandbox
             || (!guard_public_default
                 && (has_explicit_network_allowlist

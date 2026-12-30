@@ -872,12 +872,7 @@ impl AppState {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     match res {
-                        Ok(acc) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Refreshed '{}'", acc.label),
-                                None,
-                            );
+                        Ok(_acc) => {
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => this.store.push_toast(
@@ -910,16 +905,7 @@ impl AppState {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     match res {
-                        Ok(acc) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!(
-                                    "Discovered {} model(s) for '{}'",
-                                    acc.available_models.len(),
-                                    acc.label
-                                ),
-                                None,
-                            );
+                        Ok(_acc) => {
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => this.store.push_toast(
@@ -948,11 +934,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match res {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Removed subscription '{id}'"),
-                                None,
-                            );
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => this.store.push_toast(
@@ -987,11 +968,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Deleted provider '{provider_id}'"),
-                                None,
-                            );
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
@@ -1163,7 +1139,6 @@ impl AppState {
                                         + 1
                                 })
                                 .unwrap_or(1);
-                            let ref_label = cp.git_ref.clone();
                             let items = this.store.timelines.entry(tid.clone()).or_default();
                             turn_projection::insert_before_trailing_streaming_turn(
                                 items,
@@ -1179,11 +1154,6 @@ impl AppState {
                                         cp.files_changed
                                     ),
                                 },
-                            );
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Checkpoint #{turn_index} saved ({ref_label})"),
-                                Some(format!("{} file(s) tracked", cp.files_changed)),
                             );
                         }
                         Err(err) => {
@@ -1353,12 +1323,7 @@ impl AppState {
                 .detach();
             }
             EnvFixAction::CopyInstallCommand { command, .. } => {
-                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command.clone()));
-                self.store.push_toast(
-                    ToastLevel::Info,
-                    "Copied install command",
-                    Some(command),
-                );
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(command));
                 cx.notify();
             }
             EnvFixAction::MigrateLegacyCredentials => {
@@ -1472,8 +1437,6 @@ impl AppState {
     pub fn disconnect_harness_session(&mut self, cx: &mut Context<Self>) {
         if let Some(bridge) = self.store.active_harness_bridge.take() {
             let _ = bridge.detach();
-            self.store
-                .push_toast(ToastLevel::Info, "Detached from Harness session", None);
             cx.notify();
         }
     }

@@ -117,11 +117,11 @@ pub(super) fn render_welcome_view(
                                             h_flex()
                                                 .items_center()
                                                 .gap_2()
-                                                .child(
-                                                    Icon::new(LucideIcon::Sparkles)
-                                                        .size(palette.icon(14.0))
-                                                        .text_color(palette.warning),
-                                                )
+                                                .child(render_brand_icon(
+                                                    BrandIcon::Anthropic,
+                                                    palette.icon(14.0),
+                                                    palette,
+                                                ))
                                                 .child(
                                                     div()
                                                         .text_size(palette.fonts.xs)
@@ -335,8 +335,8 @@ pub(super) fn render_welcome_view(
                                                 .text_color(palette.text_primary)
                                                 .child(tr(
                                                     locale,
-                                                    "Connect local `qioqiod` background service",
-                                                    "连接本地 `qioqiod` 后台守护服务",
+                                                    "Connect local qioqiod background service",
+                                                    "连接本地 qioqiod 后台守护服务",
                                                 )),
                                         ),
                                 )

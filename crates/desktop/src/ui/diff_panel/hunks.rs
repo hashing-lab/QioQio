@@ -10,13 +10,13 @@ use gpui_kit::{
     Styled as _, div, px,
 };
 
-use crate::domain::{DiffFile, DiffLineKind, DiffScope, DiffViewMode, ToastLevel};
+use crate::domain::{DiffFile, DiffLineKind, DiffScope, DiffViewMode};
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::syntax::SyntaxHighlighter;
 use crate::state::{AppState, app_state::ReviewLineAnchor};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_diff_file_hunks(
@@ -38,7 +38,6 @@ pub(super) fn render_diff_file_hunks(
             let fid = file.id.clone();
             let hid = hunk.id.clone();
             let st_hunk = app_state.clone();
-            let st_hunk_cp = app_state.clone();
             let hunk_copy_text = hunk
                 .lines
                 .iter()
@@ -88,29 +87,12 @@ pub(super) fn render_diff_file_hunks(
                                 .gap_1()
                                 .flex_shrink_0()
                                 .child(
-                                    icon_button(
-                                        ElementId::Name(
-                                            format!("hunk-copy-{}-{}", file.id, hunk.id).into(),
-                                        ),
-                                        LucideIcon::Copy,
-                                        ControlSize::Compact,
+                                    crate::ui::controls::QuietCopyIcon::new(
+                                        format!("hunk-copy-{}-{}", file.id, hunk.id),
+                                        hunk_copy_text,
+                                        t(locale, UiText::ActionCopy),
                                         palette,
-                                    )
-                                    .tooltip(t(locale, UiText::ActionCopy))
-                                    .accessibility_label(t(locale, UiText::ActionCopy))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            hunk_copy_text.clone(),
-                                        ));
-                                        st_hunk_cp.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied diff hunk", "已复制代码差异块"),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
-                                    }),
+                                    ),
                                 )
                                 .child(
                                     action_button(
@@ -186,8 +168,6 @@ pub(super) fn render_diff_file_hunks(
                                     cx.stop_propagation();
                                     let l_txt = line_copy.clone();
                                     let h_txt = hunk_ctx.clone();
-                                    let st_l = st_line_cp.clone();
-                                    let st_h = st_line_cp.clone();
                                     let menu = ContextMenuBuilder::new("diff-hunk-menu")
                                         .item(
                                             "diff-copy-line",
@@ -197,14 +177,6 @@ pub(super) fn render_diff_file_hunks(
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     l_txt.clone(),
                                                 ));
-                                                st_l.update(cx, |s, cx| {
-                                                    s.store.push_toast(
-                                                        ToastLevel::Info,
-                                                        tr(locale, "Copied line", "已复制代码行"),
-                                                        None,
-                                                    );
-                                                    cx.notify();
-                                                });
                                             },
                                         )
                                         .item(
@@ -215,18 +187,6 @@ pub(super) fn render_diff_file_hunks(
                                                 cx.write_to_clipboard(ClipboardItem::new_string(
                                                     h_txt.clone(),
                                                 ));
-                                                st_h.update(cx, |s, cx| {
-                                                    s.store.push_toast(
-                                                        ToastLevel::Info,
-                                                        tr(
-                                                            locale,
-                                                            "Copied diff hunk",
-                                                            "已复制代码差异块",
-                                                        ),
-                                                        None,
-                                                    );
-                                                    cx.notify();
-                                                });
                                             },
                                         );
                                     let menu = if let Some(anchor) = anchor.clone()

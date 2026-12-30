@@ -19,11 +19,14 @@ use std::sync::{Arc, RwLock};
 use async_trait::async_trait;
 use qioqio_core::{CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use qioqio_plugins::m02_progressive_skills::ProgressiveSkillsPlugin;
+use qioqio_plugins::m05_context_hygiene::ContextHygienePlugin;
 use qioqio_plugins::m07_deterministic_verifier::DeterministicVerifierPlugin;
 use qioqio_plugins::m10_safety_guard::{ApprovalRequest, HitlApprover};
 use qioqio_plugins::m13_output_compressor::OutputCompressorPlugin;
 use qioqio_plugins::m14_frontier_ledger::FrontierLedgerPlugin;
 use qioqio_profiles::{CANONICAL_SCENARIOS, ProfileConfig, normalize_scenario_name};
+use qioqio_sandbox::SandboxMode;
+use qioqio_tools::{AutoDetachConfig, BashPtyTool};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -123,9 +126,12 @@ pub fn scenario_guidelines(scenario: &str) -> &'static str {
 #[derive(Default)]
 struct LiveScenarioPlugins {
     progressive_skills: Option<Arc<ProgressiveSkillsPlugin>>,
+    context_hygiene: Option<Arc<ContextHygienePlugin>>,
     output_compressor: Option<Arc<OutputCompressorPlugin>>,
     frontier_ledger: Option<Arc<FrontierLedgerPlugin>>,
     deterministic_verifier: Option<Arc<DeterministicVerifierPlugin>>,
+    bash_pty: Option<Arc<BashPtyTool>>,
+    sandbox_mode_sync: Option<Arc<dyn Fn(SandboxMode) + Send + Sync>>,
 }
 
 /// Shared live controller that executes zero-KV-cache-breakage scenario hot-switches
@@ -206,22 +212,92 @@ impl ScenarioSwitchController {
         }
     }
 
-    /// Synchronizes live scenario-scoped plugin options (M02/M07/M13/M14) from `profile`
-    /// without mutating `ToolRegistry` or `static_system_prefix`.
+    pub fn bind_runtime_controls(
+        &self,
+        context_hygiene: Option<Arc<ContextHygienePlugin>>,
+        bash_pty: Option<Arc<BashPtyTool>>,
+    ) {
+        if let Ok(mut g) = self.live_plugins.write() {
+            g.context_hygiene = context_hygiene;
+            g.bash_pty = bash_pty;
+        }
+    }
+
+    pub fn bind_sandbox_mode_sync(&self, sync_fn: Arc<dyn Fn(SandboxMode) + Send + Sync>) {
+        if let Ok(mut g) = self.live_plugins.write() {
+            g.sandbox_mode_sync = Some(sync_fn);
+        }
+    }
+
+    /// Synchronizes live scenario-scoped plugin options (M02/M05/M06/M07/M13/M14 & BashPtyTool)
+    /// from `profile` without mutating `ToolRegistry` or `static_system_prefix`.
     pub fn sync_live_plugins(&self, profile: &ProfileConfig) {
         let Ok(g) = self.live_plugins.read() else {
             return;
         };
+        let enabled = profile.plugins.effective_enabled();
+        let resolved_sandbox_mode = crate::wiring::plugin_configs::resolve_sandbox_mode(profile);
+        let sandbox_off = matches!(resolved_sandbox_mode, SandboxMode::Off)
+            && !enabled.iter().any(|id| id == "m06_sandbox_isolation");
+
         if let Some(m02) = &g.progressive_skills {
             let cfg = &profile.plugins.config.m02_progressive_skills;
+            if self.hosted.is_some() {
+                m02.set_builtin_skill_roots(
+                    crate::wiring::profile::hosted_builtin_skill_roots(profile),
+                );
+            }
             m02.sync_scenario_policy(
                 cfg.force_enable.clone(),
                 cfg.quarantine_workspace_skills,
-                is_untrusted_profile(profile) || self.hosted_state().is_some_and(HostedSessionState::explicit_untrusted),
+                is_untrusted_profile(profile)
+                    || self
+                        .hosted_state()
+                        .is_some_and(HostedSessionState::explicit_untrusted),
             );
         }
         if let Some(m13) = &g.output_compressor {
-            m13.set_http_dom_strip(profile.plugins.config.m13_output_compressor.enable_http_dom_strip);
+            let cfg = &profile.plugins.config.m13_output_compressor;
+            m13.sync_scenario_config(
+                cfg.enable_dehydrator,
+                cfg.lossless_valve_mode,
+                cfg.enable_fingerprint_dedup,
+                cfg.enable_http_dom_strip,
+                cfg.min_compress_bytes,
+                cfg.min_spill_bytes,
+                cfg.max_line_bytes,
+                cfg.valve_head_lines,
+                cfg.valve_tail_lines,
+            );
+        }
+        if let Some(m05) = &g.context_hygiene {
+            let m13_active = enabled.iter().any(|id| id == "m13_output_compressor");
+            let delegate_tools = if m13_active
+                && profile
+                    .plugins
+                    .config
+                    .m13_output_compressor
+                    .lossless_valve_mode
+            {
+                g.output_compressor
+                    .as_ref()
+                    .map(|m13| m13.live_enabled_tools())
+                    .unwrap_or_default()
+            } else {
+                BTreeSet::new()
+            };
+            m05.set_l1_skip_tools(delegate_tools);
+        }
+        if let Some(bash) = &g.bash_pty {
+            bash.set_unsandboxed_fallback(sandbox_off);
+            bash.set_auto_detach_config(AutoDetachConfig {
+                sync_detach_ms: profile.sandbox.bash_sync_detach_ms,
+                max_background_jobs: profile.sandbox.max_background_jobs,
+                background_job_max_wall_secs: profile.sandbox.background_job_max_wall_secs,
+            });
+        }
+        if let Some(sync_sandbox) = &g.sandbox_mode_sync {
+            sync_sandbox(resolved_sandbox_mode);
         }
         if let Some(m14) = &g.frontier_ledger {
             m14.set_lease_invalidation_enabled(
@@ -344,7 +420,11 @@ impl ScenarioSwitchController {
                 sandbox_mode: if profile.sandbox.read_only_rootfs {
                     "strict"
                 } else {
-                    "guard"
+                    match crate::wiring::plugin_configs::resolve_sandbox_mode(&profile) {
+                        SandboxMode::Off => "off",
+                        SandboxMode::StrictUntrusted => "strict",
+                        SandboxMode::Guard => "guard",
+                    }
                 }
                 .to_owned(),
                 guidelines: self.guidelines_for_profile(target, &profile),
@@ -388,7 +468,11 @@ impl ScenarioSwitchController {
         let sandbox_mode = if profile.sandbox.read_only_rootfs {
             "strict"
         } else {
-            "guard"
+            match crate::wiring::plugin_configs::resolve_sandbox_mode(&profile) {
+                SandboxMode::Off => "off",
+                SandboxMode::StrictUntrusted => "strict",
+                SandboxMode::Guard => "guard",
+            }
         };
         let active_modules: Vec<String> = profile
             .plugins

@@ -13,7 +13,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    BuiltInTeamPreset, RoomParticipant, ToastLevel, default_handle_for_backend, unique_room_handle,
+    BuiltInTeamPreset, RoomParticipant, default_handle_for_backend, unique_room_handle,
 };
 use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
@@ -71,13 +71,8 @@ pub(super) fn render_presets_section(
                         st.update(cx, |s, cx| {
                             match s.store.apply_team_preset(&tid, pid) {
                                 Ok(_) => {
+                                    let _ = pname;
                                     s.store.close_room_member_modal();
-                                    let loc = s.store.active_locale();
-                                    s.store.push_toast(
-                                        ToastLevel::Success,
-                                        tr(loc, "Team preset applied", "已应用团队预设"),
-                                        Some(pname.to_owned()),
-                                    );
                                 }
                                 Err(err) => {
                                     if let Some(m) = s.store.room_member_modal.as_mut() {
@@ -99,9 +94,9 @@ pub(super) fn render_presets_section(
                                     .text_color(palette.text_primary),
                             )
                             .child(
-                                Icon::new(LucideIcon::Sparkles)
+                                Icon::new(LucideIcon::Users)
                                     .size(palette.icon(12.0))
-                                    .text_color(palette.accent),
+                                    .text_color(palette.text_muted),
                             ),
                     )
                     .child(

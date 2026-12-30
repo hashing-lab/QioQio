@@ -397,6 +397,7 @@ impl ProgressiveSkillsPlugin {
     /// Skills under these roots are flagged `is_builtin` and become curator-exempt.
     pub fn set_builtin_skill_roots(&self, roots: Vec<PathBuf>) {
         self.activations.set_builtin_roots(roots);
+        self.policy_dirty.store(true, Ordering::Release);
     }
 
     /// Shared per-session `skill_load` activation ledger.
@@ -457,10 +458,15 @@ impl ProgressiveSkillsPlugin {
             .live_quarantine_workspace_skills
             .swap(quarantine_workspace_skills, Ordering::Relaxed);
         let prev_untrusted = self.untrusted_flag.swap(untrusted_repo, Ordering::Relaxed);
+        let mut force_changed = false;
         if let Ok(mut g) = self.live_force_enable.write() {
+            force_changed = *g != force_enable;
             *g = force_enable;
         }
-        if prev_quarantine != quarantine_workspace_skills || prev_untrusted != untrusted_repo {
+        if prev_quarantine != quarantine_workspace_skills
+            || prev_untrusted != untrusted_repo
+            || force_changed
+        {
             self.policy_dirty.store(true, Ordering::Release);
         }
     }
@@ -656,10 +662,16 @@ impl ProgressiveSkillsPlugin {
     ) {
         let builtin_roots = self.activations.builtin_roots();
         let quarantine = self.live_quarantine_workspace_skills.load(Ordering::Relaxed);
+        let mut effective_cfg = self.config.clone();
+        for builtin in &builtin_roots {
+            if !effective_cfg.skill_roots.contains(builtin) {
+                effective_cfg.skill_roots.push(builtin.clone());
+            }
+        }
         let mut discovered = rules::discover_skills_with_options(
             workspace_root,
             work_dir,
-            &self.config,
+            &effective_cfg,
             effective_untrusted,
             quarantine,
             &builtin_roots,

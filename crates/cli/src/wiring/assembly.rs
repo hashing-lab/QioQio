@@ -381,14 +381,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         max_background_jobs: profile.sandbox.max_background_jobs,
         background_job_max_wall_secs: profile.sandbox.background_job_max_wall_secs,
     };
-    reg.register_builtin(Arc::new(
+    let bash_pty_tool = Arc::new(
         BashPtyTool::new()
             .with_unsandboxed_fallback(unsandboxed_pty)
             .with_local_background_detach(local_bg_detach)
             .with_mux_detach(Arc::clone(&mux_manager), auto_detach_cfg),
-    ))?;
+    );
+    reg.register_builtin(Arc::clone(&bash_pty_tool) as Arc<dyn Tool>)?;
     reg.register_builtin(Arc::new(MuxSessionTool::new(Arc::clone(&mux_manager))))?;
-    if profile.sandbox.enable_python_repl && local_bg_detach {
+    if (is_hosted || profile.sandbox.enable_python_repl) && local_bg_detach {
         reg.register_builtin(Arc::new(
             PythonReplTool::new().with_allow_local_process(true),
         ))?;
@@ -669,25 +670,11 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     }
                 }
                 let builtin_root_opt = resolve_builtin_skills_dir();
-                let mut builtin_skills: Vec<PathBuf> = builtin_root_opt
-                    .as_ref()
-                    .map(|root| {
-                        if is_hosted {
-                            [
-                                "qioqio-desktop-ui",
-                                "deep-research",
-                                "task-monitor-web",
-                                "grill-me",
-                            ]
-                            .into_iter()
-                            .map(|sub| root.join(sub))
-                            .filter(|dir| dir.is_dir())
-                            .collect()
-                        } else {
-                            vec![root.clone()]
-                        }
-                    })
-                    .unwrap_or_default();
+                let mut builtin_skills: Vec<PathBuf> = if is_hosted {
+                    super::profile::hosted_builtin_skill_roots(profile)
+                } else {
+                    builtin_root_opt.iter().cloned().collect()
+                };
                 // Resolve explicitly declared non-dot sibling builtin skill directories
                 // (e.g. `skills-general`) relative to the harness install root so general
                 // profiles remain completely isolated from `skills/` (zero cyber catalog drift)
@@ -980,15 +967,15 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     }
                 };
                 let m13_enabled = enabled_ids.iter().any(|id| id == "m13_output_compressor");
-                // Delegate M05 L1 spill to M13 ONLY in non-hosted mode where M13 cannot be
-                // dynamically toggled OFF mid-session via `DynamicEnabledPlugin`.
-                let l1_skip_tools = if !is_hosted
-                    && m13_enabled
+                // Delegate M05 L1 spill to M13 whenever M13 is active in `lossless_valve_mode`
+                // (in hosted mode `ScenarioSwitchController::sync_live_plugins` keeps this set
+                // dynamically synchronized whenever M13 or the active scenario changes).
+                let l1_skip_tools = if m13_enabled
                     && profile.plugins.config.m13_output_compressor.lossless_valve_mode
                 {
                     output_compressor_opt
                         .as_ref()
-                        .map(|comp| comp.config().enabled_tools.clone())
+                        .map(|comp| comp.live_enabled_tools())
                         .unwrap_or_default()
                 } else {
                     std::collections::BTreeSet::new()
@@ -1584,6 +1571,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         frontier_ledger_opt.clone(),
         deterministic_verifier_opt.clone(),
     );
+    scenario_switch.bind_runtime_controls(context_hygiene_opt.clone(), Some(bash_pty_tool));
     reg.register_builtin(Arc::new(HarnessStatusTool::new(Arc::clone(&telemetry))))?;
     reg.register_builtin(Arc::new(SwitchScenarioTool::new(Arc::clone(
         &scenario_switch,

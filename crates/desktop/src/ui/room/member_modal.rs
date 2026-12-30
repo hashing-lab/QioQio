@@ -15,7 +15,7 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    RoomParticipant, ToastLevel, catalog_models, default_handle_for_backend, unique_room_handle,
+    RoomParticipant, catalog_models, default_handle_for_backend, unique_room_handle,
 };
 use crate::i18n::tr;
 use crate::infra::service::AgentBackend;
@@ -25,7 +25,7 @@ use crate::theme::DesktopPalette;
 use crate::ui::composer::clean_model_display_label;
 use crate::ui::context_menu::{with_input_edit_context_menu, with_textarea_edit_context_menu};
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, icon_button, style_floating_bubble,
+    ControlSize, ControlTone, action_button, icon_button, style_dialog_panel,
 };
 use crate::ui::motion;
 
@@ -247,7 +247,7 @@ pub fn render_room_member_modal(
     let model_for_save = model_in.clone();
     let role_for_save = role_in.clone();
 
-    let card = style_floating_bubble(
+    let card = style_dialog_panel(
         v_flex()
             .id("room-member-modal")
             .w(px(560.0))
@@ -259,7 +259,6 @@ pub fn render_room_member_modal(
             }),
         palette,
     )
-    .rounded(palette.controls.radius_lg * 2.0)
     // Header
     .child(
         h_flex()
@@ -504,12 +503,6 @@ pub fn render_room_member_modal(
                         .on_click(move |_, _, cx| {
                             st_reset.update(cx, |s, cx| {
                                 s.store.reset_room_member(&tid_r, &mid_r);
-                                let loc = s.store.active_locale();
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    tr(loc, "Member context reset", "成员上下文已重置"),
-                                    None,
-                                );
                                 cx.notify();
                             });
                         }),

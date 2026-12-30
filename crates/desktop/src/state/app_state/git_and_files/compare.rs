@@ -212,6 +212,7 @@ impl AppState {
                     mock_script: None,
                     adaptive_plugins,
                     extra_env: race_env,
+                    remote_ssh: None,
                 },
             );
             let weak = cx.entity().downgrade();

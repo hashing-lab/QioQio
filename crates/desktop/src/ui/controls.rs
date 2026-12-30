@@ -12,7 +12,9 @@ use gpui_kit::{
 
 use crate::theme::{CodeThemePalette, DesktopPalette};
 
+mod quiet_copy;
 mod scroll_fade;
+pub use quiet_copy::{QuietCopyButton, QuietCopyIcon};
 pub(crate) use scroll_fade::scroll_bottom_fade;
 
 /// Unified sizing tiers for QioQio desktop controls, scaled gently with `palette.controls`.

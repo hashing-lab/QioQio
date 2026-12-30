@@ -264,6 +264,7 @@ pub fn parse_stream_json_value(
                 .get("is_provider_usage")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let is_cumulative = usage.get("cumulative").and_then(Value::as_bool);
             let usage_by_category = usage
                 .get("usage_by_category")
                 .map(parse_usage_by_category)
@@ -285,6 +286,7 @@ pub fn parse_stream_json_value(
                 output_tokens,
                 cached_tokens,
                 is_provider_usage,
+                is_cumulative,
                 usage_by_category,
             })
         }
@@ -415,12 +417,33 @@ pub fn parse_stream_json_value(
                 .or_else(|| res.get("usage").and_then(|u| u.get("output_tokens")))
                 .and_then(Value::as_u64)
                 .unwrap_or(0);
+            let cached_tokens = res
+                .get("total_cached_tokens")
+                .or_else(|| res.get("usage").and_then(|u| u.get("cached_tokens")))
+                .or_else(|| res.get("usage").and_then(|u| u.get("cache_read_tokens")))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             Some(LiveTurnEvent::TurnComplete {
                 thread_id: thread_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 final_text,
                 tokens_in,
                 tokens_out,
+                cached_tokens,
+            })
+        }
+        "error" => {
+            let message = val
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Remote harness error")
+                .to_owned();
+            Some(LiveTurnEvent::TurnError {
+                thread_id: thread_id.to_owned(),
+                turn_id: turn_id.to_owned(),
+                message,
             })
         }
         _ => None,

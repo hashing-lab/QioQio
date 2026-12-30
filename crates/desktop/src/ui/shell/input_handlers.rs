@@ -52,7 +52,6 @@ pub(super) fn subscribe_composer(
                 s.primary_mode == PrimaryMode::Workspace
                     && s.active_context_menu.is_none()
                     && !s.command_palette_open
-                    && !s.settings_open
                     && !s.git_modal_open
                     && !s.onboarding_open
             };
@@ -76,7 +75,6 @@ pub(super) fn subscribe_composer(
                 && s.primary_mode == PrimaryMode::Workspace
                 && s.active_context_menu.is_none()
                 && !s.command_palette_open
-                && !s.settings_open
                 && !s.git_modal_open
                 && !s.remote_ssh_modal.open
                 && !s.remote_access_modal_open
@@ -133,7 +131,6 @@ pub(super) fn subscribe_composer(
                     let blocking_overlay = store.active_context_menu.is_some()
                         || store.command_palette_open
                         || store.pending_undo_confirm.is_some()
-                        || store.settings_open
                         || store.git_modal_open
                         || store.remote_ssh_modal.open
                         || store.remote_access_modal_open

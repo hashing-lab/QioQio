@@ -458,7 +458,7 @@ pub(super) fn render_relation_graph_canvas(
                         if let GraphDragState::Node { node_id, moved, .. } = prev
                             && !moved
                         {
-                            s.store.select_fact_cloud_fact(Some(node_id));
+                            s.select_fact_cloud_fact_live(Some(node_id), cx);
                         }
                         cx.notify();
                     });

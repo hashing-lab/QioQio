@@ -679,9 +679,13 @@ pub struct DesktopStore {
     pub(crate) live_view_probe_in_flight: bool,
     pub(crate) last_live_view_probe_ms: i64,
     pub(crate) session_live_views_mtime_ms: HashMap<ThreadId, i64>,
-    /// Tracks loopback preview/monitor URLs already auto-opened per thread so manually
-    /// closing or hiding a preview tab does not re-open it on subsequent updates.
+    /// Tracks loopback preview/monitor origins already auto-opened per thread so manually
+    /// closing or auto-expiring a preview tab does not re-open it on subsequent updates.
     pub(crate) auto_opened_web_urls: HashMap<ThreadId, std::collections::HashSet<String>>,
+    /// Tracks right-dock Web tabs newly created by passive `AutoDiscovered` Live Views
+    /// so delayed auto-close can also close transient preview tabs without touching tabs
+    /// the user explicitly opened or navigated.
+    pub(crate) auto_opened_live_view_tabs: HashMap<LiveViewId, WebTabId>,
     pub web_lru_live_order: Vec<WebTabId>,
     pub(crate) web_live_frames: HashMap<WebTabId, Arc<gpui_kit::RenderImage>>,
     pub web_viewport_bounds: Option<(u32, u32, f32)>,
@@ -695,6 +699,8 @@ pub struct DesktopStore {
     pub selected_diff_file_id: Option<String>,
     pub focused_timeline_item_id: Option<String>,
     pub active_timeline_dot_idx: Option<usize>,
+    pub focused_outline_anchor_key: Option<String>,
+    pub active_outline_heading_idx: Option<usize>,
     pub timeline_scrolled_up: bool,
     pub pending_scroll_to_bottom: bool,
     pub pending_smooth_scroll_to_bottom: bool,
@@ -706,7 +712,6 @@ pub struct DesktopStore {
     pub command_palette_open: bool,
     pub command_palette_query: String,
     pub command_palette_selected: usize,
-    pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub settings_search_query: String,
     pub skills_search_query: String,
@@ -846,6 +851,16 @@ pub struct DesktopStore {
     /// Per-thread selected ACP `context_window` tier value (e.g. `"300000"`, `"600000"`, `"960000"`).
     pub(crate) thread_acp_context_window: HashMap<ThreadId, String>,
     pub(crate) local_blackboard: HashMap<ThreadId, Vec<BlackboardEntrySummary>>,
+    /// Cached full Blackboard snapshots fetched over Remote-SSH per thread.
+    pub(crate) remote_blackboard_snapshots:
+        HashMap<ThreadId, crate::state::blackboard::BlackboardSnapshot>,
+    /// Cached session event-tree summaries fetched over Remote-SSH per thread.
+    pub(crate) remote_session_events:
+        HashMap<ThreadId, Vec<crate::state::live_turn::SessionEventSummary>>,
+    /// Cached remote session paths & file-existence probes (`DesktopSessionInfo`) per thread.
+    pub(crate) remote_session_info: HashMap<ThreadId, qioqio_daemon::RemoteDesktopSessionInfo>,
+    /// Non-empty when a Remote-SSH file preview RPC is currently in flight.
+    pub(crate) remote_file_preview_loading: Option<String>,
     pub local_background_jobs: HashMap<ThreadId, Vec<qioqio_daemon::local_session::LocalBackgroundJob>>,
     pub background_job_outputs: HashMap<(ThreadId, String), BackgroundJobOutputCache>,
     /// Pure in-memory runtime projection per `(thread_id, member_id)` for multi-agent Rooms.
@@ -1019,6 +1034,7 @@ mod remote_hub_dock_ops;
 mod remote_hub_settings_ops;
 mod remote_hub_thread_ops;
 mod remote_ssh_and_hub;
+mod remote_ssh_ops;
 mod research;
 mod room;
 mod speech;

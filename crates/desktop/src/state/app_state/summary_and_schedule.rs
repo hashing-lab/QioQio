@@ -20,6 +20,7 @@ pub struct SummaryPanelExpandState {
     pub schedules_collapsed: bool,
     pub next_steps_collapsed: bool,
     pub milestones_collapsed: bool,
+    pub outline_collapsed: bool,
     pub mission_queue_expanded: bool,
     pub live_views_expanded: bool,
     pub schedules_expanded: bool,
@@ -81,6 +82,9 @@ impl SummaryPanelExpandState {
                         self.quick_add_target = None;
                     }
                 }
+            }
+            SummarySectionKind::Outline => {
+                self.outline_collapsed = !self.outline_collapsed;
             }
             SummarySectionKind::Diff
             | SummarySectionKind::CurrentTask
@@ -152,7 +156,8 @@ impl SummaryPanelExpandState {
             | SummarySectionKind::CurrentTask
             | SummarySectionKind::Subagents
             | SummarySectionKind::BackgroundTasks
-            | SummarySectionKind::Artifacts => {}
+            | SummarySectionKind::Artifacts
+            | SummarySectionKind::Outline => {}
         }
     }
 }
@@ -170,6 +175,7 @@ pub enum SummarySectionKind {
     Schedule,
     NextSteps,
     Milestones,
+    Outline,
 }
 
 /// Schedule 弹窗的触发模式选择器。
@@ -376,6 +382,7 @@ impl DesktopStore {
             SummarySectionKind::Schedule => s.schedule = !s.schedule,
             SummarySectionKind::NextSteps => s.next_steps = !s.next_steps,
             SummarySectionKind::Milestones => s.milestones = !s.milestones,
+            SummarySectionKind::Outline => s.outline = !s.outline,
         }
         let _ = self.config.save(&self.config_path);
     }
@@ -1442,13 +1449,8 @@ impl AppState {
                     let _ = weak.update(cx, |this, cx| {
                         match res {
                             Ok(created) => {
-                                let title = created.title.clone();
+                                let _ = locale;
                                 this.store.cache_authoritative_schedule(created);
-                                this.store.push_toast(
-                                    ToastLevel::Success,
-                                    tr(locale, "Schedule Created", "已创建定时任务"),
-                                    Some(title),
-                                );
                             }
                             Err(_) => {
                                 this.store.schedule_daemon_confirmed = false;
@@ -1521,11 +1523,6 @@ impl AppState {
         }
         self.store.scheduled_tasks.retain(|item| item.id != task.id);
         self.store.scheduled_tasks.push(task);
-        self.store.push_toast(
-            ToastLevel::Success,
-            tr(locale, "Schedule Created", "已创建定时任务"),
-            Some(req.title),
-        );
     }
 
     /// 更新定时任务（含暂停/恢复）。
@@ -1726,6 +1723,13 @@ impl AppState {
         if let Some(active_tid) = self.store.active_thread_id.clone() {
             self.store.sync_session_live_views_if_changed(&active_tid);
         }
+        if self
+            .store
+            .prune_expired_auto_live_views(Utc::now().timestamp_millis())
+            > 0
+        {
+            cx.notify();
+        }
         self.probe_active_thread_live_views(false, cx);
         if let Some(gateway) = self.store.http_client.gateway_config() {
             if self.store.schedule_claim_in_flight {
@@ -1923,11 +1927,7 @@ impl AppState {
                     work_mode_override: Some(task_mode),
                 });
             }
-            self.store.push_toast(
-                ToastLevel::Info,
-                tr(locale, "Scheduled task queued", "定时任务已加入发送队列"),
-                Some(task.title.clone()),
-            );
+            let _ = locale;
             self.report_schedule_status_live(
                 &task.id,
                 task.active_run_id.as_deref(),
@@ -1940,11 +1940,7 @@ impl AppState {
             return;
         }
 
-        self.store.push_toast(
-            ToastLevel::Info,
-            tr(locale, "Running scheduled task", "开始执行定时任务"),
-            Some(task.title.clone()),
-        );
+        let _ = locale;
         if let Some(job) = self.store.prepare_scheduled_turn_for_thread(&tid, &prompt_text) {
             self.store
                 .active_schedule_turns
@@ -2357,7 +2353,8 @@ impl AppState {
         }
     }
 
-    /// 处理 `/todo` / `/todos` / `/task [add <text> | start <n> | done <n> | toggle <n> | rm <n> | clear [done]]`。
+    /// 处理 `/todo` / `/todos` / `/task [add <text>]`。
+    /// 待办状态（Pending / InProgress / Completed）与删除/清理由 Agent 管理，Desktop 不接受人工修改或删除。
     pub fn handle_task_slash(&mut self, raw_arg: &str, cx: &mut Context<Self>) {
         let trimmed = raw_arg.trim();
         let locale = self.store.active_locale();
@@ -2376,67 +2373,24 @@ impl AppState {
             "add" | "+" if !rest.is_empty() => {
                 self.store.add_user_task(rest);
             }
-            "done" | "complete" | "check" | "toggle" => {
-                if let Some(tid) = self.store.active_thread_id.clone()
-                    && let Ok(idx) = rest.parse::<usize>()
-                    && idx > 0
-                    && let Some(id) = self
-                        .store
-                        .thread_tasks
-                        .get(&tid)
-                        .and_then(|v| v.get(idx - 1))
-                        .map(|t| t.id.clone())
-                {
-                    self.store.toggle_task_status(&id);
-                }
-            }
-            "start" | "wip" => {
-                if let Some(tid) = self.store.active_thread_id.clone()
-                    && let Ok(idx) = rest.parse::<usize>()
-                    && idx > 0
-                    && let Some(id) = self
-                        .store
-                        .thread_tasks
-                        .get(&tid)
-                        .and_then(|v| v.get(idx - 1))
-                        .map(|t| t.id.clone())
-                {
-                    self.store.promote_task_to_current(&id);
-                }
-            }
-            "rm" | "remove" | "del" | "delete" => {
-                if let Some(tid) = self.store.active_thread_id.clone()
-                    && let Ok(idx) = rest.parse::<usize>()
-                    && idx > 0
-                    && let Some(id) = self
-                        .store
-                        .thread_tasks
-                        .get(&tid)
-                        .and_then(|v| v.get(idx - 1))
-                        .map(|t| t.id.clone())
-                {
-                    self.store.remove_task(&id);
-                }
-            }
-            "clear" => {
-                if matches!(
-                    rest.to_ascii_lowercase().as_str(),
-                    "done" | "completed"
-                ) {
-                    self.store.clear_completed_tasks();
-                } else {
-                    self.store.clear_all_tasks();
-                }
+            "done" | "complete" | "check" | "toggle" | "start" | "wip" | "rm" | "remove"
+            | "del" | "delete" | "clear" => {
+                self.store.push_toast(
+                    ToastLevel::Info,
+                    tr(
+                        locale,
+                        "Todos are managed by the agent and cannot be modified or deleted",
+                        "待办由 Agent 管理，不可在 Desktop 修改状态或删除",
+                    ),
+                    None,
+                );
+                cx.notify();
+                return;
             }
             _ => {
                 self.store.add_user_task(trimmed);
             }
         }
-        self.store.push_toast(
-            ToastLevel::Success,
-            tr(locale, "Todo Updated", "待办已更新"),
-            None,
-        );
         cx.notify();
     }
 
@@ -2489,11 +2443,7 @@ impl AppState {
                 self.store.add_milestone(trimmed);
             }
         }
-        self.store.push_toast(
-            ToastLevel::Success,
-            tr(locale, "Milestone Updated", "里程碑已更新"),
-            None,
-        );
+        let _ = locale;
         cx.notify();
     }
 }

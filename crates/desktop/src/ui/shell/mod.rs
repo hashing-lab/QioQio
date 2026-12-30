@@ -484,17 +484,8 @@ impl DesktopShell {
         }
         self.app_state.update(cx, |s, cx| {
             let locale = s.store.active_locale();
-            match s.store.send_web_screenshot_to_composer(tab_id) {
-                Ok(_) => s.store.push_toast(
-                    ToastLevel::Success,
-                    tr(
-                        locale,
-                        "Attached webpage screenshot to composer",
-                        "已附带网页截图到输入框",
-                    ),
-                    None,
-                ),
-                Err(err) => s.store.push_toast(
+            if let Err(err) = s.store.send_web_screenshot_to_composer(tab_id) {
+                s.store.push_toast(
                     ToastLevel::Warning,
                     tr(
                         locale,
@@ -502,7 +493,7 @@ impl DesktopShell {
                         "当前网页暂无可用截图",
                     ),
                     Some(err),
-                ),
+                );
             }
             cx.notify();
         });
@@ -740,18 +731,7 @@ impl Render for DesktopShell {
                         return;
                     }
                     st_chat_drop.update(cx, |s, cx| {
-                        let added = s.store.add_composer_files(&dropped);
-                        if added > 0 {
-                            let loc = s.store.active_locale();
-                            s.store.push_toast(
-                                ToastLevel::Success,
-                                match loc {
-                                    Locale::EnUs => format!("Attached {added} item(s)"),
-                                    Locale::ZhCn => format!("已添加 {added} 个附件"),
-                                },
-                                None,
-                            );
-                        }
+                        let _ = s.store.add_composer_files(&dropped);
                         cx.notify();
                     });
                 })
@@ -815,18 +795,7 @@ impl Render for DesktopShell {
                         return;
                     }
                     st_chat_drop.update(cx, |s, cx| {
-                        let added = s.store.add_composer_files(&dropped);
-                        if added > 0 {
-                            let loc = s.store.active_locale();
-                            s.store.push_toast(
-                                ToastLevel::Success,
-                                match loc {
-                                    Locale::EnUs => format!("Attached {added} item(s)"),
-                                    Locale::ZhCn => format!("已添加 {added} 个附件"),
-                                },
-                                None,
-                            );
-                        }
+                        let _ = s.store.add_composer_files(&dropped);
                         cx.notify();
                     });
                 })
@@ -1269,17 +1238,9 @@ impl Render for DesktopShell {
                 )
             })
             .child(workspace_row);
-        self.with_overlays(
-            root_shell,
-            overlays,
-            room_modal_gen,
-            &palette,
-            timeline_scroll_y,
-            window,
-            cx,
-        )
-        // Mode-aware Floating Toast Stack (top-center of chat pane in Workspace, bottom-right on Secondary views)
-        .when(!toasts.is_empty(), |this| {
+        // Mode-aware Floating Toast Stack sits above workspace panes but below blocking modals
+        // so toasts never occlude Command Palette or dialog headers/close buttons.
+        let root_with_toasts = root_shell.when(!toasts.is_empty(), |this| {
             let win_insets = gpui_kit::component::window_paddings(window);
             let content_w = f32::from(window.viewport_size().width)
                 - f32::from(win_insets.left)
@@ -1304,7 +1265,16 @@ impl Render for DesktopShell {
                 &palette,
                 cx,
             ))
-        })
+        });
+        self.with_overlays(
+            root_with_toasts,
+            overlays,
+            room_modal_gen,
+            &palette,
+            timeline_scroll_y,
+            window,
+            cx,
+        )
     }
 }
 

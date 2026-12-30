@@ -217,12 +217,6 @@ fn build_asset_context_menu(
                 st_insert.update(cx, |s, cx| {
                     s.store.add_composer_asset_chip(&rec, path.as_deref());
                     s.store.close_assets_explorer();
-                    let loc = s.store.active_locale();
-                    s.store.push_toast(
-                        ToastLevel::Success,
-                        tr(loc, "Attached asset reference to composer", "已将资产引用添加到输入框"),
-                        Some(rec.title),
-                    );
                     cx.notify();
                 });
             },
@@ -242,7 +236,6 @@ fn build_asset_context_menu(
 
     if let Some(path) = local_path {
         let path_copy = path.display().to_string();
-        let st_copy = app_state.clone();
         let path_open = path.clone();
         let st_open = app_state.clone();
         let path_reveal = path;
@@ -254,15 +247,6 @@ fn build_asset_context_menu(
                 Some(LucideIcon::Copy),
                 move |_, cx| {
                     cx.write_to_clipboard(ClipboardItem::new_string(path_copy.clone()));
-                    st_copy.update(cx, |s, cx| {
-                        let loc = s.store.active_locale();
-                        s.store.push_toast(
-                            ToastLevel::Info,
-                            tr(loc, "Copied asset path", "已复制资产路径"),
-                            Some(path_copy.clone()),
-                        );
-                        cx.notify();
-                    });
                 },
             )
             .item(
@@ -296,22 +280,12 @@ fn build_asset_context_menu(
         .or_else(|| (!rec.summary.trim().is_empty()).then_some(rec.summary.as_str()))
     {
         let text_copy = text.to_owned();
-        let st_copy = app_state.clone();
         menu = menu.item(
             "asset-ctx-copy-content",
             tr(locale, "Copy content", "复制内容"),
             Some(LucideIcon::Copy),
             move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text_copy.clone()));
-                st_copy.update(cx, |s, cx| {
-                    let loc = s.store.active_locale();
-                    s.store.push_toast(
-                        ToastLevel::Info,
-                        tr(loc, "Copied asset content", "已复制资产内容"),
-                        None,
-                    );
-                    cx.notify();
-                });
             },
         );
     }

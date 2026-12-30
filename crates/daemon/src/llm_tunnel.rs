@@ -12,7 +12,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
@@ -46,8 +46,97 @@ impl LlmTunnelClientPolicy {
     }
 }
 
+const MAX_TUNNEL_HTTP_HEADER_BYTES: usize = 32 * 1024;
+
+fn is_loopback_host_header(value: &str) -> bool {
+    let lower = value.trim().to_ascii_lowercase();
+    lower == "127.0.0.1"
+        || lower.starts_with("127.0.0.1:")
+        || lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower == "[::1]"
+        || lower.starts_with("[::1]:")
+}
+
+/// Rewrites an HTTP/1.x request's loopback `Host` header (e.g. `Host: 127.0.0.1:<ephemeral>` from
+/// the remote `RemoteLlmTunnelBridge`) to match the local Gateway's loopback authority so strict
+/// anti-DNS-rebinding Host validation on `qioqiod` succeeds without weakening local security.
+/// Also forces `Connection: close` on rewritten non-Upgrade requests so HTTP/1.1 keep-alive pools
+/// open a fresh tunnel stream for subsequent requests.
+#[must_use]
+pub fn rewrite_http1_loopback_host_header(
+    raw: &[u8],
+    target_addr: SocketAddr,
+) -> Option<Vec<u8>> {
+    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let head = std::str::from_utf8(&raw[..header_end]).ok()?;
+    let mut lines = head.split("\r\n");
+    let req_line = lines.next()?;
+    let is_http1 = req_line.contains(" HTTP/1.")
+        && [
+            "GET ", "POST ", "PUT ", "DELETE ", "PATCH ", "HEAD ", "OPTIONS ",
+        ]
+        .iter()
+        .any(|m| req_line.starts_with(m));
+    if !is_http1 {
+        return None;
+    }
+
+    let mut out = String::with_capacity(head.len() + 48);
+    out.push_str(req_line);
+    out.push_str("\r\n");
+
+    let mut saw_loopback_host = false;
+    let mut is_upgrade = false;
+    let mut headers: Vec<&str> = Vec::new();
+    for line in lines {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("upgrade") {
+                is_upgrade = true;
+            }
+            if name.trim().eq_ignore_ascii_case("host") && is_loopback_host_header(val) {
+                saw_loopback_host = true;
+            }
+        }
+        headers.push(line);
+    }
+
+    if !saw_loopback_host {
+        return None;
+    }
+
+    let mut wrote_connection = false;
+    for line in headers {
+        if let Some((name, val)) = line.split_once(':') {
+            let trimmed_name = name.trim();
+            if trimmed_name.eq_ignore_ascii_case("host") && is_loopback_host_header(val) {
+                out.push_str("Host: ");
+                out.push_str(&target_addr.to_string());
+                out.push_str("\r\n");
+                continue;
+            }
+            if !is_upgrade && trimmed_name.eq_ignore_ascii_case("connection") {
+                out.push_str("Connection: close\r\n");
+                wrote_connection = true;
+                continue;
+            }
+        }
+        out.push_str(line);
+        out.push_str("\r\n");
+    }
+    if !is_upgrade && !wrote_connection {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
+
+    let mut rewritten = out.into_bytes();
+    rewritten.extend_from_slice(&raw[header_end + 4..]);
+    Some(rewritten)
+}
+
 /// Handles a single server-initiated `MuxChannelKind::LlmTunnel` stream on the local client by
-/// connecting to the local loopback `qioqio-gateway` and pumping bytes bidirectionally.
+/// connecting to the local loopback `qioqio-gateway`, rewriting the remote bridge's ephemeral
+/// loopback `Host` header to `policy.local_gateway_addr`, and pumping bytes bidirectionally.
 pub async fn serve_inbound_llm_tunnel_stream(
     stream: MuxStream,
     policy: &LlmTunnelClientPolicy,
@@ -60,6 +149,45 @@ pub async fn serve_inbound_llm_tunnel_stream(
     }
     let mut local_gw = TcpStream::connect(policy.local_gateway_addr).await?;
     let mut mux_io = stream.into_async_io();
+
+    let mut head_buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    loop {
+        let n = mux_io.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        head_buf.extend_from_slice(&tmp[..n]);
+        if head_buf.windows(4).any(|w| w == b"\r\n\r\n")
+            || head_buf.len() >= MAX_TUNNEL_HTTP_HEADER_BYTES
+        {
+            break;
+        }
+        // Stop buffering immediately if the prefix cannot be an HTTP/1.x request method.
+        if head_buf.len() >= 8
+            && ![
+                &b"GET "[..],
+                &b"POST "[..],
+                &b"PUT "[..],
+                &b"DELETE "[..],
+                &b"PATCH "[..],
+                &b"HEAD "[..],
+                &b"OPTIONS "[..],
+            ]
+            .iter()
+            .any(|m| head_buf.starts_with(m))
+        {
+            break;
+        }
+    }
+
+    if !head_buf.is_empty() {
+        let initial = rewrite_http1_loopback_host_header(&head_buf, policy.local_gateway_addr)
+            .unwrap_or(head_buf);
+        local_gw.write_all(&initial).await?;
+        local_gw.flush().await?;
+    }
+
     let _ = tokio::io::copy_bidirectional(&mut mux_io, &mut local_gw).await;
     let _ = local_gw.shutdown().await;
     Ok(())

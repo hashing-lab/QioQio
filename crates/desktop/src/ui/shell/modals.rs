@@ -70,17 +70,15 @@ pub(super) fn render_agent_switch_modal(
             });
         })
         .child(motion::animate_modal_card(
-            v_flex()
-                .id("agent-switch-dialog")
-                .w(px(556.0))
-                .max_w(px(600.0))
-                .rounded_2xl()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_click(|_, _, cx| cx.stop_propagation())
+            crate::ui::controls::style_dialog_panel(
+                v_flex()
+                    .id("agent-switch-dialog")
+                    .w(px(556.0))
+                    .max_w(px(600.0))
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+                palette,
+            )
                 // Header with visual Agent A -> Agent B badge
                 .child(
                     h_flex()
@@ -199,10 +197,10 @@ pub(super) fn render_agent_switch_modal(
                             },
                         ))
                         .child(info_row(
-                            LucideIcon::Sparkles,
+                            LucideIcon::ArrowRightLeft,
                             tr(
                                 locale,
-                                "Auto-compress & hand off to new session",
+                                "Compress and hand off to new session",
                                 "自动压缩并交接至新会话",
                             ),
                             match locale {
@@ -250,7 +248,7 @@ pub(super) fn render_agent_switch_modal(
                                         .text_color(palette.text_muted)
                                         .child(tr(
                                             locale,
-                                            "COMPRESSED HANDOFF PREVIEW",
+                                            "Handoff summary preview",
                                             "压缩交接内容预览",
                                         )),
                                 )
@@ -317,7 +315,7 @@ pub(super) fn render_agent_switch_modal(
                                 ControlSize::Default,
                                 palette,
                             )
-                            .icon(Icon::new(LucideIcon::Sparkles))
+                            .icon(Icon::new(LucideIcon::ArrowRightLeft))
                             .on_click(move |_, _, cx| {
                                 st_confirm.update(cx, |s, cx| {
                                     s.confirm_agent_switch_handoff(cx);
@@ -394,10 +392,11 @@ pub(super) fn render_undo_confirm_modal(
     } else {
         "Cancel"
     };
-    let confirm_label = if locale == Locale::ZhCn {
-        "确认 ↵"
-    } else {
-        "Confirm ↵"
+    let confirm_label = match (locale, revert_files) {
+        (Locale::ZhCn, true) => "撤回并还原 ↵",
+        (Locale::ZhCn, false) => "撤回对话 ↵",
+        (Locale::EnUs, true) => "Undo & revert ↵",
+        (Locale::EnUs, false) => "Rewind chat ↵",
     };
 
     div()
@@ -415,19 +414,17 @@ pub(super) fn render_undo_confirm_modal(
             });
         })
         .child(motion::animate_modal_card(
-            v_flex()
-                .id("undo-confirm-modal")
-                .w(px(460.0))
-                .max_w(px(500.0))
-                .p_6()
-                .gap_4()
-                .rounded_2xl()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_click(|_, _, cx| cx.stop_propagation())
+            crate::ui::controls::style_dialog_panel(
+                v_flex()
+                    .id("undo-confirm-modal")
+                    .w(px(460.0))
+                    .max_w(px(500.0))
+                    .p_6()
+                    .gap_4()
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+                palette,
+            )
                 // Header: Title + Close button
                 .child(
                     h_flex()

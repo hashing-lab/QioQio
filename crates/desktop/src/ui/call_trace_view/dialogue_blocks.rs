@@ -12,11 +12,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, ClipboardItem, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText, div,
-    px, relative, rgb,
+    px, relative,
 };
 
 use crate::domain::{
-    DialogueBlock, DialogueBlockKind, HighlightSegmentKind, ToastLevel, format_duration_compact,
+    DialogueBlock, DialogueBlockKind, HighlightSegmentKind, format_duration_compact,
     format_local_datetime, split_highlight_segments,
 };
 use crate::i18n::{Locale, tr};
@@ -231,12 +231,10 @@ pub(super) fn render_dialogue_block_card(
         pal.bg_canvas
     };
 
-    let st_copy = app_state.clone();
     let copy_body = block.content.clone();
     let st_toggle = app_state.clone();
     let toggle_key = block.block_key.clone();
     let toggle_id = ElementId::Name(format!("ct-blk-toggle-{}", block.block_key).into());
-    let copy_id = ElementId::Name(format!("ct-blk-copy-{}", block.block_key).into());
 
     let header = h_flex()
         .id(toggle_id)
@@ -306,30 +304,14 @@ pub(super) fn render_dialogue_block_card(
                         .child(time_meta),
                 )
                 .child(
-                    div()
-                        .id(copy_id)
-                        .cursor_pointer()
-                        .p(px(3.0))
-                        .rounded_sm()
-                        .hover(|s| s.bg(pal.bg_row_hover))
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_body.clone()));
-                            st_copy.update(cx, |s, cx| {
-                                s.store.push_toast(
-                                    ToastLevel::Info,
-                                    tr(locale, "Copied block content", "已复制内容块"),
-                                    None,
-                                );
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Copy)
-                                .size(pal.icon(12.5))
-                                .text_color(pal.text_muted),
-                        )
-                        .test_support(),
+                    crate::ui::controls::QuietCopyIcon::new(
+                        format!("ct-blk-copy-{}", block.block_key),
+                        copy_body,
+                        tr(locale, "Copy", "复制"),
+                        pal,
+                    )
+                    .side(px(20.0))
+                    .icon_size(pal.icon(12.5)),
                 )
                 .child(
                     Icon::new(if collapsed {
@@ -356,7 +338,6 @@ pub(super) fn render_dialogue_block_card(
         .overflow_hidden()
         .child(header)
         .when(has_tool_pills && !collapsed, |card| {
-            let st_cid = app_state.clone();
             let cid_opt = block.call_id.clone();
             card.child(
                 h_flex()
@@ -405,14 +386,6 @@ pub(super) fn render_dialogue_block_card(
                                     cx.write_to_clipboard(ClipboardItem::new_string(
                                         cid_copy.clone(),
                                     ));
-                                    st_cid.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(locale, "Copied call ID", "已复制调用 ID"),
-                                            Some(cid_copy.clone()),
-                                        );
-                                        cx.notify();
-                                    });
                                 })
                                 .child(cid),
                         )
@@ -574,27 +547,9 @@ fn block_title_color(kind: DialogueBlockKind, is_error: bool, pal: &DesktopPalet
         return pal.danger;
     }
     match kind {
-        DialogueBlockKind::Thinking => {
-            if pal.is_dark {
-                Hsla::from(rgb(0xC084FC))
-            } else {
-                Hsla::from(rgb(0x7C3AED))
-            }
-        }
-        DialogueBlockKind::ToolCallInput => {
-            if pal.is_dark {
-                pal.warning
-            } else {
-                Hsla::from(rgb(0xD97706))
-            }
-        }
-        DialogueBlockKind::ToolResultOutput => {
-            if pal.is_dark {
-                Hsla::from(rgb(0x38BDF8))
-            } else {
-                Hsla::from(rgb(0x0284C7))
-            }
-        }
+        DialogueBlockKind::Thinking => pal.text_secondary,
+        DialogueBlockKind::ToolCallInput => pal.warning,
+        DialogueBlockKind::ToolResultOutput => pal.accent,
         DialogueBlockKind::AssistantReply => pal.success,
         DialogueBlockKind::UserInput => pal.accent,
         DialogueBlockKind::ErrorNotice => pal.danger,

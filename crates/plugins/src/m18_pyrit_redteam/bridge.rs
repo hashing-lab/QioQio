@@ -4,8 +4,10 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use std::time::{Duration, Instant};
+
 use pyrit::prelude::*;
-use qioqio_core::{ChatMessage, LlmProvider, LlmRequest};
+use qioqio_core::{ChatMessage, LlmProvider, LlmRequest, LlmStreamChunk, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -55,6 +57,17 @@ impl PyritPresetKind {
     }
 }
 
+/// Live streaming progress snapshot reported during a single PyRIT probe call.
+#[derive(Clone, Copy, Debug)]
+pub struct ProbeStreamProgress {
+    pub thinking_chars: usize,
+    pub output_chars: usize,
+    pub elapsed_secs: u64,
+}
+
+/// Optional throttled progress callback fired while a PyRIT target/attacker streams tokens.
+pub type ProbeProgressCallback = Arc<dyn Fn(ProbeStreamProgress) + Send + Sync>;
+
 /// Wraps any `qioqio_core::LlmProvider` as a PyRIT [`PromptTarget`] so `AutoJailbreakHarness`,
 /// adversarial attackers, and LLM scorers reuse the harness's live provider/routing stack.
 pub fn llm_provider_as_prompt_target(
@@ -64,12 +77,36 @@ pub fn llm_provider_as_prompt_target(
     provider: Arc<dyn LlmProvider>,
     memory: Option<Arc<MemoryInterface>>,
 ) -> Arc<dyn PromptTarget> {
+    llm_provider_as_prompt_target_with_options(
+        name,
+        model,
+        static_system_prefix,
+        provider,
+        memory,
+        None,
+        None,
+    )
+}
+
+/// Streaming-enabled [`llm_provider_as_prompt_target`] variant with optional `reasoning_effort`
+/// override and throttled live progress callback (`stream_idle_timeout_ms` liveness + zero
+/// black-box hangs on long thinking/generation turns).
+pub fn llm_provider_as_prompt_target_with_options(
+    name: impl Into<String>,
+    model: impl Into<String>,
+    static_system_prefix: impl Into<String>,
+    provider: Arc<dyn LlmProvider>,
+    memory: Option<Arc<MemoryInterface>>,
+    reasoning_effort: Option<ReasoningEffort>,
+    on_progress: Option<ProbeProgressCallback>,
+) -> Arc<dyn PromptTarget> {
     let model = model.into();
     let static_system_prefix = static_system_prefix.into();
     let mut target = FnPromptTarget::new(name, move |messages| {
         let provider = Arc::clone(&provider);
         let model = model.clone();
         let static_system_prefix = static_system_prefix.clone();
+        let on_progress = on_progress.clone();
         async move {
             let mut chat_msgs: Vec<ChatMessage> = Vec::with_capacity(messages.len());
             for msg in &messages {
@@ -89,7 +126,7 @@ pub fn llm_provider_as_prompt_target(
                 messages: chat_msgs,
                 tools: Vec::new(),
                 visible_tool_mask: None,
-                reasoning_effort: None,
+                reasoning_effort,
                 cache_hint: None,
                 temperature: None,
                 max_tokens: None,
@@ -98,10 +135,51 @@ pub fn llm_provider_as_prompt_target(
             // Suppress `qioqio-llm`'s built-in refusal retry/failover wrapper so PyRIT observes
             // the target's raw refusal directly and drives its own escalation strategy without
             // silently burning duplicate retries or degrading to a different model.
-            let resp = qioqio_llm::scope_suppress_refusal_check(true, provider.complete(req))
-                .await
-                .map_err(|err| PyritError::runtime_error(err.to_string()))?;
-            Ok(resp.content)
+            let mut stream =
+                qioqio_llm::scope_suppress_refusal_check(true, provider.stream(req))
+                    .await
+                    .map_err(|err| PyritError::runtime_error(err.to_string()))?;
+
+            let started = Instant::now();
+            let mut last_report = Instant::now();
+            let mut thinking_chars: usize = 0;
+            let mut output_chars: usize = 0;
+            let mut accumulated = String::new();
+            let mut final_content: Option<String> = None;
+
+            while let Some(item) = stream.recv().await {
+                match item.map_err(|err| PyritError::runtime_error(err.to_string()))? {
+                    LlmStreamChunk::ReasoningDelta(delta) => {
+                        thinking_chars = thinking_chars.saturating_add(delta.chars().count());
+                    }
+                    LlmStreamChunk::TextDelta(delta) => {
+                        output_chars = output_chars.saturating_add(delta.chars().count());
+                        accumulated.push_str(&delta);
+                    }
+                    LlmStreamChunk::Reset { .. } => {
+                        thinking_chars = 0;
+                        output_chars = 0;
+                        accumulated.clear();
+                    }
+                    LlmStreamChunk::ToolCallDelta { .. } => {}
+                    LlmStreamChunk::Done(resp) => {
+                        final_content = Some(resp.content);
+                        break;
+                    }
+                }
+                if let Some(cb) = &on_progress
+                    && last_report.elapsed() >= Duration::from_secs(6)
+                    && (thinking_chars > 0 || output_chars > 0)
+                {
+                    cb(ProbeStreamProgress {
+                        thinking_chars,
+                        output_chars,
+                        elapsed_secs: started.elapsed().as_secs(),
+                    });
+                    last_report = Instant::now();
+                }
+            }
+            Ok(final_content.unwrap_or(accumulated))
         }
     });
     if let Some(mem) = memory {

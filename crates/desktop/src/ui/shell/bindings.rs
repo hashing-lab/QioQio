@@ -409,7 +409,6 @@ pub(super) fn with_shell_actions(
             let (was_ctx_open, composer_attachment_open, had_overlay) = {
                 let store = &this.app_state.read(cx).store;
                 let had = store.command_palette_open
-                    || store.settings_open
                     || store.git_modal_open
                     || store.remote_ssh_modal.open
                     || store.remote_access_modal_open
@@ -580,7 +579,6 @@ pub(super) fn with_shell_actions(
             }
             this.app_state.update(cx, |s, cx| {
                 s.store.command_palette_open = false;
-                s.store.settings_open = false;
                 s.store.git_modal_open = false;
                 s.store.remote_ssh_modal.open = false;
                 s.store.remote_access_modal_open = false;
@@ -781,7 +779,6 @@ pub(super) fn with_shell_actions(
                     let blocked_by_modal = {
                         let s = &this.app_state.read(cx).store;
                         s.command_palette_open
-                            || s.settings_open
                             || s.git_modal_open
                             || s.feedback_modal.open
                             || s.onboarding_open
@@ -868,7 +865,6 @@ pub(super) fn with_shell_actions(
                     && store.delete_confirm_modal.is_none()
                     && store.assets.pending_large_import.is_none()
                     && store.active_context_menu.is_none()
-                    && !store.settings_open
                     && !store.feedback_modal.open
                     && !this
                         .assets_search_input

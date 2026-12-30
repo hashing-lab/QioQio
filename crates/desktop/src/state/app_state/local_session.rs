@@ -689,6 +689,12 @@ impl AppState {
     }
 
     pub fn refresh_local_blackboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(tid) = self.store.active_thread_id.clone()
+            && self.store.remote_ssh_target_for_thread(&tid).is_some()
+        {
+            self.sync_remote_thread_artifacts(tid, cx);
+            return;
+        }
         if self.store.active_harness_bridge.is_none()
             && self.store.active_thread_id.as_ref().is_some_and(|id| {
                 !self.store.is_local_session_busy(id)
@@ -752,22 +758,34 @@ impl AppState {
             cx.notify();
             return false;
         }
-        let Some(harness_bin) = self
-            .store
-            .resolved_harness_bin_override
-            .clone()
-            .filter(|path| path.is_file())
-            .or_else(find_qioqio_harness_bin)
-        else {
-            self.store
-                .push_toast(ToastLevel::Warning, "Local Harness is unavailable", None);
-            cx.notify();
-            return false;
+        let remote_ssh_pair = self.store.remote_ssh_target_for_thread(&thread_id);
+        let harness_bin = if remote_ssh_pair.is_some() {
+            PathBuf::new()
+        } else {
+            let Some(bin) = self
+                .store
+                .resolved_harness_bin_override
+                .clone()
+                .filter(|path| path.is_file())
+                .or_else(find_qioqio_harness_bin)
+            else {
+                self.store
+                    .push_toast(ToastLevel::Warning, "Local Harness is unavailable", None);
+                cx.notify();
+                return false;
+            };
+            bin
         };
-        let workdir = self.store.active_workdir().unwrap_or_else(|| {
-            DesktopConfig::ensure_session_scratch_dir(&thread_id)
-                .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
-        });
+        let remote_ssh_target = remote_ssh_pair
+            .map(|(host_spec, remote_wd)| self.build_remote_ssh_turn_target(host_spec, remote_wd, cx));
+        let workdir = if remote_ssh_target.is_some() {
+            PathBuf::new()
+        } else {
+            self.store.active_workdir().unwrap_or_else(|| {
+                DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                    .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
+            })
+        };
         let session_dir = self.store.thread_session_dir(&thread_id);
         let profile_overlays = self
             .store
@@ -804,6 +822,7 @@ impl AppState {
             mock_script: None,
             adaptive_plugins: false,
             extra_env,
+            remote_ssh: remote_ssh_target,
         };
         let (handle, mut events) =
             spawn_local_harness_action(&self.store.runtime, req, mode, action);

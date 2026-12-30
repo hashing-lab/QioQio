@@ -39,8 +39,9 @@ use crate::ui::controls::{
 };
 use crate::ui::motion;
 use crate::ui::summary_panel::{
-    SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX, SummaryLayoutDecision,
-    compute_summary_layout, render_thread_summary_overlay, timeline_has_turn_action,
+    HeadingBoundsMap, HeadingBoundsStore, SUMMARY_GUTTER_COMPACT_PX, SUMMARY_GUTTER_EXPANDED_PX,
+    SummaryLayoutDecision, compute_active_outline_index, compute_summary_layout,
+    extract_latest_reply_outline, render_thread_summary_overlay, timeline_has_turn_action,
 };
 
 pub(crate) mod cards;
@@ -50,7 +51,7 @@ mod file_changes_card;
 pub(crate) mod inline_image;
 mod message_time;
 pub(crate) mod path_links;
-mod process_fold;
+pub(crate) mod process_fold;
 pub(crate) mod thread_search;
 pub use thread_search::render_thread_search_bar;
 mod turns;
@@ -514,6 +515,8 @@ pub fn render_messages_timeline(
         search_case_sensitive,
         search_scroll_seq,
         search_results,
+        expanded_process_folds,
+        focused_outline_anchor_key,
     ) = {
         let store = &app_state.read(cx).store;
         let locale = store.active_locale();
@@ -578,6 +581,8 @@ pub fn render_messages_timeline(
         let search_case_sensitive = store.thread_search.case_sensitive;
         let search_scroll_seq = store.thread_search.scroll_request_seq;
         let search_results = store.active_thread_search_results();
+        let expanded_process_folds = store.expanded_process_folds.clone();
+        let focused_outline_anchor_key = store.focused_outline_anchor_key.clone();
         (
             locale,
             active_thread_id,
@@ -604,6 +609,8 @@ pub fn render_messages_timeline(
             search_case_sensitive,
             search_scroll_seq,
             search_results,
+            expanded_process_folds,
+            focused_outline_anchor_key,
         )
     };
     let _ = research_tier;
@@ -623,11 +630,29 @@ pub fn render_messages_timeline(
         24.0
     };
     let timeline_top_pad = px(top_inset_px);
+    let heading_bounds: HeadingBoundsMap = window
+        .use_keyed_state("timeline-outline-heading-bounds", cx, |_, _| {
+            std::rc::Rc::new(std::cell::RefCell::new(HeadingBoundsStore::default()))
+        })
+        .read(cx)
+        .clone();
+    let reply_outline = extract_latest_reply_outline(
+        &items,
+        &anchored_interactions,
+        &expanded_process_folds,
+        locale,
+    );
+    heading_bounds
+        .borrow_mut()
+        .sync_owner(reply_outline.as_ref().map(|o| o.turn_id.as_str()));
     let summary_overlay = render_thread_summary_overlay(
         app_state,
         summary_quick_add_input,
         summary_layout,
         scroll_handle,
+        reply_outline.as_ref(),
+        &heading_bounds,
+        top_inset_px,
         palette,
         window,
         cx,
@@ -759,6 +784,14 @@ pub fn render_messages_timeline(
     let rail_handle = scroll_handle.clone();
     let scroll_check = scroll_handle.clone();
     let st_rail_wheel = app_state.clone();
+    let scroll_outline = reply_outline.clone();
+    let scroll_heading_bounds = heading_bounds.clone();
+    let outline_measure_ctx = reply_outline.as_ref().map(|o| turns::HeadingOutlineMeasureContext {
+        turn_id: o.turn_id.as_str(),
+        bounds_map: &heading_bounds,
+        scroll_handle,
+        focused_anchor_key: focused_outline_anchor_key.as_deref(),
+    });
     let has_active_stream = items.iter().any(|item| {
         matches!(
             item,
@@ -1000,6 +1033,7 @@ pub fn render_messages_timeline(
                             &expanded_submitted_ask_users,
                             &anchored_interactions,
                             Some(&search_ctx),
+                            outline_measure_ctx,
                             &highlighter,
                             palette,
                             locale,
@@ -1051,14 +1085,31 @@ pub fn render_messages_timeline(
                             let next_active_dot = (!scroll_dots.is_empty()).then(|| {
                                 compute_active_dot_index(&scroll_dots, &scroll_check, top_inset_px)
                             });
+                            let next_active_outline = scroll_outline.as_ref().and_then(|o| {
+                                compute_active_outline_index(
+                                    o,
+                                    &scroll_heading_bounds,
+                                    &scroll_check,
+                                    top_inset_px,
+                                )
+                            });
                             st_scroll_sync.update(cx, |s, cx| {
                                 let mut changed = s.store.focused_timeline_item_id.take().is_some();
+                                if s.store.focused_outline_anchor_key.take().is_some() {
+                                    changed = true;
+                                }
                                 if s.store.timeline_scrolled_up != next_scrolled_up {
                                     s.store.timeline_scrolled_up = next_scrolled_up;
                                     changed = true;
                                 }
                                 if s.store.active_timeline_dot_idx != next_active_dot {
                                     s.store.active_timeline_dot_idx = next_active_dot;
+                                    changed = true;
+                                }
+                                if next_active_outline.is_some()
+                                    && s.store.active_outline_heading_idx != next_active_outline
+                                {
+                                    s.store.active_outline_heading_idx = next_active_outline;
                                     changed = true;
                                 }
                                 if changed {
@@ -1487,6 +1538,7 @@ fn render_timeline_item(
     expanded_submitted_ask_users: &std::collections::HashSet<String>,
     anchored_interactions: &std::collections::HashMap<String, TimelineItem>,
     search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
+    outline_ctx: Option<turns::HeadingOutlineMeasureContext<'_>>,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1630,6 +1682,7 @@ fn render_timeline_item(
                 research_source_count,
                 report_cta_turn_id == Some(id.as_str()),
                 search_ctx,
+                outline_ctx,
                 highlighter,
                 palette,
                 locale,

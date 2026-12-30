@@ -401,10 +401,11 @@ pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfi
     target.profile_name = preset.profile_name;
     target.description = preset.description;
     target.scenario = preset.scenario;
-    // Sync active module list & scenario-specific plugin configs (e.g. M04/M07/M11).
+    // Sync active module list, disabled tools & scenario-specific plugin configs (e.g. M04/M07/M11).
     if !preset.plugins.enabled.is_empty() {
         target.plugins.enabled = preset.plugins.enabled;
     }
+    target.plugins.disabled_tools = preset.plugins.disabled_tools;
     let custom_poc = target
         .plugins
         .config
@@ -452,11 +453,22 @@ pub(crate) fn apply_scenario_profile_preserving_prefix(target: &mut ProfileConfi
             entry.reasoning_effort = binding.reasoning_effort;
         }
     }
+    // Sync non-prefix model governance overrides (reasoning guard, effort policy, HUD) without
+    // touching `static_system_prefix`, `default_model`, or `provider`.
+    if !preset.model.model_overrides.is_empty() {
+        target.model.model_overrides = preset.model.model_overrides;
+    }
+    target.model.harness_hud_enabled = preset.model.harness_hud_enabled;
+    target.sandbox.mode = preset.sandbox.mode;
     target.sandbox.read_only_rootfs = preset.sandbox.read_only_rootfs;
     target.sandbox.writable_paths = preset.sandbox.writable_paths;
     target.sandbox.denied_paths = preset.sandbox.denied_paths;
     target.sandbox.network_allowed = preset.sandbox.network_allowed;
     target.sandbox.allow_shell = preset.sandbox.allow_shell;
     target.sandbox.allow_external_reads = preset.sandbox.allow_external_reads;
+    target.sandbox.bash_sync_detach_ms = preset.sandbox.bash_sync_detach_ms;
+    target.sandbox.max_background_jobs = preset.sandbox.max_background_jobs;
+    target.sandbox.background_job_max_wall_secs = preset.sandbox.background_job_max_wall_secs;
+    target.sandbox.enable_python_repl = preset.sandbox.enable_python_repl;
     target.safety = preset.safety;
 }

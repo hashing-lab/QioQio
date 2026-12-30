@@ -39,6 +39,7 @@ use crate::state_bridge::{
     FrontierSinkHandle, MAX_DIGEST_ANCHOR_CHARS, PauseState, clip_digest_anchor,
 };
 
+pub use controller::{ExternalSteeringDirective, ExternalSteeringKind};
 pub use observer::{ExtractorMode, now_epoch_ms};
 pub use sink::RadixFrontierSinkHandle;
 pub use state::{
@@ -239,6 +240,21 @@ impl RadixControlPlugin {
         ctx: &PluginContext,
         user_goal: &str,
     ) -> CoreResult<Option<String>> {
+        Ok(self
+            .evaluate_external_steering_typed(ctx, user_goal, None)
+            .await?
+            .map(|d| d.message))
+    }
+
+    /// Typed variant of [`Self::evaluate_external_steering`] returning the structured
+    /// [`ExternalSteeringKind`] and supporting a higher minimum stagnation threshold for
+    /// interruptive external-agent turns without mutating M17 backoff prematurely.
+    pub async fn evaluate_external_steering_typed(
+        &self,
+        ctx: &PluginContext,
+        user_goal: &str,
+        min_stagnation_steps: Option<usize>,
+    ) -> CoreResult<Option<ExternalSteeringDirective>> {
         if self.config.is_subagent {
             return Ok(None);
         }
@@ -257,7 +273,7 @@ impl RadixControlPlugin {
             pinned_constraints: &pinned_constraints,
             role: "worker",
         };
-        let decision = controller::handle_before_model(
+        let (decision, kind_opt) = controller::handle_before_model_classified(
             &self.config,
             &self.shared,
             self.advisor_llm.as_ref(),
@@ -268,6 +284,7 @@ impl RadixControlPlugin {
             self.asset_sync.as_ref(),
             ctx,
             &mut model_ctx,
+            min_stagnation_steps,
         )
         .await?;
         let injected: Vec<String> = messages
@@ -277,10 +294,19 @@ impl RadixControlPlugin {
             .filter(|c| !c.trim().is_empty())
             .collect();
         if !injected.is_empty() {
-            return Ok(Some(injected.join("\n\n")));
+            return Ok(Some(ExternalSteeringDirective {
+                kind: kind_opt.unwrap_or(ExternalSteeringKind::StagnationNudge {
+                    stagnation_steps: self.shared.read_state(|s| s.telemetry.stagnation_steps),
+                    repeat_count: 0,
+                }),
+                message: injected.join("\n\n"),
+            }));
         }
         if let HookDecision::Block { reason } = decision {
-            return Ok(Some(format!("[Radix M17 Stop/Block] {reason}")));
+            return Ok(Some(ExternalSteeringDirective {
+                kind: ExternalSteeringKind::StopBlock,
+                message: format!("[Radix M17 Stop/Block] {reason}"),
+            }));
         }
         Ok(None)
     }

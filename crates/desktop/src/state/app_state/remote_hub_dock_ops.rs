@@ -154,58 +154,14 @@ impl AppState {
                 let _ = self.store.db.replace_thread_tasks(thread_id, list);
                 self.store.mirror_thread_tasks_to_session_todos(thread_id);
             }
-            RemoteTaskAction::ToggleTask => {
-                let id = item_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DaemonError::InvalidTarget("item_id required".to_owned()))?;
-                if let Some(list) = self.store.thread_tasks.get_mut(thread_id)
-                    && let Some(item) = list.iter_mut().find(|t| t.id == id)
-                {
-                    item.status = item.status.next_toggle();
-                    item.updated_at_ms = now_ms;
-                    let _ = self.store.db.replace_thread_tasks(thread_id, list);
-                    self.store.mirror_thread_tasks_to_session_todos(thread_id);
-                }
-            }
-            RemoteTaskAction::PromoteTask => {
-                let id = item_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DaemonError::InvalidTarget("item_id required".to_owned()))?;
-                if let Some(list) = self.store.thread_tasks.get_mut(thread_id)
-                    && list.iter().any(|t| t.id == id)
-                {
-                    for item in list.iter_mut() {
-                        if item.id == id {
-                            item.status = TaskStepStatus::InProgress;
-                            item.updated_at_ms = now_ms;
-                        } else if item.status == TaskStepStatus::InProgress {
-                            item.status = TaskStepStatus::Pending;
-                            item.updated_at_ms = now_ms;
-                        }
-                    }
-                    let _ = self.store.db.replace_thread_tasks(thread_id, list);
-                    self.store.mirror_thread_tasks_to_session_todos(thread_id);
-                }
-            }
-            RemoteTaskAction::RemoveTask => {
-                let id = item_id
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| DaemonError::InvalidTarget("item_id required".to_owned()))?;
-                if let Some(list) = self.store.thread_tasks.get_mut(thread_id) {
-                    list.retain(|t| t.id != id);
-                    let _ = self.store.db.replace_thread_tasks(thread_id, list);
-                    self.store.mirror_thread_tasks_to_session_todos(thread_id);
-                }
-            }
-            RemoteTaskAction::ClearCompletedTasks => {
-                if let Some(list) = self.store.thread_tasks.get_mut(thread_id) {
-                    list.retain(|t| t.status != TaskStepStatus::Completed);
-                    let _ = self.store.db.replace_thread_tasks(thread_id, list);
-                    self.store.mirror_thread_tasks_to_session_todos(thread_id);
-                }
+            RemoteTaskAction::ToggleTask
+            | RemoteTaskAction::PromoteTask
+            | RemoteTaskAction::RemoveTask
+            | RemoteTaskAction::ClearCompletedTasks => {
+                return Err(DaemonError::InvalidTarget(
+                    "todos are managed by the agent and cannot be modified or deleted manually"
+                        .to_owned(),
+                ));
             }
             RemoteTaskAction::AddMilestone => {
                 let clean = title

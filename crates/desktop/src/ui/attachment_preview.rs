@@ -5,12 +5,11 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Entity, FocusHandle, InteractiveElement as _, IntoElement, ObjectFit,
+    AnyElement, App, Entity, FocusHandle, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
     div, img, px, rgba,
 };
 
-use crate::domain::ToastLevel;
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, AttachmentPreviewTarget};
 use crate::theme::DesktopPalette;
@@ -319,8 +318,6 @@ fn render_file_preview_modal(
     let st_bg = app_state.clone();
     let st_close = app_state.clone();
     let bg_focus = restore_focus.clone();
-    let st_copy_path = app_state.clone();
-    let st_copy_content = app_state.clone();
     let st_remove = app_state.clone();
     let removable_id = target.removable_composer_chip_id.clone();
     let copy_path_val = display_path.clone();
@@ -571,55 +568,25 @@ fn render_file_preview_modal(
                                 .gap_1p5()
                                 .when_some(copy_text_opt, |row, content| {
                                     row.child(
-                                        action_button(
+                                        crate::ui::controls::QuietCopyButton::new(
                                             "att-preview-copy-content",
                                             tr(locale, "Copy content", "复制内容"),
+                                            content,
                                             ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
-                                        )
-                                        .icon(Icon::new(LucideIcon::Copy))
-                                        .on_click(move |_, _, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                content.clone(),
-                                            ));
-                                            st_copy_content.update(cx, |s, cx| {
-                                                s.store.push_toast(
-                                                    ToastLevel::Info,
-                                                    tr(
-                                                        locale,
-                                                        "Copied preview content",
-                                                        "已复制预览内容",
-                                                    ),
-                                                    None,
-                                                );
-                                                cx.notify();
-                                            });
-                                        }),
+                                        ),
                                     )
                                 })
                                 .child(
-                                    action_button(
+                                    crate::ui::controls::QuietCopyButton::new(
                                         "att-preview-copy-path",
                                         tr(locale, "Copy path", "复制路径"),
+                                        copy_path_val,
                                         ControlTone::Ghost,
                                         ControlSize::Compact,
                                         palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::Copy))
-                                    .on_click(move |_, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy_path_val.clone(),
-                                        ));
-                                        st_copy_path.update(cx, |s, cx| {
-                                            s.store.push_toast(
-                                                ToastLevel::Info,
-                                                tr(locale, "Copied file path", "已复制文件路径"),
-                                                None,
-                                            );
-                                            cx.notify();
-                                        });
-                                    }),
+                                    ),
                                 )
                                 .when_some(removable_id, |row, rm_id| {
                                     row.child(

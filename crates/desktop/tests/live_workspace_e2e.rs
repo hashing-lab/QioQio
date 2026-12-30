@@ -257,6 +257,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             mock_script: Some(mock_script_path),
             adaptive_plugins: false,
             extra_env: Vec::new(),
+            remote_ssh: None,
         },
     );
 

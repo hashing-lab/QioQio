@@ -491,14 +491,6 @@ impl AppState {
                     self.store.capabilities_ui.skill_add_modal = None;
                     self.store.refresh_capabilities_catalog();
                     self.store.capabilities_ui.skills_selected_key = Some(entry.key.clone());
-                    self.store.push_toast(
-                        ToastLevel::Success,
-                        match locale {
-                            Locale::ZhCn => format!("已创建 Skill: ${}", entry.name),
-                            Locale::EnUs => format!("Created skill ${}", entry.name),
-                        },
-                        Some(entry.path.display().to_string()),
-                    );
                     if modal.scope == CapabilityScope::Global {
                         self.best_effort_sync_skill_to_qioqiod(entry, cx);
                     }
@@ -636,11 +628,6 @@ impl AppState {
             Ok(_) => {
                 self.store.capabilities_ui.skills_editing = false;
                 self.store.refresh_capabilities_catalog();
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    format!("Saved ${}", entry.name),
-                    None,
-                );
                 if scope == CapabilityScope::Global
                     && let Some(updated) = self
                         .store
@@ -708,11 +695,6 @@ impl AppState {
             Ok(copied) => {
                 self.store.refresh_capabilities_catalog();
                 self.store.capabilities_ui.skills_selected_key = Some(copied.key.clone());
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    format!("Copied ${} to QioQio ({})", copied.name, target_scope.as_str()),
-                    Some(copied.path.display().to_string()),
-                );
                 if target_scope == CapabilityScope::Global {
                     self.best_effort_sync_skill_to_qioqiod(copied, cx);
                 }
@@ -730,7 +712,7 @@ impl AppState {
 
     /// Deletes a confirmed QioQio-owned Skill directory.
     pub fn confirm_delete_skill(&mut self, cx: &mut Context<Self>) {
-        let Some((scope, slug, display_name)) =
+        let Some((scope, slug, _display_name)) =
             self.store.capabilities_ui.confirm_delete_skill.take()
         else {
             return;
@@ -741,11 +723,6 @@ impl AppState {
             Ok(()) => {
                 self.store.capabilities_ui.skills_editing = false;
                 self.store.refresh_capabilities_catalog();
-                self.store.push_toast(
-                    ToastLevel::Info,
-                    format!("Removed skill ${display_name}"),
-                    None,
-                );
                 if scope == CapabilityScope::Global
                     && self.store.http_client.gateway_config().is_some()
                 {
@@ -1013,11 +990,6 @@ impl AppState {
                 self.store.refresh_capabilities_catalog();
                 let new_key = format!("{}:{}", modal.scope.as_str(), clean_name);
                 self.store.capabilities_ui.mcp_selected_key = Some(new_key);
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    format!("Saved MCP server '{clean_name}'"),
-                    None,
-                );
                 if modal.scope == CapabilityScope::Global {
                     self.best_effort_sync_mcp_to_qioqiod(record, env_map, hdr_map, cx);
                 }
@@ -1145,11 +1117,6 @@ impl AppState {
                 self.store.refresh_capabilities_catalog();
                 self.store.capabilities_ui.mcp_selected_key =
                     Some(format!("{}:{}", target_scope.as_str(), saved.name));
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    format!("Imported MCP '{}' to {}", saved.name, target_scope.as_str()),
-                    None,
-                );
                 if target_scope == CapabilityScope::Global {
                     self.best_effort_sync_mcp_to_qioqiod(
                         saved,
@@ -1180,11 +1147,6 @@ impl AppState {
             Ok(_) => {
                 self.store.mark_mcp_changed_for_active_session();
                 self.store.refresh_capabilities_catalog();
-                self.store.push_toast(
-                    ToastLevel::Info,
-                    format!("Removed MCP server '{name}'"),
-                    None,
-                );
                 if scope == CapabilityScope::Global
                     && self.store.http_client.gateway_config().is_some()
                 {
@@ -1267,11 +1229,6 @@ impl AppState {
                     self.store.capabilities_ui.mcp_secret_gen.wrapping_add(1);
                 self.store.mark_mcp_changed_for_active_session();
                 self.store.refresh_capabilities_catalog();
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    format!("Stored secret '{clean_key}' (0600)"),
-                    None,
-                );
             }
             Err(err) => {
                 self.store.push_toast(
@@ -1295,11 +1252,6 @@ impl AppState {
         let _ = delete_mcp_secrets(&qhome, wd.as_deref(), scope, &server_name);
         self.store.mark_mcp_changed_for_active_session();
         self.store.refresh_capabilities_catalog();
-        self.store.push_toast(
-            ToastLevel::Info,
-            format!("Cleared stored secrets for '{server_name}'"),
-            None,
-        );
         cx.notify();
     }
 
@@ -1354,15 +1306,6 @@ impl AppState {
             Ok(_) => {
                 self.store.mark_mcp_changed_for_active_session();
                 self.store.refresh_capabilities_catalog();
-                self.store.push_toast(
-                    ToastLevel::Success,
-                    tr(
-                        self.store.active_locale(),
-                        "Trusted project .mcp.json",
-                        "已信任当前项目的 .mcp.json",
-                    ),
-                    None,
-                );
             }
             Err(err) => {
                 self.store.push_toast(
@@ -1383,15 +1326,6 @@ impl AppState {
         let _ = revoke_project_mcp_trust(&qhome, &ws);
         self.store.mark_mcp_changed_for_active_session();
         self.store.refresh_capabilities_catalog();
-        self.store.push_toast(
-            ToastLevel::Info,
-            tr(
-                self.store.active_locale(),
-                "Revoked trust for project .mcp.json",
-                "已撤销当前项目 .mcp.json 的信任",
-            ),
-            None,
-        );
         cx.notify();
     }
 
@@ -1493,15 +1427,6 @@ impl AppState {
             match bridge.reload_mcp() {
                 Ok(()) => {
                     self.store.capabilities_ui.mcp_active_session_dirty = false;
-                    self.store.push_toast(
-                        ToastLevel::Success,
-                        tr(
-                            self.store.active_locale(),
-                            "Requested active session MCP reload",
-                            "已触发当前会话重新加载 MCP 服务器",
-                        ),
-                        None,
-                    );
                 }
                 Err(err) => {
                     self.store.push_toast(
@@ -1539,11 +1464,6 @@ impl AppState {
                     match result {
                         Ok(snap) => {
                             this.store.live_capabilities = Some(snap);
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Gateway MCP {action} succeeded"),
-                                None,
-                            );
                         }
                         Err(err) => {
                             this.store.push_toast(

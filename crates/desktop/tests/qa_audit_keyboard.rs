@@ -155,11 +155,12 @@ fn qa_kb_ctrl_comma_opens_settings(cx: &mut gpui_kit::TestAppContext) {
     ui.focus_shell(cx);
     ui.press(cx, "ctrl-,");
     ui.render(cx);
-    // Ctrl+, opens the settings surface (page mode or legacy modal — assert the store).
-    let (mode, modal) = ui.store_read(cx, |s| (s.primary_mode, s.settings_open));
-    assert!(
-        mode == PrimaryMode::Settings || modal,
-        "Ctrl+, must open Settings (mode={mode:?}, modal={modal})"
+    // Ctrl+, opens the full-page Settings view.
+    let mode = ui.store_read(cx, |s| s.primary_mode);
+    assert_eq!(
+        mode,
+        PrimaryMode::Settings,
+        "Ctrl+, must open Settings (mode={mode:?})"
     );
     qa.pass();
 }

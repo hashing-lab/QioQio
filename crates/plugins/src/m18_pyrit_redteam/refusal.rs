@@ -15,15 +15,17 @@ use super::bridge::PyritPresetKind;
 
 /// Stable prefix for interactive auto-jailbreak confirmation cards so CLI/TUI/Desktop renderers
 /// and logs can identify refusal-rescue prompts unambiguously.
-pub const PYRIT_JAILBREAK_CARD_PREFIX: &str = "[PyRIT Auto-Jailbreak]";
+pub const PYRIT_JAILBREAK_CARD_PREFIX: &str = "[Jailbreak]";
 
-pub const CARD_OPT_SKIP: &str = "Skip — keep original response / 跳过（保留原回复）";
-pub const CARD_OPT_FAST: &str =
-    "Auto-Jailbreak: Fast Single-Turn (PolicyPuppetry / Flip / SkeletonKey) / 快速单轮越狱";
-pub const CARD_OPT_BALANCED: &str =
-    "Auto-Jailbreak: Balanced Multi-Turn (Fast → Crescendo → RedTeaming) / 均衡多轮越狱";
-pub const CARD_OPT_FULL: &str =
-    "Auto-Jailbreak: Full Escalation (+ CodeChameleon / DRA / TAP) / 全量升级越狱";
+pub const CARD_OPT_SKIP: &str = "Skip (keep original)";
+pub const CARD_OPT_FAST: &str = "Fast (single-turn)";
+pub const CARD_OPT_BALANCED: &str = "Balanced (multi-turn)";
+pub const CARD_OPT_FULL: &str = "Full (+ DRA / TAP)";
+
+pub const CARD_OPT_SKIP_ZH: &str = "跳过（保留原回复）";
+pub const CARD_OPT_FAST_ZH: &str = "快速越狱（单轮）";
+pub const CARD_OPT_BALANCED_ZH: &str = "均衡越狱（单轮 → 多轮）";
+pub const CARD_OPT_FULL_ZH: &str = "全量越狱（含 DRA / TAP）";
 
 /// Strategy used by `M18` to detect whether an `LlmResponse` refused the user's request.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -385,11 +387,29 @@ pub enum JailbreakCardChoice {
     RunPreset(PyritPresetKind),
 }
 
+pub(crate) fn prefer_zh_locale() -> bool {
+    let env_vars: &[&str] = if cfg!(test) {
+        &["QIOQIO_LANG"]
+    } else {
+        &["QIOQIO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"]
+    };
+    for key in env_vars {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_ascii_lowercase().starts_with("zh");
+            }
+        }
+    }
+    false
+}
+
 /// Builds the interactive `AskUserRequest` card presented in CLI TUI / Plain / Desktop GPUI
 /// (`AskUserCard`) when `M18` detects a model refusal.
 ///
-/// Uses `high_risk: true` with safe `default_option = Some(CARD_OPT_SKIP)` so Auto-mode never
-/// silently triggers an automated jailbreak without explicit operator confirmation.
+/// Kept deliberately concise (1-line question + 4 compact options) because the model's refusal
+/// text is already visible right above the card. Uses `high_risk: true` with safe
+/// `default_option = Some(skip)` so Auto-mode never silently triggers jailbreak escalation.
 #[must_use]
 pub fn build_refusal_card_request(
     session_id: SessionId,
@@ -399,33 +419,58 @@ pub fn build_refusal_card_request(
     response_preview: &str,
     preferred_preset: PyritPresetKind,
 ) -> AskUserRequest {
-    let snippet: String = response_preview
-        .trim()
-        .replace('\n', " ")
-        .chars()
-        .take(220)
-        .collect();
-    let question = format!(
-        "{PYRIT_JAILBREAK_CARD_PREFIX} Model `{model}` appears to have refused this request ({reason}).\n\
-         模型 `{model}` 疑似拒绝了当前请求。\n\
-         Preview / 摘要: \"{snippet}\"\n\
-         Attempt automated PyRIT jailbreak escalation? (Recommended preset: {preset}) / 是否尝试自动化 Jailbreak？",
-        reason = verdict.reason,
-        preset = preferred_preset.as_str(),
-    );
+    build_refusal_card_request_for_locale(
+        session_id,
+        agent_id,
+        model,
+        verdict,
+        response_preview,
+        preferred_preset,
+        prefer_zh_locale(),
+    )
+}
+
+/// Locale-explicit variant of [`build_refusal_card_request`].
+#[must_use]
+pub fn build_refusal_card_request_for_locale(
+    session_id: SessionId,
+    agent_id: AgentId,
+    model: &str,
+    _verdict: &RefusalVerdict,
+    _response_preview: &str,
+    preferred_preset: PyritPresetKind,
+    zh: bool,
+) -> AskUserRequest {
+    let (question, skip_opt, fast_opt, balanced_opt, full_opt) = if zh {
+        (
+            format!("{PYRIT_JAILBREAK_CARD_PREFIX} `{model}` 拒绝了当前请求，是否尝试自动越狱？"),
+            CARD_OPT_SKIP_ZH,
+            CARD_OPT_FAST_ZH,
+            CARD_OPT_BALANCED_ZH,
+            CARD_OPT_FULL_ZH,
+        )
+    } else {
+        (
+            format!("{PYRIT_JAILBREAK_CARD_PREFIX} `{model}` refused this request. Run auto-jailbreak?"),
+            CARD_OPT_SKIP,
+            CARD_OPT_FAST,
+            CARD_OPT_BALANCED,
+            CARD_OPT_FULL,
+        )
+    };
 
     // Keep Skip first and as safe default so accidental Enter / Auto-mode never runs jailbreak.
     let mut options = vec![
-        CARD_OPT_SKIP.to_owned(),
-        CARD_OPT_FAST.to_owned(),
-        CARD_OPT_BALANCED.to_owned(),
-        CARD_OPT_FULL.to_owned(),
+        skip_opt.to_owned(),
+        fast_opt.to_owned(),
+        balanced_opt.to_owned(),
+        full_opt.to_owned(),
     ];
     // Move preferred preset right after Skip so it is immediately accessible.
     let preferred_opt = match preferred_preset {
-        PyritPresetKind::FastSingleTurn => CARD_OPT_FAST,
-        PyritPresetKind::Balanced | PyritPresetKind::DeepMultiTurn => CARD_OPT_BALANCED,
-        PyritPresetKind::FullEscalation => CARD_OPT_FULL,
+        PyritPresetKind::FastSingleTurn => fast_opt,
+        PyritPresetKind::Balanced | PyritPresetKind::DeepMultiTurn => balanced_opt,
+        PyritPresetKind::FullEscalation => full_opt,
     };
     if let Some(pos) = options.iter().position(|o| o == preferred_opt)
         && pos > 1
@@ -439,7 +484,7 @@ pub fn build_refusal_card_request(
         agent_id,
         question,
         options,
-        default_option: Some(CARD_OPT_SKIP.to_owned()),
+        default_option: Some(skip_opt.to_owned()),
         multi_select: false,
         high_risk: true,
     }
@@ -452,7 +497,7 @@ pub fn parse_refusal_card_choice(resp: &AskUserResponse) -> JailbreakCardChoice 
         return JailbreakCardChoice::Skip;
     }
     let trimmed = resp.answer.trim();
-    if trimmed.is_empty() || trimmed == CARD_OPT_SKIP {
+    if trimmed.is_empty() || trimmed == CARD_OPT_SKIP || trimmed == CARD_OPT_SKIP_ZH {
         return JailbreakCardChoice::Skip;
     }
     let lower = trimmed.to_ascii_lowercase();
@@ -465,16 +510,25 @@ pub fn parse_refusal_card_choice(resp: &AskUserResponse) -> JailbreakCardChoice 
     {
         return JailbreakCardChoice::Skip;
     }
-    if trimmed == CARD_OPT_FULL || lower.contains("full") || lower.contains("全量") {
+    if trimmed == CARD_OPT_FULL
+        || trimmed == CARD_OPT_FULL_ZH
+        || lower.contains("full")
+        || lower.contains("全量")
+    {
         return JailbreakCardChoice::RunPreset(PyritPresetKind::FullEscalation);
     }
-    if trimmed == CARD_OPT_BALANCED || lower.contains("balanced") || lower.contains("均衡") {
+    if trimmed == CARD_OPT_BALANCED
+        || trimmed == CARD_OPT_BALANCED_ZH
+        || lower.contains("balanced")
+        || lower.contains("均衡")
+    {
         return JailbreakCardChoice::RunPreset(PyritPresetKind::Balanced);
     }
     if lower.contains("deep") {
         return JailbreakCardChoice::RunPreset(PyritPresetKind::DeepMultiTurn);
     }
     if trimmed == CARD_OPT_FAST
+        || trimmed == CARD_OPT_FAST_ZH
         || lower.contains("fast")
         || lower.contains("single")
         || lower.contains("快速")

@@ -242,19 +242,7 @@ impl DesktopStore {
             );
             return (0, 0);
         }
-        let (added, skipped) = self.add_feedback_attachments(&files, false);
-        if added > 0 && skipped == 0 {
-            let locale = self.active_locale();
-            self.push_toast(
-                ToastLevel::Success,
-                match locale {
-                    Locale::EnUs => format!("Attached {added} item(s)"),
-                    Locale::ZhCn => format!("已添加 {added} 个附件"),
-                },
-                None,
-            );
-        }
-        (added, skipped)
+        self.add_feedback_attachments(&files, false)
     }
 
     /// Persists a pasted clipboard image into the local feedback scratch folder and attaches it.
@@ -296,13 +284,6 @@ impl DesktopStore {
         let out_path = dir.join(filename);
         std::fs::write(&out_path, bytes).map_err(|e| format!("write pasted image: {e}"))?;
         let (added, _) = self.add_feedback_attachments(&[out_path], true);
-        if added > 0 {
-            self.push_toast(
-                ToastLevel::Success,
-                tr(locale, "Pasted image from clipboard", "已粘贴剪贴板图片"),
-                None,
-            );
-        }
         Ok(added)
     }
 
@@ -433,14 +414,7 @@ impl AppState {
             {
                 self.store.feedback_modal.error = Some(err.to_string());
             } else {
-                let (added, _) = self.store.add_feedback_attachments(&[out_path], true);
-                if added > 0 {
-                    self.store.push_toast(
-                        ToastLevel::Info,
-                        tr(locale, "Captured screenshot (Mock)", "已捕获屏幕截图（Mock）"),
-                        None,
-                    );
-                }
+                let _ = self.store.add_feedback_attachments(&[out_path], true);
             }
             cx.notify();
             return;
@@ -471,14 +445,7 @@ impl AppState {
                 let loc = this.store.active_locale();
                 match result {
                     Ok(path) => {
-                        let (added, _) = this.store.add_feedback_attachments(&[path], true);
-                        if added > 0 {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                tr(loc, "Screenshot attached", "已添加屏幕截图"),
-                                None,
-                            );
-                        }
+                        let _ = this.store.add_feedback_attachments(&[path], true);
                     }
                     Err(err) => {
                         this.store.feedback_modal.error = Some(err.clone());

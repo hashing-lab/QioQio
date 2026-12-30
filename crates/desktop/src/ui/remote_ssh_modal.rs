@@ -27,7 +27,7 @@ use crate::state::remote_workspace::{RemoteHostStatus, parent_remote_path};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::with_input_edit_context_menu;
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, icon_button, style_floating_bubble,
+    ControlSize, ControlTone, action_button, icon_button, style_dialog_panel,
 };
 use crate::ui::motion;
 
@@ -686,7 +686,7 @@ pub fn render_remote_ssh_modal(
                 })),
         );
 
-    let modal_card = style_floating_bubble(
+    let modal_card = style_dialog_panel(
         v_flex()
             .id("remote-ssh-modal-card")
             .w(px(760.0))
@@ -697,7 +697,6 @@ pub fn render_remote_ssh_modal(
             }),
         palette,
     )
-    .rounded_xl()
     // Header
     .child(
         h_flex()

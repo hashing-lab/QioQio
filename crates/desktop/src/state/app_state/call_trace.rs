@@ -182,7 +182,14 @@ impl DesktopStore {
             .and_then(|th| self.projects.iter().find(|p| p.id == th.project_id))
             .map(|p| p.root_path.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let session_path = self.thread_session_dir(tid);
+        let session_path = if self.remote_ssh_target_for_thread(tid).is_some() {
+            self.remote_session_info
+                .get(tid)
+                .map(|info| PathBuf::from(info.session_dir.as_str()))
+                .unwrap_or_else(|| PathBuf::from(format!("desktop-remote/sessions/{tid}")))
+        } else {
+            self.thread_session_dir(tid)
+        };
         let log_path = session_path.join(EVENTS_LOG_FILE_NAME);
         let trace_path = session_path.join(LLM_TRACE_FILE_NAME);
         let title = thread
@@ -195,6 +202,51 @@ impl DesktopStore {
             trace_path,
             session_id: tid.to_owned(),
             title,
+        }
+    }
+
+    /// Applies an already-loaded `SessionCallTrace` (from local disk or Remote-SSH) into
+    /// `trace_inspector`, optionally navigating into `PrimaryMode::CallTrace`.
+    pub fn apply_loaded_call_trace(
+        &mut self,
+        thread_id: ThreadId,
+        trace: SessionCallTrace,
+        navigate_scroll_y: Option<f32>,
+    ) {
+        if let Some(scroll_y) = navigate_scroll_y {
+            self.trace_inspector = Some(TraceInspectorState::from_trace(thread_id, trace));
+            self.navigate_to_mode(PrimaryMode::CallTrace, scroll_y, false);
+            return;
+        }
+        let (prev_sel, filter, query) = match self.trace_inspector.as_ref() {
+            Some(cur) if cur.thread_id == thread_id => (
+                cur.selected_item_id.clone(),
+                cur.filter,
+                cur.search_query.clone(),
+            ),
+            _ => {
+                self.trace_inspector = Some(TraceInspectorState::from_trace(thread_id, trace));
+                return;
+            }
+        };
+        let rendered_turns = build_rendered_trace_turns(&trace);
+        let search_index = search_call_trace(&rendered_turns, &query);
+        let next_sel = prev_sel
+            .filter(|id| {
+                trace
+                    .items
+                    .iter()
+                    .any(|i| i.id() == id && i.matches_filter(filter))
+            })
+            .or_else(|| pick_default_selection(&trace, filter));
+        if let Some(ref mut state) = self.trace_inspector {
+            state.trace = trace;
+            state.rendered_turns = rendered_turns;
+            state.search_index = search_index;
+            if state.active_hit_idx >= state.search_index.total_hits() {
+                state.active_hit_idx = 0;
+            }
+            state.selected_item_id = next_sel;
         }
     }
 

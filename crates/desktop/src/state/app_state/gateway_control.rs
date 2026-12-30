@@ -47,11 +47,6 @@ impl AppState {
 
     pub fn set_http_mode(&mut self, mode: MockHttpMode, cx: &mut Context<Self>) {
         self.store.http_client.set_mode(mode);
-        self.store.push_toast(
-            ToastLevel::Info,
-            format!("Mock HTTP: {}", mode.label()),
-            None,
-        );
         cx.notify();
     }
 
@@ -65,16 +60,7 @@ impl AppState {
         self.store.config.gateway_base_url = base_url;
         self.store.config.gateway_token_path = token_path;
         let resolved = self.store.config.resolve_gateway_endpoint();
-        let label = resolved
-            .as_ref()
-            .map(|c| c.base_url.clone())
-            .unwrap_or_else(|| "Mock Transport".to_owned());
         self.store.http_client.configure_gateway(resolved);
-        self.store.push_toast(
-            ToastLevel::Info,
-            format!("Gateway target: {label}"),
-            None,
-        );
         cx.notify();
     }
 
@@ -209,11 +195,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Stored API key for '{provider_id}' in Keychain"),
-                                None,
-                            );
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
@@ -246,11 +227,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Info,
-                                format!("Cleared Keychain key for '{provider_id}'"),
-                                None,
-                            );
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
@@ -462,13 +438,7 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(snap) => {
-                            let count = snap.skills.len() + snap.mcp_servers.len();
                             this.store.live_capabilities = Some(snap);
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Scanned {count} capabilities"),
-                                None,
-                            );
                         }
                         Err(err) => {
                             this.store.push_toast(
@@ -500,15 +470,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                if approve {
-                                    "Browser extension paired"
-                                } else {
-                                    "Browser extension request rejected"
-                                },
-                                None,
-                            );
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
@@ -1158,14 +1119,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!(
-                                    "Rule '{rule_id}' {}",
-                                    if enabled { "enabled" } else { "disabled" }
-                                ),
-                                None,
-                            );
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
@@ -1198,11 +1151,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Deleted rule '{rule_id}'"),
-                                None,
-                            );
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
@@ -1240,14 +1188,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!(
-                                    "Endpoint '{endpoint_id}' {}",
-                                    if enabled { "enabled" } else { "disabled" }
-                                ),
-                                None,
-                            );
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
@@ -1280,11 +1220,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Deleted endpoint '{endpoint_id}'"),
-                                None,
-                            );
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
@@ -1317,11 +1252,6 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Removed bypass rule '{bypass_id}'"),
-                                None,
-                            );
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
@@ -1361,11 +1291,7 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Gateway approval '{approval_id}' -> {decision}"),
-                                None,
-                            );
+                            let _ = (&approval_id, decision);
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
@@ -1530,7 +1456,7 @@ impl AppState {
                         this.store.importing_credential_id = None;
                     }
                     match result {
-                        Ok((key_saved, test_res)) => {
+                        Ok((_key_saved, test_res)) => {
                             if from_add_form {
                                 this.store.add_provider_open = false;
                                 this.store.editing_provider_id = None;
@@ -1543,15 +1469,6 @@ impl AppState {
                                     .provider_test_results
                                     .insert(provider_id_ui.clone(), tr);
                             }
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                if key_saved {
-                                    format!("Added '{provider_id_ui}' & saved key to OS Keychain")
-                                } else {
-                                    format!("Added provider '{provider_id_ui}'")
-                                },
-                                None,
-                            );
                             this.refresh_gateway_providers(cx);
                             this.refresh_gateway_control(cx);
                         }
@@ -1637,11 +1554,6 @@ impl AppState {
                             if let Some(tr) = test_res {
                                 this.store.provider_test_results.insert(pid_ui.clone(), tr);
                             }
-                            this.store.push_toast(
-                                ToastLevel::Success,
-                                format!("Updated provider '{pid_ui}'"),
-                                None,
-                            );
                             this.refresh_gateway_providers(cx);
                             this.refresh_gateway_control(cx);
                         }

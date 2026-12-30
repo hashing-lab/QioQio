@@ -79,6 +79,8 @@ pub struct SummarySectionVisibility {
     pub milestones: bool,
     #[serde(default = "default_true")]
     pub mission_queue: bool,
+    #[serde(default = "default_true")]
+    pub outline: bool,
 }
 
 impl Default for SummarySectionVisibility {
@@ -94,6 +96,7 @@ impl Default for SummarySectionVisibility {
             next_steps: true,
             milestones: true,
             mission_queue: true,
+            outline: true,
         }
     }
 }

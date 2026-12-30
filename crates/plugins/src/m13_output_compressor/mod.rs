@@ -5,8 +5,9 @@ pub mod rtk_bridge;
 pub mod spill_valve;
 pub mod types;
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
@@ -96,9 +97,37 @@ fn format_compact_duration(secs: u64) -> String {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LiveCompressorTuning {
+    enabled_tools: BTreeSet<String>,
+    lossless_valve_mode: bool,
+    enable_fingerprint_dedup: bool,
+    min_compress_bytes: usize,
+    min_spill_bytes: usize,
+    max_line_bytes: usize,
+    valve_head_lines: usize,
+    valve_tail_lines: usize,
+}
+
+impl LiveCompressorTuning {
+    fn from_config(cfg: &OutputCompressorConfig) -> Self {
+        Self {
+            enabled_tools: cfg.enabled_tools.clone(),
+            lossless_valve_mode: cfg.lossless_valve_mode,
+            enable_fingerprint_dedup: cfg.enable_fingerprint_dedup,
+            min_compress_bytes: cfg.min_compress_bytes,
+            min_spill_bytes: cfg.min_spill_bytes,
+            max_line_bytes: cfg.max_line_bytes,
+            valve_head_lines: cfg.valve_head_lines,
+            valve_tail_lines: cfg.valve_tail_lines,
+        }
+    }
+}
+
 pub struct OutputCompressorPlugin {
     meta: PluginMetadata,
     config: OutputCompressorConfig,
+    live_tuning: StdRwLock<LiveCompressorTuning>,
     http_dom_strip: AtomicBool,
     slot_clock: SlotClockConfig,
     mux_manager: Option<Arc<MuxSessionManager>>,
@@ -117,6 +146,7 @@ impl OutputCompressorPlugin {
             None
         };
         let http_dom_strip = AtomicBool::new(config.enable_http_dom_strip);
+        let live_tuning = StdRwLock::new(LiveCompressorTuning::from_config(&config));
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -126,6 +156,7 @@ impl OutputCompressorPlugin {
                 description: "Command output semantic dehydrator, optional RTK bridge, lossless spill pointer, structural fingerprint dedup, and KV-safe Slot-Clock.".to_owned(),
             },
             config,
+            live_tuning,
             http_dom_strip,
             slot_clock: SlotClockConfig::default(),
             mux_manager: None,
@@ -158,9 +189,11 @@ impl OutputCompressorPlugin {
             enabled: false,
             ..SlotClockConfig::default()
         };
+        let tuning = self.tuning_snapshot();
         Self {
             meta: self.meta.clone(),
             config: self.config.clone(),
+            live_tuning: StdRwLock::new(tuning),
             http_dom_strip: AtomicBool::new(self.http_dom_strip.load(Ordering::Relaxed)),
             slot_clock: clock,
             mux_manager,
@@ -204,6 +237,57 @@ impl OutputCompressorPlugin {
 
     pub fn http_dom_strip_enabled(&self) -> bool {
         self.http_dom_strip.load(Ordering::Relaxed)
+    }
+
+    fn tuning_snapshot(&self) -> LiveCompressorTuning {
+        self.live_tuning
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| LiveCompressorTuning::from_config(&self.config))
+    }
+
+    /// Synchronizes live M13 compression/spill-valve settings on scenario hot-switches
+    /// without rebuilding the plugin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_scenario_config(
+        &self,
+        enable_dehydrator: bool,
+        lossless_valve_mode: bool,
+        enable_fingerprint_dedup: bool,
+        enable_http_dom_strip: bool,
+        min_compress_bytes: usize,
+        min_spill_bytes: usize,
+        max_line_bytes: usize,
+        valve_head_lines: usize,
+        valve_tail_lines: usize,
+    ) {
+        self.http_dom_strip
+            .store(enable_http_dom_strip, Ordering::Relaxed);
+        let enabled_tools = if !enable_dehydrator && !lossless_valve_mode {
+            BTreeSet::new()
+        } else if !self.config.enabled_tools.is_empty() {
+            self.config.enabled_tools.clone()
+        } else {
+            OutputCompressorConfig::default().enabled_tools
+        };
+        if let Ok(mut guard) = self.live_tuning.write() {
+            guard.enabled_tools = enabled_tools;
+            guard.lossless_valve_mode = lossless_valve_mode;
+            guard.enable_fingerprint_dedup = enable_fingerprint_dedup;
+            guard.min_compress_bytes = min_compress_bytes;
+            guard.min_spill_bytes = min_spill_bytes;
+            guard.max_line_bytes = max_line_bytes;
+            guard.valve_head_lines = valve_head_lines;
+            guard.valve_tail_lines = valve_tail_lines;
+        }
+    }
+
+    pub fn lossless_valve_enabled(&self) -> bool {
+        self.tuning_snapshot().lossless_valve_mode
+    }
+
+    pub fn live_enabled_tools(&self) -> BTreeSet<String> {
+        self.tuning_snapshot().enabled_tools
     }
 
     pub fn config(&self) -> &OutputCompressorConfig {
@@ -330,7 +414,8 @@ impl HarnessPlugin for OutputCompressorPlugin {
             .to_owned();
 
         let mut out = next.call(call).await?;
-        if !self.config.enabled_tools.contains(&tool_name) || out.offloaded_path.is_some() {
+        let tuning = self.tuning_snapshot();
+        if !tuning.enabled_tools.contains(&tool_name) || out.offloaded_path.is_some() {
             return Ok(out);
         }
 
@@ -349,7 +434,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
         // - <= min_spill_bytes, printable, and no single line > max_line_bytes -> passthrough.
         // - Otherwise spill the normalized visible text (or raw bytes for non-PTY/binary output)
         //   and return verbatim Head(80)+Tail(40) + unified `[Spill: ...]` tag.
-        if self.config.lossless_valve_mode {
+        if tuning.lossless_valve_mode {
             if matches!(
                 tool_name.as_str(),
                 "bash_pty" | "mux_session" | "bash" | "shell"
@@ -369,8 +454,8 @@ impl HarnessPlugin for OutputCompressorPlugin {
             let total_lines = effective_content.lines().count().max(1);
             if !needs_physical_spill(
                 effective_content,
-                self.config.min_spill_bytes,
-                self.config.max_line_bytes,
+                tuning.min_spill_bytes,
+                tuning.max_line_bytes,
             ) {
                 return Ok(out);
             }
@@ -418,12 +503,12 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 abs_disp.clone()
             };
             let hint =
-                detect_structural_hint_with_limit(effective_content, self.config.max_line_bytes);
+                detect_structural_hint_with_limit(effective_content, tuning.max_line_bytes);
             let preview = render_lossless_head_tail_with_lines(
                 effective_content,
-                self.config.max_line_bytes,
-                self.config.valve_head_lines,
-                self.config.valve_tail_lines,
+                tuning.max_line_bytes,
+                tuning.valve_head_lines,
+                tuning.valve_tail_lines,
             );
             if let Some(reg) = &self.spill_registry {
                 reg.register(SpillRecord {
@@ -539,7 +624,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
                 .insert("m13_skeleton_hash".to_owned(), json!(res.skeleton_hash));
             html_stripped = true;
             res.dehydrated_text
-        } else if raw_len >= self.config.min_compress_bytes {
+        } else if raw_len >= tuning.min_compress_bytes {
             let kind = detect_command_kind(&command);
             let rtk_out = if self.config.enable_rtk_bridge
                 && let Some(bridge) = &self.rtk_bridge
@@ -561,7 +646,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
         };
 
         let mut spill_note = None;
-        if raw_len >= self.config.min_spill_bytes && body.len().saturating_mul(2) < raw_len {
+        if raw_len >= tuning.min_spill_bytes && body.len().saturating_mul(2) < raw_len {
             let spill_rel_dir = PathBuf::from(&self.config.spill_dir_rel);
             let spill_base = if ctx.workspace_root.as_os_str().is_empty() {
                 &tool_ctx.work_dir
@@ -597,7 +682,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
                         abs_disp.clone()
                     };
                     let hint =
-                        detect_structural_hint_with_limit(&raw_content, self.config.max_line_bytes);
+                        detect_structural_hint_with_limit(&raw_content, tuning.max_line_bytes);
                     if let Some(reg) = &self.spill_registry {
                         reg.register(SpillRecord {
                             tool_call_id: call_id.as_str().to_owned(),
@@ -630,7 +715,7 @@ impl HarnessPlugin for OutputCompressorPlugin {
             }
         }
 
-        if self.config.enable_fingerprint_dedup
+        if tuning.enable_fingerprint_dedup
             && let Some(prev_seq) = self.fingerprints.observe_or_dedup(
                 &ctx.session_id,
                 &target_key,

@@ -104,12 +104,18 @@ pub struct ParsedSkillFrontmatter {
     pub version: Option<String>,
 }
 
+fn is_yaml_block_scalar_indicator(val: &str) -> bool {
+    matches!(val, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
 /// Extracts `name`, `description`, and optional `version` from YAML frontmatter.
 #[must_use]
 pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> ParsedSkillFrontmatter {
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
     let mut version: Option<String> = None;
+    let mut in_multiline_desc = false;
+    let mut desc_lines: Vec<String> = Vec::new();
     let mut lines = raw.lines();
     if lines.next().is_some_and(|l| l.trim() == "---") {
         for line in lines {
@@ -117,15 +123,32 @@ pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> ParsedSkillFro
             if trimmed == "---" {
                 break;
             }
+            if in_multiline_desc {
+                let is_indented = line.starts_with(' ') || line.starts_with('\t');
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_indented {
+                    desc_lines.push(trimmed.to_owned());
+                    continue;
+                }
+                in_multiline_desc = false;
+            }
             if let Some(val) = trimmed.strip_prefix("name:") {
                 let clean = val.trim().trim_matches('"').trim_matches('\'');
                 if !clean.is_empty() {
                     name = Some(clean.to_owned());
                 }
             } else if let Some(val) = trimmed.strip_prefix("description:") {
-                let clean = val.trim().trim_matches('"').trim_matches('\'');
-                if !clean.is_empty() {
-                    description = Some(clean.to_owned());
+                let val_trimmed = val.trim();
+                if is_yaml_block_scalar_indicator(val_trimmed) {
+                    in_multiline_desc = true;
+                    desc_lines.clear();
+                } else {
+                    let clean = val_trimmed.trim_matches('"').trim_matches('\'');
+                    if !clean.is_empty() {
+                        description = Some(clean.to_owned());
+                    }
                 }
             } else if let Some(val) = trimmed.strip_prefix("version:") {
                 let clean = val.trim().trim_matches('"').trim_matches('\'');
@@ -134,6 +157,9 @@ pub fn parse_skill_frontmatter(raw: &str, fallback_name: &str) -> ParsedSkillFro
                 }
             }
         }
+    }
+    if description.is_none() && !desc_lines.is_empty() {
+        description = Some(desc_lines.join(" "));
     }
     ParsedSkillFrontmatter {
         name: name.unwrap_or_else(|| fallback_name.to_owned()),

@@ -170,17 +170,11 @@ impl DesktopStore {
             let chips = std::mem::take(&mut self.composer_chips);
             let prompt_for_agent = format!("{}{}", format_context_chip_header(&chips), text);
             let target_id = &target_ids[0];
-            let target_handle = &target_handles[0];
             if self
                 .local_sessions
                 .get(thread_id)
                 .is_some_and(|h| h.steer_room_member(target_id, &prompt_for_agent))
             {
-                self.push_toast(
-                    ToastLevel::Info,
-                    format!("Steered @{target_handle}"),
-                    None,
-                );
                 return Some(RoomDispatchPlan::Dispatched);
             }
             self.composer_chips = chips;
@@ -212,11 +206,6 @@ impl DesktopStore {
                 }
             }
             if !steered.is_empty() {
-                self.push_toast(
-                    ToastLevel::Info,
-                    format!("Steered {}", steered.join(", ")),
-                    None,
-                );
                 return Some(RoomDispatchPlan::Dispatched);
             }
             self.composer_chips = chips;
@@ -585,6 +574,7 @@ impl AppState {
                     mock_script: None,
                     adaptive_plugins: self.store.config.adaptive_plugin_routing,
                     extra_env,
+                    remote_ssh: None,
                 };
                 let (handle, mut rx) = crate::state::live_turn::spawn_room_session(
                     &self.store.runtime,

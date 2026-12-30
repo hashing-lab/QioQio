@@ -10,7 +10,7 @@ use std::fs::File;
 use std::io::Read as _;
 use std::path::Path;
 
-use gpui_kit::{ClipboardItem, FontWeight, MouseButton, ObjectFit, StyledImage as _, img};
+use gpui_kit::{FontWeight, MouseButton, ObjectFit, StyledImage as _, img};
 use qioqio_assets::{AssetKind, AssetLink, AssetRecord, AssetScope, LinkState, Sensitivity, StorageMode};
 
 use super::super::*;
@@ -535,7 +535,6 @@ pub(super) fn render_asset_detail_drawer(
     let st_edit = app_state.clone();
     let st_focus = app_state.clone();
     let st_export = app_state.clone();
-    let st_copy = app_state.clone();
     let st_open = app_state.clone();
     let st_reveal = app_state.clone();
     let st_insert = app_state.clone();
@@ -698,25 +697,13 @@ pub(super) fn render_asset_detail_drawer(
                                 .detach();
                             }),
                         )
-                        .when_some(copy_payload, |row, (payload, tip, toast_title)| {
-                            row.child(
-                                icon_button(
-                                    "assets-drawer-copy-btn",
-                                    LucideIcon::Copy,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .tooltip(tip)
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        payload.clone(),
-                                    ));
-                                    st_copy.update(cx, |s, cx| {
-                                        s.store.push_toast(ToastLevel::Info, toast_title, None);
-                                        cx.notify();
-                                    });
-                                }),
-                            )
+                        .when_some(copy_payload, |row, (payload, tip, _toast_title)| {
+                            row.child(crate::ui::controls::QuietCopyIcon::new(
+                                "assets-drawer-copy-btn",
+                                payload,
+                                tip,
+                                palette,
+                            ))
                         })
                         .when_some(open_path_btn, |row, p| {
                             row.child(
@@ -1315,16 +1302,6 @@ pub(super) fn render_asset_detail_drawer(
                         st_insert.update(cx, |s, cx| {
                             s.store.add_composer_asset_chip(&rec, path.as_deref());
                             s.store.close_assets_explorer();
-                            let loc = s.store.active_locale();
-                            s.store.push_toast(
-                                ToastLevel::Success,
-                                tr(
-                                    loc,
-                                    "Attached asset reference to composer",
-                                    "已将资产引用添加到输入框",
-                                ),
-                                Some(rec.title),
-                            );
                             cx.notify();
                         });
                     }),

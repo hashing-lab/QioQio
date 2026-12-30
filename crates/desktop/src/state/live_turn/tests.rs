@@ -128,7 +128,7 @@ fn parses_stream_json_reasoning_text_tool_and_final_result() {
     ));
 
     let done = parse_stream_json_line(
-        r#"{"type":"final_result","result":{"final_response":"ALL DONE","total_input_tokens":50,"total_output_tokens":12}}"#,
+        r#"{"type":"final_result","result":{"final_response":"ALL DONE","total_input_tokens":50,"total_output_tokens":12,"usage":{"input_tokens":50,"output_tokens":12,"cached_tokens":42}}}"#,
         "t1",
         "turn1",
     )
@@ -139,6 +139,7 @@ fn parses_stream_json_reasoning_text_tool_and_final_result() {
             final_text: Some(txt),
             tokens_in: 50,
             tokens_out: 12,
+            cached_tokens: 42,
             ..
         } if txt == "ALL DONE"
     ));
@@ -683,6 +684,7 @@ fn parse_codebuddy_acp_model_meta_usage_and_lineage_projection() {
             "size": 300000,
             "context_used": 58472,
             "is_provider_usage": true,
+            "cumulative": false,
             "input_tokens": 58472,
             "output_tokens": 2100,
             "cached_tokens": 12000,
@@ -704,6 +706,7 @@ fn parse_codebuddy_acp_model_meta_usage_and_lineage_projection() {
         output_tokens,
         cached_tokens,
         is_provider_usage,
+        is_cumulative,
         usage_by_category,
         ..
     }) = parse_stream_json_line(&line, "th-cb", "turn-1")
@@ -716,6 +719,7 @@ fn parse_codebuddy_acp_model_meta_usage_and_lineage_projection() {
     assert_eq!(output_tokens, 2_100);
     assert_eq!(cached_tokens, 12_000);
     assert!(is_provider_usage);
+    assert_eq!(is_cumulative, Some(false));
     assert_eq!(usage_by_category[0], ("systemPrompt".to_owned(), 12_000));
     assert!(!usage_by_category.iter().any(|(k, _)| k == "version"));
 

@@ -17,6 +17,10 @@ use tokio::sync::{Notify, watch};
 
 use crate::collect_server_info;
 use crate::pty::serve_pty_stream;
+use crate::session_artifacts::{
+    compact_session, desktop_session_info, fact_cloud_detail, fact_cloud_revise,
+    fact_cloud_snapshot, mutate_blackboard, read_blackboard, read_session_file, rewind_session,
+};
 use crate::session_host::RemoteSessionRegistry;
 use crate::workspace::{git_diff, git_status, list_dir, read_file_range};
 
@@ -118,7 +122,7 @@ impl RemoteServerState {
         self.activity_notify.notify_waiters();
 
         let (mux, mut incoming) = MuxConnection::start(MuxRole::Server, reader, writer);
-        let _llm_bridge = if enable_llm_tunnel {
+        let llm_bridge = if enable_llm_tunnel {
             match RemoteLlmTunnelBridge::start(mux.clone()).await {
                 Ok(bridge) => {
                     tracing::info!(
@@ -135,22 +139,30 @@ impl RemoteServerState {
         } else {
             None
         };
+        let llm_tunnel_url = llm_bridge.as_ref().map(RemoteLlmTunnelBridge::base_url);
         while let Some(stream) = incoming.accept().await {
             let st = Arc::clone(&self);
+            let tunnel_url = llm_tunnel_url.clone();
             tokio::spawn(async move {
-                st.dispatch_stream(stream).await;
+                st.dispatch_stream(stream, tunnel_url).await;
             });
         }
+        drop(llm_bridge);
         mux.close();
 
         self.active_clients.fetch_sub(1, Ordering::AcqRel);
         self.activity_notify.notify_waiters();
     }
 
-    async fn dispatch_stream(self: Arc<Self>, stream: MuxStream) {
+    async fn dispatch_stream(
+        self: Arc<Self>,
+        stream: MuxStream,
+        llm_tunnel_url: Option<String>,
+    ) {
         match stream.kind() {
             MuxChannelKind::Control | MuxChannelKind::Workspace => {
-                self.serve_control_stream(stream).await;
+                self.serve_control_stream(stream, llm_tunnel_url.as_deref())
+                    .await;
             }
             MuxChannelKind::Pty => {
                 let Some(pty_req) = stream.metadata().pty.clone() else {
@@ -163,7 +175,23 @@ impl RemoteServerState {
                 self.activity_notify.notify_waiters();
             }
             MuxChannelKind::Session => {
-                if let Err(err) = self.sessions.attach_stream(stream).await {
+                if let Some(desktop_spec) = stream.metadata().desktop_session.clone() {
+                    self.active_ptys.fetch_add(1, Ordering::AcqRel);
+                    self.activity_notify.notify_waiters();
+                    if let Err(err) = self
+                        .sessions
+                        .serve_desktop_stdio_stream(stream, desktop_spec, llm_tunnel_url)
+                        .await
+                    {
+                        tracing::debug!(error = %err, "remote desktop-stdio stream closed with error");
+                    }
+                    self.active_ptys.fetch_sub(1, Ordering::AcqRel);
+                    self.activity_notify.notify_waiters();
+                } else if let Err(err) = self
+                    .sessions
+                    .attach_stream_with_tunnel(stream, llm_tunnel_url)
+                    .await
+                {
                     tracing::debug!(error = %err, "remote session stream closed with error");
                 }
             }
@@ -173,7 +201,7 @@ impl RemoteServerState {
         }
     }
 
-    async fn serve_control_stream(&self, stream: MuxStream) {
+    async fn serve_control_stream(&self, stream: MuxStream, llm_tunnel_url: Option<&str>) {
         let io = stream.into_async_io();
         let (rd, mut wr) = tokio::io::split(io);
         let mut lines = BufReader::new(rd).lines();
@@ -183,12 +211,18 @@ impl RemoteServerState {
             if trimmed.is_empty() {
                 continue;
             }
-            let resp = match serde_json::from_str::<RemoteControlRequest>(trimmed) {
-                Ok(req) => self.execute_control_request(req).await,
-                Err(err) => RemoteControlResponse::Error {
-                    code: "bad_request".to_owned(),
-                    message: format!("invalid control request JSON: {err}"),
-                },
+            let (is_shutdown, resp) = match serde_json::from_str::<RemoteControlRequest>(trimmed) {
+                Ok(req) => (
+                    matches!(req, RemoteControlRequest::ShutdownServer),
+                    self.execute_control_request(req, llm_tunnel_url).await,
+                ),
+                Err(err) => (
+                    false,
+                    RemoteControlResponse::Error {
+                        code: "bad_request".to_owned(),
+                        message: format!("invalid control request JSON: {err}"),
+                    },
+                ),
             };
             let redacted = resp
                 .redact_with(self.redactor.as_ref())
@@ -203,10 +237,20 @@ impl RemoteServerState {
             if wr.write_all(&payload).await.is_err() || wr.flush().await.is_err() {
                 break;
             }
+            if is_shutdown {
+                // Trigger shutdown strictly AFTER flushing ShuttingDown so the client receives
+                // the acknowledgement before `run_server` tears down the IPC socket.
+                self.trigger_shutdown();
+                break;
+            }
         }
     }
 
-    async fn execute_control_request(&self, req: RemoteControlRequest) -> RemoteControlResponse {
+    async fn execute_control_request(
+        &self,
+        req: RemoteControlRequest,
+        llm_tunnel_url: Option<&str>,
+    ) -> RemoteControlResponse {
         match req {
             RemoteControlRequest::HostInfo => RemoteControlResponse::HostInfo {
                 info: collect_server_info(&self.instance_id, self.started_at.elapsed().as_secs()),
@@ -288,14 +332,126 @@ impl RemoteServerState {
                     message: err.to_string(),
                 },
             },
+            RemoteControlRequest::DesktopSessionInfo { thread_id, workdir } => {
+                RemoteControlResponse::DesktopSessionInfo {
+                    info: desktop_session_info(&thread_id, workdir.as_ref()),
+                }
+            }
+            RemoteControlRequest::ReadBlackboard { thread_id, workdir } => {
+                match read_blackboard(&thread_id, workdir.as_ref()) {
+                    Ok(data) => RemoteControlResponse::BlackboardData {
+                        store_path: data.store_path,
+                        backend: data.backend,
+                        entries: data.entries,
+                        intents: data.intents,
+                    },
+                    Err(err) => RemoteControlResponse::Error {
+                        code: "read_blackboard_failed".to_owned(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            RemoteControlRequest::MutateBlackboard {
+                thread_id,
+                workdir,
+                mutation,
+            } => match mutate_blackboard(&thread_id, workdir.as_ref(), mutation) {
+                Ok((store_path, version, removed)) => RemoteControlResponse::BlackboardMutated {
+                    store_path,
+                    version,
+                    removed,
+                },
+                Err(err) => RemoteControlResponse::Error {
+                    code: "mutate_blackboard_failed".to_owned(),
+                    message: err.to_string(),
+                },
+            },
+            RemoteControlRequest::ReadSessionFile {
+                thread_id,
+                file,
+                tail_bytes,
+            } => match read_session_file(&thread_id, file, tail_bytes, self.redactor.as_ref()) {
+                Ok((resolved_path, content, truncated, total_bytes)) => {
+                    RemoteControlResponse::SessionFile {
+                        resolved_path,
+                        content,
+                        truncated,
+                        total_bytes,
+                    }
+                }
+                Err(err) => RemoteControlResponse::Error {
+                    code: "read_session_file_failed".to_owned(),
+                    message: err.to_string(),
+                },
+            },
+            RemoteControlRequest::RewindSession {
+                thread_id,
+                event_id,
+            } => match rewind_session(&thread_id, &event_id).await {
+                Ok(event_id) => RemoteControlResponse::SessionRewound { event_id },
+                Err(err) => RemoteControlResponse::Error {
+                    code: "rewind_session_failed".to_owned(),
+                    message: err.to_string(),
+                },
+            },
+            RemoteControlRequest::CompactSession {
+                thread_id,
+                workdir,
+                target_tokens,
+                request_id,
+            } => match compact_session(
+                &thread_id,
+                &workdir,
+                target_tokens,
+                request_id.as_deref(),
+                llm_tunnel_url,
+            )
+            .await
+            {
+                Ok(outcome_json) => RemoteControlResponse::SessionCompacted { outcome_json },
+                Err(err) => RemoteControlResponse::Error {
+                    code: "compact_session_failed".to_owned(),
+                    message: err.to_string(),
+                },
+            },
+            RemoteControlRequest::FactCloudSnapshot { limit } => {
+                match fact_cloud_snapshot(limit) {
+                    Ok((facts_dir, initialized, snapshot_json)) => {
+                        RemoteControlResponse::FactCloudSnapshot {
+                            facts_dir,
+                            initialized,
+                            snapshot_json,
+                        }
+                    }
+                    Err(err) => RemoteControlResponse::Error {
+                        code: "fact_cloud_snapshot_failed".to_owned(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            RemoteControlRequest::FactCloudDetail { fact_id } => {
+                match fact_cloud_detail(&fact_id) {
+                    Ok(detail_json) => RemoteControlResponse::FactCloudDetail { detail_json },
+                    Err(err) => RemoteControlResponse::Error {
+                        code: "fact_cloud_detail_failed".to_owned(),
+                        message: err.to_string(),
+                    },
+                }
+            }
+            RemoteControlRequest::FactCloudRevise { request_json } => {
+                match fact_cloud_revise(&request_json) {
+                    Ok((ok, message)) => RemoteControlResponse::FactCloudRevise { ok, message },
+                    Err(err) => RemoteControlResponse::Error {
+                        code: "fact_cloud_revise_failed".to_owned(),
+                        message: err.to_string(),
+                    },
+                }
+            }
             RemoteControlRequest::Ping { ts_ms } => RemoteControlResponse::Pong {
                 ts_ms,
                 server_pid: std::process::id(),
             },
-            RemoteControlRequest::ShutdownServer => {
-                self.trigger_shutdown();
-                RemoteControlResponse::ShuttingDown
-            }
+            RemoteControlRequest::ShutdownServer => RemoteControlResponse::ShuttingDown,
         }
     }
 }

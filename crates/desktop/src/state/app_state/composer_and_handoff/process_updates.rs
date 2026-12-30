@@ -247,6 +247,7 @@ impl DesktopStore {
                 output_tokens,
                 cached_tokens,
                 is_provider_usage,
+                is_cumulative,
                 usage_by_category,
             } => {
                 if !usage_by_category.is_empty() {
@@ -267,14 +268,20 @@ impl DesktopStore {
                         } = item
                             && *id == turn_id
                         {
-                            if input_tokens > 0 {
-                                *tokens_in = (*tokens_in).max(input_tokens);
-                            }
-                            if output_tokens > 0 {
-                                *tokens_out = (*tokens_out).max(output_tokens);
-                            }
-                            if cached_tokens > 0 {
-                                *t_cached = (*t_cached).max(cached_tokens);
+                            if is_cumulative == Some(false) {
+                                *tokens_in = tokens_in.saturating_add(input_tokens);
+                                *tokens_out = tokens_out.saturating_add(output_tokens);
+                                *t_cached = t_cached.saturating_add(cached_tokens);
+                            } else {
+                                if input_tokens > 0 {
+                                    *tokens_in = (*tokens_in).max(input_tokens);
+                                }
+                                if output_tokens > 0 {
+                                    *tokens_out = (*tokens_out).max(output_tokens);
+                                }
+                                if cached_tokens > 0 {
+                                    *t_cached = (*t_cached).max(cached_tokens);
+                                }
                             }
                             break;
                         }
@@ -347,6 +354,7 @@ impl DesktopStore {
                 final_text,
                 tokens_in,
                 tokens_out,
+                cached_tokens,
             } => {
                 self.finish_local_session(&thread_id, &turn_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
@@ -363,6 +371,7 @@ impl DesktopStore {
                             duration_ms,
                             tokens_in: t_in,
                             tokens_out: t_out,
+                            cached_tokens: t_cached,
                             ..
                         } = item
                             && *id == turn_id
@@ -396,6 +405,11 @@ impl DesktopStore {
                             }
                             if tokens_out > 0 {
                                 *t_out = tokens_out;
+                            }
+                            if cached_tokens > 0 {
+                                *t_cached = cached_tokens;
+                            } else if *t_in > 0 {
+                                *t_cached = (*t_cached).min(*t_in);
                             }
                             break;
                         }
@@ -478,24 +492,28 @@ impl DesktopStore {
                     .iter()
                     .find(|t| t.id == thread_id)
                     .and_then(|t| {
-                        crate::ui::composer::resolve_active_model_channel_info(
+                        let ch = crate::ui::composer::resolve_active_model_channel_info(
                             self,
                             t.agent_backend,
                             &t.model_id,
                         )
                         .map(|(tag, detail)| {
-                            let ch = if detail.eq_ignore_ascii_case(&tag) {
+                            if detail.eq_ignore_ascii_case(&tag) {
                                 tag
                             } else {
                                 format!("{tag} ({detail})")
-                            };
-                            match self.active_locale() {
-                                crate::i18n::Locale::ZhCn => {
-                                    format!("模型: {} · 渠道: {ch}\n\n", t.model_id)
-                                }
-                                crate::i18n::Locale::EnUs => {
-                                    format!("Model: {} · Channel: {ch}\n\n", t.model_id)
-                                }
+                            }
+                        })
+                        .or_else(|| {
+                            (t.agent_backend != AgentBackend::Native && !t.model_id.trim().is_empty())
+                                .then(|| format!("{} ACP", t.agent_backend.short_label()))
+                        })?;
+                        Some(match self.active_locale() {
+                            crate::i18n::Locale::ZhCn => {
+                                format!("模型: {} · 渠道: {ch}\n\n", t.model_id)
+                            }
+                            crate::i18n::Locale::EnUs => {
+                                format!("Model: {} · Channel: {ch}\n\n", t.model_id)
                             }
                         })
                     });

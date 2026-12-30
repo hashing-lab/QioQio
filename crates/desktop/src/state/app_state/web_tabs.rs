@@ -341,8 +341,9 @@ impl DesktopStore {
         ports
     }
 
-    /// Claims newly discovered loopback preview URLs for `thread_id` so each URL is
-    /// probed/auto-opened at most once per thread (respecting manual user dismissal).
+    /// Claims newly discovered loopback preview URLs for `thread_id`, deduplicated by
+    /// canonical origin (`scheme://127.0.0.1:port`) so repeated paths/probes on the same
+    /// local service are probed/auto-opened at most once per thread.
     pub(crate) fn take_unprobed_loopback_preview_urls(
         &mut self,
         thread_id: &str,
@@ -353,17 +354,17 @@ impl DesktopStore {
         if candidates.is_empty() {
             return Vec::new();
         }
-        let existing_urls: std::collections::HashSet<String> = self
+        let existing_origins: std::collections::HashSet<String> = self
             .web_tabs
             .values()
             .filter(|t| t.thread_id == thread_id && !t.url.trim().is_empty())
-            .map(|t| t.url.clone())
-            .collect();
-        let existing_live_views: std::collections::HashSet<String> = self
-            .live_views
-            .values()
-            .filter(|v| v.thread_id == thread_id && !v.url.trim().is_empty())
-            .map(|v| v.url.clone())
+            .filter_map(|t| crate::domain::live_view_origin_key(&t.url))
+            .chain(
+                self.live_views
+                    .values()
+                    .filter(|v| v.thread_id == thread_id && !v.url.trim().is_empty())
+                    .filter_map(|v| crate::domain::live_view_origin_key(&v.url)),
+            )
             .collect();
         let dismissed_live_views: std::collections::HashSet<String> = self
             .dismissed_live_view_urls
@@ -376,14 +377,15 @@ impl DesktopStore {
             .or_default();
         let mut fresh = Vec::new();
         for url in candidates {
-            if existing_urls.contains(&url)
-                || existing_live_views.contains(&url)
+            let key = crate::domain::live_view_origin_key(&url).unwrap_or_else(|| url.clone());
+            if existing_origins.contains(&key)
                 || dismissed_live_views.contains(&url)
+                || dismissed_live_views.contains(&key)
             {
-                seen.insert(url);
+                seen.insert(key);
                 continue;
             }
-            if seen.insert(url.clone()) {
+            if seen.insert(key) {
                 fresh.push(url);
             }
         }
@@ -506,6 +508,7 @@ impl DesktopStore {
         let incognito = tab.incognito;
         let was_live = tab.lifecycle == WebLifecycleState::Live;
         let _ = self.db.upsert_web_tab(tab);
+        self.auto_opened_live_view_tabs.retain(|_, v| v != tab_id);
 
         if !was_live {
             self.activate_web_tab_in_store(tab_id);
@@ -706,6 +709,7 @@ impl DesktopStore {
     }
 
     pub(crate) fn cleanup_closed_web_tab(&mut self, tab_id: &str) {
+        self.auto_opened_live_view_tabs.retain(|_, v| v != tab_id);
         if let Some(removed) = self.web_tabs.remove(tab_id) {
             self.web_lru_live_order.retain(|id| id != tab_id);
             self.web_live_frames.remove(tab_id);
@@ -1028,9 +1032,10 @@ impl DesktopStore {
     }
 }
 
-/// Extracts unique loopback HTTP/HTTPS UI URLs (including wildcard `0.0.0.0` and `[::]`
+/// Extracts loopback HTTP/HTTPS UI URLs (including wildcard `0.0.0.0` and `[::]`
 /// normalized to `127.0.0.1`) from arbitrary assistant, tool, or background job text,
-/// excluding internal control-plane ports and raw JSON/API sub-endpoints.
+/// excluding internal control-plane ports, template variables, parameterized query probes,
+/// raw API/static-file endpoints, and deduplicating by canonical origin (preferring shorter/root paths).
 pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> Vec<String> {
     const PREFIXES: [&str; 10] = [
         "http://127.0.0.1:",
@@ -1044,7 +1049,14 @@ pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> 
         "http://[::]:",
         "https://[::]:",
     ];
-    let mut out = Vec::new();
+    const NON_UI_EXTENSIONS: [&str; 22] = [
+        ".json", ".jsonl", ".txt", ".log", ".xml", ".csv", ".css", ".js", ".mjs", ".map", ".svg",
+        ".png", ".jpg", ".jpeg", ".gif", ".ico", ".webp", ".woff", ".woff2", ".wasm", ".pdf",
+        ".zip",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    let mut origin_index: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let bytes = text.as_bytes();
     let mut cursor = 0usize;
     while cursor < bytes.len() {
@@ -1072,22 +1084,36 @@ pub(crate) fn extract_loopback_http_urls(text: &str, excluded_ports: &[u16]) -> 
         let raw = text[start..end].trim_end_matches([
             '.', ',', ';', ':', '!', '?', '。', '，', '；', '）', '】',
         ]);
-        if let Ok(normalized) = crate::domain::normalize_live_view_url(raw)
+        if !raw.contains('$')
+            && let Ok(normalized) = crate::domain::normalize_live_view_url(raw)
             && let Ok(parsed) = url::Url::parse(&normalized)
             && matches!(parsed.scheme(), "http" | "https")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
             && let Some(port) = parsed.port()
             && !excluded_ports.contains(&port)
         {
-            let path = parsed.path();
-            let is_raw_api = path.starts_with("/api/")
-                || path == "/api"
-                || path == "/health"
-                || path == "/healthz"
-                || path == "/metrics"
-                || path.ends_with(".json")
-                || path.ends_with(".jsonl");
-            if !is_raw_api && !out.contains(&normalized) {
-                out.push(normalized);
+            let lower_path = parsed.path().to_ascii_lowercase();
+            let is_non_ui = lower_path.starts_with("/api/")
+                || lower_path == "/api"
+                || lower_path == "/health"
+                || lower_path == "/healthz"
+                || lower_path == "/metrics"
+                || lower_path.ends_with(".tar.gz")
+                || lower_path.ends_with(".tar")
+                || lower_path.ends_with(".gz")
+                || NON_UI_EXTENSIONS.iter().any(|ext| lower_path.ends_with(ext));
+            if !is_non_ui {
+                let origin = crate::domain::live_view_origin_key(&normalized)
+                    .unwrap_or_else(|| normalized.clone());
+                if let Some(&idx) = origin_index.get(&origin) {
+                    if normalized.len() < out[idx].len() {
+                        out[idx] = normalized;
+                    }
+                } else {
+                    origin_index.insert(origin, out.len());
+                    out.push(normalized);
+                }
             }
         }
         cursor = end.max(start + 7);
@@ -1129,6 +1155,9 @@ impl AppState {
                     continue;
                 }
                 let _ = weak.update(cx, |this, cx| {
+                    if this.store.is_live_view_dismissed(&tid, &url) {
+                        return;
+                    }
                     if this
                         .store
                         .register_live_view_for_thread(
@@ -1575,5 +1604,27 @@ mod tests {
                 .take_unprobed_loopback_preview_urls(&tid, "Repeat: http://127.0.0.1:9001")
                 .is_empty()
         );
+        // Same origin via subpath or localhost alias must also deduplicate.
+        assert!(
+            store
+                .take_unprobed_loopback_preview_urls(
+                    &tid,
+                    "Subpath: http://127.0.0.1:9001/login.php http://localhost:9001/admin"
+                )
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn extract_loopback_http_urls_filters_templates_queries_static_files_and_dedups_origin() {
+        let sample = "curl http://127.0.0.1:8082/$p \
+                      http://127.0.0.1:8082/news.php?id=1 \
+                      http://127.0.0.1:8082/news.php?id=-1%20union%20select%201 \
+                      http://127.0.0.1:8082/uploads/pwn.txt \
+                      http://127.0.0.1:8082/login.php \
+                      http://localhost:8082/admin/upload.php \
+                      http://127.0.0.1:8082/";
+        let urls = extract_loopback_http_urls(sample, &[18082, 18086]);
+        assert_eq!(urls, vec!["http://127.0.0.1:8082/".to_owned()]);
     }
 }

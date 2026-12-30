@@ -13,14 +13,13 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AlignItems, AnyElement, App, Bounds, ClipboardItem, DefiniteLength, Display, Element,
+    AlignItems, AnyElement, App, Bounds, DefiniteLength, Display, Element,
     ElementId, Entity, FlexDirection, FontStyle, FontWeight, GlobalElementId, HighlightStyle, Hsla,
     InspectorElementId, InteractiveElement as _, IntoElement, LayoutId, Length, ParentElement as _,
     Pixels, ScrollHandle, ShapedLine, SharedString, Size, StatefulInteractiveElement as _, Style,
     StyleRefinement, Styled as _, TextAlign, Window, div, fill, point, px, relative, size,
 };
 
-use crate::domain::ToastLevel;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::syntax::{
     LanguageRegistry, SyntaxHighlighter, TokenScope, global_highlighter, wrap_in_markdown_fence,
@@ -532,7 +531,7 @@ pub fn render_code_card_with_header(
         && !key.starts_with("appearance-")
         && !key.starts_with("theme-")
         && !key.starts_with("file-preview-");
-    let st_cp = app_state.clone();
+    let _ = app_state;
     let st_save = app_state.clone();
     let ct = palette.code_theme;
     let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
@@ -642,37 +641,16 @@ pub fn render_code_card_with_header(
                             )
                         })
                         .child(
-                            h_flex()
-                                .id(ElementId::Name(format!("copy-code-{key}").into()))
-                                .cursor_pointer()
-                                .size(px(24.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .hover(|s| s.bg(ct.fg.opacity(0.08)))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
-                                })
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_code.clone(),
-                                    ));
-                                    st_cp.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(locale, "Copied code", "已复制代码"),
-                                            None,
-                                        );
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Copy)
-                                        .size(palette.icon(11.5))
-                                        .text_color(header_muted),
-                                )
-                                .test_support(),
+                            crate::ui::controls::QuietCopyIcon::new(
+                                format!("copy-code-{key}"),
+                                copy_code,
+                                t(locale, UiText::ActionCopy),
+                                palette,
+                            )
+                            .side(px(24.0))
+                            .icon_size(palette.icon(11.5))
+                            .icon_color(header_muted)
+                            .hover_bg(ct.fg.opacity(0.08)),
                         ),
                 ),
         )
@@ -751,7 +729,7 @@ pub(crate) fn render_treesitter_code_card_searchable(
     let copy_code = code.to_owned();
     let save_code = code.to_owned();
     let save_lang = language.to_owned();
-    let st_cp = app_state.clone();
+    let _ = app_state;
     let st_save = app_state.clone();
     let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
     let lang_badge = if language.trim().is_empty() {
@@ -831,35 +809,16 @@ pub(crate) fn render_treesitter_code_card_searchable(
                                 .test_support(),
                         )
                         .child(
-                            h_flex()
-                                .id(ElementId::Name(format!("copy-code-{key}").into()))
-                                .cursor_pointer()
-                                .size(px(24.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .hover(|s| s.bg(ct.fg.opacity(0.08)))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(t(locale, UiText::ActionCopy)).build(window, cx)
-                                })
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_code.clone()));
-                                    st_cp.update(cx, |s, cx| {
-                                        s.store.push_toast(
-                                            ToastLevel::Info,
-                                            tr(locale, "Copied code", "已复制代码"),
-                                            None,
-                                        );
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Copy)
-                                        .size(palette.icon(11.5))
-                                        .text_color(header_muted),
-                                )
-                                .test_support(),
+                            crate::ui::controls::QuietCopyIcon::new(
+                                format!("copy-code-{key}"),
+                                copy_code,
+                                t(locale, UiText::ActionCopy),
+                                palette,
+                            )
+                            .side(px(24.0))
+                            .icon_size(palette.icon(11.5))
+                            .icon_color(header_muted)
+                            .hover_bg(ct.fg.opacity(0.08)),
                         ),
                 ),
         )

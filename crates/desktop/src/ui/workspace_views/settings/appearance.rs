@@ -95,26 +95,47 @@ pub(super) fn render_settings_appearance_tab(
                                 );
                             },
                         ))
-                        .child(theme_option(
-                            "qioqio",
-                            t(locale, UiText::SettingsThemeQioQio),
-                            rgb(0xFAF7F2).into(),
-                            rgb(0xF1ECE5).into(),
-                            rgb(0x326DA0).into(),
-                            rgb(0xDCD3C9).into(),
-                            theme_family == ThemeFamily::QioQio,
-                            palette,
-                            move |cx| {
-                                st_qio.update(cx, |s, cx| {
-                                    s.store.set_theme_mode(next_qio_pref);
-                                    cx.notify();
-                                });
-                                apply_desktop_theme_resolved(
-                                    next_qio_pref.resolve(system_is_dark),
-                                    cx,
-                                );
-                            },
-                        )),
+                        .child({
+                            let preview_midnight = matches!(
+                                cfg.theme_mode.resolve(system_is_dark),
+                                crate::domain::ResolvedTheme::QioQioMidnight
+                            );
+                            let (q_canvas, q_side, q_accent, q_border) = if preview_midnight {
+                                (
+                                    rgb(0x15181D).into(),
+                                    rgb(0x191C21).into(),
+                                    rgb(0x78B4E5).into(),
+                                    rgb(0x3D424B).into(),
+                                )
+                            } else {
+                                (
+                                    rgb(0xFAF7F2).into(),
+                                    rgb(0xF1ECE5).into(),
+                                    rgb(0x326DA0).into(),
+                                    rgb(0xDCD3C9).into(),
+                                )
+                            };
+                            theme_option(
+                                "qioqio",
+                                t(locale, UiText::SettingsThemeQioQio),
+                                q_canvas,
+                                q_side,
+                                q_accent,
+                                q_border,
+                                theme_family == ThemeFamily::QioQio,
+                                palette,
+                                move |cx| {
+                                    st_qio.update(cx, |s, cx| {
+                                        s.store.set_theme_mode(next_qio_pref);
+                                        cx.notify();
+                                    });
+                                    apply_desktop_theme_resolved(
+                                        next_qio_pref.resolve(system_is_dark),
+                                        cx,
+                                    );
+                                },
+                            )
+                        }),
                 ),
         )
         // Conditional QioQio Brand Appearance Variant (Cream / Midnight / Follow System)

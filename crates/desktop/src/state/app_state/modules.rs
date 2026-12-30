@@ -260,14 +260,25 @@ impl DesktopStore {
                             .map(String::as_str)
                     })
                     .map(normalize_desktop_scenario_id);
-                let enabled_ids = scenario_id
-                    .as_deref()
-                    .and_then(qioqio_profiles::known_default_plugins_for_scenario)
-                    .or_else(|| {
-                        live_status
-                            .filter(|st| !st.enabled_modules.is_empty())
-                            .map(|st| st.enabled_modules.clone())
-                    });
+                let live_matches_scenario = live_status.is_some_and(|st| {
+                    !st.enabled_modules.is_empty()
+                        && scenario_id.as_deref().is_none_or(|sc| {
+                            let st_sc = st.scenario.trim();
+                            st_sc.is_empty() || normalize_desktop_scenario_id(st_sc) == sc
+                        })
+                });
+                let enabled_ids = if live_matches_scenario {
+                    live_status.map(|st| st.enabled_modules.clone())
+                } else {
+                    scenario_id
+                        .as_deref()
+                        .and_then(qioqio_profiles::known_default_plugins_for_scenario)
+                        .or_else(|| {
+                            live_status
+                                .filter(|st| !st.enabled_modules.is_empty())
+                                .map(|st| st.enabled_modules.clone())
+                        })
+                };
                 ModulesBaseline {
                     scenario_id,
                     enabled_ids,
@@ -347,6 +358,9 @@ impl DesktopStore {
     pub fn hydrate_projects_from_profile_toml(&mut self) {
         let mut dirty_ids: Vec<ProjectId> = Vec::new();
         for proj in &mut self.projects {
+            if proj.is_remote() {
+                continue;
+            }
             let root = expand_project_root_path(&proj.root_path);
             if !root.is_dir() {
                 continue;
@@ -390,6 +404,9 @@ impl DesktopStore {
             return;
         };
         let _ = self.db.upsert_project(&proj);
+        if proj.is_remote() {
+            return;
+        }
         let root = expand_project_root_path(&proj.root_path);
         match sync_project_profile_toml_with_options(
             &root,

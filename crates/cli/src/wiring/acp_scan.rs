@@ -166,12 +166,28 @@ pub(super) fn acp_collect_structured_paths(val: &Value) -> Vec<String> {
                         | "targetfile" | "oldpath" | "newpath" | "location" | "locations"
                         | "uri" | "fileuri"
                 );
-                if is_path_key
-                    || t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
-                    || t.starts_with('/')
-                    || t.starts_with("../")
-                    || t.starts_with("~/")
-                {
+                let is_prose_or_body_key = matches!(
+                    key_hint,
+                    "content"
+                        | "contents"
+                        | "newstring"
+                        | "oldstring"
+                        | "newtext"
+                        | "oldtext"
+                        | "text"
+                        | "body"
+                        | "prompt"
+                        | "description"
+                        | "message"
+                        | "summary"
+                );
+                let looks_like_single_line_path = !t.contains('\n')
+                    && !t.contains('\r')
+                    && (t.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+                        || (t.starts_with('/') && !t.starts_with("//"))
+                        || t.starts_with("../")
+                        || t.starts_with("~/"));
+                if is_path_key || (!is_prose_or_body_key && looks_like_single_line_path) {
                     out.push(t.to_owned());
                 } else if matches!(
                     key_hint,

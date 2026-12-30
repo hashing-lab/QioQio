@@ -370,9 +370,9 @@ mod tests {
 
     #[test]
     fn toast_level_auto_dismiss_timings_keep_errors_sticky() {
-        assert_eq!(ToastLevel::Info.auto_dismiss_ms(), Some(4_500));
-        assert_eq!(ToastLevel::Success.auto_dismiss_ms(), Some(4_500));
-        assert_eq!(ToastLevel::Warning.auto_dismiss_ms(), Some(6_500));
+        assert_eq!(ToastLevel::Info.auto_dismiss_ms(), Some(2_800));
+        assert_eq!(ToastLevel::Success.auto_dismiss_ms(), Some(2_800));
+        assert_eq!(ToastLevel::Warning.auto_dismiss_ms(), Some(4_500));
         assert_eq!(ToastLevel::Error.auto_dismiss_ms(), None);
     }
 

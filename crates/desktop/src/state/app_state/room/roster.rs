@@ -547,20 +547,6 @@ impl DesktopStore {
             }
         }
 
-        let locale = self.active_locale();
-        self.push_toast(
-            ToastLevel::Success,
-            tr(
-                locale,
-                "Multi-agent collaboration enabled",
-                "已开启多智能体协作房间",
-            ),
-            Some(format!(
-                "{} + {}",
-                req.from_backend.display_name(),
-                req.to_backend.display_name()
-            )),
-        );
         Ok(thread_id)
     }
 

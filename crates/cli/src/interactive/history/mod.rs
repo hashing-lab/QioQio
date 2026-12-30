@@ -416,6 +416,9 @@ impl HarnessPlugin for PersistentSandboxPlugin {
     fn metadata(&self) -> &PluginMetadata { &self.meta }
 
     async fn before_agent(&self, ctx: &PluginContext, start: &mut AgentStartContext) -> CoreResult<HookDecision> {
+        if matches!(self.sandbox_status().mode, SandboxMode::Off) {
+            return Ok(HookDecision::Continue);
+        }
         if let Some(handle) = self.current_handle(&ctx.session_id).await {
             if !self.config.env_allowlist.is_empty() {
                 start.env.retain(|k, _| self.config.env_allowlist.iter().any(|a| a == k));

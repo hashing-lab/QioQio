@@ -99,11 +99,7 @@ impl AppState {
             if let Some(ref hub) = self.store.desktop_remote_hub {
                 hub.bridge.sync_from_store(&self.store);
             }
-            self.store.push_toast(
-                ToastLevel::Success,
-                tr(locale, "Added Browse Root", "已添加远程浏览根目录"),
-                Some(canon_str),
-            );
+            let _ = canon_str;
         }
         cx.notify();
     }
@@ -122,12 +118,6 @@ impl AppState {
             if let Some(ref hub) = self.store.desktop_remote_hub {
                 hub.bridge.sync_from_store(&self.store);
             }
-            let locale = self.store.active_locale();
-            self.store.push_toast(
-                ToastLevel::Info,
-                tr(locale, "Removed Browse Root", "已移除远程浏览根目录"),
-                Some(root.to_owned()),
-            );
         }
         cx.notify();
     }
