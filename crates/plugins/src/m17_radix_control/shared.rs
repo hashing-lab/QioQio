@@ -31,7 +31,9 @@ pub struct RadixSharedState {
     pub unmapped_steps: AtomicUsize,
     pub last_nudged_stagnation_step: AtomicUsize,
     pub same_frontier_nudge_count: AtomicUsize,
+    pub consecutive_low_spec_nudges: AtomicUsize,
     last_nudge_frontier_hash: StdMutex<Option<String>>,
+    nudged_frontier_history: StdMutex<HashMap<String, usize>>,
     pub last_alerted_goal_rejection_streak: AtomicUsize,
     pub last_alerted_transient_streak: AtomicUsize,
     pub last_alerted_error_streak: AtomicUsize,
@@ -72,7 +74,9 @@ impl RadixSharedState {
             unmapped_steps: AtomicUsize::new(0),
             last_nudged_stagnation_step: AtomicUsize::new(0),
             same_frontier_nudge_count: AtomicUsize::new(0),
+            consecutive_low_spec_nudges: AtomicUsize::new(0),
             last_nudge_frontier_hash: StdMutex::new(None),
+            nudged_frontier_history: StdMutex::new(HashMap::new()),
             last_alerted_goal_rejection_streak: AtomicUsize::new(0),
             last_alerted_transient_streak: AtomicUsize::new(0),
             last_alerted_error_streak: AtomicUsize::new(0),
@@ -237,6 +241,9 @@ impl RadixSharedState {
             .store(0, Ordering::Release);
         self.last_validation_pivot_step.store(0, Ordering::Release);
         self.reset_nudge_backoff();
+        if let Ok(mut g) = self.nudged_frontier_history.lock() {
+            g.clear();
+        }
         if let Ok(mut g) = self.consecutive_error_tracker.lock() {
             *g = (None, 0);
         }
@@ -337,6 +344,7 @@ impl RadixSharedState {
         self.last_nudged_stagnation_step
             .store(0, Ordering::Release);
         self.same_frontier_nudge_count.store(0, Ordering::Release);
+        self.consecutive_low_spec_nudges.store(0, Ordering::Release);
         if let Ok(mut g) = self.last_nudge_frontier_hash.lock() {
             *g = None;
         }
@@ -354,9 +362,42 @@ impl RadixSharedState {
         }
     }
 
-    pub fn record_nudge_emitted(&self, stagnation_step: usize, frontier_hash: String) {
+    pub fn nudge_frontier_history_count(&self, frontier_hash: &str) -> usize {
+        self.nudged_frontier_history
+            .lock()
+            .ok()
+            .and_then(|g| g.get(frontier_hash).copied())
+            .unwrap_or(0)
+    }
+
+    pub fn consecutive_low_spec_nudge_count(&self) -> usize {
+        self.consecutive_low_spec_nudges.load(Ordering::Acquire)
+    }
+
+    pub fn record_nudge_emitted(
+        &self,
+        stagnation_step: usize,
+        frontier_hash: String,
+        track_non_empty_history: bool,
+        is_low_spec_only: bool,
+    ) {
         self.last_nudged_stagnation_step
             .store(stagnation_step, Ordering::Release);
+        if is_low_spec_only {
+            self.consecutive_low_spec_nudges
+                .fetch_add(1, Ordering::AcqRel);
+        } else {
+            self.consecutive_low_spec_nudges.store(0, Ordering::Release);
+        }
+        if track_non_empty_history
+            && let Ok(mut hist) = self.nudged_frontier_history.lock()
+        {
+            if hist.len() >= 64 && !hist.contains_key(&frontier_hash) {
+                hist.clear();
+            }
+            let entry = hist.entry(frontier_hash.clone()).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
         let mut guard = self
             .last_nudge_frontier_hash
             .lock()

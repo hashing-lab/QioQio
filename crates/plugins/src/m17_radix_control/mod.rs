@@ -11,6 +11,7 @@
 pub mod advisor;
 pub mod controller;
 pub mod cyber_extractor;
+pub(crate) mod endpoint_map;
 pub mod observer;
 pub mod semantic_mapper;
 pub mod shared;
@@ -40,7 +41,10 @@ use crate::state_bridge::{
 };
 
 pub use controller::{ExternalSteeringDirective, ExternalSteeringKind};
-pub use observer::{ExtractorMode, now_epoch_ms};
+pub use observer::{
+    ExtractedSignals, ExtractionContext, ExtractorMode, NewIdentitySignal, NewSurfaceSignal,
+    ObservationExtractor, ObservedOutcome, ReopenSignal, now_epoch_ms,
+};
 pub use sink::RadixFrontierSinkHandle;
 pub use state::{
     AdvisorHypothesis, ConditionDim, FrontierEntry, FrontierStatus, IdentityScope, ObjectiveMode,
@@ -143,6 +147,7 @@ pub struct RadixControlPlugin {
     compaction_counter: Option<CompactionFatigueCounter>,
     asset_sync: Option<Arc<dyn AssetSyncProvider>>,
     redactor: Option<Arc<Redactor>>,
+    extractors: Vec<Arc<dyn ObservationExtractor>>,
     sink_cursors: Arc<StdMutex<HashMap<PathBuf, u64>>>,
 }
 
@@ -154,6 +159,10 @@ impl RadixControlPlugin {
             config.initial_verified_goals,
         );
         let state_path = config.state_path.clone();
+        let mut extractors: Vec<Arc<dyn ObservationExtractor>> = Vec::new();
+        if config.extractor_mode == ExtractorMode::Cyber {
+            extractors.push(Arc::new(cyber_extractor::CyberObservationExtractor));
+        }
         Self {
             metadata: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -173,8 +182,21 @@ impl RadixControlPlugin {
             compaction_counter: None,
             asset_sync: None,
             redactor: None,
+            extractors,
             sink_cursors: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    /// Attaches an additional Layer-1 `0ms` [`ObservationExtractor`] adapter.
+    /// Attached extractors propagate automatically to ACP `observe_external_tool`
+    /// and `clone_for_subagent()`.
+    pub fn with_extractor(mut self, extractor: Arc<dyn ObservationExtractor>) -> Self {
+        self.extractors.push(extractor);
+        self
+    }
+
+    pub fn extractor_names(&self) -> Vec<&'static str> {
+        self.extractors.iter().map(|e| e.name()).collect()
     }
 
     pub fn with_fact_recall(mut self, provider: Arc<dyn FactRecallProvider>) -> Self {
@@ -201,6 +223,10 @@ impl RadixControlPlugin {
         self
     }
 
+    pub fn has_asset_sync(&self) -> bool {
+        self.asset_sync.is_some()
+    }
+
     /// Passive shadow-observation entry point for external (ACP) executors.
     /// Feeds a completed external tool call directly into the same Layer-1 observer
     /// and Layer-2 async SemanticMapper used by Native `wrap_tool_call`.
@@ -218,6 +244,7 @@ impl RadixControlPlugin {
             &self.shared,
             &self.sink_cursors,
             self.config.extractor_mode,
+            &self.extractors,
             self.config.sink_path.as_ref(),
             self.config.is_subagent,
             tool_ctx,
@@ -379,6 +406,7 @@ impl RadixControlPlugin {
             compaction_counter: None,
             asset_sync: None,
             redactor: self.redactor.clone(),
+            extractors: self.extractors.clone(),
             sink_cursors: Arc::clone(&self.sink_cursors),
         }
     }
@@ -661,6 +689,7 @@ impl HarnessPlugin for RadixControlPlugin {
                     env_epoch.is_some() && prev_env_epoch.is_some() && prev_env_epoch != env_epoch;
                 if env_epoch_changed || (!was_suspended && restarted_prior && !same_env_epoch) {
                     state.mark_ephemeral_identities_stale();
+                    state.local_tunnels.clear();
                 }
 
                 if preserve_active_stage {
@@ -847,6 +876,7 @@ impl HarnessPlugin for RadixControlPlugin {
             &self.shared,
             &self.sink_cursors,
             self.config.extractor_mode,
+            &self.extractors,
             self.config.sink_path.as_ref(),
             self.config.is_subagent,
             tool_ctx,

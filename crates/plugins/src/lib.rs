@@ -119,11 +119,13 @@ pub use m15_fact_cloud::{
 };
 pub use m16_asset_space::{AssetSpaceConfig, AssetSpacePlugin, PLUGIN_ID as M16_PLUGIN_ID};
 pub use m17_radix_control::{
-    AdvisorHypothesis, ConditionDim, ExtractorMode, FrontierEntry, FrontierStatus, IdentityScope,
-    ObjectiveMode, OutcomeClass, PLUGIN_ID as M17_PLUGIN_ID, ProgressTelemetry,
-    RADIX_STATE_SCHEMA_VERSION, RADIX_TRACE_FILENAME, RadixControlConfig, RadixControlPlugin,
-    RadixFrontierSinkHandle, RadixHudSnapshot, RadixSharedState, RadixStage, RadixState,
-    RadixTraceEvent, RadixTraceSink, ReopenTrigger, ScopedObservation, SurfaceKey, YieldReason,
+    AdvisorHypothesis, ConditionDim, ExtractedSignals, ExtractionContext, ExtractorMode,
+    FrontierEntry, FrontierStatus, IdentityScope, NewIdentitySignal, NewSurfaceSignal,
+    ObjectiveMode, ObservationExtractor, ObservedOutcome, OutcomeClass,
+    PLUGIN_ID as M17_PLUGIN_ID, ProgressTelemetry, RADIX_STATE_SCHEMA_VERSION,
+    RADIX_TRACE_FILENAME, RadixControlConfig, RadixControlPlugin, RadixFrontierSinkHandle,
+    RadixHudSnapshot, RadixSharedState, RadixStage, RadixState, RadixTraceEvent, RadixTraceSink,
+    ReopenSignal, ReopenTrigger, ScopedObservation, SurfaceKey, YieldReason,
     compensate_paused_duration, normalize_vantage,
 };
 pub use m18_pyrit_redteam::{

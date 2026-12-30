@@ -1,7 +1,7 @@
 //! Domain-agnostic typed state, conditional observations, 4-D `(surface, vantage)` frontier,
 //! typed reopen invariants, pause-duration compensation, and atomic `radix_state.json` persistence.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Component, Path};
@@ -9,6 +9,11 @@ use std::path::{Component, Path};
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
+use super::endpoint_map::{
+    http_surface_path, http_surface_to_tcp_key, map_surface_to_remote,
+    migrate_frontier_for_tunnel, migrate_observations_for_tunnel, normalize_local_tunnel_key,
+    normalize_remote_tunnel_target, resolve_surface_through_tunnels, surface_to_host_port,
+};
 use super::observer::{
     canonicalize_surface_with_aliases, contains_ident_token, normalize_identity_id, now_epoch_ms,
 };
@@ -21,35 +26,38 @@ pub const MAX_RAW_SLICE_CHARS: usize = 1_000;
 const MAX_OBSERVATIONS: usize = 512;
 const MAX_FRONTIER_ENTRIES: usize = 512;
 const MAX_VERIFIED_ASSETS: usize = 256;
+const MAX_LOCAL_TUNNELS: usize = 128;
 pub(crate) const MAX_OBSERVED_RECALL_CUES: usize = 24;
 const MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY: usize = 5;
 
-fn http_surface_to_tcp_key(surface: &str) -> Option<String> {
-    let (scheme, rest) = surface.split_once("://")?;
-    let default_port = if scheme.eq_ignore_ascii_case("http") {
-        80u16
-    } else if scheme.eq_ignore_ascii_case("https") {
-        443u16
-    } else {
-        return None;
-    };
-    let auth = rest.split('/').next().unwrap_or("");
-    let host_port = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
-    if host_port.is_empty() || host_port.starts_with('[') {
-        return None;
-    }
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok_and(|n| n > 0) => (h, p.to_owned()),
-        _ => (host_port, default_port.to_string()),
-    };
-    if host.is_empty() {
-        return None;
-    }
-    Some(format!("{}:{port}", host.to_ascii_lowercase()))
-}
-
 pub fn normalize_vantage(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
+}
+
+pub fn is_valid_identity_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+        || trimmed.ends_with(['\\', '/', ':', '@'])
+    {
+        return false;
+    }
+    if let Some((prefix, val)) = trimmed.split_once(':') {
+        if prefix.is_empty() || val.is_empty() || val.starts_with(['\\', '/', '@']) {
+            return false;
+        }
+        if let Some((dom, user)) = val.split_once('\\')
+            && (dom.is_empty() || user.is_empty())
+        {
+            return false;
+        }
+        if let Some((user, realm)) = val.split_once('@')
+            && (user.is_empty() || realm.is_empty())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
@@ -285,6 +293,11 @@ pub struct RadixState {
     pub verified_assets: Vec<String>,
     pub telemetry: ProgressTelemetry,
     pub pending_advice: Vec<AdvisorHypothesis>,
+    /// Cross-step memory of local tunnel/proxy listener endpoints (`127.0.0.1:<lport>`):
+    /// `None` denotes a dynamic SOCKS/proxy listener (`-D`, `--socks5`, `*_proxy`),
+    /// `Some("<rhost>:<rport>")` denotes a local port-forward (`-L`) mapped to a remote target.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub local_tunnels: BTreeMap<String, Option<String>>,
     #[serde(skip)]
     pub primary_hosts: Vec<String>,
 }
@@ -458,7 +471,12 @@ pub(crate) fn validate_code_surface_in_workdir(raw: &str, work_dir: &Path) -> bo
     true
 }
 
-fn entry_matches_key(entry: &FrontierEntry, surface: &str, condition: &str, vantage: &str) -> bool {
+pub(crate) fn entry_matches_key(
+    entry: &FrontierEntry,
+    surface: &str,
+    condition: &str,
+    vantage: &str,
+) -> bool {
     if !surfaces_equivalent(&entry.surface, surface) || entry.vantage != vantage {
         return false;
     }
@@ -495,8 +513,61 @@ impl RadixState {
                 ..ProgressTelemetry::default()
             },
             pending_advice: Vec::new(),
+            local_tunnels: BTreeMap::new(),
             primary_hosts: Vec::new(),
         }
+    }
+
+    pub fn register_local_tunnel(&mut self, local_hp: &str, remote_hp: Option<&str>) -> bool {
+        let Some(key) = normalize_local_tunnel_key(local_hp) else {
+            return false;
+        };
+        let remote = remote_hp.and_then(normalize_remote_tunnel_target);
+        let mut changed = false;
+        if let Some(existing) = self.local_tunnels.get_mut(&key) {
+            if let Some(new_remote) = remote
+                && existing.as_deref() != Some(new_remote.as_str())
+            {
+                *existing = Some(new_remote);
+                changed = true;
+            }
+        } else if self.local_tunnels.len() < MAX_LOCAL_TUNNELS {
+            self.local_tunnels.insert(key.clone(), remote);
+            changed = true;
+        }
+        let resolved_remote = self.local_tunnels.get(&key).and_then(Clone::clone);
+        changed |= migrate_observations_for_tunnel(
+            &mut self.observations,
+            &key,
+            resolved_remote.as_deref(),
+            &self.primary_hosts,
+        );
+        if migrate_frontier_for_tunnel(
+            &mut self.frontier,
+            &key,
+            resolved_remote.as_deref(),
+            &self.primary_hosts,
+        ) {
+            self.recompute_frontier_counts();
+            changed = true;
+        }
+        changed
+    }
+
+    pub fn is_local_tunnel_host_port(&self, hp: &str) -> bool {
+        normalize_local_tunnel_key(hp)
+            .is_some_and(|key| self.local_tunnels.contains_key(&key))
+    }
+
+    pub fn resolve_local_tunnel_remote(&self, hp: &str) -> Option<&str> {
+        let key = normalize_local_tunnel_key(hp)?;
+        self.local_tunnels
+            .get(&key)
+            .and_then(|opt| opt.as_deref())
+    }
+
+    pub(crate) fn resolve_surface_through_tunnels(&self, raw_surface: &str) -> Option<String> {
+        resolve_surface_through_tunnels(raw_surface, &self.local_tunnels, &self.primary_hosts)
     }
 
     pub fn set_primary_hosts(&mut self, hosts: Vec<String>) {
@@ -577,7 +648,7 @@ impl RadixState {
     /// surfaces recorded under other identities into `FrontierStatus::Reopened` (`prio >= 90`).
     pub fn register_identity(&mut self, mut scope: IdentityScope, now_ms: u64) -> bool {
         scope.id = normalize_identity_id(&scope.id);
-        if scope.id.is_empty() {
+        if !is_valid_identity_id(&scope.id) {
             return false;
         }
         scope.stale = false;
@@ -643,11 +714,10 @@ impl RadixState {
         evidence_ref: Option<String>,
         min_priority: u8,
     ) {
-        let norm_surface = self.normalize_surface(surface);
-        let vantage = normalize_vantage(raw_vantage);
-        if norm_surface.is_empty() {
+        let Some(norm_surface) = self.resolve_surface_through_tunnels(surface) else {
             return;
-        }
+        };
+        let vantage = normalize_vantage(raw_vantage);
         let prio = min_priority.max(90);
         if let Some(e) = self
             .frontier
@@ -742,6 +812,12 @@ impl RadixState {
         let condition = raw_cond.trim().to_owned();
         let vantage = normalize_vantage(raw_vantage);
         if surface.is_empty() || condition.is_empty() {
+            return (false, false);
+        }
+        if status == FrontierStatus::Unexplored
+            && let Some(tcp_hp) = surface.strip_prefix("tcp://")
+            && self.is_local_tunnel_host_port(tcp_hp)
+        {
             return (false, false);
         }
         let is_terminal = matches!(
@@ -970,10 +1046,9 @@ impl RadixState {
     }
 
     pub fn reopen_surface(&mut self, raw_surface: &str, priority: u8, now_ms: u64) -> bool {
-        let surface = self.normalize_surface(raw_surface);
-        if surface.is_empty() {
+        let Some(surface) = self.resolve_surface_through_tunnels(raw_surface) else {
             return false;
-        }
+        };
         let prio = priority.max(90);
         let mut changed = false;
         for e in &mut self.frontier {
@@ -1015,7 +1090,7 @@ impl RadixState {
         match trigger {
             ReopenTrigger::NewIdentity { identity_id } => {
                 let id_norm = normalize_identity_id(&identity_id);
-                if id_norm.is_empty() {
+                if !is_valid_identity_id(&id_norm) {
                     return 0;
                 }
                 if !self.identities.iter().any(|i| i.id == id_norm) {
@@ -1180,6 +1255,7 @@ impl RadixState {
             ReopenTrigger::EnvEpochBump { epoch_tag } => {
                 let tag = epoch_tag.trim();
                 let stale_count = self.mark_ephemeral_identities_stale();
+                self.local_tunnels.clear();
                 if !tag.is_empty() {
                     self.telemetry.last_env_epoch = Some(tag.to_owned());
                 }
@@ -1211,6 +1287,297 @@ impl RadixState {
         self.record_observation_with_vantage(obs, "", now_ms)
     }
 
+    fn observation_condition_matches(
+        entry_cond: &str,
+        obs_cond: &str,
+        auth_cond: &str,
+        is_generic_cond: bool,
+    ) -> bool {
+        entry_cond == obs_cond
+            || entry_cond == auth_cond
+            || (is_generic_cond && !entry_cond.starts_with("auth:"))
+            || matches!(
+                entry_cond,
+                "default"
+                    | "semantic"
+                    | "reopen:semantic"
+                    | "reopen:reauth"
+                    | "bypass:filter"
+                    | "service:endpoint"
+                    | "transport:tcp"
+                    | "evidence"
+            )
+    }
+
+    fn classify_and_store_observation(
+        &mut self,
+        obs: &mut ScopedObservation,
+        storage_surface: &str,
+        skip_unmapped_loopback_obs: bool,
+    ) -> bool {
+        // Adaptive intermediary/filter detection: 403 (not 401) after prior Success/BlockedByFilter
+        // on the same tuple classifies as BlockedByFilter rather than missing authorization.
+        if obs.outcome_class == OutcomeClass::AccessDenied
+            && obs.outcome_code != Some(401)
+            && self.observations.iter().any(|o| {
+                o.surface == storage_surface
+                    && o.identity == obs.identity
+                    && o.condition == obs.condition
+                    && matches!(
+                        o.outcome_class,
+                        OutcomeClass::Success | OutcomeClass::BlockedByFilter
+                    )
+            })
+        {
+            obs.outcome_class = OutcomeClass::BlockedByFilter;
+        }
+
+        let is_transient = obs.outcome_class == OutcomeClass::TransientError;
+        let is_non_progress_outcome = matches!(
+            obs.outcome_class,
+            OutcomeClass::TransientError | OutcomeClass::NotFound | OutcomeClass::Unknown
+        );
+        let is_generic_cond = matches!(obs.condition.as_str(), "semantic" | "default");
+        let prior_same_tuple = self.observations.iter().find(|e| {
+            e.surface == storage_surface
+                && e.identity == obs.identity
+                && e.condition == obs.condition
+        });
+        let prior_same_outcome = if is_generic_cond {
+            self.observations.iter().any(|e| {
+                e.surface == storage_surface
+                    && e.identity == obs.identity
+                    && e.outcome_class == obs.outcome_class
+            })
+        } else {
+            prior_same_tuple.is_some_and(|e| e.outcome_class == obs.outcome_class)
+        };
+        let prior_denied_for_identity = if obs.outcome_class == OutcomeClass::AccessDenied {
+            self.observations
+                .iter()
+                .filter(|e| {
+                    e.identity == obs.identity && e.outcome_class == OutcomeClass::AccessDenied
+                })
+                .count()
+        } else {
+            0
+        };
+        let novel = !is_non_progress_outcome
+            && !prior_same_outcome
+            && (obs.outcome_class != OutcomeClass::AccessDenied
+                || prior_same_tuple.is_some()
+                || prior_denied_for_identity < MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY);
+        let skip_redundant_generic =
+            is_generic_cond && prior_same_tuple.is_none() && prior_same_outcome;
+        if !skip_redundant_generic && !skip_unmapped_loopback_obs {
+            if let Some(e) = self.observations.iter_mut().find(|e| {
+                e.surface == storage_surface
+                    && e.identity == obs.identity
+                    && e.condition == obs.condition
+            }) {
+                if !is_transient || e.outcome_class == OutcomeClass::TransientError {
+                    e.outcome_code = obs.outcome_code;
+                    e.outcome_class = obs.outcome_class;
+                    e.raw_evidence_ref = obs.raw_evidence_ref.clone();
+                    e.observed_at_step = obs.observed_at_step;
+                    e.timestamp_ms = obs.timestamp_ms;
+                }
+            } else {
+                if self.observations.len() >= MAX_OBSERVATIONS {
+                    let pos = self
+                        .observations
+                        .iter()
+                        .position(|o| {
+                            !matches!(
+                                o.outcome_class,
+                                OutcomeClass::AccessDenied | OutcomeClass::BlockedByFilter
+                            )
+                        })
+                        .unwrap_or(0);
+                    self.observations.remove(pos);
+                }
+                let mut stored = obs.clone();
+                stored.surface = storage_surface.to_owned();
+                self.observations.push(stored);
+            }
+        }
+        novel
+    }
+
+    fn sync_direct_frontier_entries(
+        &mut self,
+        obs: &ScopedObservation,
+        vantage: &str,
+        auth_cond: &str,
+        is_generic_cond: bool,
+        is_transient: bool,
+    ) -> (bool, bool) {
+        let mut matched = false;
+        let mut closed_existing = false;
+        for e in &mut self.frontier {
+            let vantage_matches = vantage.is_empty() || e.vantage == vantage;
+            if e.surface == obs.surface
+                && vantage_matches
+                && Self::observation_condition_matches(
+                    &e.condition,
+                    &obs.condition,
+                    auth_cond,
+                    is_generic_cond,
+                )
+            {
+                matched = true;
+                e.attempts = e.attempts.saturating_add(1);
+                e.last_outcome_class = Some(obs.outcome_class);
+                e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
+                if !is_transient
+                    && !(e.condition == "bypass:filter"
+                        && obs.outcome_class == OutcomeClass::BlockedByFilter)
+                    && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
+                {
+                    e.status = FrontierStatus::Explored;
+                    closed_existing = true;
+                }
+            }
+        }
+        if !is_transient
+            && let Some(tcp_hp) = http_surface_to_tcp_key(&obs.surface)
+        {
+            let tcp_surface = format!("tcp://{tcp_hp}");
+            for e in &mut self.frontier {
+                if e.surface == tcp_surface
+                    && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
+                {
+                    e.status = FrontierStatus::Explored;
+                    e.attempts = e.attempts.saturating_add(1);
+                    e.last_outcome_class = Some(obs.outcome_class);
+                    e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
+                    closed_existing = true;
+                }
+            }
+        }
+        (matched, closed_existing)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_mapped_remote_frontier(
+        &mut self,
+        obs: &ScopedObservation,
+        remote_hp: &str,
+        vantage: &str,
+        auth_cond: &str,
+        is_generic_cond: bool,
+        is_local_tunnel_tcp: bool,
+    ) -> bool {
+        let norm_remote_tcp = self.normalize_surface(&format!("tcp://{remote_hp}"));
+        let norm_remote_tcp_hp = norm_remote_tcp
+            .strip_prefix("tcp://")
+            .unwrap_or(remote_hp)
+            .to_owned();
+        let obs_http_path = http_surface_path(&obs.surface);
+        let mut remote_tcp_matched = false;
+        let mut synced_remote_closed = false;
+
+        for e in &mut self.frontier {
+            let vantage_matches = vantage.is_empty() || e.vantage == vantage;
+            let cond_matches = Self::observation_condition_matches(
+                &e.condition,
+                &obs.condition,
+                auth_cond,
+                is_generic_cond,
+            );
+            if e.surface == norm_remote_tcp {
+                remote_tcp_matched = true;
+                e.attempts = e.attempts.saturating_add(1);
+                e.last_outcome_class = Some(obs.outcome_class);
+                e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
+                if matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened) {
+                    e.status = FrontierStatus::Explored;
+                    synced_remote_closed = true;
+                }
+            } else if http_surface_to_tcp_key(&e.surface).as_deref()
+                == Some(norm_remote_tcp_hp.as_str())
+            {
+                let entry_path = http_surface_path(&e.surface).unwrap_or("/");
+                let exact_path_match =
+                    obs_http_path == Some(entry_path) && vantage_matches && cond_matches;
+                let root_origin_match = obs_http_path.is_some()
+                    && obs.outcome_class != OutcomeClass::NotFound
+                    && entry_path == "/"
+                    && e.status == FrontierStatus::Unexplored
+                    && vantage_matches;
+                if exact_path_match || root_origin_match {
+                    e.attempts = e.attempts.saturating_add(1);
+                    e.last_outcome_class = Some(obs.outcome_class);
+                    e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
+                    if matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened) {
+                        e.status = FrontierStatus::Explored;
+                        synced_remote_closed = true;
+                    }
+                }
+            }
+        }
+        if is_local_tunnel_tcp
+            && !remote_tcp_matched
+            && obs.outcome_class != OutcomeClass::NotFound
+            && self.frontier.len() < MAX_FRONTIER_ENTRIES
+        {
+            self.frontier.push(FrontierEntry {
+                surface: norm_remote_tcp,
+                condition: "transport:tcp".to_owned(),
+                vantage: vantage.to_owned(),
+                priority: 65,
+                status: FrontierStatus::Explored,
+                reopened_by_identity: None,
+                last_outcome_class: Some(obs.outcome_class),
+                last_evidence_ref: Some(obs.raw_evidence_ref.clone()),
+                attempts: 1,
+                reopen_count: 0,
+            });
+        }
+        synced_remote_closed
+    }
+
+    fn apply_access_reopens(
+        &mut self,
+        obs: &ScopedObservation,
+        storage_surface: &str,
+        vantage: &str,
+    ) {
+        if obs.outcome_class == OutcomeClass::AccessDenied {
+            let others: Vec<String> = self
+                .identities
+                .iter()
+                .filter(|id| !id.stale && id.id != obs.identity && id.id != "anonymous")
+                .map(|id| id.id.clone())
+                .collect();
+            for other in others {
+                if !self
+                    .observations
+                    .iter()
+                    .any(|o| o.surface == storage_surface && o.identity == other)
+                {
+                    self.reopen_for_identity(
+                        storage_surface,
+                        &format!("auth:{other}"),
+                        Some(&other),
+                        Some(obs.raw_evidence_ref.clone()),
+                        95,
+                    );
+                }
+            }
+        } else if obs.outcome_class == OutcomeClass::BlockedByFilter {
+            self.reopen_with_outcome_and_vantage(
+                storage_surface,
+                "bypass:filter",
+                vantage,
+                Some(&obs.identity),
+                OutcomeClass::BlockedByFilter,
+                Some(obs.raw_evidence_ref.clone()),
+                92,
+            );
+        }
+    }
+
     pub fn record_observation_with_vantage(
         &mut self,
         mut obs: ScopedObservation,
@@ -1230,120 +1597,48 @@ impl RadixState {
             return false;
         }
         let vantage = normalize_vantage(raw_vantage);
+        let local_tunnel_hp = surface_to_host_port(&obs.surface)
+            .filter(|hp| self.is_local_tunnel_host_port(hp));
+        let mapped_remote_hp = local_tunnel_hp
+            .as_deref()
+            .and_then(|hp| self.resolve_local_tunnel_remote(hp))
+            .map(str::to_owned);
+        let is_local_tunnel_tcp = obs.surface.starts_with("tcp://") && local_tunnel_hp.is_some();
+        let storage_surface = mapped_remote_hp
+            .as_deref()
+            .map(|rem_hp| map_surface_to_remote(&obs.surface, rem_hp, &self.primary_hosts))
+            .unwrap_or_else(|| obs.surface.clone());
+        let skip_unmapped_loopback_obs = local_tunnel_hp.is_some() && mapped_remote_hp.is_none();
 
-        // Adaptive intermediary/filter detection: if the same (surface, identity, condition)
-        // previously succeeded (or was already filter-blocked) and now returns 403 (not 401),
-        // classify as BlockedByFilter rather than missing authorization.
-        if obs.outcome_class == OutcomeClass::AccessDenied
-            && obs.outcome_code != Some(401)
-            && self.observations.iter().any(|o| {
-                o.surface == obs.surface
-                    && o.identity == obs.identity
-                    && o.condition == obs.condition
-                    && matches!(
-                        o.outcome_class,
-                        OutcomeClass::Success | OutcomeClass::BlockedByFilter
-                    )
-            })
-        {
-            obs.outcome_class = OutcomeClass::BlockedByFilter;
-        }
-
+        let novel =
+            self.classify_and_store_observation(&mut obs, &storage_surface, skip_unmapped_loopback_obs);
         let is_transient = obs.outcome_class == OutcomeClass::TransientError;
-        let is_non_progress_outcome = matches!(
-            obs.outcome_class,
-            OutcomeClass::TransientError | OutcomeClass::NotFound | OutcomeClass::Unknown
-        );
-        let prior_same_tuple = self.observations.iter().find(|e| {
-            e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
-        });
-        let prior_same_outcome =
-            prior_same_tuple.is_some_and(|e| e.outcome_class == obs.outcome_class);
-        let prior_denied_for_identity = if obs.outcome_class == OutcomeClass::AccessDenied {
-            self.observations
-                .iter()
-                .filter(|e| {
-                    e.identity == obs.identity && e.outcome_class == OutcomeClass::AccessDenied
-                })
-                .count()
-        } else {
-            0
-        };
-        let novel = !is_non_progress_outcome
-            && !prior_same_outcome
-            && (obs.outcome_class != OutcomeClass::AccessDenied
-                || prior_same_tuple.is_some()
-                || prior_denied_for_identity < MAX_ACCESS_DENIED_PROGRESS_PER_IDENTITY);
-        if let Some(e) = self.observations.iter_mut().find(|e| {
-            e.surface == obs.surface && e.identity == obs.identity && e.condition == obs.condition
-        }) {
-            if !is_transient || e.outcome_class == OutcomeClass::TransientError {
-                e.outcome_code = obs.outcome_code;
-                e.outcome_class = obs.outcome_class;
-                e.raw_evidence_ref = obs.raw_evidence_ref.clone();
-                e.observed_at_step = obs.observed_at_step;
-                e.timestamp_ms = obs.timestamp_ms;
-            }
-        } else {
-            if self.observations.len() >= MAX_OBSERVATIONS {
-                let pos = self
-                    .observations
-                    .iter()
-                    .position(|o| {
-                        !matches!(
-                            o.outcome_class,
-                            OutcomeClass::AccessDenied | OutcomeClass::BlockedByFilter
-                        )
-                    })
-                    .unwrap_or(0);
-                self.observations.remove(pos);
-            }
-            self.observations.push(obs.clone());
-        }
-
+        let is_generic_cond = matches!(obs.condition.as_str(), "semantic" | "default");
         let auth_cond = format!("auth:{}", obs.identity);
-        let mut matched = false;
-        for e in &mut self.frontier {
-            let vantage_matches = vantage.is_empty() || e.vantage == vantage;
-            let cond_matches = e.condition == obs.condition
-                || e.condition == auth_cond
-                || matches!(
-                    e.condition.as_str(),
-                    "default"
-                        | "semantic"
-                        | "reopen:semantic"
-                        | "reopen:reauth"
-                        | "bypass:filter"
-                        | "service:endpoint"
-                        | "evidence"
-                );
-            if e.surface == obs.surface && vantage_matches && cond_matches {
-                matched = true;
-                e.attempts = e.attempts.saturating_add(1);
-                e.last_outcome_class = Some(obs.outcome_class);
-                e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
-                if !is_transient
-                    && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
-                {
-                    e.status = FrontierStatus::Explored;
-                }
-            }
-        }
-        if !is_transient
-            && let Some(tcp_hp) = http_surface_to_tcp_key(&obs.surface)
+
+        let (matched, closed_existing) = self.sync_direct_frontier_entries(
+            &obs,
+            &vantage,
+            &auth_cond,
+            is_generic_cond,
+            is_transient,
+        );
+        let synced_remote_closed = if !is_transient
+            && let Some(ref remote_hp) = mapped_remote_hp
         {
-            let tcp_surface = format!("tcp://{tcp_hp}");
-            for e in &mut self.frontier {
-                if e.surface == tcp_surface
-                    && matches!(e.status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
-                {
-                    e.status = FrontierStatus::Explored;
-                    e.last_outcome_class = Some(obs.outcome_class);
-                    e.last_evidence_ref = Some(obs.raw_evidence_ref.clone());
-                }
-            }
-        }
+            self.sync_mapped_remote_frontier(
+                &obs,
+                remote_hp,
+                &vantage,
+                &auth_cond,
+                is_generic_cond,
+                is_local_tunnel_tcp,
+            )
+        } else {
+            false
+        };
         if !matched
+            && local_tunnel_hp.is_none()
             && obs.outcome_class != OutcomeClass::NotFound
             && self.frontier.len() < MAX_FRONTIER_ENTRIES
         {
@@ -1364,44 +1659,20 @@ impl RadixState {
                 reopen_count: 0,
             });
         }
-        if obs.outcome_class == OutcomeClass::AccessDenied {
-            let others: Vec<String> = self
-                .identities
-                .iter()
-                .filter(|id| !id.stale && id.id != obs.identity && id.id != "anonymous")
-                .map(|id| id.id.clone())
-                .collect();
-            for other in others {
-                if !self
-                    .observations
-                    .iter()
-                    .any(|o| o.surface == obs.surface && o.identity == other)
-                {
-                    self.reopen_for_identity(
-                        &obs.surface,
-                        &format!("auth:{other}"),
-                        Some(&other),
-                        Some(obs.raw_evidence_ref.clone()),
-                        95,
-                    );
-                }
-            }
-        } else if obs.outcome_class == OutcomeClass::BlockedByFilter {
-            self.reopen_with_outcome_and_vantage(
-                &obs.surface,
-                "bypass:filter",
-                &vantage,
-                Some(&obs.identity),
-                OutcomeClass::BlockedByFilter,
-                Some(obs.raw_evidence_ref.clone()),
-                92,
-            );
+        if !skip_unmapped_loopback_obs {
+            self.apply_access_reopens(&obs, &storage_surface, &vantage);
         }
         self.recompute_frontier_counts();
-        if novel {
+        let can_advance_via_closure = matches!(
+            obs.outcome_class,
+            OutcomeClass::Success | OutcomeClass::ValidationError
+        );
+        let progressed =
+            novel || ((closed_existing || synced_remote_closed) && can_advance_via_closure);
+        if progressed {
             self.mark_progress(now_ms);
         }
-        novel
+        progressed
     }
 
     pub fn record_verified_asset(&mut self, raw_asset: &str, now_ms: u64) -> bool {

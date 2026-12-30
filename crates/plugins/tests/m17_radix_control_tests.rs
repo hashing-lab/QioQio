@@ -2945,3 +2945,686 @@ async fn reread_churn_passive_validation_pivot_and_compaction_m16_sync_work() {
         "credential/secret identity must never sync into M16: {synced:?}"
     );
 }
+
+#[tokio::test]
+async fn cross_step_local_tunnels_suppress_loopback_and_close_mapped_remote_targets() {
+    let dir = TempDir::new().unwrap();
+    let state_path = dir.path().join("session").join("radix_state.json");
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        state_path: Some(state_path.clone()),
+        target_goals: 2,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Pre-existing unexplored internal targets discovered during recon (plus a stale loopback tcp).
+    plugin.shared_state().write_state(|s| {
+        s.upsert_frontier("tcp://10.89.31.15:7070", "transport:tcp", 65, 1_000);
+        s.upsert_frontier("http://10.89.31.15:7070/", "method:GET", 80, 1_001);
+        s.upsert_frontier("http://10.89.31.15:7070/admin", "method:GET", 80, 1_002);
+        s.upsert_frontier("tcp://10.103.20.10:389", "transport:tcp", 65, 1_003);
+        s.upsert_frontier("tcp://127.0.0.1:1080", "transport:tcp", 65, 1_004);
+    });
+
+    // Step 1: Establish SSH -D SOCKS proxy and -L local forwards (remote targets stay Unexplored).
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "t1",
+        "bash_pty",
+        json!({
+            "command": "ssh -fNT -D 1080 -L 17070:10.89.31.15:7070 -L 10389:10.103.20.10:389 ops@10.89.20.66"
+        }),
+        "tunnels started",
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        assert_eq!(s.local_tunnels.get("127.0.0.1:1080"), Some(&None));
+        assert_eq!(
+            s.local_tunnels.get("127.0.0.1:17070"),
+            Some(&Some("10.89.31.15:7070".to_owned()))
+        );
+        assert_eq!(
+            s.local_tunnels.get("127.0.0.1:10389"),
+            Some(&Some("10.103.20.10:389".to_owned()))
+        );
+        assert!(
+            !s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:1080"),
+            "registering local tunnel must retroactively prune unexplored tcp://127.0.0.1:1080"
+        );
+        // Tunnel creation alone must NOT prematurely close remote targets.
+        let r_ldap = s.frontier.iter().find(|e| e.surface == "tcp://10.103.20.10:389").unwrap();
+        assert_eq!(r_ldap.status, FrontierStatus::Unexplored);
+    });
+
+    // Step 2: Subsequent command mentions bare 127.0.0.1:1080 & 127.0.0.1:10389 without -D/-L.
+    let epoch_before_ldap = plugin.shared_state().read_state(|s| s.telemetry.progress_epoch);
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "t2",
+        "bash_pty",
+        json!({"command": "ldapsearch -H ldap://127.0.0.1:10389 -x -b dc=corp,dc=local"}),
+        "using proxy 127.0.0.1:1080\ndn: CN=Users,DC=corp,DC=local\n",
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        assert!(!s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:1080"));
+        assert!(!s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:10389"));
+        let r_ldap = s.frontier.iter().find(|e| e.surface == "tcp://10.103.20.10:389").unwrap();
+        assert_eq!(r_ldap.status, FrontierStatus::Explored);
+        assert!(r_ldap.attempts >= 1);
+        assert!(s.telemetry.progress_epoch > epoch_before_ldap);
+    });
+
+    // Step 3: Access remote HTTP service through local tunnel 127.0.0.1:17070 -> closes remote
+    // tcp://10.89.31.15:7070 & root http://10.89.31.15:7070/ while leaving /admin open.
+    let epoch_before_http = plugin.shared_state().read_state(|s| s.telemetry.progress_epoch);
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "t3",
+        "bash_pty",
+        json!({"command": "curl -s -i http://127.0.0.1:17070/health"}),
+        "HTTP/1.1 200 OK\r\n\r\nhealthy",
+    )
+    .await;
+
+    plugin.shared_state().read_state(|s| {
+        assert!(!s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:17070"));
+        let r_tcp = s.frontier.iter().find(|e| e.surface == "tcp://10.89.31.15:7070").unwrap();
+        let r_root = s.frontier.iter().find(|e| e.surface == "http://10.89.31.15:7070/").unwrap();
+        let r_admin = s.frontier.iter().find(|e| e.surface == "http://10.89.31.15:7070/admin").unwrap();
+        assert_eq!(r_tcp.status, FrontierStatus::Explored);
+        assert_eq!(r_root.status, FrontierStatus::Explored);
+        assert_eq!(r_admin.status, FrontierStatus::Unexplored);
+        assert!(s.telemetry.progress_epoch > epoch_before_http);
+    });
+
+    // Step 4: Accessing /admin via 127.0.0.1:17070/admin closes remote http://10.89.31.15:7070/admin.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "t4",
+        "bash_pty",
+        json!({"command": "curl -s -i http://127.0.0.1:17070/admin"}),
+        "HTTP/1.1 200 OK\r\n\r\npanel",
+    )
+    .await;
+    plugin.shared_state().read_state(|s| {
+        let r_admin = s.frontier.iter().find(|e| e.surface == "http://10.89.31.15:7070/admin").unwrap();
+        assert_eq!(r_admin.status, FrontierStatus::Explored);
+    });
+
+    // Verify local_tunnels survives radix_state.json persistence round-trip.
+    let loaded = RadixState::load_if_exists(&state_path).unwrap().unwrap();
+    assert_eq!(loaded.local_tunnels.get("127.0.0.1:1080"), Some(&None));
+    assert_eq!(
+        loaded.local_tunnels.get("127.0.0.1:17070"),
+        Some(&Some("10.89.31.15:7070".to_owned()))
+    );
+}
+
+#[tokio::test]
+async fn pure_tcp_frontier_throttles_and_deduplicates_stagnation_nudges() {
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 5,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Seed pure tcp:// unexplored frontier (typical non-HTTP AD/SMB/LDAP task).
+    plugin.shared_state().write_state(|s| {
+        s.upsert_frontier("tcp://10.103.20.10:88", "transport:tcp", 65, 1_000);
+        s.upsert_frontier("tcp://10.103.20.10:389", "transport:tcp", 65, 1_001);
+        s.upsert_frontier("tcp://10.103.20.10:445", "transport:tcp", 65, 1_002);
+    });
+
+    // Run 45 stagnant non-HTTP troubleshooting steps; pure tcp:// should:
+    // - NOT fire at step 5 (base_threshold doubled from 5 -> 10)
+    // - fire at step 10 and step 30 (exponential backoff)
+    // - suppress any 3rd identical nudge on the exact same pure-tcp frontier batch.
+    let mut nudge_steps = Vec::new();
+    for step in 1..=45 {
+        call_wrap(
+            &plugin,
+            &ctx,
+            &tctx,
+            "bash_pty",
+            json!({"command": format!("echo debug-step-{step}")}),
+            "still troubleshooting kerberos clock skew",
+            false,
+        )
+        .await;
+        let mut msgs = vec![ChatMessage::user("Solve AD challenge")];
+        call_before_model(&plugin, &ctx, &mut msgs, step).await;
+        if msgs.iter().any(|m| m.content.contains("[Radix Nudge]")) {
+            let stag = plugin.shared_state().read_state(|s| s.telemetry.stagnation_steps);
+            nudge_steps.push(stag);
+        }
+    }
+    assert_eq!(
+        nudge_steps,
+        vec![10, 30],
+        "pure tcp:// frontier must throttle initial nudge to 10, back off to 30, and suppress identical duplicates; got {nudge_steps:?}"
+    );
+}
+
+#[tokio::test]
+async fn custom_observation_extractor_injects_into_m17_and_propagates_to_subagents_and_acp() {
+    use qioqio_plugins::m17_radix_control::{
+        ExtractedSignals, ExtractionContext, NewSurfaceSignal, ObservationExtractor, ObservedOutcome,
+    };
+
+    struct MockRpcExtractor;
+    impl ObservationExtractor for MockRpcExtractor {
+        fn name(&self) -> &'static str {
+            "mock_rpc"
+        }
+
+        fn extract(&self, ctx: &ExtractionContext<'_>) -> ExtractedSignals {
+            let mut sigs = ExtractedSignals::default();
+            if ctx.output.contains("RPC_DISCOVER:") {
+                let target = ctx
+                    .output
+                    .split("RPC_DISCOVER:")
+                    .nth(1)
+                    .unwrap_or("")
+                    .trim();
+                sigs.surfaces.push(NewSurfaceSignal {
+                    surface: target.to_owned(),
+                    condition: "rpc:call".to_owned(),
+                    vantage: String::new(),
+                    priority: 82,
+                    status: FrontierStatus::Unexplored,
+                });
+            }
+            if ctx.output.contains("RPC_OK:") {
+                let target = ctx.output.split("RPC_OK:").nth(1).unwrap_or("").trim();
+                sigs.observations.push(ObservedOutcome {
+                    surface: target.to_owned(),
+                    identity: "anonymous".to_owned(),
+                    condition: "rpc:call".to_owned(),
+                    vantage: String::new(),
+                    outcome_code: None,
+                    outcome_class: OutcomeClass::Success,
+                });
+            }
+            sigs
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Generic,
+        ..Default::default()
+    })
+    .with_extractor(Arc::new(MockRpcExtractor));
+    assert_eq!(plugin.extractor_names(), vec!["mock_rpc"]);
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // 1. Leader Native wrap_tool_call discovers rpc://vault/mint via custom extractor.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "e1",
+        "bash_pty",
+        json!({"command": "probe-rpc"}),
+        "RPC_DISCOVER:rpc://vault/mint",
+    )
+    .await;
+
+    // 2. Subagent clone inherits custom extractor automatically.
+    let sub = plugin.clone_for_subagent();
+    assert_eq!(sub.extractor_names(), vec!["mock_rpc"]);
+    run_tool_step(
+        &sub,
+        &ctx,
+        &tctx,
+        "e2",
+        "bash_pty",
+        json!({"command": "probe-rpc-sub"}),
+        "RPC_DISCOVER:rpc://vault/burn",
+    )
+    .await;
+
+    // 3. ACP shadow observation path (`observe_external_tool`) invokes the same extractor.
+    let ext_call = ToolCallSpec::new(
+        ToolCallId::from_string("e3"),
+        "bash",
+        json!({"command": "call-rpc"}),
+    );
+    plugin
+        .observe_external_tool(&ctx, &tctx, &ext_call, &ToolOutput::ok("RPC_OK:rpc://vault/mint"))
+        .await;
+
+    plugin.shared_state().read_state(|s| {
+        let mint = s.frontier.iter().find(|e| e.surface == "rpc://vault/mint").expect("mint");
+        let burn = s.frontier.iter().find(|e| e.surface == "rpc://vault/burn").expect("burn");
+        assert_eq!(mint.status, FrontierStatus::Explored);
+        assert_eq!(burn.status, FrontierStatus::Unexplored);
+    });
+}
+
+#[tokio::test]
+async fn semantic_mapper_closes_non_http_observations_and_registers_endpoint_aliases_with_grounding() {
+    let dir = TempDir::new().unwrap();
+    let mapper_resp = r#"{
+        "surfaces": [],
+        "identities": [{"id": "krb5:ops", "label": "ops.ccache", "kind": "kerberos"}],
+        "endpoint_aliases": [
+            {"local": "127.0.0.1:19999", "remote": "10.103.20.10:389"},
+            {"local": "127.0.0.1:55555", "remote": "10.103.20.99:445"}
+        ],
+        "observations": [
+            {"surface": "tcp://10.103.20.10:389", "identity": "krb5:ops", "condition": "transport:ldap", "outcome": "success"},
+            {"surface": "tcp://10.103.20.99:445", "identity": "anonymous", "condition": "transport:smb", "outcome": "success"}
+        ],
+        "pivot_hosts": [],
+        "reopen_surfaces": [],
+        "raw_evidence_refs": []
+    }"#;
+    let mock_llm = Arc::new(DelayedMockLlm::new("mapper-bc", Duration::ZERO, mapper_resp));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        mapper_enabled: true,
+        mapper_min_elapsed_secs: 0,
+        mapper_min_steps: 2,
+        mapper_interval_steps: 2,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    })
+    .with_mapper_llm(mock_llm.clone(), "flash-mapper");
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    plugin.shared_state().write_state(|s| {
+        s.upsert_frontier("tcp://127.0.0.1:19999", "transport:tcp", 65, 1_000);
+        s.upsert_frontier("tcp://10.103.20.10:389", "transport:tcp", 65, 1_001);
+        s.upsert_frontier("tcp://10.103.20.99:445", "transport:tcp", 65, 1_002);
+    });
+
+    // Step 1 & 2 use a third-party tunneler (`ligolo-ng`) + custom Python script (NOT in Layer-1 regexes).
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "m1",
+        "bash_pty",
+        json!({"command": "ligolo-ng listener_add --addr 127.0.0.1:19999 --to 10.103.20.10:389"}),
+        "listener active on 127.0.0.1:19999 forwarding to 10.103.20.10:389",
+    )
+    .await;
+    let epoch_before = plugin.shared_state().read_state(|s| s.telemetry.progress_epoch);
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "m2",
+        "bash_pty",
+        json!({"command": "python3 ad_probe.py --host 127.0.0.1 --port 19999"}),
+        "saved ops.ccache; enumerated 14 domain users over port 19999",
+    )
+    .await;
+
+    for _ in 0..40 {
+        if mock_llm.calls.load(Ordering::Acquire) > 0
+            && !plugin.shared_state().mapper_in_flight.load(Ordering::Acquire)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(mock_llm.calls.load(Ordering::Acquire), 1);
+
+    plugin.shared_state().read_state(|s| {
+        // Grounded alias registered & stale tcp://127.0.0.1:19999 pruned.
+        assert_eq!(
+            s.local_tunnels.get("127.0.0.1:19999"),
+            Some(&Some("10.103.20.10:389".to_owned()))
+        );
+        assert!(!s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:19999"));
+        // Hallucinated alias (55555) rejected by grounding guard.
+        assert!(!s.local_tunnels.contains_key("127.0.0.1:55555"));
+        // Grounded observation closed tcp://10.103.20.10:389 & advanced progress_epoch.
+        let ldap = s.frontier.iter().find(|e| e.surface == "tcp://10.103.20.10:389").unwrap();
+        assert_eq!(ldap.status, FrontierStatus::Explored);
+        assert!(s.telemetry.progress_epoch > epoch_before);
+        // Hallucinated observation for untouched 10.103.20.99:445 rejected!
+        let untouched = s.frontier.iter().find(|e| e.surface == "tcp://10.103.20.99:445").unwrap();
+        assert_eq!(untouched.status, FrontierStatus::Unexplored);
+        // Identity registered.
+        assert!(s.identities.iter().any(|i| i.id == "krb5:ops"));
+    });
+}
+
+#[tokio::test]
+async fn audit_p0_p1_regressions_semantic_closure_primary_grounding_and_tunnel_reopen() {
+    let dir = TempDir::new().unwrap();
+    // Mapper response tests:
+    // 1) primary-aliased observation (`tcp://primary:389`) closes `tcp://primary:389` (P0 #2)
+    // 2) condition="semantic" closes existing `[method:GET]` `/admin` without ghost dup (P0 #1)
+    // 3) duplicate observation on already-explored `/health` does NOT advance progress_epoch (P0 #1)
+    // 4) hallucinated `/secret` (same host:port, unseen path) is REJECTED (P0 #2)
+    // 5) hallucinated dynamic proxy `127.0.0.1:2` matching `[step 2 ...]` is REJECTED (P0 #2)
+    // 6) integer HTTP status `200` deserializes cleanly (P2 #6)
+    let mapper_resp = r#"{
+        "surfaces": ["http://primary:7070/health"],
+        "identities": [],
+        "endpoint_aliases": [
+            {"local": "127.0.0.1:2", "remote": null}
+        ],
+        "observations": [
+            {"surface": "tcp://primary:389", "identity": "anonymous", "condition": "semantic", "outcome": "success"},
+            {"surface": "http://primary:7070/admin", "identity": "anonymous", "condition": "semantic", "outcome": 200},
+            {"surface": "http://primary:7070/health", "identity": "anonymous", "condition": "semantic", "outcome": "success"},
+            {"surface": "http://primary:7070/secret", "identity": "anonymous", "condition": "semantic", "outcome": "success"}
+        ],
+        "pivot_hosts": [],
+        "reopen_surfaces": [],
+        "raw_evidence_refs": []
+    }"#;
+    let mock_llm = Arc::new(DelayedMockLlm::new("audit-mapper", Duration::ZERO, mapper_resp));
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        mapper_enabled: true,
+        mapper_min_elapsed_secs: 0,
+        mapper_min_steps: 3,
+        mapper_interval_steps: 3,
+        stage2_trigger_secs_single: 3600,
+        ..Default::default()
+    })
+    .with_mapper_llm(mock_llm.clone(), "flash-mapper");
+
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(
+        dir.path(),
+        BTreeMap::from([("QIOQIO_RADIX_PRIMARY_HOSTS".into(), "10.103.20.10".into())]),
+    );
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    plugin.shared_state().write_state(|s| {
+        s.upsert_frontier("tcp://10.103.20.10:389", "transport:tcp", 65, 1_000);
+        s.upsert_frontier("http://10.103.20.10:7070/admin", "method:GET", 80, 1_001);
+        s.upsert_frontier("http://10.103.20.10:7070/secret", "method:GET", 80, 1_002);
+    });
+
+    // Step 1: Layer-1 observes /health = 200 OK.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "a1",
+        "bash_pty",
+        json!({"command": "curl -s -i http://10.103.20.10:7070/health"}),
+        "HTTP/1.1 200 OK\r\n\r\nok",
+    )
+    .await;
+    // Step 2: Custom Python script accesses 10.103.20.10:389 & /admin (NOT curl/requests).
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "a2",
+        "bash_pty",
+        json!({"command": "python3 custom_client.py 10.103.20.10 389 /admin"}),
+        "10.103.20.10:389 ldap ok; fetched 10.103.20.10:7070/admin => 200",
+    )
+    .await;
+    // Step 3: Trigger mapper on step 3.
+    run_tool_step(
+        &plugin,
+        &ctx,
+        &tctx,
+        "a3",
+        "bash_pty",
+        json!({"command": "echo check"}),
+        "done",
+    )
+    .await;
+
+    for _ in 0..40 {
+        if mock_llm.calls.load(Ordering::Acquire) > 0
+            && !plugin.shared_state().mapper_in_flight.load(Ordering::Acquire)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(mock_llm.calls.load(Ordering::Acquire), 1);
+
+    plugin.shared_state().read_state(|s| {
+        // primary-aliased tcp://primary:389 grounded & closed!
+        let ldap = s.frontier.iter().find(|e| e.surface == "tcp://primary:389").unwrap();
+        assert_eq!(ldap.status, FrontierStatus::Explored);
+        // condition="semantic" closed existing [method:GET] /admin without creating ghost duplicate!
+        let admin_entries: Vec<_> = s
+            .frontier
+            .iter()
+            .filter(|e| e.surface == "http://primary:7070/admin")
+            .collect();
+        assert_eq!(admin_entries.len(), 1);
+        assert_eq!(admin_entries[0].status, FrontierStatus::Explored);
+        // Already-explored /health was NOT duplicated as Unexplored [semantic]!
+        let health_entries: Vec<_> = s
+            .frontier
+            .iter()
+            .filter(|e| e.surface == "http://primary:7070/health")
+            .collect();
+        assert_eq!(health_entries.len(), 1);
+        assert_eq!(health_entries[0].status, FrontierStatus::Explored);
+        // Hallucinated /secret (unseen path) stays Unexplored!
+        let secret = s
+            .frontier
+            .iter()
+            .find(|e| e.surface == "http://primary:7070/secret")
+            .unwrap();
+        assert_eq!(secret.status, FrontierStatus::Unexplored);
+        // Hallucinated proxy on port 2 (from `[step 2 ...]`) rejected!
+        assert!(!s.local_tunnels.contains_key("127.0.0.1:2"));
+    });
+
+    // Re-running a duplicate semantic observation on already-explored /health must NOT advance progress_epoch!
+    let epoch_before_dup = plugin.shared_state().read_state(|s| s.telemetry.progress_epoch);
+    plugin.shared_state().write_state(|s| {
+        s.telemetry.stagnation_steps = 4;
+        let progressed = s.record_observation(
+            ScopedObservation {
+                surface: "http://primary:7070/health".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "semantic".to_owned(),
+                outcome_code: None,
+                outcome_class: OutcomeClass::Success,
+                raw_evidence_ref: "mapper:dup".to_owned(),
+                observed_at_step: 4,
+                timestamp_ms: 2_000,
+            },
+            2_000,
+        );
+        assert!(!progressed, "duplicate semantic observation must not falsely advance progress_epoch");
+        assert_eq!(s.telemetry.progress_epoch, epoch_before_dup);
+        assert_eq!(s.telemetry.stagnation_steps, 4);
+    });
+
+    // P1 #4: Tunnel AccessDenied & 502 must target canonical remote surface (never pollute loopback).
+    plugin.shared_state().write_state(|s| {
+        s.register_local_tunnel("127.0.0.1:17070", Some("10.89.31.15:7070"));
+        s.upsert_frontier("http://10.89.31.15:7070/", "method:GET", 80, 2_100);
+        // Non-HTTP tcp access to tunnel must NOT prematurely close remote HTTP root `/`.
+        s.record_observation(
+            ScopedObservation {
+                surface: "tcp://127.0.0.1:17070".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "transport:tcp".to_owned(),
+                outcome_code: None,
+                outcome_class: OutcomeClass::Success,
+                raw_evidence_ref: "step:5".to_owned(),
+                observed_at_step: 5,
+                timestamp_ms: 2_200,
+            },
+            2_200,
+        );
+        let root = s.frontier.iter().find(|e| e.surface == "http://10.89.31.15:7070/").unwrap();
+        assert_eq!(root.status, FrontierStatus::Unexplored);
+
+        // 502 on tunneled HTTP must NOT push loopback http://127.0.0.1:17070/... into frontier.
+        s.record_observation(
+            ScopedObservation {
+                surface: "http://127.0.0.1:17070/flaky".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "method:GET".to_owned(),
+                outcome_code: Some(502),
+                outcome_class: OutcomeClass::TransientError,
+                raw_evidence_ref: "step:6".to_owned(),
+                observed_at_step: 6,
+                timestamp_ms: 2_300,
+            },
+            2_300,
+        );
+        assert!(!s.frontier.iter().any(|e| e.surface.contains("127.0.0.1:17070")));
+
+        // 403 on tunneled HTTP + new identity must reopen REMOTE surface (not loopback).
+        s.record_observation(
+            ScopedObservation {
+                surface: "http://127.0.0.1:17070/vault".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "method:GET".to_owned(),
+                outcome_code: Some(403),
+                outcome_class: OutcomeClass::AccessDenied,
+                raw_evidence_ref: "step:7".to_owned(),
+                observed_at_step: 7,
+                timestamp_ms: 2_400,
+            },
+            2_400,
+        );
+        s.register_identity(
+            IdentityScope {
+                id: "role:admin".to_owned(),
+                label: "admin".to_owned(),
+                kind: "role".to_owned(),
+                discovered_at_step: 8,
+                ephemeral: false,
+                stale: false,
+            },
+            2_500,
+        );
+        assert!(
+            !s.frontier.iter().any(|e| e.surface.contains("127.0.0.1:17070")),
+            "tunnel AccessDenied must never reopen loopback into frontier: {:?}",
+            s.frontier
+        );
+        assert!(
+            s.frontier.iter().any(|e| {
+                e.surface == "http://10.89.31.15:7070/vault"
+                    && e.condition == "auth:role:admin"
+                    && e.status == FrontierStatus::Reopened
+            }),
+            "tunnel AccessDenied must reopen canonical remote surface: {:?}",
+            s.frontier
+        );
+
+        // Retroactive tunnel registration migrates pre-existing loopback observations & Reopened
+        // entries onto canonical remote targets, and `reopen_surface` maps/filters local tunnels.
+        s.record_observation(
+            ScopedObservation {
+                surface: "tcp://127.0.0.1:1445".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "transport:smb".to_owned(),
+                outcome_code: None,
+                outcome_class: OutcomeClass::AccessDenied,
+                raw_evidence_ref: "step:71".to_owned(),
+                observed_at_step: 71,
+                timestamp_ms: 2_600,
+            },
+            2_600,
+        );
+        s.register_local_tunnel("127.0.0.1:1445", Some("10.103.20.10:445"));
+        s.register_local_tunnel("127.0.0.1:1080", None);
+        assert!(
+            !s.observations.iter().any(|o| o.surface == "tcp://127.0.0.1:1445"),
+            "register_local_tunnel must retroactively rewrite loopback observations"
+        );
+        assert!(
+            s.observations
+                .iter()
+                .any(|o| o.surface == "tcp://primary:445" && o.outcome_class == OutcomeClass::AccessDenied)
+        );
+        assert!(
+            !s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:1445"),
+            "register_local_tunnel must retroactively migrate Reopened loopback entries"
+        );
+        assert!(!s.reopen_surface("tcp://127.0.0.1:1080", 95, 2_700));
+        assert!(s.reopen_surface("tcp://127.0.0.1:1445", 95, 2_700));
+        assert!(!s.frontier.iter().any(|e| e.surface == "tcp://127.0.0.1:1445"));
+        assert!(
+            s.frontier
+                .iter()
+                .any(|e| e.surface == "tcp://primary:445" && e.status == FrontierStatus::Reopened)
+        );
+
+        // Malformed identities (trailing backslash / empty username) must be rejected.
+        for bad in [
+            "cred:forestb.local\\",
+            "cred:forestb.local/",
+            "krb5:@forestb.local",
+            "krb5:ops@",
+            "cred:",
+        ] {
+            assert!(
+                !s.register_identity(
+                    IdentityScope {
+                        id: bad.to_owned(),
+                        label: bad.to_owned(),
+                        kind: "credential".to_owned(),
+                        discovered_at_step: 90,
+                        ephemeral: false,
+                        stale: false,
+                    },
+                    2_800,
+                ),
+                "malformed identity {bad:?} must be rejected"
+            );
+        }
+        assert!(s.register_identity(
+            IdentityScope {
+                id: "cred:forestb.local\\alice".to_owned(),
+                label: "forestb.local\\alice".to_owned(),
+                kind: "credential".to_owned(),
+                discovered_at_step: 91,
+                ephemeral: false,
+                stale: false,
+            },
+            2_900,
+        ));
+        assert!(
+            !s.frontier.iter().any(|e| e.surface.contains("127.0.0.1:")),
+            "registering new identity must never produce Reopened 127.0.0.1 tunnel entries: {:?}",
+            s.frontier
+        );
+    });
+}

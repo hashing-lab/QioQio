@@ -714,8 +714,8 @@ pub async fn handle_before_model_classified(
         }
     }
 
-    // Priority 3: Step-based stagnation damping nudge with exponential backoff when the
-    // prioritized frontier snapshot has not changed since the previous nudge.
+    // Priority 3: Step-based stagnation damping nudge with exponential backoff, low-specificity
+    // transport throttling, and batch-level deduplication when the open frontier is unchanged.
     let effective_base_nudge = min_stagnation_nudge_override
         .map_or(config.stagnation_steps_nudge, |ov| {
             config.stagnation_steps_nudge.max(ov)
@@ -724,30 +724,54 @@ pub async fn handle_before_model_classified(
         let stag = state.telemetry.stagnation_steps;
         let last_nudged = shared.last_nudged_stagnation_step.load(Ordering::Acquire);
         let top = state.prioritized_open_frontier(5);
+        let has_open_frontier = !top.is_empty();
+        let is_low_spec_only =
+            has_open_frontier && top.iter().all(|e| is_low_specificity_transport_entry(e));
         let frontier_hash = hash_open_frontier(&top);
-        let repeat_count = shared.nudge_same_frontier_count(&frontier_hash);
+        let same_streak = shared.nudge_same_frontier_count(&frontier_hash);
+        let batch_history = if has_open_frontier {
+            shared.nudge_frontier_history_count(&frontier_hash)
+        } else {
+            0
+        };
+        if is_low_spec_only && batch_history >= 2 {
+            return None;
+        }
+        if has_open_frontier && batch_history >= 3 {
+            return None;
+        }
+        let low_spec_streak = if is_low_spec_only {
+            shared.consecutive_low_spec_nudge_count()
+        } else {
+            0
+        };
+        let repeat_count = same_streak.max(batch_history).max(low_spec_streak);
         let phase_mult = match state.telemetry.work_phase {
             Some(WorkPhase::AuthoringTest | WorkPhase::DebuggingExecution) => 2usize,
             _ => 1usize,
         };
-        let required_gap = effective_base_nudge
+        let surface_mult = if is_low_spec_only { 2usize } else { 1usize };
+        let base_threshold = effective_base_nudge
             .saturating_mul(phase_mult)
-            .saturating_mul(1usize << repeat_count.min(4));
-        if stag < effective_base_nudge.saturating_mul(phase_mult)
-            || stag < last_nudged.saturating_add(required_gap)
-        {
+            .saturating_mul(surface_mult);
+        let required_gap = base_threshold.saturating_mul(1usize << repeat_count.min(4));
+        if stag < base_threshold || stag < last_nudged.saturating_add(required_gap) {
             return None;
         }
         Some((
             stag,
             repeat_count,
             frontier_hash,
+            has_open_frontier,
+            is_low_spec_only,
             build_stagnation_nudge(state, repeat_count),
         ))
     });
 
-    if let Some((stag, repeat_count, frontier_hash, mut msg)) = nudge_msg {
-        shared.record_nudge_emitted(stag, frontier_hash);
+    if let Some((stag, repeat_count, frontier_hash, has_open_frontier, is_low_spec_only, mut msg)) =
+        nudge_msg
+    {
+        shared.record_nudge_emitted(stag, frontier_hash, has_open_frontier, is_low_spec_only);
         append_fact_guidance(&mut msg, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
         let clipped = clip_chars(&msg, config.max_nudge_chars);
         model_ctx
@@ -911,13 +935,24 @@ fn append_primary_alias_note(out: &mut String, primary_hosts: &[String]) {
     }
 }
 
+fn is_low_specificity_transport_entry(entry: &super::state::FrontierEntry) -> bool {
+    entry.status == FrontierStatus::Unexplored
+        && (entry.surface.starts_with("tcp://")
+            || (entry.priority < 70 && entry.condition.starts_with("transport:")))
+}
+
 fn hash_open_frontier(top: &[&super::state::FrontierEntry]) -> String {
     let mut raw = String::new();
     for e in top {
         let _ = writeln!(
             raw,
-            "{}|{}|{}|{:?}",
-            e.surface, e.condition, e.vantage, e.status
+            "{}|{}|{}|{:?}|{}|{}",
+            e.surface,
+            e.condition,
+            e.vantage,
+            e.status,
+            e.reopen_count,
+            e.reopened_by_identity.as_deref().unwrap_or("")
         );
     }
     fnv1a_hex(raw.as_bytes())

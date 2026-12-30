@@ -2,9 +2,9 @@
 //!
 //! 100% domain-agnostic core: tracks action fingerprints, consumes `$QIOQIO_FRONTIER_SINK`
 //! JSONL incrementally via byte cursor, captures bounded raw evidence slices (`<= 12` entries),
-//! and invokes `cyber_extractor` strictly when `ExtractorMode::Cyber` is configured.
+//! and invokes pluggable [`ObservationExtractor`] adapters synchronously within the state commit.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -15,7 +15,6 @@ use qioqio_core::{ToolCallSpec, ToolContext, ToolOutput, canonical_json_string, 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use super::cyber_extractor;
 use super::state::{
     FrontierStatus, IdentityScope, OutcomeClass, RadixSharedState, ReopenTrigger,
     ScopedObservation, is_code_surface_ref, is_ephemeral_identity, normalize_vantage,
@@ -189,12 +188,34 @@ pub struct ExtractedSignals {
     pub identities: Vec<NewIdentitySignal>,
     pub observations: Vec<ObservedOutcome>,
     pub reopens: Vec<ReopenSignal>,
+    pub local_tunnels: BTreeMap<String, Option<String>>,
     pub verified_assets: Vec<String>,
     pub recall_cues: Vec<String>,
     pub reported_verified_goals: Option<usize>,
     pub reported_target_goals: Option<usize>,
     pub goal_rejected_count: u32,
     pub all_solved: bool,
+}
+
+/// Read-only snapshot passed to pluggable Layer-1 [`ObservationExtractor`] adapters.
+pub struct ExtractionContext<'a> {
+    pub tool_name: &'a str,
+    pub args: &'a Value,
+    pub output: &'a str,
+    pub is_error: bool,
+    pub known_identities: &'a [IdentityScope],
+    pub known_tunnels: &'a BTreeMap<String, Option<String>>,
+    pub step: usize,
+}
+
+/// Narrow, domain-pluggable Layer-1 `0ms` observation extractor owned by `RadixControlPlugin`.
+///
+/// Runs synchronously inside `observe_tool_call` before the single-transaction `RadixState`
+/// commit, so it propagates uniformly across Native `wrap_tool_call`, ACP `observe_external_tool`,
+/// and `clone_for_subagent()` without hook-order races or double persistence.
+pub trait ObservationExtractor: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn extract(&self, ctx: &ExtractionContext<'_>) -> ExtractedSignals;
 }
 
 pub fn bounded_utf8_prefix(s: &str, max_bytes: usize) -> &str {
@@ -230,6 +251,7 @@ pub fn observe_tool_call(
     shared: &Arc<RadixSharedState>,
     sink_cursors: &Arc<StdMutex<HashMap<PathBuf, u64>>>,
     extractor_mode: ExtractorMode,
+    extractors: &[Arc<dyn ObservationExtractor>],
     config_sink_path: Option<&PathBuf>,
     is_subagent: bool,
     tool_ctx: &ToolContext,
@@ -252,12 +274,26 @@ pub fn observe_tool_call(
 
     let is_research_tool = call.name.starts_with("fact_")
         || matches!(call.name.as_str(), "web_search" | "web_fetch");
-    if extractor_mode == ExtractorMode::Cyber && !is_research_tool {
-        let (known_identities, step) = shared.read_state(|s| (s.identities.clone(), s.telemetry.total_steps + 1));
-        let cyber = cyber_extractor::extract_cyber_signals(
-            &call.name, &call.arguments, snippet, output.is_error, &known_identities, step,
-        );
-        merge_signals(&mut signals, cyber);
+    if !extractors.is_empty() && !is_research_tool {
+        let (known_identities, known_tunnels, step) = shared.read_state(|s| {
+            (
+                s.identities.clone(),
+                s.local_tunnels.clone(),
+                s.telemetry.total_steps + 1,
+            )
+        });
+        let ext_ctx = ExtractionContext {
+            tool_name: &call.name,
+            args: &call.arguments,
+            output: snippet,
+            is_error: output.is_error,
+            known_identities: &known_identities,
+            known_tunnels: &known_tunnels,
+            step,
+        };
+        for extractor in extractors {
+            merge_signals(&mut signals, extractor.extract(&ext_ctx));
+        }
     }
 
     if let Some(sink_path) = resolve_sink_path(tool_ctx, config_sink_path) {
@@ -288,6 +324,9 @@ pub fn observe_tool_call(
         let evidence_ref = format!("step:{current_step}:{}", call.call_id);
         let mut traces = Vec::new();
 
+        for (local_hp, remote_hp) in &signals.local_tunnels {
+            state.register_local_tunnel(local_hp, remote_hp.as_deref());
+        }
         for ident in &signals.identities {
             let ephemeral = is_ephemeral_identity(&ident.id, &ident.kind);
             state.register_identity(
@@ -408,8 +447,8 @@ pub fn observe_tool_call(
     }
 
     shared.unmapped_steps.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-    let args_preview = clip_chars(&canonical_json_string(&call.arguments), 240);
-    let out_preview = clip_chars(snippet, 640);
+    let args_preview = clip_chars(&canonical_json_string(&call.arguments), 360);
+    let out_preview = clip_chars(snippet, 560);
     shared.push_raw_slice(format!(
         "[step {step_num} tool={} err={}] args={} => {}",
         call.name, output.is_error, args_preview, out_preview
@@ -720,6 +759,18 @@ fn merge_signals(dst: &mut ExtractedSignals, src: ExtractedSignals) {
     dst.identities.extend(src.identities);
     dst.observations.extend(src.observations);
     dst.reopens.extend(src.reopens);
+    for (local_hp, remote_hp) in src.local_tunnels {
+        match dst.local_tunnels.get_mut(&local_hp) {
+            Some(existing) => {
+                if remote_hp.is_some() {
+                    *existing = remote_hp;
+                }
+            }
+            None => {
+                dst.local_tunnels.insert(local_hp, remote_hp);
+            }
+        }
+    }
     dst.verified_assets.extend(src.verified_assets);
     dst.recall_cues.extend(src.recall_cues);
     if let Some(g) = src.reported_verified_goals {
