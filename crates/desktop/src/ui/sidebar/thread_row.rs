@@ -8,12 +8,14 @@ use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 
 const THREAD_DETAILS_HOVER_DELAY: Duration = Duration::from_millis(950);
 
-pub(crate) fn format_sidebar_age(last_activity_ms: i64, raw: &str, locale: Locale) -> SharedString {
+/// Compact sidebar timestamp strictly in compact English (`now`, `25m`, `3h`, `1d`, `8d`)
+/// across all UI locales so narrow sidebar rows stay uniform and preserve title width.
+pub(crate) fn format_sidebar_age(last_activity_ms: i64, raw: &str, _locale: Locale) -> SharedString {
     if last_activity_ms > 0 {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let secs = ((now_ms - last_activity_ms).max(0)) / 1000;
         if secs < 60 {
-            return tr(locale, "now", "刚刚").into();
+            return "now".into();
         }
         let mins = secs / 60;
         if mins < 60 {
@@ -24,15 +26,12 @@ pub(crate) fn format_sidebar_age(last_activity_ms: i64, raw: &str, locale: Local
             return format!("{hours}h").into();
         }
         let days = hours / 24;
-        if days == 1 {
-            return tr(locale, "1d", "昨天").into();
-        }
         return format!("{days}d").into();
     }
     let trimmed = raw.trim();
     match trimmed.to_ascii_lowercase().as_str() {
-        "" | "now" | "just now" | "刚刚" => tr(locale, "now", "刚刚").into(),
-        "yesterday" | "昨天" => tr(locale, "1d", "昨天").into(),
+        "" | "now" | "just now" | "刚刚" => "now".into(),
+        "yesterday" | "昨天" => "1d".into(),
         _ => trimmed.to_owned().into(),
     }
 }
@@ -98,6 +97,7 @@ pub(super) fn render_orca_thread_row(
     reduce_motion: bool,
     rows: &SidebarRows,
     thread: &Thread,
+    disambiguated_title: Option<&str>,
     agent_backend: AgentBackend,
     project: Option<&Project>,
     is_active: bool,
@@ -197,7 +197,7 @@ pub(super) fn render_orca_thread_row(
     let age_tooltip = format_tooltip_age(thread.last_activity_ms, &thread.updated_at, locale);
     let proj_name = project
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| tr(locale, "workspace", "工作区").into());
+        .unwrap_or_else(|| tr(locale, "General", "普通会话").into());
     let strategy = thread.workspace_strategy.short_badge_for(locale);
     let diff_hint = if thread.diff_added > 0 || thread.diff_removed > 0 {
         format!(" · +{} -{}", thread.diff_added, thread.diff_removed)
@@ -435,7 +435,7 @@ pub(super) fn render_orca_thread_row(
                                     pop_retitle.update(cx, |p, cx| p.dismiss(window, cx));
                                 })
                                 .child(
-                                    Icon::new(LucideIcon::Sparkles)
+                                    Icon::new(LucideIcon::RefreshCw)
                                         .size(pal_more.icon(14.0))
                                         .text_color(pal_more.text_secondary),
                                 )
@@ -443,7 +443,7 @@ pub(super) fn render_orca_thread_row(
                                     div()
                                         .text_size(pal_more.fonts.xs)
                                         .text_color(pal_more.text_primary)
-                                        .child(tr(locale, "Regenerate title", "AI 重新命名")),
+                                        .child(tr(locale, "Regenerate title", "重新生成标题")),
                                 )
                                 .test_support(),
                         )
@@ -633,8 +633,146 @@ pub(super) fn render_orca_thread_row(
         )
     });
 
+    let hover_actions = h_flex()
+        .items_center()
+        .justify_end()
+        .gap(px(2.0))
+        .child(
+            div()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    row_icon_button(
+                        ElementId::Name(format!("wb-archive-{prefix}-{}", thread.id).into()),
+                        if is_archived {
+                            LucideIcon::ArchiveRestore
+                        } else {
+                            LucideIcon::Archive
+                        },
+                        ControlSize::Compact,
+                        palette,
+                        cx,
+                    )
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .tooltip(if is_archived {
+                        tr(locale, "Unarchive", "取消归档")
+                    } else {
+                        tr(locale, "Archive", "归档")
+                    })
+                    .on_click(move |_, window, cx| {
+                        if is_archived {
+                            st_archive_btn.update(cx, |s, cx| {
+                                s.store.unarchive_thread(&tid_archive_btn);
+                                cx.notify();
+                            });
+                        } else {
+                            request_thread_action(
+                                &st_archive_btn,
+                                &tid_archive_btn,
+                                ThreadAction::Archive,
+                                pal_more,
+                                window,
+                                cx,
+                            );
+                        }
+                    }),
+                ),
+        )
+        .child(more_popover);
+
+    let age_label = div()
+        .id(ElementId::Name(format!("wb-age-{prefix}-{}", thread.id).into()))
+        .whitespace_nowrap()
+        .text_size(palette.fonts.micro)
+        .text_color(palette.text_muted.opacity(0.75))
+        .child(age_display)
+        .test_support();
+
+    let overlay_bg = if is_active || is_multi_selected {
+        palette.bg_row_active
+    } else {
+        palette.bg_row_hover
+    };
+
+    // Idle/completed rows size their resting right slot strictly to the compact age width (reclaiming
+    // ~20px for titles) and reveal `[Archive] [···]` in an opaque hover overlay flush on the right.
+    // Active/attention/error rows preserve a steady `[dot] + [46px swap slot]` so the status badge
+    // never shifts or collides with hover actions.
+    let (right_slot, idle_hover_overlay): (AnyElement, Option<AnyElement>) =
+        if let Some(dot) = status_dot {
+            let slot = h_flex()
+                .w(px(right_slot_w))
+                .h(px(24.0))
+                .flex_shrink_0()
+                .items_center()
+                .justify_end()
+                .gap(px(4.0))
+                .child(dot)
+                .child(
+                    div()
+                        .relative()
+                        .w(px(age_slot_w))
+                        .h(px(24.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .child(
+                            div()
+                                .w_full()
+                                .group_hover(row_group.clone(), |s| s.opacity(0.0))
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .child(age_label),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_end()
+                                .opacity(0.0)
+                                .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                                .child(hover_actions),
+                        ),
+                )
+                .into_any_element();
+            (slot, None)
+        } else {
+            let slot = div()
+                .h(px(24.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
+                .group_hover(row_group.clone(), |s| s.opacity(0.0))
+                .child(age_label)
+                .into_any_element();
+            let overlay = h_flex()
+                .absolute()
+                .right(px(6.0))
+                .top_0()
+                .bottom_0()
+                .pl(px(10.0))
+                .pr(px(4.0))
+                .rounded_r(palette.controls.radius_md)
+                .items_center()
+                .justify_end()
+                .bg(overlay_bg)
+                .opacity(0.0)
+                .group_hover(row_group.clone(), |s| s.opacity(1.0))
+                .child(hover_actions)
+                .into_any_element();
+            (slot, Some(overlay))
+        };
+
     h_flex()
         .id(ElementId::Name(format!("wb-card-{prefix}-{}", thread.id).into()))
+        .relative()
         .role(gpui_kit::Role::ListItem)
         .aria_label(title_copy.clone())
         .aria_description(format!("{agent_name} · {status_label}"))
@@ -645,8 +783,8 @@ pub(super) fn render_orca_thread_row(
         .min_w_0()
         .h(px(row_h))
         .overflow_hidden()
-        .pl(if indented { px(28.0) } else { px(8.0) })
-        .pr(px(8.0))
+        .pl(if indented { px(31.0) } else { px(10.0) })
+        .pr(px(10.0))
         .py(px(4.0))
         .gap_1p5()
         .items_center()
@@ -718,10 +856,15 @@ pub(super) fn render_orca_thread_row(
                         }
                         .into_any_element()
                     } else {
-                        let title = crate::domain::normalize_single_line_title(
+                        let raw_title = crate::domain::normalize_single_line_title(
                             thread.display_title(locale),
                             96,
                         );
+                        let (is_scheduled_prefix, stripped) =
+                            super::title_elide::split_schedule_prefix(&raw_title);
+                        let title = disambiguated_title
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| stripped.to_owned());
                         let title_el = optical_text_align(
                             div()
                                 .flex_1()
@@ -747,39 +890,45 @@ pub(super) fn render_orca_thread_row(
                             palette,
                         )
                         .child(title);
-                        if is_room_thread {
+                        if is_room_thread || is_scheduled_prefix {
                             h_flex()
                                 .w_full()
                                 .min_w_0()
                                 .items_center()
                                 .gap_1()
+                                .when(is_scheduled_prefix, |row| {
+                                    row.child(
+                                        Icon::new(LucideIcon::CalendarClock)
+                                            .size(palette.icon(11.5))
+                                            .text_color(palette.text_muted.opacity(0.75))
+                                            .flex_shrink_0(),
+                                    )
+                                })
                                 .child(title_el)
-                                .child(
-                                    h_flex()
-                                        .id(ElementId::Name(
-                                            format!("wb-room-count-{prefix}-{}", thread.id).into(),
-                                        ))
-                                        .flex_shrink_0()
-                                        .items_center()
-                                        .gap(px(2.0))
-                                        .px_1()
-                                        .py(px(0.5))
-                                        .rounded_full()
-                                        .bg(palette.accent_soft)
-                                        .child(
-                                            Icon::new(LucideIcon::Users)
-                                                .size(palette.icon(9.5))
-                                                .text_color(palette.accent),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.micro)
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(palette.accent)
-                                                .child(room_member_count.to_string()),
-                                        )
-                                        .test_support(),
-                                )
+                                .when(is_room_thread, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .id(ElementId::Name(
+                                                format!("wb-room-count-{prefix}-{}", thread.id).into(),
+                                            ))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(2.0))
+                                            .child(
+                                                Icon::new(LucideIcon::Users)
+                                                    .size(palette.icon(10.0))
+                                                    .text_color(palette.text_muted.opacity(0.8)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fonts.micro)
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.text_muted.opacity(0.8))
+                                                    .child(room_member_count.to_string()),
+                                            )
+                                            .test_support(),
+                                    )
+                                })
                                 .into_any_element()
                         } else {
                             title_el.w_full().into_any_element()
@@ -790,9 +939,9 @@ pub(super) fn render_orca_thread_row(
                     col.child(
                         div()
                             .w_full()
-                            .text_size(palette.fs(10.5))
+                            .text_size(palette.fonts.micro)
                             .line_height(gpui_kit::relative(1.22))
-                            .text_color(palette.text_muted)
+                            .text_color(palette.text_muted.opacity(0.8))
                             .whitespace_nowrap()
                             .truncate()
                             .child(proj_name),
@@ -803,7 +952,7 @@ pub(super) fn render_orca_thread_row(
             row.child(
                 div()
                     .id(ElementId::Name(format!("wb-multi-selected-{prefix}-{}", thread.id).into()))
-                    .w(px(right_slot_w))
+                    .w(px(24.0))
                     .h(px(24.0))
                     .flex_shrink_0()
                     .flex()
@@ -814,98 +963,10 @@ pub(super) fn render_orca_thread_row(
                     .test_support(),
             )
         })
-        // Right scaled slot: Plan B — zero static Agent icons; idle rows show clean [Age],
-        // active/waiting/error rows show [Status dot] + [Age], and hover swaps ONLY the age cell
-        // in-place to [Quick Archive/Restore] + [···] without hiding the status indicator.
-        .when(!is_multi_selected, |row| row.child(
-            h_flex()
-                .w(px(right_slot_w))
-                .h(px(24.0))
-                .flex_shrink_0()
-                .items_center()
-                .justify_end()
-                .gap(px(4.0))
-                .when_some(status_dot, gpui_kit::ParentElement::child)
-                .child(
-                    div()
-                        .relative()
-                        .w(px(age_slot_w))
-                        .h(px(24.0))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(
-                            div()
-                                .w_full()
-                                .group_hover(row_group.clone(), |s| s.opacity(0.0))
-                                .flex()
-                                .items_center()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!("wb-age-{prefix}-{}", thread.id).into(),
-                                        ))
-                                        .max_w_full()
-                                        .truncate()
-                                        .text_size(palette.fs(11.0))
-                                        .text_color(palette.text_muted)
-                                        .child(age_display)
-                                        .test_support(),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .absolute()
-                                .inset_0()
-                                .items_center()
-                                .justify_end()
-                                .gap(px(2.0))
-                                .opacity(0.0)
-                                .group_hover(row_group, |s| s.opacity(1.0))
-                                .child(
-                                    div()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .child(
-                                            row_icon_button(
-                                                ElementId::Name(
-                                                    format!("wb-archive-{prefix}-{}", thread.id).into(),
-                                                ),
-                                                if is_archived {
-                                                    LucideIcon::ArchiveRestore
-                                                } else {
-                                                    LucideIcon::Archive
-                                                },
-                                                ControlSize::Compact,
-                                                palette,
-                                                cx,
-                                            )
-                                            .w(px(22.0))
-                                            .h(px(22.0))
-                                            .tooltip(if is_archived {
-                                                tr(locale, "Unarchive", "取消归档")
-                                            } else {
-                                                tr(locale, "Archive", "归档")
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                if is_archived {
-                                                    st_archive_btn.update(cx, |s, cx| {
-                                                        s.store.unarchive_thread(&tid_archive_btn);
-                                                        cx.notify();
-                                                    });
-                                                } else {
-                                                    request_thread_action(&st_archive_btn, &tid_archive_btn, ThreadAction::Archive, pal_more, window, cx);
-                                                }
-                                            }),
-                                        ),
-                                )
-                                .child(more_popover),
-                        ),
-                ),
-        ))
+        .when(!is_multi_selected, |row| {
+            row.child(right_slot)
+                .when_some(idle_hover_overlay, gpui_kit::ParentElement::child)
+        })
         .test_support()
         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();

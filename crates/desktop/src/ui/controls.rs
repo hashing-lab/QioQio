@@ -251,6 +251,58 @@ pub fn toolbar_select_trigger(
     max_w: Option<Pixels>,
     palette: &DesktopPalette,
 ) -> Button {
+    toolbar_trigger_with_indicator(
+        id,
+        leading,
+        label,
+        trailing,
+        LucideIcon::ChevronDown,
+        tint_bg,
+        text_color,
+        max_w,
+        palette,
+    )
+}
+
+/// Borderless Ghost toolbar Filter/Picker trigger using a double-chevron indicator (`ChevronsUpDown`)
+/// to distinguish dropdown filters from section collapse arrows.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn toolbar_filter_trigger(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    tint_bg: Option<Hsla>,
+    text_color: Hsla,
+    max_w: Option<Pixels>,
+    palette: &DesktopPalette,
+) -> Button {
+    toolbar_trigger_with_indicator(
+        id,
+        leading,
+        label,
+        trailing,
+        LucideIcon::ChevronsUpDown,
+        tint_bg,
+        text_color,
+        max_w,
+        palette,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_trigger_with_indicator(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    trailing: Option<AnyElement>,
+    indicator: LucideIcon,
+    tint_bg: Option<Hsla>,
+    text_color: Hsla,
+    max_w: Option<Pixels>,
+    palette: &DesktopPalette,
+) -> Button {
     let m = palette.controls;
     let label_str: SharedString = label.into();
     let inner = h_flex()
@@ -275,7 +327,7 @@ pub fn toolbar_select_trigger(
         )
         .when_some(trailing, gpui_kit::ParentElement::child)
         .child(
-            Icon::new(LucideIcon::ChevronDown)
+            Icon::new(indicator)
                 .size(m.chevron_sz)
                 .text_color(palette.text_muted),
         );

@@ -6392,7 +6392,7 @@ fn ui_settings_sidebar_toggles_have_localized_accessible_names(cx: &mut TestAppC
     let ui = UiDriver::launch_empty_thread(cx);
     ui.click(cx, "rail-mode-Settings");
     for (language, hide, show) in [
-        (LanguagePreference::EnUs, "Hide Sidebar", "Show Sidebar"),
+        (LanguagePreference::EnUs, "Hide sidebar", "Show sidebar"),
         (LanguagePreference::ZhCn, "隐藏侧边栏", "显示侧边栏"),
     ] {
         ui.store_update(cx, |s| s.set_language(language));

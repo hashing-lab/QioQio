@@ -44,9 +44,10 @@ pub(super) fn render_project_section_bar(
     let st_proj_menu = app_state.clone();
     let pal_pop = *palette;
 
-    let trigger_label = active_project_filter
+    let active_project = active_project_filter
         .as_deref()
-        .and_then(|pid| find_project(projects, pid))
+        .and_then(|pid| find_project(projects, pid));
+    let trigger_label = active_project
         .map(|p| p.name.clone())
         .unwrap_or_else(|| tr(locale, "Projects", "项目").to_owned());
 
@@ -54,25 +55,23 @@ pub(super) fn render_project_section_bar(
         .placement(Placement::Bottom)
         .align(Align::Start)
         .offset(px(6.0))
-        .trigger(toolbar_select_trigger(
-            "sb-project-filter",
-            active_project_filter.as_ref().map(|_| {
-                Icon::new(LucideIcon::Folder)
-                    .size(palette.controls.icon_sm)
-                    .text_color(palette.text_secondary)
-                    .into_any_element()
-            }),
-            trigger_label,
-            None,
-            None,
-            if active_project_filter.is_some() {
-                palette.text_primary
-            } else {
-                palette.text_muted
-            },
-            Some(px(164.0)),
-            palette,
-        ))
+        .trigger(
+            toolbar_filter_trigger(
+                "sb-project-filter",
+                active_project.map(|p| project_folder_icon(false, p.is_remote(), palette)),
+                trigger_label,
+                None,
+                None,
+                if active_project_filter.is_some() {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                },
+                Some(px(164.0)),
+                palette,
+            )
+            .px_2p5(),
+        )
         .content(move |_, _, cx| {
             let pop = cx.entity();
             let st_all = st_proj_menu.clone();
@@ -118,7 +117,7 @@ pub(super) fn render_project_section_bar(
                                 let count = counts_map.get(&pid).copied().unwrap_or(0);
                                 select_menu_row(
                                     ElementId::Name(format!("sb-proj-opt-{pid}").into()),
-                                    Some(project_folder_icon(false, &pal_pop).into_any_element()),
+                                    Some(project_folder_icon(false, proj.is_remote(), &pal_pop)),
                                     proj.name.clone(),
                                     Some(count.to_string().into()),
                                     is_sel,
@@ -242,6 +241,7 @@ pub(super) fn render_project_section_bar(
                 ControlSize::Compact,
                 palette,
             )
+            .text_color(palette.text_muted)
             .tooltip(tr(locale, "Organize & sort", "整理与排序")),
         )
         .content(move |_, _, cx| {
@@ -368,6 +368,7 @@ pub(super) fn render_project_section_bar(
                 ControlSize::Compact,
                 palette,
             )
+            .text_color(palette.text_muted)
             .tooltip(tr(
                 locale,
                 "New general chat or add project",
@@ -399,8 +400,8 @@ pub(super) fn render_project_section_bar(
                             tr(locale, "New general chat", "新建普通会话"),
                             Some(tr(
                                 locale,
-                                "No fixed project — allocates a clean per-session directory (~/.qioqio/workspaces/)",
-                                "不挂载固定项目，自动分配独立干净会话目录 (~/.qioqio/workspaces/)",
+                                "Start a chat without attaching a project folder.",
+                                "不关联固定项目，直接开始新对话。",
                             )),
                             &pal_add,
                             move |window, cx| {
@@ -453,7 +454,7 @@ pub(super) fn render_project_section_bar(
                         .child(add_project_menu_row(
                             "sb-add-proj-ssh",
                             LucideIcon::Terminal,
-                            tr(locale, "Open remote SSH…", "SSH 打开远程文件夹…"),
+                            tr(locale, "Open SSH folder…", "打开远程 SSH 目录…"),
                             None,
                             &pal_add,
                             move |window, cx| {
@@ -488,8 +489,7 @@ pub(super) fn render_project_section_bar(
 
     h_flex()
         .px_0()
-        .pt_1()
-        .pb_0p5()
+        .pr_1p5()
         .items_center()
         .justify_between()
         .child(proj_popover)
@@ -574,6 +574,7 @@ pub(super) fn render_project_grouped_threads(
 
     if !use_project_groups {
         let show_subtitle = active_project_filter.is_none();
+        let disambiguated = disambiguate_sibling_titles(&sorted_recent, false, locale, palette);
         return v_flex()
             .id("sb-group-recent")
             .gap(px(1.5))
@@ -594,6 +595,7 @@ pub(super) fn render_project_grouped_threads(
                     cx.reduce_motion(),
                     rows,
                     thread,
+                    disambiguated.get(&thread.id).map(String::as_str),
                     store.thread_agent_backend(&thread.id),
                     find_project(projects, &thread.project_id),
                     active_thread_id == Some(thread.id.as_str()),
@@ -651,7 +653,7 @@ pub(super) fn render_project_grouped_threads(
 
     v_flex()
         .id("sb-group-recent")
-        .gap(px(6.0))
+        .gap(px(4.0))
         .children(ordered_projects.into_iter().map(|(_, proj)| {
             let proj_threads = threads_by_proj
                 .remove(proj.id.as_str())
@@ -709,8 +711,8 @@ pub(super) fn render_project_grouped_threads(
                         .cursor_pointer()
                         .w_full()
                         .min_w_0()
-                        .h(palette.controls.default_h)
-                        .px_2()
+                        .h(px(30.0).max(palette.controls.compact_h))
+                        .px_2p5()
                         .gap_2()
                         .items_center()
                         .rounded(palette.controls.radius_md)
@@ -835,22 +837,7 @@ pub(super) fn render_project_grouped_threads(
                                 });
                             open_context_menu(&st_ctx, ev.position, menu, window, cx);
                         })
-                        .child(project_folder_icon(!proj.collapsed, palette))
-                        .when(proj.is_remote(), |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1()
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_surface)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
-                                    .text_size(palette.fonts.micro)
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(palette.accent)
-                                    .child("SSH"),
-                            )
-                        })
+                        .child(project_folder_icon(!proj.collapsed, proj.is_remote(), palette))
                         .child(
                             inline_label(proj.name.clone(), palette.fonts.sm, palette)
                                 .flex_1()
@@ -869,7 +856,9 @@ pub(super) fn render_project_grouped_threads(
                                 })
                                 .child(
                                     row_icon_button(
-                                        ElementId::Name(format!("sb-proj-new-{}", proj.id).into()),
+                                        ElementId::Name(
+                                            format!("sb-proj-new-{}", proj.id).into(),
+                                        ),
                                         LucideIcon::Plus,
                                         ControlSize::Compact,
                                         palette,
@@ -877,6 +866,7 @@ pub(super) fn render_project_grouped_threads(
                                     )
                                     .w(px(22.0))
                                     .h(px(22.0))
+                                    .text_color(palette.text_muted)
                                     .tooltip(tr(
                                         locale,
                                         "New thread in project",
@@ -896,6 +886,8 @@ pub(super) fn render_project_grouped_threads(
                 )
                 // Indented Threads Under Expanded Project
                 .when(!proj.collapsed, |grp| {
+                    let disambiguated =
+                        disambiguate_sibling_titles(&visible_threads, true, locale, palette);
                     grp.children(visible_threads.into_iter().map(|thread| {
                         render_orca_thread_row(
                             app_state,
@@ -903,6 +895,7 @@ pub(super) fn render_project_grouped_threads(
                             cx.reduce_motion(),
                             rows,
                             thread,
+                            disambiguated.get(&thread.id).map(String::as_str),
                             store.thread_agent_backend(&thread.id),
                             Some(proj),
                             active_thread_id == Some(thread.id.as_str()),
@@ -923,8 +916,8 @@ pub(super) fn render_project_grouped_threads(
                                 .cursor_pointer()
                                 .w_full()
                                 .h(palette.controls.compact_h)
-                                .pl(px(28.0))
-                                .pr(px(8.0))
+                                .pl(px(31.0))
+                                .pr(px(10.0))
                                 .items_center()
                                 .rounded(palette.controls.radius_md)
                                 .hover(|s| s.bg(palette.bg_row_hover))
@@ -938,7 +931,7 @@ pub(super) fn render_project_grouped_threads(
                                 .child(
                                     div()
                                         .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_muted)
+                                        .text_color(palette.text_muted.opacity(0.85))
                                         .child(if is_expanded_list {
                                             tr(locale, "Show less", "收起").to_owned()
                                         } else if hidden_count > 0 {

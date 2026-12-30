@@ -2974,6 +2974,67 @@ fn capture_headless_showcase_screenshots() {
         h_mid.capture_png(&out_dir.join("quick_search_modal_midnight.png"));
     }
 
+    if should_run(&filter, "sidebar_distill_review") {
+        use qioqio_desktop::domain::SessionStatus;
+        let seed_review = |s: &mut DesktopStore| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == "proj-qioqio") {
+                proj.name = "sec-bench".to_owned();
+            }
+            if let Some(proj) = s.projects.iter_mut().find(|p| p.id == "proj-acme") {
+                proj.name = "work".to_owned();
+                proj.remote_host_id = Some("dev@work-box".to_owned());
+            }
+            if let Some(t) = s.threads.iter_mut().find(|t| t.id == "th-daemon-ws") {
+                t.title = "Swerve.fi swUSD 稳定币协议审计 - 复盘".to_owned();
+                t.status = SessionStatus::Error;
+            }
+            let swerve_poc = s.create_thread(
+                Some("proj-qioqio".to_owned()),
+                Some("Swerve.fi swUSD 稳定币协议审计 - PoC".to_owned()),
+            );
+            let sched_ok = s.create_thread(
+                Some("proj-qioqio".to_owned()),
+                Some("[Schedule] pala03_glm5_audit_replay".to_owned()),
+            );
+            let sched_err = s.create_thread(
+                Some("proj-qioqio".to_owned()),
+                Some("[Schedule] pala03_glm5_audit_nightly".to_owned()),
+            );
+            if let Some(t) = s.threads.iter_mut().find(|t| t.id == sched_err) {
+                t.status = SessionStatus::Error;
+            }
+            let _ = (swerve_poc, sched_ok);
+            s.select_thread("th-desktop-ui");
+        };
+
+        for (theme, name) in [
+            (ThemePreference::Light, "light"),
+            (ThemePreference::Dark, "night"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(seed_review);
+            h.capture_png(&out_dir.join(format!("sidebar_distill_{name}_zh.png")));
+            if name == "light" || name == "night" {
+                h.cx.update_window(h.handle, |_, window, cx| {
+                    window.hover("wb-card-pinned-th-merge-queue", cx)
+                })
+                .expect("hover sibling pinned row to compare active vs hover contrast");
+                h.settle_frames();
+                h.capture_png(&out_dir.join(format!("sidebar_distill_{name}_hover_zh.png")));
+            }
+            if name == "light" || name == "midnight" {
+                h.update_store(|s| {
+                    s.primary_mode = PrimaryMode::Settings;
+                    s.settings_tab = SettingsTab::General;
+                });
+                h.capture_png(&out_dir.join(format!("sidebar_distill_settings_{name}_zh.png")));
+            }
+        }
+    }
+
     if should_run(&filter, "agent_status_polish") {
         for (theme, name) in [
             (ThemePreference::QioQioCream, "cream"),

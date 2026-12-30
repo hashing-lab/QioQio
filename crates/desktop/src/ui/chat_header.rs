@@ -198,9 +198,9 @@ pub fn render_chat_header(
     };
     let approx_bar_w = (content_w - left_chrome_w - window_controls_reserve).max(260.0);
     let sb_toggle_tip = if sidebar_open {
-        tr(locale, "Hide Sidebar", "隐藏侧边栏")
+        tr(locale, "Hide sidebar", "隐藏侧边栏")
     } else {
-        tr(locale, "Show Sidebar", "显示侧边栏")
+        tr(locale, "Show sidebar", "显示侧边栏")
     };
     let term_tip = t(locale, UiText::HeaderTerminal);
 
@@ -310,6 +310,7 @@ pub fn render_chat_header(
         PrimaryMode::Assets => None,
     };
 
+    let project_is_remote = store.active_project().is_some_and(crate::domain::Project::is_remote);
     let project_name = store
         .active_project()
         .map(|p| p.name.clone())
@@ -585,7 +586,7 @@ pub fn render_chat_header(
                                     .px_1()
                                     .py_0p5()
                                     .test_support()
-                                    .child(project_folder_icon(false, palette))
+                                    .child(project_folder_icon(false, project_is_remote, palette))
                                     .child(
                                         inline_label(project_name.clone(), palette.fonts.sm, palette)
                                             .min_w_0()

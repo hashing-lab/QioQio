@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+use crate::ui::controls::{ControlSize, ControlTone, control_button, icon_button, inline_label};
 use crate::ui::window_drag::{WindowDragHeader, use_unified_top_titlebar};
 
 struct SettingsNavEntry {
@@ -42,7 +42,7 @@ const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[
     },
     SettingsNavEntry {
         tab: SettingsTab::Skills,
-        icon: LucideIcon::Sparkles,
+        icon: LucideIcon::BookOpen,
         keywords: "skill skills skill.md playbook local workspace gateway $skill 技能 剧本 提示词 本地 网关",
     },
     SettingsNavEntry {
@@ -127,27 +127,15 @@ const SETTINGS_GROUPS: &[SettingsNavGroup] = &[
     },
 ];
 
-/// Reused 264px left sidebar for unified Settings (Preferences, Capabilities [Models / Skill /
-/// MCP / Extensions / Modules], Runtime, Workspace, System) with `← Back`, live search, active
-/// accent bar, and restrained live status indicators.
-fn sidebar_count_pill(count: usize, selected: bool, palette: &DesktopPalette) -> AnyElement {
-    div()
+/// Quiet borderless tabular count aligned on the right edge of Settings navigation rows.
+fn sidebar_count_label(count: usize, selected: bool, palette: &DesktopPalette) -> AnyElement {
+    inline_label(count.to_string(), palette.fonts.micro, palette)
         .flex_shrink_0()
-        .px_1p5()
-        .py(px(1.0))
-        .rounded_full()
-        .bg(if selected {
-            palette.accent_soft
-        } else {
-            palette.bg_surface
-        })
-        .text_size(palette.fonts.micro)
         .text_color(if selected {
             palette.accent
         } else {
-            palette.text_muted
+            palette.text_muted.opacity(0.75)
         })
-        .child(count.to_string())
         .into_any_element()
 }
 
@@ -196,7 +184,7 @@ pub(super) fn render_settings_sidebar(
     let radii = window_corner_radii(window, cx);
     let unified_top = use_unified_top_titlebar();
 
-    let collapse_tooltip = tr(locale, "Hide Sidebar", "隐藏侧边栏");
+    let collapse_tooltip = tr(locale, "Hide sidebar", "隐藏侧边栏");
 
     let st_back = app_state.clone();
     let st_collapse = app_state.clone();
@@ -228,15 +216,31 @@ pub(super) fn render_settings_sidebar(
         }
     }
 
-    let header_left = action_button(
+    let header_left = control_button(
         "rail-mode-Workspace",
-        t(locale, UiText::ActionBack),
         ControlTone::Ghost,
-        ControlSize::Large,
+        ControlSize::Default,
         palette,
     )
     .min_w(px(84.0))
-    .icon(Icon::new(LucideIcon::ArrowLeft).size(palette.controls.icon_md))
+    .px_2p5()
+    .accessibility_label(t(locale, UiText::ActionBack))
+    .child(
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap_2()
+            .child(
+                Icon::new(LucideIcon::ArrowLeft)
+                    .size(palette.controls.icon_sm)
+                    .text_color(palette.text_secondary),
+            )
+            .child(
+                inline_label(t(locale, UiText::ActionBack), palette.fonts.sm, palette)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(palette.text_primary),
+            ),
+    )
     .on_click(move |_, _, cx| {
         st_back.update(cx, |s, cx| {
             let leaving_models = s.store.primary_mode == PrimaryMode::Resources
@@ -279,7 +283,8 @@ pub(super) fn render_settings_sidebar(
             h_flex()
                 .h(px(44.0))
                 .w_full()
-                .px_3p5()
+                .pl_2()
+                .pr_3p5()
                 .items_center()
                 .justify_between()
                 .child(header_left)
@@ -291,7 +296,8 @@ pub(super) fn render_settings_sidebar(
                 .w_full()
                 .flex()
                 .flex_row()
-                .px_3p5()
+                .pl_2()
+                .pr_3p5()
                 .items_center()
                 .justify_between()
                 .child(header_left)
@@ -300,15 +306,15 @@ pub(super) fn render_settings_sidebar(
         })
         .child(
             v_flex()
-                .px_3()
+                .mx_2()
                 .pt_1()
-                .pb_3()
-                .gap_2p5()
+                .pb_2p5()
+                .gap_2()
                 .border_b_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border_subtle.opacity(0.65))
                 .child(
                     div()
-                        .px_1()
+                        .px_2p5()
                         .text_size(palette.fonts.lg)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
@@ -331,10 +337,10 @@ pub(super) fn render_settings_sidebar(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .px_3()
-                .pt_3()
+                .px_2()
+                .pt_2p5()
                 .pb_4()
-                .gap_3()
+                .gap_2p5()
                 .overflow_y_scrollbar()
                 .id("settings-nav-scroll")
                 .when(matched_groups.is_empty(), |col| {
@@ -361,8 +367,8 @@ pub(super) fn render_settings_sidebar(
                             div()
                                 .px_2p5()
                                 .py_1()
-                                .text_size(palette.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_size(palette.fonts.xs)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
                                 .child(group_title),
                         )
@@ -371,13 +377,13 @@ pub(super) fn render_settings_sidebar(
                             let st_tab = app_state.clone();
                             let trailing_badge: Option<AnyElement> = match tab {
                                 SettingsTab::ModelProviders if provider_count > 0 => {
-                                    Some(sidebar_count_pill(provider_count, selected, palette))
+                                    Some(sidebar_count_label(provider_count, selected, palette))
                                 }
                                 SettingsTab::Skills if skill_count > 0 => {
-                                    Some(sidebar_count_pill(skill_count, selected, palette))
+                                    Some(sidebar_count_label(skill_count, selected, palette))
                                 }
                                 SettingsTab::Mcp if mcp_count > 0 => {
-                                    Some(sidebar_count_pill(mcp_count, selected, palette))
+                                    Some(sidebar_count_label(mcp_count, selected, palette))
                                 }
                                 SettingsTab::Environment if env_blocking > 0 || env_warnings > 0 => {
                                     Some(
@@ -458,19 +464,7 @@ pub(super) fn render_settings_sidebar(
                                         .flex_1()
                                         .min_w_0()
                                         .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .w(px(3.0))
-                                                .h(px(14.0))
-                                                .rounded_full()
-                                                .bg(if selected {
-                                                    palette.accent
-                                                } else {
-                                                    gpui_kit::transparent_black()
-                                                }),
-                                        )
+                                        .gap_2p5()
                                         .child(
                                             Icon::new(icon)
                                                 .size(palette.icon(15.0))
@@ -481,7 +475,7 @@ pub(super) fn render_settings_sidebar(
                                                 }),
                                         )
                                         .child(
-                                            inline_label(label, palette.fonts.body, palette)
+                                            inline_label(label, palette.fonts.sm, palette)
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_weight(if selected {

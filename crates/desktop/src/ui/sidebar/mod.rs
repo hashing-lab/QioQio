@@ -20,7 +20,7 @@ use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
     bubble_divider, bubble_menu_row, icon_button, inline_label, optical_text_align,
-    row_icon_button, select_menu_row, style_floating_bubble, toolbar_select_trigger,
+    row_icon_button, select_menu_row, style_floating_bubble, toolbar_filter_trigger,
 };
 use crate::ui::motion;
 use crate::ui::brand_icons::render_brand_wordmark;
@@ -31,22 +31,30 @@ mod project_groups;
 mod settings_sidebar;
 mod thread_context_menu;
 mod thread_row;
+mod title_elide;
 mod visible_rows;
 use visible_rows::SidebarRows;
 pub(crate) use thread_row::format_sidebar_age;
 use project_groups::{render_project_grouped_threads, render_project_section_bar};
 use settings_sidebar::render_settings_sidebar;
 use thread_row::*;
+use title_elide::disambiguate_sibling_titles;
 
-/// Clean folder icon for project headers and breadcrumbs.
-pub fn project_folder_icon(open: bool, palette: &DesktopPalette) -> Icon {
+/// Clean folder icon for project headers, dropdowns, and breadcrumbs.
+/// Remote SSH projects render a two-tone folder with a bottom-right network globe badge.
+pub fn project_folder_icon(open: bool, remote: bool, palette: &DesktopPalette) -> AnyElement {
+    let size_px = palette.icon(14.0);
+    if remote {
+        return crate::ui::brand_icons::render_remote_folder_icon(open, size_px, palette);
+    }
     Icon::new(if open {
         LucideIcon::FolderOpen
     } else {
         LucideIcon::Folder
     })
-    .size(palette.icon(13.5))
-    .text_color(palette.text_secondary)
+    .size(size_px)
+    .text_color(palette.text_muted)
+    .into_any_element()
 }
 
 /// Unified 264px single Sidebar:
@@ -226,7 +234,7 @@ pub fn render_sidebar(
     let hints = crate::ui::shortcut_hints::ShortcutHints::for_window(window);
     let show_shortcuts = hints.primary();
     let search_tooltip = tr(locale, "Search QioQio", "搜索 QioQio");
-    let collapse_tooltip = tr(locale, "Hide Sidebar", "隐藏侧边栏");
+    let collapse_tooltip = tr(locale, "Hide sidebar", "隐藏侧边栏");
     let new_shortcut = crate::ui::shortcut_hints::ShortcutHints::primary_label("N");
     let settings_shortcut = crate::ui::shortcut_hints::ShortcutHints::primary_label(",");
 
@@ -349,10 +357,12 @@ pub fn render_sidebar(
         // Clean Primary Action (New Thread + Search on macOS unified titlebar; Models & Extensions now live in Settings)
         .child(
             v_flex()
-                .px_3()
-                .pt_2()
-                .pb_2p5()
-                .gap_1p5()
+                .mx_2()
+                .pt_1()
+                .pb_2()
+                .gap_0p5()
+                .border_b_1()
+                .border_color(palette.border_subtle.opacity(0.65))
                 .when(unified_top, |nav| {
                     let search_shortcut = crate::ui::shortcut_hints::ShortcutHints::primary_label("K");
                     nav.child(
@@ -361,7 +371,7 @@ pub fn render_sidebar(
                             .cursor_pointer()
                             .w_full()
                             .h(palette.controls.default_h)
-                            .px_3()
+                            .px_2p5()
                             .rounded(palette.controls.radius_md)
                             .items_center()
                             .justify_between()
@@ -406,6 +416,7 @@ pub fn render_sidebar(
                         palette,
                     )
                         .w_full()
+                        .px_2p5()
                         .tab_stop(true)
                         .accessibility_label(t(locale, UiText::SidebarNewThread))
                         .on_click(move |_, _, cx| {
@@ -432,7 +443,7 @@ pub fn render_sidebar(
                                         .gap_2p5()
                                         .child(
                                             Icon::new(LucideIcon::SquarePen)
-                                                .size(palette.icon(15.5))
+                                                .size(palette.icon(15.0))
                                                 .text_color(palette.accent),
                                         )
                                         .child(
@@ -441,7 +452,7 @@ pub fn render_sidebar(
                                                 palette.fonts.sm,
                                                 palette,
                                             )
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(palette.text_primary),
                                         ),
                                 )
@@ -452,46 +463,100 @@ pub fn render_sidebar(
                                 })
                         ),
                 )
-                .child(
-                    crate::ui::controls::control_button("sb-assets", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
+                .child({
+                    let assets_active = active_mode == PrimaryMode::Assets;
+                    crate::ui::controls::control_button(
+                        "sb-assets",
+                        crate::ui::controls::ControlTone::Ghost,
+                        crate::ui::controls::ControlSize::Default,
+                        palette,
+                    )
                     .w_full()
+                    .px_2p5()
                     .accessibility_label(tr(locale, "Assets", "资产"))
-                    .selected(active_mode == PrimaryMode::Assets)
+                    .selected(assets_active)
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
                             .gap_2p5()
-                            .child(Icon::new(LucideIcon::Layers).size(palette.icon(15.5)))
-                            .child(inline_label(
-                                tr(locale, "Assets", "资产"),
-                                palette.fonts.sm,
-                                palette,
-                            )),
+                            .child(
+                                Icon::new(LucideIcon::Layers)
+                                    .size(palette.icon(15.0))
+                                    .text_color(if assets_active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            )
+                            .child(
+                                inline_label(
+                                    tr(locale, "Assets", "资产"),
+                                    palette.fonts.sm,
+                                    palette,
+                                )
+                                .font_weight(if assets_active {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(if assets_active {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                }),
+                            ),
                     )
                     .on_click(move |_, _, cx| {
                         st_assets.update(cx, |s, cx| {
                             s.store.open_assets_explorer(timeline_scroll_y);
                             cx.notify();
                         });
-                    }),
-                )
-                .child(
-                    crate::ui::controls::control_button("sb-schedules", crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Default, palette)
+                    })
+                })
+                .child({
+                    let sched_active = active_mode == PrimaryMode::Schedules;
+                    crate::ui::controls::control_button(
+                        "sb-schedules",
+                        crate::ui::controls::ControlTone::Ghost,
+                        crate::ui::controls::ControlSize::Default,
+                        palette,
+                    )
                     .w_full()
+                    .px_2p5()
                     .accessibility_label(tr(locale, "Schedules", "定时计划"))
-                    .selected(active_mode == PrimaryMode::Schedules)
+                    .selected(sched_active)
                     .child(
                         h_flex()
                             .w_full()
                             .items_center()
                             .gap_2p5()
-                            .child(Icon::new(LucideIcon::CalendarClock).size(palette.icon(15.5)))
-                            .child(inline_label(
-                                tr(locale, "Schedules", "定时计划"),
-                                palette.fonts.sm,
-                                palette,
-                            )),
+                            .child(
+                                Icon::new(LucideIcon::CalendarClock)
+                                    .size(palette.icon(15.0))
+                                    .text_color(if sched_active {
+                                        palette.accent
+                                    } else {
+                                        palette.text_muted
+                                    }),
+                            )
+                            .child(
+                                inline_label(
+                                    tr(locale, "Schedules", "定时计划"),
+                                    palette.fonts.sm,
+                                    palette,
+                                )
+                                .font_weight(if sched_active {
+                                    gpui_kit::FontWeight::MEDIUM
+                                } else {
+                                    gpui_kit::FontWeight::NORMAL
+                                })
+                                .text_color(if sched_active {
+                                    palette.text_primary
+                                } else {
+                                    palette.text_secondary
+                                }),
+                            ),
                     )
                     .on_click(move |_, _, cx| {
                         st_schedules.update(cx, |s, cx| {
@@ -501,8 +566,8 @@ pub fn render_sidebar(
                                 cx.notify();
                             }
                         });
-                    }),
-                )
+                    })
+                })
                 .child({
                     let pal_pop = *palette;
                     let st_more_remote = app_state.clone();
@@ -531,6 +596,7 @@ pub fn render_sidebar(
                                 palette,
                             )
                             .w_full()
+                            .px_2p5()
                             .accessibility_label(tr(locale, "More", "更多"))
                             .selected(remote_modal_open)
                             .child(
@@ -545,13 +611,25 @@ pub fn render_sidebar(
                                             .gap_2p5()
                                             .child(
                                                 Icon::new(LucideIcon::Ellipsis)
-                                                    .size(palette.icon(15.5)),
+                                                    .size(palette.icon(15.0))
+                                                    .text_color(if remote_modal_open {
+                                                        palette.accent
+                                                    } else {
+                                                        palette.text_muted
+                                                    }),
                                             )
-                                            .child(inline_label(
-                                                tr(locale, "More", "更多"),
-                                                palette.fonts.sm,
-                                                palette,
-                                            )),
+                                            .child(
+                                                inline_label(
+                                                    tr(locale, "More", "更多"),
+                                                    palette.fonts.sm,
+                                                    palette,
+                                                )
+                                                .text_color(if remote_modal_open {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_secondary
+                                                }),
+                                            ),
                                     )
                                     .child(
                                         h_flex()
@@ -576,7 +654,7 @@ pub fn render_sidebar(
                                             .child(
                                                 Icon::new(LucideIcon::ChevronRight)
                                                     .size(palette.controls.icon_sm)
-                                                    .text_color(palette.text_muted),
+                                                    .text_color(palette.text_muted.opacity(0.65)),
                                             ),
                                     ),
                             ),
@@ -623,15 +701,15 @@ pub fn render_sidebar(
                         })
                 }),
         )
-        // Main Scrollable Sidebar Content: Live sessions -> Pinned -> Projects Header + Grouped List
+        // Main Scrollable Sidebar Content: Live sessions -> Pinned -> Recent -> Projects -> Archived
         .child(
             v_flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
                 .px_2()
-                .py_1()
-                .gap_1p5()
+                .py_2()
+                .gap_2()
                 .overflow_y_scrollbar()
                 .id("sidebar-scroll-list")
                 .when(!discovered_sessions.is_empty(), |this| {
@@ -720,8 +798,6 @@ pub fn render_sidebar(
                     this.child(
                         v_flex()
                             .id("sb-group-pinned")
-                            .pt_0p5()
-                            .pb_1()
                             .gap(px(2.0))
                             .child(render_collapsible_group_header(
                                 "sb-pinned-toggle",
@@ -737,6 +813,13 @@ pub fn render_sidebar(
                                 },
                             ))
                             .when(pinned_open, |grp| {
+                                let pinned_refs: Vec<&Thread> = pinned_threads.iter().collect();
+                                let disambiguated = disambiguate_sibling_titles(
+                                    &pinned_refs,
+                                    false,
+                                    locale,
+                                    palette,
+                                );
                                 grp.child(v_flex().gap(px(1.5)).children(
                                     pinned_threads.iter().map(|thread| {
                                         render_orca_thread_row(
@@ -745,6 +828,7 @@ pub fn render_sidebar(
                                             cx.reduce_motion(),
                                             &rows,
                                             thread,
+                                            disambiguated.get(&thread.id).map(String::as_str),
                                             store.thread_agent_backend(&thread.id),
                                             find_project(&projects, &thread.project_id),
                                             active_thread_id.as_deref() == Some(thread.id.as_str()),
@@ -770,8 +854,6 @@ pub fn render_sidebar(
                     this.child(
                         v_flex()
                             .id("sb-no-project-grp")
-                            .pt_0p5()
-                            .pb_1()
                             .gap(px(2.0))
                             .child(
                                 h_flex()
@@ -779,7 +861,7 @@ pub fn render_sidebar(
                                     .group(hdr_group.clone())
                                     .cursor_pointer()
                                     .h(palette.controls.compact_h)
-                                    .px_2()
+                                    .px_2p5()
                                     .rounded_md()
                                     .items_center()
                                     .justify_between()
@@ -829,8 +911,9 @@ pub fn render_sidebar(
                                                             palette,
                                                             cx,
                                                         )
-                                                        .w(px(20.0))
-                                                        .h(px(20.0))
+                                                        .w(px(22.0))
+                                                        .h(px(22.0))
+                                                        .text_color(palette.text_muted)
                                                         .tooltip(tr(
                                                             locale,
                                                             "New general chat",
@@ -857,7 +940,7 @@ pub fn render_sidebar(
                                                             palette.fonts.micro,
                                                             palette,
                                                         )
-                                                        .text_color(palette.text_muted),
+                                                        .text_color(palette.text_muted.opacity(0.72)),
                                                     )
                                                     .child(
                                                         Icon::new(if recent_open {
@@ -866,13 +949,20 @@ pub fn render_sidebar(
                                                             LucideIcon::ChevronRight
                                                         })
                                                         .size(palette.icon(11.5))
-                                                        .text_color(palette.text_muted),
+                                                        .text_color(palette.text_muted.opacity(0.72)),
                                                     )
                                             }),
                                     )
                                     .test_support(),
                             )
                             .when(has_standalone && recent_open, |grp| {
+                                let recent_refs: Vec<&Thread> = standalone_threads.iter().collect();
+                                let disambiguated = disambiguate_sibling_titles(
+                                    &recent_refs,
+                                    false,
+                                    locale,
+                                    palette,
+                                );
                                 grp.child(v_flex().gap(px(1.5)).children(
                                     standalone_threads.iter().map(|thread| {
                                         render_orca_thread_row(
@@ -881,6 +971,7 @@ pub fn render_sidebar(
                                             cx.reduce_motion(),
                                             &rows,
                                             thread,
+                                            disambiguated.get(&thread.id).map(String::as_str),
                                             store.thread_agent_backend(&thread.id),
                                             None,
                                             active_thread_id.as_deref()
@@ -900,37 +991,40 @@ pub fn render_sidebar(
                             .test_support(),
                     )
                 })
-                // Projects / Threads Section Bar (`项目 ⌄` + `[整理与排序]` + `[+]`)
-                .child(render_project_section_bar(
-                    app_state,
-                    &projects,
-                    &thread_counts_by_proj,
-                    total_project_thread_count,
-                    &active_project_filter,
-                    organize_mode,
-                    sort_order,
-                    timeline_scroll_y,
-                    locale,
-                    palette,
-                ))
-                // Grouped-by-project or Chronological project thread list
-                .child(render_project_grouped_threads(
-                    app_state,
-                    &rows,
-                    &projects,
-                    &project_threads,
-                    &active_project_filter,
-                    organize_mode,
-                    sort_order,
-                    &expanded_project_lists,
-                    active_thread_id.as_deref(),
-                    &query,
-                    timeline_scroll_y,
-                    density,
-                    locale,
-                    palette,
-                    cx,
-                ))
+                // Projects section (grouped together so section header stays tightly attached to its project list)
+                .child(
+                    v_flex()
+                        .gap(px(2.0))
+                        .child(render_project_section_bar(
+                            app_state,
+                            &projects,
+                            &thread_counts_by_proj,
+                            total_project_thread_count,
+                            &active_project_filter,
+                            organize_mode,
+                            sort_order,
+                            timeline_scroll_y,
+                            locale,
+                            palette,
+                        ))
+                        .child(render_project_grouped_threads(
+                            app_state,
+                            &rows,
+                            &projects,
+                            &project_threads,
+                            &active_project_filter,
+                            organize_mode,
+                            sort_order,
+                            &expanded_project_lists,
+                            active_thread_id.as_deref(),
+                            &query,
+                            timeline_scroll_y,
+                            density,
+                            locale,
+                            palette,
+                            cx,
+                        )),
+                )
                 // Collapsible Archived section (only shown when archived threads exist)
                 .when(!archived_threads.is_empty(), |this| {
                     this.child(
@@ -955,6 +1049,13 @@ pub fn render_sidebar(
                                 },
                             ))
                             .when(archived_open, |grp| {
+                                let archived_refs: Vec<&Thread> = archived_threads.iter().collect();
+                                let disambiguated = disambiguate_sibling_titles(
+                                    &archived_refs,
+                                    false,
+                                    locale,
+                                    palette,
+                                );
                                 grp.child(v_flex().gap(px(1.5)).children(
                                     archived_threads.iter().map(|thread| {
                                         render_orca_thread_row(
@@ -963,6 +1064,7 @@ pub fn render_sidebar(
                                             cx.reduce_motion(),
                                             &rows,
                                             thread,
+                                            disambiguated.get(&thread.id).map(String::as_str),
                                             store.thread_agent_backend(&thread.id),
                                             find_project(&projects, &thread.project_id),
                                             active_thread_id.as_deref() == Some(thread.id.as_str()),
@@ -985,10 +1087,10 @@ pub fn render_sidebar(
         // Sidebar Footer: Settings (full-width row)
         .child(
             div()
-                .mx_3()
+                .mx_2()
                 .py_2()
                 .border_t_1()
-                .border_color(palette.border_subtle)
+                .border_color(palette.border_subtle.opacity(0.65))
                 .child(
                     h_flex()
                         .id("rail-mode-Settings")
@@ -996,7 +1098,7 @@ pub fn render_sidebar(
                         .w_full()
                         .min_w_0()
                         .h(palette.controls.default_h)
-                        .px_3()
+                        .px_2p5()
                         .gap_2()
                         .items_center()
                         .justify_between()
@@ -1027,11 +1129,11 @@ pub fn render_sidebar(
                                 .min_w_0()
                                 .child(
                                     Icon::new(LucideIcon::Settings)
-                                        .size(palette.icon(15.5))
+                                        .size(palette.icon(15.0))
                                         .text_color(if active_mode == PrimaryMode::Settings {
                                             palette.accent
                                         } else {
-                                            palette.text_secondary
+                                            palette.text_muted
                                         }),
                                 )
                                 .child(
@@ -1091,7 +1193,7 @@ fn render_collapsible_group_header(
         .id(id)
         .cursor_pointer()
         .h(palette.controls.compact_h)
-        .px_2()
+        .px_2p5()
         .rounded_md()
         .items_center()
         .justify_between()
@@ -1108,7 +1210,7 @@ fn render_collapsible_group_header(
                 .gap_1()
                 .child(
                     inline_label(count.to_string(), palette.fonts.micro, palette)
-                        .text_color(palette.text_muted),
+                        .text_color(palette.text_muted.opacity(0.72)),
                 )
                 .child(
                     Icon::new(if expanded {
@@ -1117,7 +1219,7 @@ fn render_collapsible_group_header(
                         LucideIcon::ChevronRight
                     })
                     .size(palette.icon(11.5))
-                    .text_color(palette.text_muted),
+                    .text_color(palette.text_muted.opacity(0.72)),
                 ),
         )
         .test_support()

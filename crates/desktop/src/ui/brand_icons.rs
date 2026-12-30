@@ -490,6 +490,9 @@ pub fn render_sidebar_session_status_dot(
                 .into_any_element()
         }
     } else if status == SessionStatus::Error {
+        let error_tint = palette
+            .danger
+            .opacity(if palette.is_dark { 0.22 } else { 0.14 });
         let mark = div()
             .id(ElementId::Name(format!("{status_id}-error-mark").into()))
             .relative()
@@ -497,8 +500,8 @@ pub fn render_sidebar_session_status_dot(
             .flex_col()
             .items_center()
             .gap(px(0.9))
-            .child(div().w(px(1.8)).h(px(4.1)).rounded_full().bg(surface_bg))
-            .child(div().size(px(1.8)).rounded_full().bg(surface_bg))
+            .child(div().w(px(1.8)).h(px(4.1)).rounded_full().bg(palette.danger))
+            .child(div().size(px(1.8)).rounded_full().bg(palette.danger))
             .test_support();
         let mark = if reduce_motion {
             mark.into_any_element()
@@ -522,7 +525,7 @@ pub fn render_sidebar_session_status_dot(
             .items_center()
             .justify_center()
             .rounded_full()
-            .bg(palette.danger)
+            .bg(error_tint)
             .child(mark)
             .test_support()
             .into_any_element()
@@ -589,6 +592,52 @@ pub fn render_sidebar_session_status_dot(
             .test_support()
             .into_any_element(),
     )
+}
+
+/// Closed folder silhouette trimmed cleanly around the bottom-right network globe badge.
+const REMOTE_FOLDER_CLOSED_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.6 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.93a2 2 0 0 1 1.66.9l.82 1.2a2 2 0 0 0 1.66.9H20a2 2 0 0 1 2 2v2.4"/></svg>"#;
+
+/// Open folder silhouette with tilted front flap trimmed cleanly around the bottom-right globe.
+const REMOTE_FOLDER_OPEN_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9.4 20H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v1.6"/><path d="M4.2 19.5l1.9-7.6A2 2 0 0 1 8 10.2h11.3a2 2 0 0 1 1.8 1.0"/></svg>"#;
+
+/// Compact network globe badge nestled in the bottom-right cutout of remote project folders.
+const REMOTE_FOLDER_GLOBE_SVG: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="17.8" cy="17.8" r="4.6" stroke-width="1.65"/><path d="M13.3 17.8h9" stroke-width="1.35"/><ellipse cx="17.8" cy="17.8" rx="2.0" ry="4.6" stroke-width="1.35"/></svg>"#;
+
+/// Two-tone remote project folder icon (muted folder outline + crisp teal network globe badge).
+pub fn render_remote_folder_icon(
+    open: bool,
+    size_px: Pixels,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let globe_color: Hsla = if palette.is_dark {
+        rgb(0x2DD4BF).into()
+    } else {
+        rgb(0x0E9F9A).into()
+    };
+    let folder_svg = if open {
+        REMOTE_FOLDER_OPEN_SVG
+    } else {
+        REMOTE_FOLDER_CLOSED_SVG
+    };
+    div()
+        .relative()
+        .size(size_px)
+        .flex_shrink_0()
+        .child(
+            svg()
+                .data(folder_svg)
+                .size(size_px)
+                .text_color(palette.text_muted),
+        )
+        .child(
+            svg()
+                .data(REMOTE_FOLDER_GLOBE_SVG)
+                .absolute()
+                .inset_0()
+                .size(size_px)
+                .text_color(globe_color),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]

@@ -169,8 +169,8 @@ pub(super) fn build_thread_context_menu(
         .when(has_completed_turns && !is_archived, |m| {
             m.item(
                 "thread-retitle",
-                tr(locale, "Regenerate title", "AI 重新命名"),
-                Some(LucideIcon::Sparkles),
+                tr(locale, "Regenerate title", "重新生成标题"),
+                Some(LucideIcon::RefreshCw),
                 move |_, cx| {
                     let id = id_retitle.clone();
                     st_retitle.update(cx, |s, cx| {
