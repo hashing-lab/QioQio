@@ -608,8 +608,8 @@ fn discover_parse_and_validate_every_toml_under_profiles_and_all_combinations() 
     assert_eq!(models.len(), 3, "expected 3 model TOMLs, got {models:?}");
     assert_eq!(
         scenarios.len(),
-        15,
-        "expected 15 scenario TOMLs, got {scenarios:?}"
+        13,
+        "expected 13 scenario TOMLs, got {scenarios:?}"
     );
     assert_eq!(
         all_discovered.len(),
@@ -817,8 +817,6 @@ fn max_wall_secs_is_disabled_outside_security_benchmark_scenarios() {
 
     for scenario in [
         "cyber",
-        "cyber-container",
-        "cyber-tsecbench",
         "cyber-session",
         "cyber-radix",
         "cyber-commander",

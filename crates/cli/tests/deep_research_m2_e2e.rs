@@ -81,15 +81,15 @@ fn m2_deep_research_and_tsecbench_driver_configs_honor_profile_defaults() {
         Some(Path::new(".qioqio/research/report.md"))
     );
 
-    let tsec = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
-        .expect("cyber-tsecbench loads");
-    let tsec_driver = FrontierDriverConfig::from_profile(&tsec);
-    assert!(tsec_driver.single_carrier_auto_focus);
+    let cyber = load_effective_profile(&profiles_dir, None, Some("cyber"), &[], None)
+        .expect("cyber loads");
+    let cyber_driver = FrontierDriverConfig::from_profile(&cyber);
+    assert!(cyber_driver.single_carrier_auto_focus);
     assert_eq!(
-        tsec_driver.final_synthesis_mode,
+        cyber_driver.final_synthesis_mode,
         FinalSynthesisMode::DiagnosticSummary
     );
-    assert_eq!(tsec_driver.deliverable_report_path, None);
+    assert_eq!(cyber_driver.deliverable_report_path, None);
 
     // ExactDocumentUri vs EndpointStructural separation lock.
     assert_ne!(

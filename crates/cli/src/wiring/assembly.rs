@@ -1776,35 +1776,30 @@ mod web_research_mount_tests {
     }
 
     #[test]
-    fn cyber_tsecbench_has_zero_web_tools_zero_deep_research_prefix_and_stable_hash() {
-        let tmp = TestTempDir::new("tsec");
-        let assembled_a = assemble_for_scenario("cyber-tsecbench", tmp.path());
-        let assembled_b = assemble_for_scenario("cyber-tsecbench", tmp.path());
+    fn cyber_radix_defaults_offline_supports_web_toggle_and_preserves_stable_hash() {
+        let tmp = TestTempDir::new("radix");
+        let assembled_a = assemble_for_scenario("cyber-radix", tmp.path());
+        let assembled_b = assemble_for_scenario("cyber-radix", tmp.path());
 
         let specs_a = assembled_a.tool_registry.read().unwrap().all_specs();
         let names_a: BTreeSet<String> = specs_a.iter().map(|s| s.name.clone()).collect();
         let expected: BTreeSet<String> = [
+            "asset_search",
+            "asset_write",
             "audited_rg",
             "bash_pty",
             "edit",
-            "fact_feedback",
             "fact_get",
             "fact_graph",
-            "fact_record",
-            "fact_revise",
             "fact_search",
-            "frontier_record_evidence",
-            "frontier_record_result",
-            "frontier_register_invariant",
-            "frontier_upsert",
             "glob",
             "ls",
             "mux_session",
-            "pump_frontier_wave",
+            "python_repl",
             "read",
-            "seed_code_surfaces",
             "skill_load",
             "spawn_subagent",
+            "steer_subagent",
             "wait_subagent",
             "write",
         ]
@@ -1820,7 +1815,7 @@ mod web_research_mount_tests {
                 .frontier_worker_static_prefix
                 .to_ascii_lowercase()
                 .contains("deep-research"),
-            "deep-research skill must never leak into cyber-tsecbench prefix"
+            "deep-research skill must never leak into cyber-radix prefix"
         );
         assert_eq!(
             assembled_a.frontier_worker_static_prefix,
@@ -2150,17 +2145,17 @@ mod web_research_mount_tests {
             );
         }
 
-        // 2. cyber-tsecbench NEVER mounts frontier_sweep and NEVER exposes provenance schema.
-        let tsec = assemble_with_hosted("cyber-tsecbench", false);
+        // 2. Non-hosted cyber NEVER mounts frontier_sweep and NEVER exposes provenance schema.
+        let cyber = assemble_with_hosted("cyber", false);
         {
-            let reg = tsec.tool_registry.read().unwrap();
+            let reg = cyber.tool_registry.read().unwrap();
             assert!(
                 reg.get_registered("frontier_sweep").is_none(),
-                "cyber-tsecbench must NEVER mount frontier_sweep"
+                "cyber must NEVER mount frontier_sweep"
             );
             let rec_ev = reg
                 .get_registered("frontier_record_evidence")
-                .expect("cyber-tsecbench mounts frontier_record_evidence");
+                .expect("cyber mounts frontier_record_evidence");
             assert!(
                 rec_ev
                     .spec
@@ -2168,7 +2163,7 @@ mod web_research_mount_tests {
                     .get("properties")
                     .and_then(|p| p.get("provenance"))
                     .is_none(),
-                "cyber-tsecbench frontier_record_evidence schema must remain bit-for-bit identical without provenance"
+                "cyber frontier_record_evidence schema must remain bit-for-bit identical without provenance"
             );
         }
     }

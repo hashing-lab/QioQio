@@ -164,17 +164,17 @@ fn build_llm_for_role_with_guard_exposes_resettable_prefix_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset() {
-    let dir = TestTempDir::new("cyber_tsecbench_prune");
+async fn cyber_radix_prunes_tools_while_cyber_keeps_full_toolset() {
+    let dir = TestTempDir::new("cyber_radix_prune");
     let profiles_dir = resolve_profiles_dir(None);
 
-    // 1) Real-world generic `cyber-container` keeps full native toolset.
-    let container_profile =
-        load_effective_profile(&profiles_dir, None, Some("cyber-container"), &[], None)
-            .expect("load cyber-container profile");
+    // 1) Host `cyber` keeps full native + frontier toolset.
+    let cyber_profile =
+        load_effective_profile(&profiles_dir, None, Some("cyber"), &[], None)
+            .expect("load cyber profile");
     assert!(
-        container_profile.plugins.disabled_tools.is_empty(),
-        "cyber-container must keep full toolset for real-world engagements"
+        cyber_profile.plugins.disabled_tools.is_empty(),
+        "cyber must keep full toolset for real-world engagements"
     );
     let log_full = Arc::new(InMemoryEventLog::new());
     let session_full: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
@@ -184,7 +184,7 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         Vec::new(),
     ));
     let (_pm_full, reg_full) = assemble_plugins_and_tools(
-        &container_profile,
+        &cyber_profile,
         dir.path(),
         session_full,
         Arc::new(InMemoryBlackboardStore::new()),
@@ -199,20 +199,20 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         false,
         None,
     )
-    .expect("assemble cyber-container plugins");
+    .expect("assemble cyber plugins");
     {
         let full_guard = reg_full.read().unwrap();
         for real_world_tool in ["edit", "glob", "ls", "schedule", "code_mode", "tool_search"] {
             assert!(
                 full_guard.contains(real_world_tool),
-                "cyber-container must retain {real_world_tool}"
+                "cyber must retain {real_world_tool}"
             );
         }
     }
 
-    // 2) Dedicated `cyber-tsecbench` prunes the 16 benchmark-unused tools cleanly.
-    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
-        .expect("load cyber-tsecbench profile");
+    // 2) Dedicated `cyber-radix` prunes unused frontier/interactive tools cleanly while mounting M16+M15.
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], None)
+        .expect("load cyber-radix profile");
     assert!(!profile.plugins.disabled_tools.is_empty());
 
     let log = Arc::new(InMemoryEventLog::new());
@@ -242,7 +242,7 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         false,
         None,
     )
-    .expect("assemble cyber-tsecbench plugins");
+    .expect("assemble cyber-radix plugins");
 
     let guard = reg.read().unwrap();
     for pruned in [
@@ -262,18 +262,30 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "bb_record_fact",
         "bb_record_deliverable",
         "bb_record_attempt",
+        "frontier_upsert",
+        "frontier_record_result",
+        "frontier_record_evidence",
+        "frontier_register_invariant",
+        "pump_frontier_wave",
+        "seed_code_surfaces",
         "switch_scenario",
         "tool_search",
         "ast_grep_wrapper",
         "orchestrate_team",
         "harness_status",
         "list_available_executors",
+        "web_search",
+        "web_fetch",
+        "browser_research",
     ] {
-        assert!(!guard.contains(pruned), "expected {pruned} to be pruned or excluded by M14");
+        assert!(!guard.contains(pruned), "expected {pruned} to be pruned or disabled by default");
     }
     for kept in [
+        "asset_search",
+        "asset_write",
         "bash_pty",
         "mux_session",
+        "python_repl",
         "read",
         "write",
         "edit",
@@ -284,24 +296,16 @@ async fn cyber_tsecbench_prunes_tools_while_cyber_container_keeps_full_toolset()
         "fact_search",
         "fact_get",
         "fact_graph",
-        "fact_record",
-        "fact_revise",
-        "fact_feedback",
-        "frontier_upsert",
-        "frontier_record_result",
-        "frontier_record_evidence",
-        "frontier_register_invariant",
-        "pump_frontier_wave",
-        "seed_code_surfaces",
         "spawn_subagent",
+        "steer_subagent",
         "wait_subagent",
     ] {
         assert!(guard.contains(kept), "expected {kept} to stay registered");
     }
     assert_eq!(
         guard.all_specs().len(),
-        23,
-        "lean cyber-tsecbench M14+M15 toolset (zero M04/free-text tools)"
+        18,
+        "lean cyber-radix M15+M16+M17 toolset (zero manual M14/M04 tools, offline web default)"
     );
 }
 
@@ -326,7 +330,7 @@ fn scenario_quantitative_factors_propagate_into_engine_and_m13() {
 }
 
 #[tokio::test]
-async fn cyber_tsecbench_frontier_worker_executes_skill_load_appendix_end_to_end() {
+async fn cyber_radix_worker_executes_skill_load_appendix_end_to_end() {
     use std::collections::BTreeMap;
     use qioqio_core::{
         AgentId, BlackboardStore, EventLog, ExecutorKind, ModelHookContext, PluginContext,
@@ -336,10 +340,10 @@ async fn cyber_tsecbench_frontier_worker_executes_skill_load_appendix_end_to_end
     use serde_json::json;
 
     // Isolated temp workspace WITHOUT a local `skills/` directory (simulates container `/data/qioqio/challenges/<id>/workspace`).
-    let dir = TestTempDir::new("tsecbench-skill-load-e2e");
+    let dir = TestTempDir::new("radix-skill-load-e2e");
     let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
-    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
-        .expect("load cyber-tsecbench profile");
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], None)
+        .expect("load cyber-radix profile");
 
     let sid = SessionId::new();
     let aid = AgentId::from_string("frontier-worker-e2e");
@@ -370,7 +374,7 @@ async fn cyber_tsecbench_frontier_worker_executes_skill_load_appendix_end_to_end
         false,
         None,
     )
-    .expect("assemble cyber-tsecbench plugins");
+    .expect("assemble cyber-radix plugins");
 
     // 1. Verify cold Frontier worker scope keeps `skill_load` visible in `visible_tool_mask`.
     let scope_plugin = build_cold_probe_scope_plugin();
@@ -528,17 +532,17 @@ Slice budget: gear=probe · step 0/12 · elapsed 0s/180s · remaining 180s";
 }
 
 #[tokio::test]
-async fn cyber_tsecbench_wires_m05_compaction_to_workers_and_loads_overlay_appendices() {
+async fn cyber_radix_wires_m05_compaction_to_workers_and_loads_overlay_appendices() {
     use qioqio_core::{AgentId, HarnessPlugin, ToolContext};
     use qioqio_plugins::m02_progressive_skills::{ProgressiveSkillsConfig, ProgressiveSkillsPlugin};
     use qioqio_plugins::M02PolicyOptions;
     use serde_json::json;
 
-    // 1. Verify `cyber-tsecbench` wires M05 80% compaction `EngineConfig` into `NativeSubagentRuntime`.
-    let dir = TestTempDir::new("tsecbench-m05-overlay");
+    // 1. Verify `cyber-radix` wires M05 compaction `EngineConfig` into `NativeSubagentRuntime`.
+    let dir = TestTempDir::new("radix-m05-overlay");
     let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
-    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-tsecbench"), &[], None)
-        .expect("load cyber-tsecbench profile");
+    let profile = load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], None)
+        .expect("load cyber-radix profile");
     let log = Arc::new(InMemoryEventLog::new());
     let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
         SessionId::new(),
@@ -574,10 +578,9 @@ async fn cyber_tsecbench_wires_m05_compaction_to_workers_and_loads_overlay_appen
         None,
         None,
     )
-    .expect("assemble cyber-tsecbench");
+    .expect("assemble cyber-radix");
     let orch = assembled.orchestrator.expect("m11 orchestrator mounted");
-    let pump = orch.build_frontier_pump();
-    let rt = pump
+    let rt = orch
         .runtime_options()
         .native_runtime
         .as_ref()
@@ -586,16 +589,16 @@ async fn cyber_tsecbench_wires_m05_compaction_to_workers_and_loads_overlay_appen
         crate::policy::telemetry::effective_engine_config_for_profile(&profile, None);
     assert!(
         expected_engine_cfg.compaction_token_threshold.is_some(),
-        "cyber-tsecbench must configure a concrete M05 compaction threshold"
+        "cyber-radix must configure a concrete M05 compaction threshold"
     );
     assert_eq!(
         rt.engine_config.compaction_token_threshold,
         expected_engine_cfg.compaction_token_threshold,
-        "Frontier worker NativeSubagentRuntime must inherit M05 80% compaction threshold"
+        "Subagent NativeSubagentRuntime must inherit M05 compaction threshold"
     );
     assert!(
         assembled.context_hygiene.is_some(),
-        "AssembledPlugins must expose M05 ContextHygienePlugin for Wave 0"
+        "AssembledPlugins must expose M05 ContextHygienePlugin"
     );
 
     // 2. Verify `SkillLoadTool` resolves BOTH newly added AND overridden appendices from `overlay_roots`.

@@ -121,6 +121,8 @@ async fn run_chat_or_print(
         add_dirs: args.add_dirs,
         mcp_configs: Vec::new(),
         work_mode: args.work_mode,
+        web_research: args.web_research,
+        no_web_research: args.no_web_research,
     };
     let piped_stdin =
         read_piped_stdin_if_requested(&run_args.prompt, run_args.positional_prompt.as_deref());
@@ -460,6 +462,8 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 add_dirs: Vec::new(),
                 mcp_configs: Vec::new(),
                 work_mode: commands::WorkModeArg::Act,
+                web_research: false,
+                no_web_research: false,
             };
             let outcome = wiring::exec_run(run_args).await?;
             if as_json {
@@ -522,6 +526,8 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 append_system_prompt: None,
                 executor: None,
                 work_mode: commands::WorkModeArg::Act,
+                web_research: false,
+                no_web_research: false,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }
@@ -585,6 +591,8 @@ async fn dispatch(cli: Cli, log_sink: SharedLogSink) -> anyhow::Result<bool> {
                 append_system_prompt: None,
                 executor: None,
                 work_mode: commands::WorkModeArg::Act,
+                web_research: false,
+                no_web_research: false,
             };
             qioqio_cli::interactive::run_chat(chat_args, log_sink).await?;
         }

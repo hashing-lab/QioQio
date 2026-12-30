@@ -1,7 +1,7 @@
 //! Pure Inversion-of-Control Rust state-machine driver (`FrontierDriver`) for `M14`.
 //!
 //! Replaces persistent long-context planner loops in exploration scenarios (`cyber`,
-//! `cyber-container`, `cyber-tsecbench`, `code-audit`) with deterministic Rust scheduling:
+//! `code-audit`, `deep-research`) with deterministic Rust scheduling:
 //! - Every wave pops high-priority slices from `M14::FrontierMatrix` (read-only concurrent `K`,
 //!   state-mutating serial `K = 1`) and spawns 0-history cold workers sharing the exact
 //!   `static_system_prefix` + `tools` schema (`PrefixStabilityGuard` epoch 0, zero alerts).

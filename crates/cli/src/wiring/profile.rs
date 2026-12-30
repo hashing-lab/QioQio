@@ -432,6 +432,11 @@ pub(crate) fn build_cli_overrides(args: &RunArgs) -> Result<CliOverrides> {
     for key in &args.unset_overrides {
         ov.unset(key)?;
     }
+    if args.web_research {
+        ov.apply_expr("plugins.config.web_research.enabled=true")?;
+    } else if args.no_web_research {
+        ov.apply_expr("plugins.config.web_research.enabled=false")?;
+    }
     Ok(ov)
 }
 
@@ -691,6 +696,43 @@ pub(crate) fn apply_env_context_overrides_with(
     }
     profile.validate()?;
     Ok(())
+}
+
+pub(crate) fn apply_env_web_research_override_with(
+    profile: &mut ProfileConfig,
+    explicit_web_research: bool,
+    get_env: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    if explicit_web_research {
+        return Ok(());
+    }
+    if let Some(raw) = non_empty_env(&get_env, "QIOQIO_WEB_RESEARCH") {
+        let enabled = match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => true,
+            "0" | "false" | "no" | "off" => false,
+            _ => bail!(
+                "invalid QIOQIO_WEB_RESEARCH='{raw}'; expected boolean (1|0|true|false|yes|no|on|off)"
+            ),
+        };
+        profile.plugins.config.web_research.enabled = enabled;
+        return Ok(());
+    }
+    if non_empty_env(&get_env, "QIOQIO_OFFLINE")
+        .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+    {
+        profile.plugins.config.web_research.enabled = false;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_env_web_research_override(
+    profile: &mut ProfileConfig,
+    explicit_web_research: bool,
+) -> Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    apply_env_web_research_override_with(profile, explicit_web_research, |k| std::env::var(k).ok())
 }
 
 pub(crate) fn apply_env_context_overrides(

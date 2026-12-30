@@ -1772,7 +1772,7 @@ pub(crate) fn bake_static_skills_bundle(
 
 /// Seeds session-scoped external read & writable root grants from the active profile's
 /// absolute `safety.allowed_paths` and `sandbox.writable_paths` entries (for example `/tmp`
-/// and `/opt` in `cyber-container` / `cyber` profiles), leaving workspace-only profiles untouched.
+/// and `/opt` in `cyber-radix` / `cyber-session` / `cyber` profiles), leaving workspace-only profiles untouched.
 pub(crate) fn grant_profile_path_scopes(
     session_id: &qioqio_core::SessionId,
     profile: &ProfileConfig,

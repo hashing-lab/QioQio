@@ -485,6 +485,8 @@ async fn minimal_profile_with_desktop_m11_overlay_exposes_and_executes_spawn_sub
         add_dirs: Vec::new(),
         mcp_configs: Vec::new(),
         work_mode: qioqio_cli::commands::WorkModeArg::Act,
+        web_research: false,
+        no_web_research: false,
     };
     let outcome = qioqio_cli::wiring::exec_run(run_args)
         .await

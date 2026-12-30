@@ -199,6 +199,8 @@ async fn minimal_profile_exposes_todo_tool_syncs_todos_json_and_allows_plan_mode
         add_dirs: Vec::new(),
         mcp_configs: Vec::new(),
         work_mode: WorkModeArg::Plan,
+        web_research: false,
+        no_web_research: false,
     };
 
     let outcome = exec_run(run_args).await.expect("exec_run in minimal Plan mode");

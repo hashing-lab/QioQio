@@ -365,12 +365,19 @@ pub(super) async fn exec_run_inner(
         args.sandbox.is_some(),
         args.mock_script.is_some() || is_offline_env(),
     )?;
+    let explicit_web_research = args.web_research
+        || args.no_web_research
+        || args.set_overrides.iter().any(|s| {
+            s.trim_start()
+                .starts_with("plugins.config.web_research.enabled=")
+        });
     super::profile::apply_env_context_overrides(
         &mut profile,
         explicit_ctx_window,
         explicit_trigger_pct,
         explicit_tok_threshold,
     )?;
+    super::profile::apply_env_web_research_override(&mut profile, explicit_web_research)?;
     // Sandbox mode: CLI overrides win (`--no-sandbox` → off, `--untrusted-repo` → strict),
     // otherwise the profile's `sandbox.mode` (denylist-only default `guard`) applies. Headless
     // `run` stays deterministic: HITL escalation is disabled (no approver attached).

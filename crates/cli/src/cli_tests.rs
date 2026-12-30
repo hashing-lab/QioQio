@@ -83,6 +83,8 @@ pub(super) fn base_run_args(workdir: &Path, session_dir: &Path, mock_script: &Pa
         add_dirs: Vec::new(),
         mcp_configs: Vec::new(),
         work_mode: crate::commands::WorkModeArg::Act,
+        web_research: false,
+        no_web_research: false,
     }
 }
 

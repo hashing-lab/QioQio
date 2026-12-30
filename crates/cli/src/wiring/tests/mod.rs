@@ -635,7 +635,7 @@ async fn b01_20_turns_at_35k_tokens_does_not_trigger_premature_compaction() {
     }
 
     let profiles_dir = resolve_profiles_dir(None);
-    for scenario in ["cyber", "cyber-container"] {
+    for scenario in ["cyber", "cyber-radix", "cyber-session"] {
         let mut profile =
             load_effective_profile(&profiles_dir, None, Some(scenario), &[], None).unwrap();
         profile.model.default_model = "glm-5.3".to_owned();
@@ -794,7 +794,12 @@ fn deepseek_and_glm_default_to_512k_half_window_compaction_and_support_manual_ov
         60
     );
     let ov_cfg = effective_engine_config_for_profile(&loaded, Some("glm-5.3"));
-    assert_eq!(ov_cfg.compaction_token_threshold, Some(600_000));
+    // cyber-session caps autocompact at compaction_max_tokens = 512_000.
+    assert_eq!(ov_cfg.compaction_token_threshold, Some(512_000));
+    let loaded_dev = load_effective_profile(&profiles_dir, None, Some("software-dev"), &[], Some(&ov))
+        .expect("load software-dev with CLI overrides");
+    let dev_cfg = effective_engine_config_for_profile(&loaded_dev, Some("glm-5.3"));
+    assert_eq!(dev_cfg.compaction_token_threshold, Some(600_000));
 
     // 4. Env overrides apply when CLI did not set them, and respect explicit CLI precedence.
     let mut env_prof = loaded.clone();
@@ -824,4 +829,83 @@ fn deepseek_and_glm_default_to_512k_half_window_compaction_and_support_manual_ov
         cli_wins.plugins.config.m05_context_hygiene.compaction_trigger_pct,
         60
     );
+}
+
+#[test]
+fn cli_and_env_web_research_switch_honors_explicit_precedence_on_cyber_radix() {
+    use clap::Parser;
+    use crate::wiring::profile::{apply_env_web_research_override_with, build_cli_overrides};
+
+    let profiles_dir = resolve_profiles_dir(None);
+
+    // 1. Explicit `--web-research` enables web_research on fail-closed `cyber-radix`.
+    let cli_on = crate::commands::Cli::try_parse_from([
+        "qioqio-harness",
+        "run",
+        "--profile",
+        "cyber-radix",
+        "--web-research",
+        "--prompt",
+        "check",
+    ])
+    .expect("parse --web-research");
+    let crate::commands::Commands::Run(run_on) = cli_on.command.expect("run") else {
+        panic!("expected run");
+    };
+    let ov_on = build_cli_overrides(&run_on).expect("build overrides");
+    let prof_on = load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], Some(&ov_on))
+        .expect("load cyber-radix with --web-research");
+    assert!(prof_on.plugins.config.web_research.enabled);
+
+    // 2. Explicit `--no-web-research` disables web_research on default-on `cyber-session`.
+    let cli_off = crate::commands::Cli::try_parse_from([
+        "qioqio-harness",
+        "run",
+        "--profile",
+        "cyber-session",
+        "--no-web-research",
+        "--prompt",
+        "check",
+    ])
+    .expect("parse --no-web-research");
+    let crate::commands::Commands::Run(run_off) = cli_off.command.expect("run") else {
+        panic!("expected run");
+    };
+    let ov_off = build_cli_overrides(&run_off).expect("build overrides");
+    let prof_off =
+        load_effective_profile(&profiles_dir, None, Some("cyber-session"), &[], Some(&ov_off))
+            .expect("load cyber-session with --no-web-research");
+    assert!(!prof_off.plugins.config.web_research.enabled);
+
+    // 3. Env `QIOQIO_WEB_RESEARCH=1|0` and `QIOQIO_OFFLINE=1` apply when CLI did not override.
+    let mut env_on = load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], None)
+        .expect("load default cyber-radix");
+    assert!(!env_on.plugins.config.web_research.enabled);
+    apply_env_web_research_override_with(&mut env_on, false, |k| match k {
+        "QIOQIO_WEB_RESEARCH" => Some("1".to_owned()),
+        _ => None,
+    })
+    .expect("apply QIOQIO_WEB_RESEARCH=1");
+    assert!(env_on.plugins.config.web_research.enabled);
+
+    let mut env_offline =
+        load_effective_profile(&profiles_dir, None, Some("cyber-session"), &[], None)
+            .expect("load default cyber-session");
+    assert!(env_offline.plugins.config.web_research.enabled);
+    apply_env_web_research_override_with(&mut env_offline, false, |k| match k {
+        "QIOQIO_OFFLINE" => Some("1".to_owned()),
+        _ => None,
+    })
+    .expect("apply QIOQIO_OFFLINE=1");
+    assert!(!env_offline.plugins.config.web_research.enabled);
+
+    // 4. Explicit CLI wins over env var.
+    let mut cli_precedence = prof_on;
+    apply_env_web_research_override_with(&mut cli_precedence, true, |k| match k {
+        "QIOQIO_WEB_RESEARCH" => Some("0".to_owned()),
+        "QIOQIO_OFFLINE" => Some("1".to_owned()),
+        _ => None,
+    })
+    .expect("cli precedence");
+    assert!(cli_precedence.plugins.config.web_research.enabled);
 }

@@ -2,7 +2,7 @@
 //!
 //! Locks the exact merged `ProfileConfig`, `ToolRegistry` specs, M02 Stage-1 skill catalog,
 //! forced-skill static prefixes, iron rules, reasoning prohibitions, and compiled imprint counts
-//! for `cyber-commander`, `cyber-session`, `cyber-tsecbench`, and `cyber-container`.
+//! for `cyber-commander` and `cyber-session`, plus dedicated structural/wiring gates for `cyber-radix`.
 //!
 //! Any general-agent upgrade (non-cyber profiles, `skills-general/`, opt-in tools, etc.) MUST
 //! pass this test with ZERO drift. Update the golden constants ONLY when intentionally modifying
@@ -188,10 +188,14 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 // - Raised `compaction_max_tokens` from `80000` to `512000` (512K) across `cyber-{radix,commander,session}`
 //   and `zero-day-audit.toml` so 1M-window models (GLM/DeepSeek) can use up to 512K context before
 //   autocompact, and updated `fact_get.fact_id` schema description for >=6-char short-ID prefix support.
+// - Retired legacy Gen-1 Frontier profiles (`cyber-tsecbench.toml`, `cyber-container.toml`), aligned
+//   `profile_sha256` with M18 schema fields (`tool_specs`, static/worker prefixes, iron rules,
+//   prohibitions, and imprints unchanged), and strengthened `cyber-radix` with native M16 Asset Space
+//   and an explicit opt-in `web_research` switch.
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "9bc467197c659bb797e9abc234fb00304fb29255bc8adf108b20f086f30ce9a5",
+        profile_sha256: "17a1e76462ed922620e51dc1710ecccba0eb6b251d3c257872c5533da38994b9",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -227,7 +231,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "9582a06b6647785dfa939fe98f2ee2335595bccf22d06ca3ecc39612b6fa7ec6",
+        profile_sha256: "a89d50817e4d562000954c1598e52bb001cfff51fe1fe4b86b3bf75e1972bf31",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -257,91 +261,6 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
         ),
         iron_rules_sha256: "34780107e41cf70f4944b7b4649357ada302481214b8b356732f68eeb315b1eb",
-        reasoning_prohibitions_sha256:
-            "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
-        forced_imprint_count: 52,
-    },
-    CyberExpected {
-        scenario: "cyber-tsecbench",
-        profile_sha256: "55867512b74a5691fc59678f37bd3c5005891d619140cb51d89fddc8fe29fbcb",
-        tool_names: &[
-            "audited_rg",
-            "bash_pty",
-            "edit",
-            "fact_feedback",
-            "fact_get",
-            "fact_graph",
-            "fact_record",
-            "fact_revise",
-            "fact_search",
-            "frontier_record_evidence",
-            "frontier_record_result",
-            "frontier_register_invariant",
-            "frontier_upsert",
-            "glob",
-            "ls",
-            "mux_session",
-            "pump_frontier_wave",
-            "read",
-            "seed_code_surfaces",
-            "skill_load",
-            "spawn_subagent",
-            "wait_subagent",
-            "write",
-        ],
-        tool_specs_sha256: "b06bda71be74ecb7cedd1ab52d53082fbb46d7c31faa885b17b6e8e95aab07e0",
-        static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
-        worker_prefix_sha256: Some(
-            "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
-        ),
-        iron_rules_sha256: "70630b411a103f2d8133fb1359db756e0584b56da1707df7df8dbcef6343d8af",
-        reasoning_prohibitions_sha256:
-            "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
-        forced_imprint_count: 52,
-    },
-    CyberExpected {
-        scenario: "cyber-container",
-        profile_sha256: "280ab42281b22a87fa7d4c6ecf0cf478087ab89b105e8fb6c07140e42fc15c94",
-        tool_names: &[
-            "ast_grep_wrapper",
-            "audited_rg",
-            "bash_pty",
-            "code_mode",
-            "edit",
-            "fact_feedback",
-            "fact_get",
-            "fact_graph",
-            "fact_record",
-            "fact_revise",
-            "fact_search",
-            "frontier_record_evidence",
-            "frontier_record_result",
-            "frontier_register_invariant",
-            "frontier_upsert",
-            "glob",
-            "harness_status",
-            "list_available_executors",
-            "ls",
-            "mux_session",
-            "orchestrate_team",
-            "pump_frontier_wave",
-            "read",
-            "schedule",
-            "seed_code_surfaces",
-            "skill_load",
-            "spawn_subagent",
-            "steer_subagent",
-            "switch_scenario",
-            "tool_search",
-            "wait_subagent",
-            "write",
-        ],
-        tool_specs_sha256: "31dfc31deed1e82db86720a2ed9f0524b994595644cd01a48a6cfdda19e8fcde",
-        static_prefix_sha256: "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
-        worker_prefix_sha256: Some(
-            "6989d9bbd634e80f2ba5bca380df0ad7cdea32e5d3012e7c8f375cca21c75978",
-        ),
-        iron_rules_sha256: "70630b411a103f2d8133fb1359db756e0584b56da1707df7df8dbcef6343d8af",
         reasoning_prohibitions_sha256:
             "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
         forced_imprint_count: 52,
@@ -574,8 +493,13 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
 
     let enabled = profile.plugins.effective_enabled();
     assert!(enabled.iter().any(|id| id == "m17_radix_control"));
+    assert!(enabled.iter().any(|id| id == "m16_asset_space"));
     assert!(enabled.iter().any(|id| id == "m15_fact_cloud"));
     assert!(!enabled.iter().any(|id| id == "m14_frontier_ledger"));
+    assert!(
+        !profile.plugins.config.web_research.enabled,
+        "cyber-radix must default web_research.enabled = false (fail-closed for strict offline platforms)"
+    );
 
     let m17 = assembled
         .radix_control
@@ -588,6 +512,10 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
     assert!(
         m17.has_fact_recall(),
         "cyber-radix must wire m15_fact_cloud into m17_radix_control as FactRecallProvider"
+    );
+    assert!(
+        m17.has_asset_sync(),
+        "cyber-radix must wire m16_asset_space into m17_radix_control as AssetSyncProvider"
     );
     assert_eq!(
         profile.plugins.config.m05_context_hygiene.compaction_max_tokens,
@@ -629,6 +557,8 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
     let specs = assembled.tool_registry.read().unwrap().all_specs();
     let names: BTreeSet<String> = specs.iter().map(|s| s.name.clone()).collect();
     for required in [
+        "asset_search",
+        "asset_write",
         "audited_rg",
         "bash_pty",
         "edit",
@@ -656,6 +586,8 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         "frontier_register_invariant",
         "seed_code_surfaces",
         "browser_research",
+        "web_search",
+        "web_fetch",
         "todo",
         "update_plan",
         "schedule",
@@ -663,9 +595,22 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
     ] {
         assert!(
             !names.contains(forbidden),
-            "cyber-radix must not expose {forbidden}"
+            "cyber-radix must not expose {forbidden} by default"
         );
     }
+
+    let m02 = assembled
+        .progressive_skills
+        .as_ref()
+        .expect("cyber-radix must mount m02_progressive_skills");
+    let forced_bundle = m02.render_forced_skills_static_bundle(tmp.path(), tmp.path());
+    assert!(
+        forced_bundle
+            .imprints
+            .iter()
+            .any(|imp| imp.spec.id == "cyber_radix_stage_asset_checkpoint"),
+        "cyber-radix must compile M16 stage milestone imprint"
+    );
 
     let orch = assembled
         .orchestrator
@@ -737,5 +682,61 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
             .iter()
             .any(|p| p.metadata().id == qioqio_plugins::M15_PLUGIN_ID),
         "m15_fact_cloud must propagate into NativeSubagentRuntime::base_plugins"
+    );
+    assert!(
+        rt.base_plugins
+            .iter()
+            .any(|p| p.metadata().id == "m16_asset_space"),
+        "m16_asset_space must propagate into NativeSubagentRuntime::base_plugins"
+    );
+
+    // Explicit opt-in enables web_search + web_fetch on cyber-radix while keeping browser_research disabled.
+    let mut web_ov = qioqio_profiles::CliOverrides::default();
+    web_ov
+        .apply_expr("plugins.config.web_research.enabled=true")
+        .unwrap();
+    let radix_web =
+        load_effective_profile(&profiles_dir, None, Some("cyber-radix"), &[], Some(&web_ov))
+            .expect("load cyber-radix with web_research=true");
+    assert!(radix_web.plugins.config.web_research.enabled);
+    let assembled_web = assemble_plugins_and_tools_with_handles(
+        &radix_web,
+        tmp.path(),
+        Arc::new(DefaultSessionState::new(
+            SessionId::new(),
+            Arc::new(InMemoryEventLog::new()),
+            BudgetLimits::default(),
+            Vec::new(),
+        )),
+        Arc::new(InMemoryBlackboardStore::new()),
+        None,
+        None,
+        Arc::new(ExecutorRegistry::new()),
+        None,
+        None,
+        Vec::new(),
+        None,
+        Arc::new(StdinHitlApprover),
+        false,
+        false,
+        None,
+        None,
+        None,
+        None,
+    )
+    .expect("assemble cyber-radix with web_research=true");
+    let web_names: BTreeSet<String> = assembled_web
+        .tool_registry
+        .read()
+        .unwrap()
+        .all_specs()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert!(web_names.contains("web_search"), "opt-in cyber-radix must expose web_search");
+    assert!(web_names.contains("web_fetch"), "opt-in cyber-radix must expose web_fetch");
+    assert!(
+        !web_names.contains("browser_research"),
+        "opt-in cyber-radix must still keep browser_research disabled"
     );
 }

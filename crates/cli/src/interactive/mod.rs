@@ -228,7 +228,7 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         .as_deref()
         .map(crate::wiring::parse_sandbox_kind_str)
         .transpose()?;
-    let overrides = CliOverrides {
+    let mut overrides = CliOverrides {
         model: args.model.clone(),
         provider: args.provider.clone(),
         context_window: args.context_window,
@@ -238,6 +238,11 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
+    if args.web_research {
+        overrides.apply_expr("plugins.config.web_research.enabled=true")?;
+    } else if args.no_web_research {
+        overrides.apply_expr("plugins.config.web_research.enabled=false")?;
+    }
     let explicit_profile = has_explicit_cli_profile_arg()
         || args.profile != "minimal"
         || (args.ui != ChatUiMode::DesktopStdio && !args.profile_overlays.is_empty());
@@ -397,6 +402,10 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         args.context_window.is_some(),
         args.compaction_trigger_pct.is_some(),
         args.compaction_token_threshold.is_some(),
+    )?;
+    crate::wiring::apply_env_web_research_override(
+        &mut profile,
+        args.web_research || args.no_web_research,
     )?;
 
     let zero_config_default = preferred_scenario.is_none()

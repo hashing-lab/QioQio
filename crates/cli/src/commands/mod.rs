@@ -282,6 +282,14 @@ pub struct RunArgs {
     /// Execution permission mode (`act` default, `plan` read-only, `auto` non-interactive approval)
     #[arg(long = "work-mode", value_enum, default_value_t = WorkModeArg::Act)]
     pub work_mode: WorkModeArg,
+
+    /// Explicitly enable built-in web research tools (`web_search`/`web_fetch`)
+    #[arg(long = "web-research", conflicts_with = "no_web_research")]
+    pub web_research: bool,
+
+    /// Explicitly disable built-in web research tools (strict offline benchmark safety)
+    #[arg(long = "no-web-research", conflicts_with = "web_research")]
+    pub no_web_research: bool,
 }
 
 impl RunArgs {
@@ -469,6 +477,14 @@ pub struct ChatArgs {
     /// Execution permission mode (`act` default, `plan` read-only, `auto` non-interactive approval)
     #[arg(long = "work-mode", value_enum, default_value_t = WorkModeArg::Act)]
     pub work_mode: WorkModeArg,
+
+    /// Explicitly enable built-in web research tools (`web_search`/`web_fetch`)
+    #[arg(long = "web-research", conflicts_with = "no_web_research")]
+    pub web_research: bool,
+
+    /// Explicitly disable built-in web research tools (strict offline safety)
+    #[arg(long = "no-web-research", conflicts_with = "web_research")]
+    pub no_web_research: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]

@@ -601,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn cyber_tsecbench_profile_loads_v3_reasoning_governance_with_d9_isolation() {
+    fn cyber_session_profile_loads_v3_reasoning_governance_with_d9_isolation() {
         let profiles_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -609,22 +609,10 @@ mod tests {
         let profile = qioqio_profiles::ProfileLoader::from_profiles_dir(
             &profiles_dir,
             None,
-            Some("cyber-tsecbench"),
+            Some("cyber-session"),
             None,
         )
-        .expect("cyber-tsecbench.toml must pass deny_unknown_fields and validation");
-
-        let m11 = &profile.plugins.config.m11_multi_agent_orchestrator;
-        assert_eq!(m11.frontier_pump_slice_chars, 65_536);
-        assert_eq!(m11.frontier_pump_focus_slice_chars, Some(131_072));
-        assert_eq!(m11.max_expanded_evidence_items, Some(20));
-        assert_eq!(m11.max_mission_digest_chars, Some(32_768));
-        assert_eq!(m11.frontier_pump_zero_variance_yield_steps, Some(12));
-
-        let m14 = &profile.plugins.config.m14_frontier_ledger;
-        assert_eq!(m14.synth_incremental_max_cells, 24);
-        assert_eq!(m14.aspect_exhaustion_waves, 2);
-        assert_eq!(m14.aspect_exhaustion_invocations, 8);
+        .expect("cyber-session.toml must pass deny_unknown_fields and validation");
 
         // Matched glm-5* model receives full opt-in reasoning governance & two-gear Synthesizer.
         let wire_cfg = GenaiProviderConfig::new("custom")
@@ -694,7 +682,7 @@ mod tests {
 
         let pacing = resolve_reasoning_pacing_config(&profile, "anthropic::glm-5.3");
         assert!(pacing.enabled);
-        assert!(pacing.cold_start_anchor);
+        assert!(!pacing.cold_start_anchor);
         assert_eq!(pacing.probe_soft_chars, 8_000);
         assert_eq!(pacing.probe_soft_secs, 0);
         assert_eq!(pacing.focus_soft_chars, 12_000);
@@ -780,7 +768,7 @@ mod tests {
 
             let other_pacing = resolve_reasoning_pacing_config(&profile, model);
             assert!(other_pacing.enabled);
-            assert!(other_pacing.cold_start_anchor);
+            assert!(!other_pacing.cold_start_anchor);
 
             let other_guard = guard_cfg.effective_for_model(model);
             assert!(other_guard.supervisor.enabled);

@@ -49,7 +49,7 @@ pub(crate) fn is_inside_container() -> bool {
 /// Resolves which scenario TOML backs Desktop hosted `"cyber"` sessions:
 /// 1. Explicit `QIOQIO_HOSTED_CYBER_PROFILE` when present in `profiles_dir/scenarios/` (or file path);
 /// 2. Inside a container (`is_inside_container()`), prefers containerized cyber profiles
-///    (`cyber-radix` -> `cyber-session` -> `cyber-container`) when available in `profiles_dir`;
+///    (`cyber-radix` -> `cyber-session`) when available in `profiles_dir`;
 /// 3. Falls back to `"cyber"` on normal host machines.
 pub(crate) fn resolve_hosted_cyber_backing_profile(profiles_dir: &Path) -> String {
     let scenario_exists = |name: &str| {
@@ -63,7 +63,7 @@ pub(crate) fn resolve_hosted_cyber_backing_profile(profiles_dir: &Path) -> Strin
         }
     }
     if is_inside_container() {
-        for candidate in ["cyber-radix", "cyber-session", "cyber-container"] {
+        for candidate in ["cyber-radix", "cyber-session"] {
             if scenario_exists(candidate) {
                 return candidate.to_owned();
             }

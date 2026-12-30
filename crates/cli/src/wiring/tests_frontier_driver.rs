@@ -254,8 +254,8 @@ async fn test1_physical_isolation_zero_free_text_and_m04_slot_supersede() {
         ("general-collab-proposal", DriverKind::Session, true, false),
         ("infinity", DriverKind::Session, true, false),
         ("cyber", DriverKind::Frontier, false, true),
-        ("cyber-container", DriverKind::Frontier, false, true),
-        ("cyber-tsecbench", DriverKind::Frontier, false, true),
+        ("cyber-radix", DriverKind::Session, false, false),
+        ("cyber-session", DriverKind::Session, false, false),
         ("code-audit", DriverKind::Frontier, false, true),
     ] {
         let p = load_effective_profile(

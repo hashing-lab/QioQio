@@ -976,11 +976,11 @@ async fn frontier_driver_does_not_auto_register_target_endpoints_invariant() {
 }
 
 #[test]
-fn cyber_tsecbench_profile_resolves_glm5_reasoning_guard_and_prohibitions() {
+fn cyber_session_profile_resolves_glm5_reasoning_guard_and_prohibitions() {
     use qioqio_profiles::{FiveLayerSources, ProfileLoader, ProfileSource};
 
     let profile_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../profiles/scenarios/cyber-tsecbench.toml");
+        .join("../../profiles/scenarios/cyber-session.toml");
     let scenario_src = ProfileSource::file(profile_path);
     let loaded = ProfileLoader::load_five_layer(&FiveLayerSources {
         user: None,
@@ -990,7 +990,7 @@ fn cyber_tsecbench_profile_resolves_glm5_reasoning_guard_and_prohibitions() {
         cli_overlays: &[],
         cli_overrides: None,
     })
-    .expect("load cyber-tsecbench via 5-layer ProfileLoader");
+    .expect("load cyber-session via 5-layer ProfileLoader");
     let custom_prohib = vec!["CUSTOM_GUARD_RULE".to_owned()];
     let cfg = super::model_override::effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
         &loaded.profile,

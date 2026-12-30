@@ -470,8 +470,6 @@ fn scenario_profiles_enable_m15_only_in_appropriate_long_horizon_scenarios() {
         ("cyber-radix", false, false),
         ("cyber-session", true, false),
         ("cyber-commander", true, false),
-        ("cyber-container", true, true),
-        ("cyber-tsecbench", true, true),
     ] {
         let prof = load(name);
         assert!(

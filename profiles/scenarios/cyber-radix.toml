@@ -1,6 +1,6 @@
 schema_version = 1
 profile_name = "cyber-radix"
-description = "Radix v2 continuous single-session containerized cyber scenario: zero manual frontier tools, passive M17 Radix Control & Active SLAM, depth-2 shared-state subagents, lossless M13 spill valve, 50% M05 compaction, and deterministic reasoning guardrails (supervisor disabled)"
+description = "Radix v2 continuous single-session containerized cyber scenario: zero manual frontier tools, passive M17 Radix Control & Active SLAM, M16 Scoped Asset Space multi-hop topology sync, depth-2 shared-state subagents, lossless M13 spill valve, 50% M05 compaction, fail-closed opt-in web_research switch, and deterministic reasoning guardrails"
 
 [scenario]
 id = "cyber"
@@ -67,8 +67,6 @@ disabled_tools = [
   "orchestrate_team",
   "harness_status",
   "list_available_executors",
-  "web_search",
-  "web_fetch",
 ]
 enabled = [
   "m01_exact_search",
@@ -79,6 +77,7 @@ enabled = [
   "m11_multi_agent_orchestrator",
   "m13_output_compressor",
   "m15_fact_cloud",
+  "m16_asset_space",
   "m17_radix_control",
 ]
 
@@ -169,6 +168,11 @@ auto_harvest_m14_on_stop = false
 curator_mode = "inline"
 curator_timeout_ms = 15000
 
+[plugins.config.m16_asset_space]
+inject_session_hint = true
+max_hint_chars = 1200
+allow_agent_writes = true
+
 [plugins.config.m17_radix_control]
 extractor_mode = "cyber"
 mapper_enabled = true
@@ -187,6 +191,9 @@ max_stop_retries = 3
 max_nudge_chars = 1500
 max_compactions_before_yield = 0
 
+# Fail-closed default for strict offline benchmark platforms; platforms that permit gateway-side
+# web lookup opt in explicitly via `--web-research`, `QIOQIO_WEB_RESEARCH=1`, or
+# `--set plugins.config.web_research.enabled=true` (browser_research remains disabled above).
 [plugins.config.web_research]
 enabled = false
 primary_provider = "auto"

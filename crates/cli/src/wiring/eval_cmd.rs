@@ -142,6 +142,8 @@ impl EvalTrialExecutor for CliTrialExecutor {
             add_dirs: Vec::new(),
             mcp_configs: Vec::new(),
             work_mode: crate::commands::WorkModeArg::Act,
+            web_research: false,
+            no_web_research: false,
         };
 
         let trial_outcome = match exec_run(run_args).await {
