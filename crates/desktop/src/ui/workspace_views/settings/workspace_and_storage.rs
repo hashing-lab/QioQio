@@ -1,14 +1,40 @@
 use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 use super::super::*;
 
+fn workspace_sub_heading(
+    title: &str,
+    subtitle: Option<&str>,
+    palette: &DesktopPalette,
+) -> impl IntoElement {
+    v_flex()
+        .gap_0p5()
+        .child(
+            div()
+                .text_size(palette.fonts.sm)
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .text_color(palette.text_primary)
+                .child(title.to_owned()),
+        )
+        .when_some(subtitle, |this, sub| {
+            this.child(
+                div()
+                    .text_size(palette.fonts.xs)
+                    .text_color(palette.text_muted)
+                    .child(sub.to_owned()),
+            )
+        })
+}
+
 pub(super) fn render_settings_git_worktrees_tab(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let cfg = store.config.clone();
+    let pal = *palette;
     let projects_snapshot: Vec<crate::domain::Project> = store.user_projects().cloned().collect();
     let threads_snapshot = store.threads.clone();
     let linked_worktrees: Vec<crate::infra::git::GitWorktreeInfo> = store
@@ -21,17 +47,74 @@ pub(super) fn render_settings_git_worktrees_tab(
         crate::infra::git::shorten_display_path(&cfg.resolve_worktree_root_dir());
     let has_custom_wt_root = cfg.worktree_root_dir.is_some();
 
+    let mut model_choices: Vec<(String, String)> = Vec::new();
+    let mut seen_models = std::collections::HashSet::new();
+    for row in crate::ui::composer::assemble_model_picker_catalog(store) {
+        if seen_models.insert(row.id.clone()) {
+            model_choices.push((row.id, row.label));
+        }
+    }
+    if seen_models.insert(cfg.default_model_id.clone()) {
+        model_choices.insert(
+            0,
+            (cfg.default_model_id.clone(), cfg.default_model_id.clone()),
+        );
+    }
+    if model_choices.len() == 1 {
+        for fallback in [
+            "claude-sonnet-4-5",
+            "claude-opus-4-6",
+            "gpt-5.3-codex",
+            "deepseek-chat",
+            "gemini-2.5-pro",
+        ] {
+            if seen_models.insert(fallback.to_owned()) {
+                model_choices.push((fallback.to_owned(), fallback.to_owned()));
+            }
+        }
+    }
+    let current_model_label = model_choices
+        .iter()
+        .find(|(id, _)| id == &cfg.default_model_id)
+        .map(|(_, lbl)| lbl.clone())
+        .unwrap_or_else(|| cfg.default_model_id.clone());
+
+    let wt_prefix_init = cfg.worktree_prefix.clone();
+    let wt_prefix_in = window.use_keyed_state("set-ws-wt-prefix-in", cx, |window, cx| {
+        let mut s = InputState::new(window, cx).placeholder("qioqio/");
+        s.set_value(wt_prefix_init, window, cx);
+        s
+    });
+    let wt_prefix_val = wt_prefix_in.read(cx).value().trim().to_owned();
+    let wt_prefix_dirty = !wt_prefix_val.is_empty() && wt_prefix_val != cfg.worktree_prefix;
+
+    let st_agent = app_state.clone();
+    let st_model = app_state.clone();
+    let st_effort = app_state.clone();
+    let st_mode = app_state.clone();
+    let st_prefix = app_state.clone();
+    let wt_prefix_save_in = wt_prefix_in.clone();
     let st_adaptive = app_state.clone();
     let st_wt_pick = app_state.clone();
     let st_wt_reset = app_state.clone();
+
+    let effort_idx = crate::domain::ReasoningEffort::ALL
+        .iter()
+        .position(|e| *e == cfg.default_reasoning_effort)
+        .unwrap_or(2);
+    let mode_idx = crate::domain::WorkMode::ALL
+        .iter()
+        .position(|m| *m == cfg.default_work_mode)
+        .unwrap_or(0);
+
     v_flex()
         .gap_5()
         .child(flat_section_heading(
-            tr(locale, "Workspace & Git", "工作区与 Git"),
+            tr(locale, "Workspace", "工作区"),
             Some(tr(
                 locale,
-                "Defaults used when creating new threads, isolated Git worktrees, and M6 adaptive Harness routing.",
-                "新建对话、创建隔离 Git worktree 与启用 M6 自适应 Harness 路由时的默认配置。",
+                "Default preferences for newly created threads and isolated Git worktrees. Changes apply to new threads only.",
+                "新建对话与隔离 Git worktree 的默认偏好；修改后立即保存，仅作用于新建对话，不影响现有会话。",
             )),
             palette,
         ))
@@ -39,39 +122,357 @@ pub(super) fn render_settings_git_worktrees_tab(
             v_flex()
                 .border_t_1()
                 .border_color(palette.border_subtle)
-                .child(flat_info_row(
-                    tr(locale, "Default agent", "默认 Agent"),
-                    cfg.default_agent_backend.display_name(),
-                    palette,
-                ))
-                .child(flat_info_row(
-                    tr(locale, "Default model", "默认模型"),
-                    &cfg.default_model_id,
-                    palette,
-                ))
-                .child(flat_info_row(
-                    tr(
-                        locale,
-                        "Default reasoning effort",
-                        "默认推理深度",
-                    ),
-                    cfg.default_reasoning_effort.label_for(locale),
-                    palette,
-                ))
-                .child(flat_info_row(
-                    tr(locale, "Default work mode", "默认执行模式"),
-                    cfg.default_work_mode.label_for(locale),
-                    palette,
-                ))
-                .child(flat_info_row(
-                    tr(
-                        locale,
-                        "Worktree branch prefix",
-                        "Worktree 分支前缀",
-                    ),
-                    &cfg.worktree_prefix,
-                    palette,
-                ))
+                // 1. Default Agent
+                .child(
+                    h_flex()
+                        .id("set-ws-default-agent-row")
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .gap_4()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Default agent", "默认 Agent")),
+                        )
+                        .child(
+                            FloatingPopover::new("set-ws-agent-popover")
+                                .placement(Placement::Bottom)
+                                .align(Align::End)
+                                .offset(px(6.0))
+                                .trigger(select_trigger(
+                                    "set-ws-default-agent-btn",
+                                    None,
+                                    cfg.default_agent_backend.display_name(),
+                                    px(210.0),
+                                    palette,
+                                ))
+                                .content(move |_, _, cx| {
+                                    let pop = cx.entity();
+                                    let cur = cfg.default_agent_backend;
+                                    crate::ui::motion::animate_popover(
+                                        crate::ui::controls::style_floating_bubble(
+                                            v_flex()
+                                                .w(px(210.0))
+                                                .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                                                .gap(px(2.0))
+                                                .children(AgentBackend::ALL.into_iter().map(
+                                                    |backend| {
+                                                        let pop_row = pop.clone();
+                                                        let st_a = st_agent.clone();
+                                                        let active = cur == backend;
+                                                        select_menu_row(
+                                                            ElementId::Name(
+                                                                format!(
+                                                                    "set-ws-agent-{}",
+                                                                    backend.config_key()
+                                                                )
+                                                                .into(),
+                                                            ),
+                                                            None,
+                                                            backend.display_name(),
+                                                            None,
+                                                            active,
+                                                            None,
+                                                            &pal,
+                                                            move |window, cx| {
+                                                                st_a.update(cx, |s, cx| {
+                                                                    s.store.config.default_agent_backend =
+                                                                        backend;
+                                                                    s.store.save_config();
+                                                                    cx.notify();
+                                                                });
+                                                                pop_row.update(cx, |p, cx| {
+                                                                    p.dismiss(window, cx);
+                                                                });
+                                                            },
+                                                        )
+                                                    },
+                                                )),
+                                            &pal,
+                                        ),
+                                        "anim-set-ws-agent-popover",
+                                    )
+                                }),
+                        )
+                        .test_support(),
+                )
+                // 2. Default Model
+                .child(
+                    h_flex()
+                        .id("set-ws-default-model-row")
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .gap_4()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Default model", "默认模型")),
+                        )
+                        .child({
+                            let choices_pop = model_choices.clone();
+                            let cur_model = cfg.default_model_id.clone();
+                            FloatingPopover::new("set-ws-model-popover")
+                                .placement(Placement::Bottom)
+                                .align(Align::End)
+                                .offset(px(6.0))
+                                .trigger(select_trigger(
+                                    "set-ws-default-model-btn",
+                                    None,
+                                    current_model_label,
+                                    px(240.0),
+                                    palette,
+                                ))
+                                .content(move |_, _, cx| {
+                                    let pop = cx.entity();
+                                    let cur = cur_model.clone();
+                                    crate::ui::motion::animate_popover(
+                                        crate::ui::controls::style_floating_bubble(
+                                            v_flex()
+                                                .id("set-ws-model-scroll")
+                                                .w(px(264.0))
+                                                .max_h(px(300.0))
+                                                .overflow_y_scrollbar()
+                                                .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
+                                                .gap(px(2.0))
+                                                .children(choices_pop.iter().enumerate().map(
+                                                    |(idx, (mid, mlabel))| {
+                                                        let pop_row = pop.clone();
+                                                        let st_m = st_model.clone();
+                                                        let active = cur == *mid;
+                                                        let next_id = mid.clone();
+                                                        select_menu_row(
+                                                            ElementId::Name(
+                                                                format!("set-ws-model-{idx}")
+                                                                    .into(),
+                                                            ),
+                                                            None,
+                                                            mlabel.clone(),
+                                                            None,
+                                                            active,
+                                                            None,
+                                                            &pal,
+                                                            move |window, cx| {
+                                                                let id = next_id.clone();
+                                                                st_m.update(cx, |s, cx| {
+                                                                    s.store.config.default_model_id =
+                                                                        id;
+                                                                    s.store.save_config();
+                                                                    cx.notify();
+                                                                });
+                                                                pop_row.update(cx, |p, cx| {
+                                                                    p.dismiss(window, cx);
+                                                                });
+                                                            },
+                                                        )
+                                                    },
+                                                )),
+                                            &pal,
+                                        ),
+                                        "anim-set-ws-model-popover",
+                                    )
+                                })
+                        })
+                        .test_support(),
+                )
+                // 3. Default Reasoning Effort
+                .child(
+                    h_flex()
+                        .id("set-ws-default-effort-row")
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .gap_4()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(
+                                    locale,
+                                    "Default reasoning effort",
+                                    "默认推理深度",
+                                )),
+                        )
+                        .child(segmented_control(
+                            "set-ws-default-effort-seg",
+                            crate::domain::ReasoningEffort::ALL
+                                .into_iter()
+                                .map(|eff| SegmentedOption {
+                                    id: ElementId::Name(
+                                        format!("set-ws-effort-{}", eff.as_cli_arg()).into(),
+                                    ),
+                                    label: eff.label_for(locale).into(),
+                                    icon: None,
+                                })
+                                .collect(),
+                            effort_idx,
+                            ControlSize::Compact,
+                            palette,
+                            move |idx, _, cx| {
+                                if let Some(&next) = crate::domain::ReasoningEffort::ALL.get(idx) {
+                                    st_effort.update(cx, |s, cx| {
+                                        s.store.config.default_reasoning_effort = next;
+                                        s.store.save_config();
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                        ))
+                        .test_support(),
+                )
+                // 4. Default Work Mode
+                .child(
+                    h_flex()
+                        .id("set-ws-default-mode-row")
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .gap_4()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Default work mode", "默认执行模式")),
+                        )
+                        .child(segmented_control(
+                            "set-ws-default-mode-seg",
+                            crate::domain::WorkMode::ALL
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, mode)| SegmentedOption {
+                                    id: ElementId::Name(format!("set-ws-mode-{idx}").into()),
+                                    label: mode.label_for(locale).into(),
+                                    icon: None,
+                                })
+                                .collect(),
+                            mode_idx,
+                            ControlSize::Compact,
+                            palette,
+                            move |idx, _, cx| {
+                                if let Some(&next) = crate::domain::WorkMode::ALL.get(idx) {
+                                    st_mode.update(cx, |s, cx| {
+                                        s.store.config.default_work_mode = next;
+                                        s.store.save_config();
+                                        cx.notify();
+                                    });
+                                }
+                            },
+                        ))
+                        .test_support(),
+                )
+                // 5. Worktree Branch Prefix
+                .child(
+                    h_flex()
+                        .id("set-ws-wt-prefix-row")
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .gap_4()
+                        .items_center()
+                        .justify_between()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(
+                                            locale,
+                                            "Worktree branch prefix",
+                                            "Worktree 分支前缀",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Prefix prepended to auto-created Git worktree branches.",
+                                            "创建隔离 Git worktree 时自动生成的分支名前缀。",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .w(px(164.0))
+                                        .child(with_input_edit_context_menu(
+                                            Input::new(&wt_prefix_in).small(),
+                                            &wt_prefix_in,
+                                            app_state,
+                                        )),
+                                )
+                                .when(wt_prefix_dirty, |row| {
+                                    row.child(
+                                        action_button(
+                                            "set-ws-wt-prefix-save",
+                                            tr(locale, "Save", "保存"),
+                                            ControlTone::Secondary,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let next = wt_prefix_save_in
+                                                .read(cx)
+                                                .value()
+                                                .trim()
+                                                .to_owned();
+                                            if next.is_empty() {
+                                                return;
+                                            }
+                                            st_prefix.update(cx, |s, cx| {
+                                                s.store.config.worktree_prefix = next;
+                                                s.store.save_config();
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                }),
+                        )
+                        .test_support(),
+                )
                 .child(
                     h_flex()
                         .id("set-wt-root-row")
@@ -176,13 +577,13 @@ pub(super) fn render_settings_git_worktrees_tab(
                 .child(setting_toggle_row(
                     tr(
                         locale,
-                        "Adaptive Harness routing (M6)",
-                        "自适应 Harness 路由 (M6)",
+                        "Adaptive plugin loading",
+                        "智能精简插件加载",
                     ),
                     tr(
                         locale,
-                        "Defers heavy hook plugins on lightweight read-only prompts while keeping security guards and KV-cache prefixes intact.",
-                        "在轻量只读提示词下延后加载重型钩子插件，同时完整保留安全校验与 KV 缓存前缀。",
+                        "Skips heavy plugin hooks on lightweight read-only prompts for faster replies while keeping safety guards and KV-cache prefixes intact.",
+                        "在轻量只读提问时跳过重型插件钩子以提升响应速度，同时完整保留安全校验与缓存前缀。",
                     ),
                     "set-adaptive-routing",
                     cfg.adaptive_plugin_routing,
@@ -202,7 +603,7 @@ pub(super) fn render_settings_git_worktrees_tab(
                     .id("set-worktrees-section")
                     .gap_3()
                     .test_support()
-                    .child(flat_section_heading(
+                    .child(workspace_sub_heading(
                         tr(locale, "Active Git Worktrees", "当前活跃 Worktrees"),
                         Some(tr(
                             locale,
@@ -292,12 +693,12 @@ pub(super) fn render_settings_git_worktrees_tab(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .child(flat_section_heading(
+                        .child(workspace_sub_heading(
                             tr(locale, "Workspace Projects", "工作区项目"),
                             Some(tr(
                                 locale,
-                                "Projects shown in the sidebar project filter and thread creation menu.",
-                                "用于侧边栏项目筛选器与新建对话的工作区目录。",
+                                "Projects shown in the sidebar. Removing a project here does not delete files on disk.",
+                                "显示在侧栏的工作区目录。从此处移除项目不会删除本地磁盘文件。",
                             )),
                             palette,
                         ))
@@ -438,7 +839,7 @@ pub(super) fn render_settings_git_worktrees_tab(
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .child(flat_section_heading(
+                        .child(workspace_sub_heading(
                             tr(locale, "Archived Chats", "已归档对话"),
                             Some(tr(
                                 locale,
@@ -596,7 +997,16 @@ pub(super) fn render_settings_storage_toml_tab(
     let diag_running = store.live_diagnostics_running;
     let diag_err = store.live_diagnostics_error.clone();
     let config_path_str = store.config_path.display().to_string();
-    let db_label = store.db.path_label();
+    let db_label_raw = store.db.path_label();
+    let db_label = if db_label_raw == ":memory:" {
+        tr(
+            locale,
+            "In-memory only (not persisted across restarts)",
+            "仅内存，本次运行有效",
+        )
+    } else {
+        db_label_raw
+    };
     let st_dev_tools = app_state.clone();
     let st_diag = app_state.clone();
 
@@ -607,15 +1017,11 @@ pub(super) fn render_settings_storage_toml_tab(
                 .justify_between()
                 .items_center()
                 .child(flat_section_heading(
-                    tr(
-                        locale,
-                        "Diagnostics & Advanced",
-                        "诊断与高级设置",
-                    ),
+                    tr(locale, "Advanced", "高级"),
                     Some(tr(
                         locale,
-                        "Live self-checks, internal service endpoints, local storage paths, and developer tools.",
-                        "实时系统自检、内部服务端点、本地存储路径与开发者调试工具。",
+                        "Local diagnostics, storage paths, developer tools, and preference reset.",
+                        "本机与网关诊断、本地存储路径、开发者工具与偏好重置。",
                     )),
                     palette,
                 ))
@@ -628,8 +1034,8 @@ pub(super) fn render_settings_storage_toml_tab(
                                 "set-diag-doctor",
                                 tr(
                                     locale,
-                                    "Run Harness Doctor",
-                                    "运行 Harness 体检",
+                                    "Local Engine Check",
+                                    "本机引擎自检",
                                 ),
                                 ControlTone::Secondary,
                                 ControlSize::Default,
@@ -645,12 +1051,12 @@ pub(super) fn render_settings_storage_toml_tab(
                             action_button(
                                 "set-diag-run",
                                 if diag_running {
-                                    tr(locale, "Running…", "检测中…")
+                                    tr(locale, "Checking…", "检测中…")
                                 } else {
                                     tr(
                                         locale,
-                                        "Run Gateway Checks",
-                                        "运行网关检查",
+                                        "Check Gateway Health",
+                                        "网关连通性检查",
                                     )
                                 },
                                 ControlTone::Secondary,
@@ -854,6 +1260,8 @@ pub(super) fn render_settings_storage_toml_tab(
                     "set-diag-runtime-paths",
                     tr(locale, "Service & storage details", "服务和存储详情"),
                     v_flex()
+                        .w_full()
+                        .min_w_0()
                         .child(flat_info_row(
                             tr(locale, "Service internals", "服务内部状态"),
                             &match &live_status {
@@ -915,23 +1323,41 @@ pub(super) fn render_settings_storage_toml_tab(
                     let st_reset = app_state.clone();
                     h_flex()
                         .py_3p5()
+                        .gap_4()
                         .justify_between()
                         .items_center()
                         .child(
-                            div()
-                                .text_size(palette.fs(12.5))
-                                .text_color(palette.text_muted)
-                                .child(tr(
-                                    locale,
-                                    "TOML Preferences",
-                                    "TOML 偏好配置",
-                                )),
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(
+                                            locale,
+                                            "Restore Default Preferences",
+                                            "恢复默认偏好",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(12.0))
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Resets theme, fonts, and workspace defaults. Conversations, projects, and API keys are untouched.",
+                                            "重置外观、字体与工作区默认配置；已保存对话、项目与 API 密钥不受影响。",
+                                        )),
+                                ),
                         )
                         .child(
                             action_button(
                                 "set-reset-config-btn",
-                                t(locale, UiText::SettingsResetConfig),
-                                ControlTone::Ghost,
+                                tr(locale, "Restore Defaults…", "恢复默认…"),
+                                ControlTone::Secondary,
                                 ControlSize::Default,
                                 palette,
                             )

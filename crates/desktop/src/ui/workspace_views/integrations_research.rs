@@ -118,6 +118,7 @@ pub(super) fn render_web_research_settings_section(
     let custom_save_in = custom_in.clone();
     let blocked_save_in = blocked_in.clone();
 
+    let gw_connected = store.http_client.gateway_config().is_some();
     let ext_dot = if ext_status.as_ref().is_some_and(|s| s.online) {
         palette.success
     } else if ext_status.as_ref().is_some_and(|s| s.paired) {
@@ -176,15 +177,12 @@ pub(super) fn render_web_research_settings_section(
             )),
             palette,
         ))
-        // Primary provider selector + DeepSeek key reuse notice
+        // Primary provider selector + DeepSeek key reuse notice (flat hairline section)
         .child(
             v_flex()
-                .p_3p5()
+                .pt_3p5()
                 .gap_3()
-                .rounded_xl()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .map(|s| crate::ui::controls::style_flat_section(s, palette))
                 .child(
                     h_flex()
                         .w_full()
@@ -194,7 +192,7 @@ pub(super) fn render_web_research_settings_section(
                         .gap_3()
                         .child(
                             v_flex()
-                                .gap_0p5()
+                                .gap_1()
                                 .child(
                                     div()
                                         .text_size(palette.fonts.sm)
@@ -202,28 +200,29 @@ pub(super) fn render_web_research_settings_section(
                                         .text_color(palette.text_primary)
                                         .child(tr(locale, "Primary Search Provider", "默认主搜索引擎")),
                                 )
-                                .child(
+                                .child(if readiness.deepseek_key_reused {
+                                    crate::ui::controls::status_label(
+                                        tr(
+                                            locale,
+                                            "Reusing DeepSeek key from Models",
+                                            "自动复用「模型」中配置的 DeepSeek 密钥",
+                                        ),
+                                        palette.text_secondary,
+                                        palette.success,
+                                        palette,
+                                    )
+                                    .into_any_element()
+                                } else {
                                     div()
                                         .text_size(palette.fonts.xs)
-                                        .text_color(if readiness.deepseek_key_reused {
-                                            palette.success
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .child(if readiness.deepseek_key_reused {
-                                            tr(
-                                                locale,
-                                                "Auto-reusing DeepSeek model key configured in Models",
-                                                "自动复用 DeepSeek 模型密钥",
-                                            )
-                                        } else {
-                                            tr(
-                                                locale,
-                                                "Configure DeepSeek in Models or set TAVILY_API_KEY / BRAVE_API_KEY / EXA_API_KEY",
-                                                "在「模型」中配置 DeepSeek 密钥，或设置 TAVILY_API_KEY / BRAVE_API_KEY / EXA_API_KEY",
-                                            )
-                                        }),
-                                ),
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Configure DeepSeek in Models or set TAVILY_API_KEY / BRAVE_API_KEY / EXA_API_KEY",
+                                            "在「模型」中配置 DeepSeek 密钥，或设置 TAVILY_API_KEY / BRAVE_API_KEY / EXA_API_KEY",
+                                        ))
+                                        .into_any_element()
+                                }),
                         )
                         .child(provider_picker),
                 )
@@ -316,25 +315,17 @@ pub(super) fn render_web_research_settings_section(
         // Browser extension research toggles + compliant Web AI site allowlist (NEVER Antigravity)
         .child(
             v_flex()
-                .p_3p5()
+                .pt_3p5()
                 .gap_2()
-                .rounded_xl()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
-                .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().size(px(7.0)).rounded_full().bg(ext_dot))
-                        .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(ext_line),
-                        ),
-                )
+                .map(|s| crate::ui::controls::style_flat_section(s, palette))
+                .when(gw_connected || ext_status.is_some(), |col| {
+                    col.child(crate::ui::controls::status_label(
+                        ext_line,
+                        palette.text_secondary,
+                        ext_dot,
+                        palette,
+                    ))
+                })
                 .child(setting_toggle_row(
                     tr(
                         locale,
@@ -381,72 +372,157 @@ pub(super) fn render_web_research_settings_section(
                         });
                     },
                 ))
-                .child(
+                .child({
+                    let selectable_sites: Vec<&str> = ALLOWED_DESKTOP_WEB_AI_SITES
+                        .iter()
+                        .copied()
+                        .filter(|s| !is_forbidden_web_ai_site(s))
+                        .collect();
+                    let enabled_count = selectable_sites
+                        .iter()
+                        .filter(|site| wr.allowed_web_ai_sites.iter().any(|s| s == **site))
+                        .count();
+                    let total_sites = selectable_sites.len();
                     v_flex()
                         .pt_2()
                         .gap_1p5()
                         .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary)
+                                        .child(tr(
+                                            locale,
+                                            "Allowed Web AI Research Sites",
+                                            "允许协同检索的网页端 AI 站点",
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(match locale {
+                                            Locale::ZhCn => {
+                                                format!("已选 {enabled_count} / {total_sites}")
+                                            }
+                                            Locale::EnUs => {
+                                                format!("{enabled_count} / {total_sites} selected")
+                                            }
+                                        }),
+                                ),
+                        )
+                        .child(
                             div()
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Allowed Web AI Research Sites",
-                                    "允许协同检索的网页端 AI 站点",
+                                    "Only checked sites receive research queries when Web AI cross-verification is enabled and the browser extension is connected.",
+                                    "仅已勾选站点会在启用交叉检索且浏览器扩展已连接时接收研究查询。",
                                 )),
                         )
                         .child(
                             h_flex()
                                 .flex_wrap()
                                 .gap_1p5()
-                                .children(
-                                    ALLOWED_DESKTOP_WEB_AI_SITES
-                                        .iter()
-                                        .copied()
-                                        .filter(|s| !is_forbidden_web_ai_site(s))
-                                        .map(|site| {
-                                            let enabled = wr
-                                                .allowed_web_ai_sites
-                                                .iter()
-                                                .any(|s| s == site);
-                                            let st_site = app_state.clone();
-                                            action_button(
-                                                ElementId::Name(
-                                                    format!("ext-research-site-{site}").into(),
-                                                ),
-                                                web_ai_site_label(site, locale),
-                                                if enabled {
-                                                    ControlTone::Secondary
+                                .children(selectable_sites.into_iter().map(|site| {
+                                    let enabled =
+                                        wr.allowed_web_ai_sites.iter().any(|s| s == site);
+                                    let st_site = app_state.clone();
+                                    let label = web_ai_site_label(site, locale);
+                                    h_flex()
+                                        .id(ElementId::Name(
+                                            format!("ext-research-site-{site}").into(),
+                                        ))
+                                        .cursor_pointer()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_md()
+                                        .border_1()
+                                        .border_color(if enabled {
+                                            palette.accent.opacity(0.45)
+                                        } else {
+                                            palette.border_subtle
+                                        })
+                                        .bg(if enabled {
+                                            palette.accent_soft
+                                        } else {
+                                            palette.bg_canvas
+                                        })
+                                        .hover(|s| s.bg(palette.bg_row_hover))
+                                        .on_click(move |_, _, cx| {
+                                            st_site.update(cx, |s, cx| {
+                                                let mut next =
+                                                    s.store.config.web_research.clone();
+                                                if let Some(pos) = next
+                                                    .allowed_web_ai_sites
+                                                    .iter()
+                                                    .position(|x| x == site)
+                                                {
+                                                    next.allowed_web_ai_sites.remove(pos);
                                                 } else {
-                                                    ControlTone::Ghost
-                                                },
-                                                ControlSize::Compact,
-                                                palette,
-                                            )
-                                            .selected(enabled)
-                                            .on_click(move |_, _, cx| {
-                                                st_site.update(cx, |s, cx| {
-                                                    let mut next =
-                                                        s.store.config.web_research.clone();
-                                                    if let Some(pos) = next
-                                                        .allowed_web_ai_sites
-                                                        .iter()
-                                                        .position(|x| x == site)
-                                                    {
-                                                        next.allowed_web_ai_sites.remove(pos);
-                                                    } else {
-                                                        next.allowed_web_ai_sites
-                                                            .push(site.to_owned());
-                                                    }
-                                                    s.store.save_web_research_settings(next);
-                                                    cx.notify();
-                                                });
-                                            })
-                                        }),
-                                ),
-                        ),
-                ),
+                                                    next.allowed_web_ai_sites
+                                                        .push(site.to_owned());
+                                                }
+                                                s.store.save_web_research_settings(next);
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(13.0))
+                                                .h(px(13.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(3.0))
+                                                .border_1()
+                                                .border_color(if enabled {
+                                                    palette.accent
+                                                } else {
+                                                    palette.border
+                                                })
+                                                .bg(if enabled {
+                                                    palette.accent
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .when(enabled, |box_el| {
+                                                    box_el.child(
+                                                        Icon::new(LucideIcon::Check)
+                                                            .size(px(9.5))
+                                                            .text_color(palette.on_accent),
+                                                    )
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .font_weight(if enabled {
+                                                    gpui_kit::FontWeight::MEDIUM
+                                                } else {
+                                                    gpui_kit::FontWeight::NORMAL
+                                                })
+                                                .text_color(if enabled {
+                                                    palette.text_primary
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .child(label),
+                                        )
+                                        .test_support()
+                                })),
+                        )
+                }),
         )
         .test_support()
 }

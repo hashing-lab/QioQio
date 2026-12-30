@@ -142,7 +142,7 @@ fn qa_nav_settings_appearance_tab_not_listed(cx: &mut gpui_kit::TestAppContext) 
         "Appearance must not be a selectable sub-tab (maps to General)"
     );
     // General tab hosts typography + code sections (Appearance content lives there).
-    ui.scroll(cx, "set-language-row", -320.0);
+    ui.scroll_settings_into_view(cx, "set-ui-latin-font-row", 80.0, 760.0);
     ui.assert_visible(cx, "set-ui-latin-font-row");
     qa.pass();
 }

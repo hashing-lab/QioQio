@@ -119,13 +119,13 @@ impl LocalSttModelId {
         match self {
             Self::SenseVoiceSmall => tr(
                 locale,
-                "Fast CPU inference, auto punctuation, great ZH/EN code-switching.",
-                "纯 CPU 毫秒级出字，自带标点与数字规整，中英混说均衡首选。",
+                "Fast CPU inference with automatic punctuation and ZH/EN code-switching.",
+                "CPU 离线推理，自带标点与数字规整，适合中英混说日常听写。",
             ),
             Self::StreamingZipformerZhEn => tr(
                 locale,
-                "True streaming bilingual model showing words live while you speak.",
-                "真流式中英双语模型，边说边实时出字。",
+                "Streaming bilingual model showing words live while you speak.",
+                "流式中英双语模型，边说边实时出字。",
             ),
             Self::FireRedAsr2Ctc => tr(
                 locale,
@@ -134,8 +134,8 @@ impl LocalSttModelId {
             ),
             Self::Qwen3Asr06B => tr(
                 locale,
-                "LLM-backed ASR with strong code-switching and technical term recognition.",
-                "大模型解码架构，对编程英文术语与中英混说理解最强。",
+                "LLM-backed ASR tuned for code identifiers and technical terms.",
+                "大模型解码架构，侧重编程英文术语与中英混说识别。",
             ),
         }
     }

@@ -274,11 +274,12 @@ pub fn render_provider_modal(
 
     let modal_title = if is_editing {
         t(locale, UiText::ModalEditProvider)
-    } else if active_tab == ProviderModalTab::OAuth {
-        t(locale, UiText::ModalOAuthWizardTitle)
     } else {
         t(locale, UiText::ProvidersAddProvider)
     };
+
+    let tab_active_bg = palette.segmented_active_bg();
+    let tab_active_border = palette.segmented_active_border();
 
     let tab_btn = |tab: ProviderModalTab, label: &'static str, id: &'static str| {
         let selected = active_tab == tab;
@@ -294,15 +295,16 @@ pub fn render_provider_modal(
             .items_center()
             .justify_center()
             .bg(if selected {
-                palette.bg_surface_elevated
+                tab_active_bg
             } else {
                 gpui_kit::transparent_black()
             })
+            .when(selected, |el| el.border_1().border_color(tab_active_border))
             .hover(|s| {
                 if selected {
                     s
                 } else {
-                    s.bg(palette.bg_row_hover)
+                    s.bg(palette.action_hover())
                 }
             })
             .on_click(move |_, window, cx| {
@@ -333,7 +335,7 @@ pub fn render_provider_modal(
                     .text_color(if selected {
                         palette.text_primary
                     } else {
-                        palette.text_muted
+                        palette.text_secondary
                     })
                     .child(label),
             )
@@ -414,21 +416,14 @@ pub fn render_provider_modal(
                             .border_b_1()
                             .border_color(palette.border_subtle)
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        Icon::new(LucideIcon::Cpu)
-                                            .size(palette.icon(15.0))
-                                            .text_color(palette.accent),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.lg)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(modal_title),
-                                    ),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(palette.fonts.lg)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child(modal_title),
                             )
                             .child(
                                 icon_button(
@@ -457,7 +452,7 @@ pub fn render_provider_modal(
                                 .p_0p5()
                                 .gap_1()
                                 .rounded_lg()
-                                .bg(palette.bg_canvas)
+                                .bg(palette.bg_row_hover)
                                 .border_1()
                                 .border_color(palette.border_subtle)
                                 .child(tab_btn(
@@ -500,7 +495,12 @@ pub fn render_provider_modal(
                                         h_flex()
                                             .flex_wrap()
                                             .gap_1p5()
-                                            .children(PROVIDER_TEMPLATES.iter().enumerate().map(
+                                            .children(
+                                                PROVIDER_TEMPLATES
+                                                    .iter()
+                                                    .enumerate()
+                                                    .filter(|(_, item)| !item.local)
+                                                    .map(
                                                 |(idx, tpl_item)| {
                                                     let tpl_brand = BrandIcon::for_provider_or_model(
                                                         &format!(
@@ -613,9 +613,13 @@ pub fn render_provider_modal(
                                                         .when(already_cfg, |chip| {
                                                             chip.child(
                                                                 div()
-                                                                    .size(px(5.0))
-                                                                    .rounded_full()
-                                                                    .bg(palette.success),
+                                                                    .text_size(palette.fonts.micro)
+                                                                    .text_color(palette.text_muted)
+                                                                    .child(tr(
+                                                                        locale,
+                                                                        "· Added",
+                                                                        "· 已配置",
+                                                                    )),
                                                             )
                                                         })
                                                         .test_support()
@@ -675,7 +679,7 @@ pub fn render_provider_modal(
                                             let st_p = app_state.clone();
                                             let proto_vals: Vec<&'static str> =
                                                 protocols.iter().map(|(pv, _)| *pv).collect();
-                                            segmented_control(
+                                            h_flex().items_center().child(segmented_control(
                                                 "add-prov-proto-seg",
                                                 protocols
                                                     .iter()
@@ -700,7 +704,7 @@ pub fn render_provider_modal(
                                                         });
                                                     }
                                                 },
-                                            )
+                                            ))
                                         }),
                                 )
                                 .child(
@@ -742,8 +746,8 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(tr(
                                                     locale,
-                                                    "Test Model (Ping/Pong)",
-                                                    "测试模型（Ping/Pong 连通性测试）",
+                                                    "Test Model (optional)",
+                                                    "测试模型（可选）",
                                                 )),
                                         )
                                         .child(
@@ -759,8 +763,8 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_muted)
                                                 .child(tr(
                                                     locale,
-                                                    "Sends a real minimal ping/pong inference request (consumes tiny quota) to verify latency and credentials.",
-                                                    "点击「测试连接」将真实发送极简 ping/pong 推理请求（消耗极少额度），返回实时延迟与响应。",
+                                                    "Test Connection sends a minimal inference request (uses tiny quota) to verify credentials and latency.",
+                                                    "点击「测试连接」将发送一次极简推理请求（消耗极少额度）以验证凭据与延迟。",
                                                 )),
                                         )
                                         .test_support(),
@@ -864,12 +868,30 @@ pub fn render_provider_modal(
                                         )
                                         .test_support(),
                                 )
-                                .child(
+                                .child({
+                                    let url_val = provider_url.read(cx).value().trim().to_ascii_lowercase();
+                                    let is_loopback = url_val.is_empty()
+                                        || url_val.contains("://127.0.0.1")
+                                        || url_val.contains("://localhost")
+                                        || url_val.contains("://[::1]")
+                                        || url_val.contains("://0.0.0.0");
                                     div()
                                         .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .child(t(locale, UiText::ModalLocalHint)),
-                                )
+                                        .text_color(if is_loopback {
+                                            palette.text_muted
+                                        } else {
+                                            palette.warning
+                                        })
+                                        .child(if is_loopback {
+                                            t(locale, UiText::ModalLocalHint)
+                                        } else {
+                                            tr(
+                                                locale,
+                                                "Non-loopback endpoint detected: requests will be sent to this remote address rather than staying on localhost.",
+                                                "当前地址非本机环回地址：请求将发往该远端主机，而非仅停留在 localhost。",
+                                            )
+                                        })
+                                })
                             })
                             // Tab 3: OAuth 3-Step Login Wizard
                             .when(!is_editing && active_tab == ProviderModalTab::OAuth, |body| {
@@ -884,12 +906,17 @@ pub fn render_provider_modal(
                                     v_flex()
                                         .gap_2()
                                         .when(pending_oauth.is_none(), |launch| {
+                                            let st_scan_from_oauth = app_state.clone();
                                             launch
                                                 .child(
                                                     div()
                                                         .text_size(palette.fonts.xs)
                                                         .text_color(palette.text_muted)
-                                                        .child(t(locale, UiText::ProvidersSubscriptionsSub)),
+                                                        .child(tr(
+                                                            locale,
+                                                            "Sign in with your Codex/ChatGPT or Claude subscription, or import existing local credentials.",
+                                                            "登录 Codex/ChatGPT 或 Claude 订阅账号，或直接导入本机已有凭据。",
+                                                        )),
                                                 )
                                                 .child(
                                                     v_flex()
@@ -897,7 +924,11 @@ pub fn render_provider_modal(
                                                         .child(
                                                             action_button(
                                                                 "modal-oauth-codex-device",
-                                                                t(locale, UiText::ProvidersOAuthCodexDevice),
+                                                                tr(
+                                                                    locale,
+                                                                    "Codex OAuth (Device Code — best for headless/SSH)",
+                                                                    "Codex OAuth（设备码 — 适合远程/无浏览器环境）",
+                                                                ),
                                                                 ControlTone::Secondary,
                                                                 ControlSize::Default,
                                                                 palette,
@@ -917,7 +948,11 @@ pub fn render_provider_modal(
                                                         .child(
                                                             action_button(
                                                                 "modal-oauth-codex-pkce",
-                                                                t(locale, UiText::ProvidersOAuthCodexBrowser),
+                                                                tr(
+                                                                    locale,
+                                                                    "Codex OAuth (Browser — opens local browser callback)",
+                                                                    "Codex OAuth（浏览器 — 本机弹窗自动回调）",
+                                                                ),
                                                                 ControlTone::Secondary,
                                                                 ControlSize::Default,
                                                                 palette,
@@ -951,6 +986,28 @@ pub fn render_provider_modal(
                                                                         "oauth_pkce",
                                                                         cx,
                                                                     );
+                                                                });
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            action_button(
+                                                                "modal-oauth-scan-local",
+                                                                tr(
+                                                                    locale,
+                                                                    "Scan & import existing ~/.codex / ~/.claude credentials…",
+                                                                    "扫描并导入本机 ~/.codex / ~/.claude 凭据…",
+                                                                ),
+                                                                ControlTone::Ghost,
+                                                                ControlSize::Compact,
+                                                                palette,
+                                                            )
+                                                            .w_full()
+                                                            .on_click(move |_, _, cx| {
+                                                                st_scan_from_oauth.update(cx, |s, cx| {
+                                                                    s.store.add_provider_open = false;
+                                                                    s.store.credential_scan_modal_open = true;
+                                                                    s.scan_local_credentials(cx);
+                                                                    cx.notify();
                                                                 });
                                                             }),
                                                         ),
@@ -1299,8 +1356,10 @@ pub fn render_provider_modal(
                                                     "add-prov-submit",
                                                     if submitting {
                                                         t(locale, UiText::ProvidersSaving)
+                                                    } else if is_editing {
+                                                        tr(locale, "Save Changes", "保存更改")
                                                     } else {
-                                                        t(locale, UiText::ProvidersCreateAndSave)
+                                                        t(locale, UiText::ProvidersAddProvider)
                                                     },
                                                     ControlTone::Primary,
                                                     ControlSize::Default,
@@ -1470,74 +1529,99 @@ pub fn render_credential_scan_modal(
                     .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
-                    // Header
+                    // Two-row Header so title + actions never clip at 18px / 20px font scale
                     .child(
-                        h_flex()
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
                             .px_5()
                             .py_3p5()
-                            .items_center()
-                            .justify_between()
+                            .gap_1p5()
                             .border_b_1()
                             .border_color(palette.border_subtle)
                             .child(
-                                v_flex()
-                                    .gap(px(1.0))
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_size(palette.fonts.lg)
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
-                                            .child(format!(
-                                                "{} ({})",
-                                                t(locale, UiText::ModalScanTitle),
-                                                detected.len()
-                                            )),
+                                            .child(match locale {
+                                                Locale::ZhCn => {
+                                                    format!("本机凭据 ({})", detected.len())
+                                                }
+                                                Locale::EnUs => {
+                                                    format!("Local Credentials ({})", detected.len())
+                                                }
+                                            }),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(t(locale, UiText::ProvidersDetectedSub)),
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                action_button(
+                                                    "cred-modal-rescan",
+                                                    if scanning {
+                                                        t(locale, UiText::ProvidersScanning)
+                                                    } else {
+                                                        t(locale, UiText::ProvidersRefresh)
+                                                    },
+                                                    ControlTone::Secondary,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                )
+                                                .disabled(scanning)
+                                                .icon(Icon::new(LucideIcon::RefreshCw))
+                                                .on_click(move |_, _, cx| {
+                                                    st_rescan.update(cx, |s, cx| {
+                                                        s.scan_local_credentials(cx);
+                                                    });
+                                                }),
+                                            )
+                                            .child(
+                                                icon_button(
+                                                    "cred-modal-close-x",
+                                                    LucideIcon::X,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                )
+                                                .on_click(move |_, _, cx| {
+                                                    st_close_x.update(cx, |s, cx| {
+                                                        s.store.credential_scan_modal_open = false;
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            ),
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        action_button(
-                                            "cred-modal-rescan",
-                                            if scanning {
-                                                t(locale, UiText::ProvidersScanning)
-                                            } else {
-                                                t(locale, UiText::ProvidersRefresh)
-                                            },
-                                            ControlTone::Secondary,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .disabled(scanning)
-                                        .icon(Icon::new(LucideIcon::RefreshCw))
-                                        .on_click(move |_, _, cx| {
-                                            st_rescan.update(cx, |s, cx| {
-                                                s.scan_local_credentials(cx);
-                                            });
-                                        }),
-                                    )
-                                    .child(
-                                        icon_button(
-                                            "cred-modal-close-x",
-                                            LucideIcon::X,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            st_close_x.update(cx, |s, cx| {
-                                                s.store.credential_scan_modal_open = false;
-                                                cx.notify();
-                                            });
-                                        }),
-                                    ),
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(match locale {
+                                        Locale::ZhCn => format!(
+                                            "发现 {} 项，{} 项待导入 · 来源涵盖本机工具配置、环境变量与本地服务。",
+                                            detected.len(),
+                                            unimported_count
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "Found {} ({} pending import) · From local tools, env vars, and local servers.",
+                                            detected.len(),
+                                            unimported_count
+                                        ),
+                                    }),
                             ),
                     )
                     // Body (`res-detected-creds-section`)
@@ -1595,7 +1679,6 @@ pub fn render_credential_scan_modal(
                             .py_3()
                             .items_center()
                             .justify_between()
-                            .bg(palette.bg_surface_elevated)
                             .border_t_1()
                             .border_color(palette.border_subtle)
                             .child(
@@ -1634,10 +1717,14 @@ pub fn render_credential_scan_modal(
                                         row.child(
                                             action_button(
                                                 "res-import-all-creds",
-                                                format!(
-                                                    "{} ({unimported_count})",
-                                                    t(locale, UiText::ProvidersImportAll)
-                                                ),
+                                                match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "导入全部待导入项 ({unimported_count})"
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "Import All Pending ({unimported_count})"
+                                                    ),
+                                                },
                                                 ControlTone::Primary,
                                                 ControlSize::Default,
                                                 palette,
@@ -1712,9 +1799,16 @@ fn render_detected_credential_row(
                                 )
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .px_1p5()
                                         .py(px(1.0))
                                         .rounded_md()
+                                        .border_1()
+                                        .border_color(if cred.kind == DetectedCredentialKind::OAuthSubscription {
+                                            palette.accent.opacity(0.32)
+                                        } else {
+                                            palette.border_subtle
+                                        })
                                         .bg(if cred.kind == DetectedCredentialKind::OAuthSubscription {
                                             palette.accent_soft
                                         } else {
@@ -1732,12 +1826,19 @@ fn render_detected_credential_row(
                                         )
                                         .child(cred.kind.badge_label_for(locale)),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(palette.text_muted)
-                                        .truncate()
-                                        .child(cred.masked_key.clone()),
+                                .when(
+                                    !(cred.local && cred.masked_key.eq_ignore_ascii_case("local")),
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .truncate()
+                                                .child(cred.masked_key.clone()),
+                                        )
+                                    },
                                 ),
                         )
                         .child(
@@ -1800,24 +1901,39 @@ pub fn render_delete_confirm_modal(
     palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
-    let locale = app_state.read(cx).store.active_locale();
+    let store_ref = &app_state.read(cx).store;
+    let locale = store_ref.active_locale();
+    let provider_has_stored_key = match target {
+        DeleteConfirmTarget::Provider { id, .. } => store_ref
+            .live_providers
+            .iter()
+            .find(|p| p.id == *id)
+            .is_some_and(|p| p.key_stored),
+        _ => false,
+    };
     let (subject, detail) = match target {
-        DeleteConfirmTarget::Provider { id, name } => (
+        DeleteConfirmTarget::Provider { name, .. } => (
             name.clone(),
-            match locale {
-                Locale::ZhCn => {
-                    format!("删除供应商 '{id}' 并移除保存在系统密钥链中的 API Key？")
+            match (locale, provider_has_stored_key) {
+                (Locale::ZhCn, true) => {
+                    format!("将删除供应商「{name}」的配置，并从系统密钥链中移除已保存的 API 密钥。")
                 }
-                Locale::EnUs => {
-                    format!("Delete provider '{id}' and remove its stored Keychain API key?")
+                (Locale::ZhCn, false) => {
+                    format!("将删除供应商「{name}」的配置（当前未在密钥链中保存 API 密钥）。")
+                }
+                (Locale::EnUs, true) => {
+                    format!("Delete provider '{name}' and remove its stored Keychain API key?")
+                }
+                (Locale::EnUs, false) => {
+                    format!("Delete provider '{name}'? (No Keychain API key is stored for it.)")
                 }
             },
         ),
-        DeleteConfirmTarget::Subscription { id, label } => (
+        DeleteConfirmTarget::Subscription { label, .. } => (
             label.clone(),
             match locale {
-                Locale::ZhCn => format!("从 qioqiod 移除 OAuth 订阅账号 '{id}'？"),
-                Locale::EnUs => format!("Remove OAuth subscription account '{id}' from qioqiod?"),
+                Locale::ZhCn => format!("将从 qioqiod 移除 OAuth 订阅账号「{label}」。"),
+                Locale::EnUs => format!("Remove OAuth subscription account '{label}' from qioqiod?"),
             },
         ),
         DeleteConfirmTarget::Project {
@@ -1938,11 +2054,11 @@ pub fn render_delete_confirm_modal(
             (subject, detail)
         }
         DeleteConfirmTarget::ResetConfig => (
-            tr(locale, "Desktop Config", "桌面端配置").to_owned(),
+            tr(locale, "Desktop Preferences", "桌面端偏好").to_owned(),
             tr(
                 locale,
-                "Reset Desktop UI preferences back to defaults?",
-                "确定将桌面端界面偏好重置为默认值吗？",
+                "Resets UI appearance, language, typography, and composer preferences back to defaults. Saved providers, API keys, projects, and chat history are not affected.",
+                "将重置主题外观、语言、字体与输入栏偏好为默认值，立即生效；已保存的供应商、API 密钥、项目和历史对话不受影响。",
             )
             .to_owned(),
         ),
@@ -1996,9 +2112,32 @@ pub fn render_delete_confirm_modal(
         DeleteConfirmTarget::Asset { .. } | DeleteConfirmTarget::AssetsBatch { .. } => {
             tr(locale, "Confirm Delete", "确认删除")
         }
+        DeleteConfirmTarget::Provider { .. } => tr(locale, "Delete", "删除"),
+        DeleteConfirmTarget::ResetConfig => tr(locale, "Reset", "恢复默认"),
+        DeleteConfirmTarget::RestoreProxy => tr(locale, "Restore", "恢复"),
         _ => t(locale, UiText::ModalDeleteTitle),
     };
+    let modal_heading = match target {
+        DeleteConfirmTarget::Provider { name, .. } => match locale {
+            Locale::ZhCn => format!("删除 {name}？"),
+            Locale::EnUs => format!("Delete {name}?"),
+        },
+        DeleteConfirmTarget::ResetConfig => {
+            tr(locale, "Reset Desktop Preferences?", "恢复默认偏好？").to_owned()
+        }
+        DeleteConfirmTarget::RestoreProxy => {
+            tr(locale, "Restore System Proxy?", "立即恢复系统代理？").to_owned()
+        }
+        _ => format!("{modal_heading_prefix} · {subject}"),
+    };
     let confirm_btn_label = match target {
+        DeleteConfirmTarget::Provider { .. } if provider_has_stored_key => {
+            tr(locale, "Delete Provider & Key", "删除配置和密钥")
+        }
+        DeleteConfirmTarget::Provider { .. } => tr(locale, "Delete Provider", "删除供应商"),
+        DeleteConfirmTarget::Subscription { .. } => tr(locale, "Remove Account", "移除账号"),
+        DeleteConfirmTarget::ResetConfig => tr(locale, "Reset Preferences", "恢复默认偏好"),
+        DeleteConfirmTarget::RestoreProxy => tr(locale, "Restore Proxy", "立即恢复代理"),
         DeleteConfirmTarget::Asset {
             storage_mode: qioqio_assets::StorageMode::ExternalRef,
             delete_source_file: false,
@@ -2068,9 +2207,7 @@ pub fn render_delete_confirm_modal(
                                             .text_size(palette.fonts.lg)
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
-                                            .child(format!(
-                                                "{modal_heading_prefix} · {subject}"
-                                            )),
+                                            .child(modal_heading),
                                     ),
                             )
                             .child(
@@ -2218,7 +2355,6 @@ pub fn render_delete_confirm_modal(
                             .py_3()
                             .gap_2()
                             .justify_end()
-                            .bg(palette.bg_surface_elevated)
                             .border_t_1()
                             .border_color(palette.border_subtle)
                             .child(

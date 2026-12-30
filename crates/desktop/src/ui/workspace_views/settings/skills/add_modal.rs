@@ -152,12 +152,12 @@ pub fn render_skill_add_modal(
         vec![
             SegmentedOption {
                 id: "skill-add-scope-global".into(),
-                label: tr(locale, "Global ($QIOQIO_HOME)", "全局（$QIOQIO_HOME）").into(),
+                label: tr(locale, "Global", "全局").into(),
                 icon: None,
             },
             SegmentedOption {
                 id: "skill-add-scope-project".into(),
-                label: tr(locale, "Project (.qioqio/skills)", "当前项目（.qioqio/skills）").into(),
+                label: tr(locale, "Project", "当前项目").into(),
                 icon: None,
             },
         ],
@@ -225,8 +225,9 @@ pub fn render_skill_add_modal(
     );
 
     let selected_count = draft.selected_rel_paths.len();
+    let blank_slug_ready = !blank_slug_input.read(cx).value().trim().is_empty();
     let can_submit = match draft.tab {
-        SkillAddTab::Blank => true,
+        SkillAddTab::Blank => blank_slug_ready && !draft.loading,
         _ => selected_count > 0 && !draft.loading,
     };
 
@@ -299,7 +300,7 @@ pub fn render_skill_add_modal(
                         .px_5()
                         .py_4()
                         .gap_4()
-                        .child(tab_bar)
+                        .child(h_flex().items_center().child(tab_bar))
                         .child(
                             h_flex()
                                 .w_full()
@@ -307,8 +308,32 @@ pub fn render_skill_add_modal(
                                 .justify_between()
                                 .gap_3()
                                 .flex_wrap()
-                                .child(scope_control)
-                                .child(conflict_control),
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .child(tr(locale, "Install to", "安装到")),
+                                        )
+                                        .child(scope_control),
+                                )
+                                .when(draft.tab != SkillAddTab::Blank, |row| {
+                                    row.child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_muted)
+                                                    .child(tr(locale, "On conflict", "同名时")),
+                                            )
+                                            .child(conflict_control),
+                                    )
+                                }),
                         )
                         // Tab-specific source controls
                         .child(match draft.tab {
@@ -466,37 +491,52 @@ pub fn render_skill_add_modal(
                             SkillAddTab::RemoteUrl => {
                                 let st_fetch = app_state.clone();
                                 let u_in = url_input.clone();
-                                h_flex()
+                                v_flex()
                                     .w_full()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .child(
-                                        div().flex_1().min_w_0().child(
-                                            with_input_edit_context_menu(
-                                                Input::new(&url_input).small(),
-                                                &url_input,
-                                                app_state,
+                                        h_flex()
+                                            .w_full()
+                                            .gap_2()
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    with_input_edit_context_menu(
+                                                        Input::new(&url_input).small(),
+                                                        &url_input,
+                                                        app_state,
+                                                    ),
+                                                ),
+                                            )
+                                            .child(
+                                                action_button(
+                                                    "skill-add-fetch-url",
+                                                    if draft.loading {
+                                                        tr(locale, "Fetching…", "拉取中…")
+                                                    } else {
+                                                        tr(locale, "Fetch & Preview", "拉取并预览")
+                                                    },
+                                                    ControlTone::Secondary,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                )
+                                                .disabled(draft.loading)
+                                                .on_click(move |_, _, cx| {
+                                                    let raw = u_in.read(cx).value().to_string();
+                                                    st_fetch.update(cx, |s, cx| {
+                                                        s.preview_remote_skill_url(raw, cx);
+                                                    });
+                                                }),
                                             ),
-                                        ),
                                     )
                                     .child(
-                                        action_button(
-                                            "skill-add-fetch-url",
-                                            if draft.loading {
-                                                tr(locale, "Fetching…", "拉取中…")
-                                            } else {
-                                                tr(locale, "Fetch & Preview", "拉取并预览")
-                                            },
-                                            ControlTone::Secondary,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .disabled(draft.loading)
-                                        .on_click(move |_, _, cx| {
-                                            let raw = u_in.read(cx).value().to_string();
-                                            st_fetch.update(cx, |s, cx| {
-                                                s.preview_remote_skill_url(raw, cx);
-                                            });
-                                        }),
+                                        div()
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(tr(
+                                                locale,
+                                                "Supports owner/repo, GitHub folder URLs, or direct SKILL.md links.",
+                                                "支持 owner/repo、GitHub 目录链接或直链 SKILL.md 地址。",
+                                            )),
                                     )
                                     .into_any_element()
                             }
@@ -519,8 +559,8 @@ pub fn render_skill_add_modal(
                                             .child(if draft.source_input.is_empty() {
                                                 tr(
                                                     locale,
-                                                    "Select a .zip skill archive (validated against zip-slip & symlinks).",
-                                                    "选择 .zip 技能压缩包（自动防路径穿越与符号链接校验）。",
+                                                    "Select a .zip skill archive containing SKILL.md.",
+                                                    "选择一个包含 SKILL.md 的 .zip 技能压缩包。",
                                                 )
                                                 .to_owned()
                                             } else {

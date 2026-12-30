@@ -121,7 +121,9 @@ fn settings_general_renders_voice_input_controls_and_persists_choices(cx: &mut T
     assert!(ui.exists(cx, "speech-settings-model-sense-voice-small-int8"));
     assert!(ui.exists(cx, "speech-settings-dl-sense-voice-small-int8"));
 
+    ui.scroll_settings_into_view(cx, "speech-settings-backend-local", 80.0, 760.0);
     ui.click(cx, "speech-settings-backend-local");
+    ui.scroll_settings_into_view(cx, "speech-settings-lang-zh", 80.0, 760.0);
     ui.click(cx, "speech-settings-lang-zh");
     assert_eq!(
         ui.store_read(cx, |s| s.config.speech.backend),

@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use gpui_kit::Hsla;
 use qioqio_assets::{AssetGraphQuery, AssetScope, AssetSpacePaths, AssetStore};
 
 use super::super::*;
@@ -149,40 +148,6 @@ fn scope_label(scope: AssetScope, locale: Locale) -> &'static str {
     }
 }
 
-fn render_scope_cell(
-    label: &str,
-    value: String,
-    fg: Hsla,
-    bg: Hsla,
-    palette: &DesktopPalette,
-) -> AnyElement {
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .px_2()
-        .py_1p5()
-        .gap_0p5()
-        .rounded_md()
-        .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.28))
-        .child(
-            div()
-                .text_size(palette.fonts.micro)
-                .text_color(palette.text_muted)
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(palette.fonts.xs)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .truncate()
-                .child(value),
-        )
-        .into_any_element()
-}
-
 pub fn render_asset_space_live_section(
     app_state: &Entity<AppState>,
     locale: Locale,
@@ -197,122 +162,177 @@ pub fn render_asset_space_live_section(
     v_flex()
         .id("set-mod-m16-asset-space-live")
         .w_full()
+        .min_w_0()
         .gap_2()
-        .pt_2()
+        .pt_3()
         .border_t_1()
         .border_color(pal.border_subtle)
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
                         .gap_1p5()
                         .child(
                             Icon::new(LucideIcon::Layers)
                                 .size(pal.icon(13.0))
-                                .text_color(pal.accent),
+                                .text_color(pal.text_secondary),
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_size(pal.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(pal.text_primary)
-                                .child(tr(
-                                    locale,
-                                    "3-Layer Asset Space Status",
-                                    "三层资产空间实时状态",
-                                )),
+                                .child(tr(locale, "Asset Space Status", "资产空间状态")),
                         ),
                 )
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            action_button(
-                                ElementId::Name("m16-open-asset-explorer".into()),
-                                tr(locale, "Open Assets", "打开资产空间"),
-                                ControlTone::Primary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Layers))
-                            .on_click(move |_, _, cx| {
-                                st_open.update(cx, |s, cx| {
-                                    s.store.open_assets_explorer(0.0);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                ElementId::Name("m16-asset-space-refresh".into()),
-                                tr(locale, "Refresh", "刷新"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::RotateCcw))
-                            .on_click(move |_, _, cx| {
-                                MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
-                                st_refresh.update(cx, |_, cx| cx.notify());
-                            }),
-                        ),
+                    icon_button(
+                        ElementId::Name("m16-asset-space-refresh".into()),
+                        LucideIcon::RotateCcw,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .tooltip(tr(locale, "Refresh status", "刷新状态"))
+                    .on_click(move |_, _, cx| {
+                        MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
+                        st_refresh.update(cx, |_, cx| cx.notify());
+                    }),
                 ),
         )
         .child(
-            h_flex()
-                .w_full()
-                .gap_1p5()
-                .children(summaries.iter().map(|s| {
-                    let val = if s.error.is_some() {
-                        tr(locale, "Error", "异常").to_owned()
-                    } else if !s.initialized {
-                        tr(locale, "Empty", "未初始化").to_owned()
-                    } else {
-                        format!("{} / {}e", s.nodes, s.edges)
-                    };
-                    let (fg, bg) = if s.error.is_some() {
-                        (pal.danger, pal.danger_soft)
-                    } else if s.nodes > 0 {
-                        (pal.accent, pal.accent_soft)
-                    } else {
-                        (pal.text_secondary, pal.bg_surface)
-                    };
-                    render_scope_cell(scope_label(s.scope, locale), val, fg, bg, palette)
-                })),
+            action_button(
+                ElementId::Name("m16-open-asset-explorer".into()),
+                tr(locale, "Open Asset Space", "打开资产空间"),
+                ControlTone::Secondary,
+                ControlSize::Compact,
+                palette,
+            )
+            .w_full()
+            .icon(Icon::new(LucideIcon::Layers))
+            .on_click(move |_, _, cx| {
+                st_open.update(cx, |s, cx| {
+                    s.store.open_assets_explorer(0.0);
+                    cx.notify();
+                });
+            }),
+        )
+        .child(
+            div()
+                .text_size(pal.fonts.micro)
+                .text_color(pal.text_muted)
+                .child(tr(
+                    locale,
+                    "Counts reflect stored assets (up to 256 sampled per layer); disabling M16 preserves existing data.",
+                    "统计来自已存资产（每层最多采样 256 项）；停用模块不会删除已有数据。",
+                )),
         )
         .child(
             v_flex()
                 .w_full()
-                .gap_1()
-                .px_2p5()
-                .py_2()
-                .map(|surface| crate::ui::controls::style_surface_card(surface, &pal))
+                .min_w_0()
                 .children(summaries.into_iter().map(|s| {
-                    let path_text = s
-                        .dir
-                        .map(|d| d.display().to_string())
+                    let val = if s.error.is_some() {
+                        tr(locale, "Unavailable", "读取失败").to_owned()
+                    } else if !s.initialized {
+                        tr(locale, "Not initialized", "未初始化").to_owned()
+                    } else if s.nodes == 0 && s.edges == 0 {
+                        tr(locale, "Empty store", "空库").to_owned()
+                    } else {
+                        match locale {
+                            Locale::ZhCn => format!("{} 个节点 · {} 条关系", s.nodes, s.edges),
+                            Locale::EnUs => format!("{} nodes · {} edges", s.nodes, s.edges),
+                        }
+                    };
+                    let val_color = if s.error.is_some() {
+                        pal.danger
+                    } else if s.nodes > 0 {
+                        pal.text_primary
+                    } else {
+                        pal.text_muted
+                    };
+                    let full_path = s.dir.as_ref().map(|d| d.display().to_string());
+                    let display_path = full_path
+                        .as_deref()
+                        .map(|p| crate::infra::git::shorten_display_path(std::path::Path::new(p)))
                         .unwrap_or_else(|| tr(locale, "Unavailable", "当前不可用").to_owned());
-                    div()
-                        .font_family(pal.mono_font_family)
-                        .text_size(pal.fonts.micro)
-                        .text_color(pal.text_muted)
-                        .truncate()
-                        .child(format!("{}: {path_text}", scope_label(s.scope, locale)))
+                    let copy_id = format!("m16-copy-path-{:?}", s.scope);
+                    v_flex()
+                        .w_full()
+                        .min_w_0()
+                        .py_1p5()
+                        .gap_0p5()
+                        .border_t_1()
+                        .border_color(pal.border_subtle)
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(pal.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(pal.text_secondary)
+                                        .child(scope_label(s.scope, locale)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(pal.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(val_color)
+                                        .child(val),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .items_center()
+                                .justify_between()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family(pal.mono_font_family)
+                                        .text_size(pal.fonts.micro)
+                                        .text_color(pal.text_muted)
+                                        .truncate()
+                                        .child(middle_truncate_path(&display_path, 38)),
+                                )
+                                .when_some(full_path, |row, p| {
+                                    row.child(crate::ui::controls::QuietCopyIcon::new(
+                                        copy_id,
+                                        p,
+                                        tr(locale, "Copy path", "复制路径"),
+                                        &pal,
+                                    ))
+                                }),
+                        )
                 })),
-        )
-        .child(
-            div()
-                .font_family(pal.mono_font_family)
-                .text_size(pal.fonts.micro)
-                .text_color(pal.text_muted)
-                .child("CLI: qioqio-harness asset {put,search,graph,path,link}"),
         )
         .test_support()
         .into_any_element()
+}
+
+fn middle_truncate_path(raw: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    if chars.len() <= max_chars || max_chars < 10 {
+        return raw.to_owned();
+    }
+    let tail = (max_chars - 3) * 2 / 3;
+    let head = max_chars - 3 - tail;
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len() - tail..].iter().collect();
+    format!("{prefix}…{suffix}")
 }

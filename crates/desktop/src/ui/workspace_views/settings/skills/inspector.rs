@@ -175,7 +175,7 @@ pub(super) fn render_skill_inspector(
                     action_button(
                         "skill-inspector-attach",
                         tr(locale, "Attach $skill", "附加 $skill"),
-                        ControlTone::Primary,
+                        ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
                     )
@@ -240,12 +240,9 @@ pub(super) fn render_skill_inspector(
             col.child(
                 v_flex()
                     .w_full()
-                    .p_3()
+                    .pt_3()
                     .gap_2()
-                    .rounded_lg()
-                    .bg(palette.bg_canvas)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                    .map(|s| crate::ui::controls::style_flat_section(s, palette))
                     .child(
                         div()
                             .text_size(palette.fonts.xs)
@@ -304,12 +301,9 @@ pub(super) fn render_skill_inspector(
             col.child(
                 v_flex()
                     .w_full()
-                    .p_3()
+                    .pt_3()
                     .gap_1p5()
-                    .rounded_lg()
-                    .bg(palette.bg_canvas)
-                    .border_1()
-                    .border_color(palette.border_subtle)
+                    .map(|s| crate::ui::controls::style_flat_section(s, palette))
                     .child(
                         div()
                             .text_size(palette.fonts.xs)
@@ -357,8 +351,8 @@ pub(super) fn render_skill_inspector(
                                 .child(
                                     action_button(
                                         "skill-apply-update",
-                                        tr(locale, "Sync Update", "一键同步"),
-                                        ControlTone::Primary,
+                                        tr(locale, "Sync Update", "同步更新"),
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -469,6 +463,7 @@ pub(super) fn render_skill_inspector(
             )
         })
         .when(!is_editing, |col| {
+            let trimmed_preview = markdown_preview.trim();
             col.child(
                 v_flex()
                     .w_full()
@@ -480,9 +475,29 @@ pub(super) fn render_skill_inspector(
                             .text_color(palette.text_primary)
                             .child("SKILL.md"),
                     )
-                    .child(
+                    .child(if trimmed_preview.is_empty() {
                         div()
                             .w_full()
+                            .px_3()
+                            .py_2p5()
+                            .rounded_lg()
+                            .bg(palette.bg_canvas)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .child(tr(
+                                locale,
+                                "No SKILL.md preview available (file missing or empty).",
+                                "暂无 SKILL.md 正文预览（文件不存在或内容为空）。",
+                            ))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("skill-inspector-md-preview")
+                            .w_full()
+                            .max_h(px(220.0))
+                            .overflow_y_scrollbar()
                             .p_3()
                             .rounded_lg()
                             .bg(palette.bg_canvas)
@@ -492,12 +507,13 @@ pub(super) fn render_skill_inspector(
                             .font_family(palette.mono_font_family)
                             .text_color(palette.text_secondary)
                             .child(
-                                markdown_preview
+                                trimmed_preview
                                     .chars()
                                     .take(4000)
                                     .collect::<String>(),
-                            ),
-                    ),
+                            )
+                            .into_any_element()
+                    }),
             )
         })
         // Delete section (QioQio-owned skills only)

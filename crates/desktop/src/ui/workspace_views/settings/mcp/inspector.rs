@@ -8,7 +8,7 @@ use qioqio_profiles::capabilities::{
     CapabilityScope, McpServerRecord, McpTransportKind,
 };
 
-use super::SelectedMcpTarget;
+use super::{SelectedMcpTarget, friendly_mcp_transport, friendly_mcp_transport_str};
 use super::super::super::*;
 use crate::state::{ACP_TARGET_AGENT_OPTIONS, McpProbeState};
 
@@ -126,7 +126,11 @@ pub(super) fn render_mcp_inspector(
                                 .text_size(palette.fonts.micro)
                                 .font_family(palette.mono_font_family)
                                 .text_color(palette.text_muted)
-                                .child(format!("{} · {}", gw.transport, gw.command_or_url)),
+                                .child(format!(
+                                    "{} · {}",
+                                    friendly_mcp_transport_str(&gw.transport),
+                                    gw.command_or_url
+                                )),
                         ),
                 )
                 .when(gw_connected, |col| {
@@ -139,7 +143,7 @@ pub(super) fn render_mcp_inspector(
                                     action_button(
                                         "mcp-gw-authorize",
                                         tr(locale, "Authorize", "授权"),
-                                        ControlTone::Primary,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -161,7 +165,7 @@ pub(super) fn render_mcp_inspector(
                                     action_button(
                                         "mcp-gw-connect",
                                         tr(locale, "Connect", "连接"),
-                                        ControlTone::Primary,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -323,7 +327,11 @@ pub(super) fn render_mcp_inspector(
                     |window, cx| {
                         InputState::new(window, cx)
                             .masked(true)
-                            .placeholder(tr(locale, "Secret value (0600)", "凭据值（0600 隔离保存）"))
+                            .placeholder(tr(
+                                locale,
+                                "Secret value (stored locally)",
+                                "凭据值（仅本机私有存储）",
+                            ))
                     },
                 )
             });
@@ -392,7 +400,7 @@ pub(super) fn render_mcp_inspector(
                                         .child(format!(
                                             "{} · {}",
                                             item.source_label,
-                                            item.config.transport.as_str()
+                                            friendly_mcp_transport(item.config.transport)
                                         )),
                                 ),
                         )
@@ -425,7 +433,7 @@ pub(super) fn render_mcp_inspector(
                                     } else {
                                         tr(locale, "Test Connection", "测试连接与工具")
                                     },
-                                    ControlTone::Primary,
+                                    ControlTone::Secondary,
                                     ControlSize::Compact,
                                     palette,
                                 )
@@ -460,7 +468,7 @@ pub(super) fn render_mcp_inspector(
                                 action_button(
                                     "mcp-copy-global",
                                     tr(locale, "Copy to Global", "导入到全局"),
-                                    ControlTone::Primary,
+                                    ControlTone::Secondary,
                                     ControlSize::Compact,
                                     palette,
                                 )
@@ -591,12 +599,9 @@ pub(super) fn render_mcp_inspector(
                     col.child(
                         v_flex()
                             .w_full()
-                            .p_3()
+                            .pt_3p5()
                             .gap_2()
-                            .rounded_lg()
-                            .bg(palette.bg_canvas)
-                            .border_1()
-                            .border_color(palette.border_subtle)
+                            .map(|s| crate::ui::controls::style_flat_section(s, palette))
                             .child(
                                 h_flex()
                                     .items_center()
@@ -608,15 +613,15 @@ pub(super) fn render_mcp_inspector(
                                             .text_color(palette.text_primary)
                                             .child(tr(
                                                 locale,
-                                                "Private Secrets (0600)",
-                                                "私有凭据（0600 隔离存储）",
+                                                "Private Secrets (Local Only)",
+                                                "私有凭据（仅本机存储）",
                                             )),
                                     )
                                     .when(!stored_keys.is_empty(), |r| {
                                         r.child(
                                             action_button(
                                                 "mcp-secrets-clear",
-                                                tr(locale, "Clear", "清空"),
+                                                tr(locale, "Clear All", "全部清空"),
                                                 ControlTone::Ghost,
                                                 ControlSize::Compact,
                                                 palette,
@@ -630,24 +635,42 @@ pub(super) fn render_mcp_inspector(
                                         )
                                     }),
                             )
-                            .child(
-                                div()
-                                    .text_size(palette.fonts.micro)
-                                    .text_color(palette.text_muted)
-                                    .child(if stored_keys.is_empty() {
-                                        tr(
+                            .when(stored_keys.is_empty(), |c| {
+                                c.child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
                                             locale,
-                                            "No secrets stored yet. Values are saved in $QIOQIO_HOME/mcp-secrets.json (0600), never in .mcp.json.",
-                                            "暂未保存私有凭据。值仅存于 $QIOQIO_HOME/mcp-secrets.json（0600），绝不写入 .mcp.json。",
-                                        )
-                                        .to_owned()
-                                    } else {
-                                        stored_keys.join(", ")
-                                    }),
-                            )
+                                            "No secrets stored yet. Values stay in private local storage and are never written to project .mcp.json.",
+                                            "暂未保存私有凭据。凭据值仅保存在本机私有存储，绝不写入项目 .mcp.json。",
+                                        )),
+                                )
+                            })
+                            .when(!stored_keys.is_empty(), |c| {
+                                c.child(
+                                    h_flex().flex_wrap().gap_1p5().children(
+                                        stored_keys.iter().map(|k| {
+                                            div()
+                                                .px_2()
+                                                .py(px(1.5))
+                                                .rounded_sm()
+                                                .bg(palette.bg_canvas)
+                                                .border_1()
+                                                .border_color(palette.border_subtle)
+                                                .font_family(palette.mono_font_family)
+                                                .text_size(palette.fonts.micro)
+                                                .text_color(palette.text_secondary)
+                                                .child(k.clone())
+                                        }),
+                                    ),
+                                )
+                            })
                             .when_some(
                                 sec_key_input.zip(sec_val_input),
                                 |c, (k_in, v_in)| {
+                                    let can_save_sec = !k_in.read(cx).value().trim().is_empty()
+                                        && !v_in.read(cx).value().trim().is_empty();
                                     let k_read = k_in.clone();
                                     let v_read = v_in.clone();
                                     c.child(
@@ -683,6 +706,7 @@ pub(super) fn render_mcp_inspector(
                                                     ControlSize::Compact,
                                                     palette,
                                                 )
+                                                .disabled(!can_save_sec)
                                                 .on_click(move |_, _, cx| {
                                                     let k = k_read.read(cx).value().to_string();
                                                     let v = v_read.read(cx).value().to_string();
@@ -704,12 +728,9 @@ pub(super) fn render_mcp_inspector(
                     col.child(
                         v_flex()
                             .w_full()
-                            .p_3()
+                            .pt_3p5()
                             .gap_2()
-                            .rounded_lg()
-                            .bg(palette.bg_canvas)
-                            .border_1()
-                            .border_color(palette.border_subtle)
+                            .map(|s| crate::ui::controls::style_flat_section(s, palette))
                             .child(
                                 div()
                                     .text_size(palette.fonts.xs)
@@ -809,8 +830,8 @@ pub(super) fn render_mcp_inspector(
                                         .text_color(palette.danger)
                                         .child(tr(
                                             locale,
-                                            "Remove this MCP server and its stored 0600 secrets?",
-                                            "确定删除此 MCP 服务器及其 0600 私有凭据？",
+                                            "Remove this MCP server and its stored local secrets?",
+                                            "确定删除此 MCP 服务器及其本机私有凭据？",
                                         )),
                                 )
                                 .child(

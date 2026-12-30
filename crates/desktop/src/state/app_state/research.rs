@@ -469,8 +469,8 @@ impl DesktopStore {
         } else if api_ready {
             tr(
                 locale,
-                "Search API ready; pair browser extension for JS-rendered pages & Web AI assist.",
-                "搜索 API 已就绪；配对浏览器扩展可解锁动态网页与网页 AI 交叉求证。",
+                "Search API is ready; pair the browser extension for JS-rendered pages and Web AI assist.",
+                "搜索 API 已就绪；配对浏览器扩展后可支持动态网页与网页 AI 交叉检索。",
             )
             .to_owned()
         } else if extension_online && self.config.web_research.browser_research_enabled {

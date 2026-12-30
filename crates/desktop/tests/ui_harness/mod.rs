@@ -300,6 +300,51 @@ impl UiDriver {
         .expect("scroll element in headless window");
     }
 
+    /// Dispatches a vertical scroll wheel event at fixed logical window coordinates `(x, y)`
+    /// (negative `delta_y` scrolls content downward).
+    pub fn scroll_at(&self, cx: &mut TestAppContext, x: f32, y: f32, delta_y: f32) {
+        use gpui_kit::{InputEvent as _, ScrollEvent};
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: point(px(x), px(y)),
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(delta_y))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.render_frame(cx);
+        })
+        .expect("scroll coordinate in headless window");
+    }
+
+    /// Scrolls the active Settings content pane until `target` sits within
+    /// `[min_top_y, max_bottom_y]` of the viewport.
+    pub fn scroll_settings_into_view(
+        &self,
+        cx: &mut TestAppContext,
+        target: impl Into<ElementId>,
+        min_top_y: f32,
+        max_bottom_y: f32,
+    ) {
+        let target = target.into();
+        for _ in 0..24 {
+            let b = self.bounds(cx, target.clone());
+            let top = f32::from(b.top());
+            let bottom = f32::from(b.bottom());
+            if top >= min_top_y && bottom <= max_bottom_y {
+                return;
+            }
+            let delta = if bottom > max_bottom_y {
+                -((bottom - max_bottom_y).clamp(80.0, 260.0))
+            } else {
+                (min_top_y - top).clamp(80.0, 260.0)
+            };
+            self.scroll_at(cx, 820.0, 420.0, delta);
+        }
+    }
+
     /// Dispatches a named keystroke (e.g. `"escape"`, `"enter"`, `"backspace"`) and flushes.
     pub fn press(&self, cx: &mut TestAppContext, key: &str) {
         cx.update_window(self.handle.into(), |_, window, cx| {

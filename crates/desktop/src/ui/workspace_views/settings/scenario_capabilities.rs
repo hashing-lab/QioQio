@@ -1,16 +1,17 @@
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::domain::{
     CANONICAL_DESKTOP_SCENARIOS, scenario_description, scenario_display_label,
 };
-use crate::i18n::{Locale, tr};
+use crate::i18n::tr;
 use crate::infra::config::ScenarioCapabilityKind;
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
@@ -73,7 +74,7 @@ pub(super) fn render_scenario_capabilities_section(
                     v_flex()
                         .flex_1()
                         .min_w_0()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             div()
                                 .text_size(palette.fonts.sm)
@@ -81,8 +82,8 @@ pub(super) fn render_scenario_capabilities_section(
                                 .text_color(palette.text_primary)
                                 .child(tr(
                                     locale,
-                                    "Scenario Capabilities & Permissions",
-                                    "场景权限与能力配置",
+                                    "Scenario Permission Matrix",
+                                    "场景权限矩阵",
                                 )),
                         )
                         .child(
@@ -92,8 +93,8 @@ pub(super) fn render_scenario_capabilities_section(
                                 .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Customize Shell, workspace write, external read, and network permissions per scenario. Changes save automatically and take effect on new turns and scenario switches.",
-                                    "可为每个场景独立开启或关闭 Shell 终端、工作区写入、工作区外直接读取与网络权限；修改后立即自动保存，并在新轮次与场景切换时生效。",
+                                    "Customize Shell, workspace writes, approval-free external reads, and network access per scenario. When approval-free external read is off, Act mode prompts for confirmation while Full Access passes through; built-in safety guards always protect .env, private keys, and docker.sock.",
+                                    "按场景配置 Shell、工作区写入、免审批读取工作区外文件与联网权限（自动保存）。关闭「区外免批」时，普通模式会弹窗审批、完全访问模式直接放行；.env / 私钥 / docker.sock 红线始终受内置安全守卫保护。",
                                 )),
                         ),
                 )
@@ -124,11 +125,46 @@ pub(super) fn render_scenario_capabilities_section(
                 .border_1()
                 .border_color(palette.border_subtle)
                 .bg(palette.bg_surface)
+                .overflow_hidden()
+                // Fixed 9x4 Matrix Header
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .px_3p5()
+                        .py_2()
+                        .gap_2()
+                        .items_center()
+                        .bg(palette.bg_sidebar)
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.text_muted)
+                                .child(tr(locale, "Scenario", "场景")),
+                        )
+                        .child(matrix_col_header(tr(locale, "Shell", "Shell"), palette))
+                        .child(matrix_col_header(tr(locale, "Write", "工作区写"), palette))
+                        .child(matrix_col_header(
+                            tr(locale, "Ext. Read", "区外免批"),
+                            palette,
+                        ))
+                        .child(matrix_col_header(tr(locale, "Network", "联网"), palette))
+                        .when(has_any_override, |hdr| {
+                            hdr.child(div().w(px(58.0)).flex_shrink_0())
+                        }),
+                )
+                // Compact 1-row-per-scenario entries
                 .children(scenarios.into_iter().enumerate().map(|(idx, scenario_id)| {
                     let eff = cfg.effective_scenario_capabilities(scenario_id);
                     let customized = cfg.has_scenario_capability_override(scenario_id);
                     let label = scenario_display_label(scenario_id, locale);
                     let desc = scenario_description(scenario_id, locale);
+                    let tip_meta = format!("{label} ({scenario_id}) — {desc}");
                     let st_shell = app_state.clone();
                     let st_write = app_state.clone();
                     let st_read = app_state.clone();
@@ -140,197 +176,194 @@ pub(super) fn render_scenario_capabilities_section(
                     let sid_net = scenario_id.to_owned();
                     let sid_reset = scenario_id.to_owned();
 
-                    v_flex()
+                    h_flex()
                         .id(ElementId::Name(format!("set-scen-row-{scenario_id}").into()))
                         .w_full()
                         .min_w_0()
-                        .px_4()
-                        .py_3()
+                        .px_3p5()
+                        .py_2()
                         .gap_2()
+                        .items_center()
                         .when(idx > 0, |row| {
                             row.border_t_1().border_color(palette.border_subtle)
                         })
                         .child(
-                            h_flex()
-                                .w_full()
+                            v_flex()
+                                .id(ElementId::Name(
+                                    format!("set-scen-meta-{scenario_id}").into(),
+                                ))
+                                .flex_1()
                                 .min_w_0()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .gap(px(1.0))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(tip_meta.clone()).build(window, cx)
+                                })
                                 .child(
-                                    v_flex()
-                                        .flex_1()
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
                                         .min_w_0()
-                                        .gap_0p5()
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .flex_wrap()
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.sm)
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(palette.text_primary)
-                                                        .child(label),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded_sm()
-                                                        .bg(palette.bg_surface_elevated)
-                                                        .font_family(palette.mono_font_family)
-                                                        .text_size(palette.fonts.micro)
-                                                        .text_color(palette.text_muted)
-                                                        .child(scenario_id),
-                                                )
-                                                .when(customized, |hdr| {
-                                                    hdr.child(
-                                                        div()
-                                                            .px_1p5()
-                                                            .py(px(1.0))
-                                                            .rounded_sm()
-                                                            .bg(palette.accent_soft)
-                                                            .text_size(palette.fonts.micro)
-                                                            .text_color(palette.accent)
-                                                            .child(tr(locale, "Custom", "已自定义")),
-                                                    )
-                                                }),
-                                        )
                                         .child(
                                             div()
-                                                .w_full()
-                                                .min_w_0()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(palette.text_muted)
-                                                .child(desc),
-                                        ),
-                                )
-                                .when(customized, |row| {
-                                    row.child(
-                                        action_button(
-                                            ElementId::Name(
-                                                format!("set-scen-reset-{scenario_id}").into(),
-                                            ),
-                                            tr(locale, "Reset", "恢复默认"),
-                                            ControlTone::Ghost,
-                                            ControlSize::Compact,
-                                            palette,
+                                                .truncate()
+                                                .text_size(palette.fonts.sm)
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(label),
                                         )
-                                        .on_click(move |_, _, cx| {
-                                            let sid = sid_reset.clone();
-                                            st_reset.update(cx, |s, cx| {
-                                                s.store.config.reset_scenario_capabilities(&sid);
-                                                s.store.save_config();
-                                                cx.notify();
-                                            });
+                                        .when(customized, |hdr| {
+                                            hdr.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_size(palette.fonts.micro)
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.accent)
+                                                    .child(tr(locale, "· Custom", "· 已自定义")),
+                                            )
                                         }),
-                                    )
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .flex_wrap()
-                                .gap_x_5()
-                                .gap_y_2()
-                                .pt_0p5()
-                                .child(
-                                    Switch::new(ElementId::Name(
-                                        format!("set-scen-shell-{scenario_id}").into(),
-                                    ))
-                                    .checked(eff.allow_shell)
-                                    .label(tr(locale, "Shell", "Shell 终端"))
-                                    .on_change(move |v, _, cx| {
-                                        let val = *v;
-                                        let sid = sid_shell.clone();
-                                        st_shell.update(cx, |s, cx| {
-                                            s.store.config.set_scenario_capability(
-                                                &sid,
-                                                ScenarioCapabilityKind::Shell,
-                                                val,
-                                            );
-                                            s.store.save_config();
-                                            cx.notify();
-                                        });
-                                    }),
                                 )
                                 .child(
-                                    Switch::new(ElementId::Name(
-                                        format!("set-scen-write-{scenario_id}").into(),
-                                    ))
-                                    .checked(eff.allow_workspace_write)
-                                    .label(tr(locale, "Workspace Write", "工作区写入"))
-                                    .on_change(move |v, _, cx| {
-                                        let val = *v;
-                                        let sid = sid_write.clone();
-                                        st_write.update(cx, |s, cx| {
-                                            s.store.config.set_scenario_capability(
-                                                &sid,
-                                                ScenarioCapabilityKind::WorkspaceWrite,
-                                                val,
-                                            );
-                                            s.store.save_config();
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    Switch::new(ElementId::Name(
-                                        format!("set-scen-ext-read-{scenario_id}").into(),
-                                    ))
-                                    .checked(eff.allow_external_reads)
-                                    .label(tr(locale, "Direct External Reads", "工作区外直接读取"))
-                                    .on_change(move |v, _, cx| {
-                                        let val = *v;
-                                        let sid = sid_read.clone();
-                                        st_read.update(cx, |s, cx| {
-                                            s.store.config.set_scenario_capability(
-                                                &sid,
-                                                ScenarioCapabilityKind::ExternalReads,
-                                                val,
-                                            );
-                                            s.store.save_config();
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                                .child(
-                                    Switch::new(ElementId::Name(
-                                        format!("set-scen-net-{scenario_id}").into(),
-                                    ))
-                                    .checked(eff.allow_network)
-                                    .label(tr(locale, "Network", "允许联网"))
-                                    .on_change(move |v, _, cx| {
-                                        let val = *v;
-                                        let sid = sid_net.clone();
-                                        st_net.update(cx, |s, cx| {
-                                            s.store.config.set_scenario_capability(
-                                                &sid,
-                                                ScenarioCapabilityKind::Network,
-                                                val,
-                                            );
-                                            s.store.save_config();
-                                            cx.notify();
-                                        });
-                                    }),
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(desc),
                                 ),
                         )
+                        .child(matrix_switch_cell(
+                            Switch::new(ElementId::Name(
+                                format!("set-scen-shell-{scenario_id}").into(),
+                            ))
+                            .small()
+                            .checked(eff.allow_shell)
+                            .on_change(move |v, _, cx| {
+                                let val = *v;
+                                let sid = sid_shell.clone();
+                                st_shell.update(cx, |s, cx| {
+                                    s.store.config.set_scenario_capability(
+                                        &sid,
+                                        ScenarioCapabilityKind::Shell,
+                                        val,
+                                    );
+                                    s.store.save_config();
+                                    cx.notify();
+                                });
+                            }),
+                        ))
+                        .child(matrix_switch_cell(
+                            Switch::new(ElementId::Name(
+                                format!("set-scen-write-{scenario_id}").into(),
+                            ))
+                            .small()
+                            .checked(eff.allow_workspace_write)
+                            .on_change(move |v, _, cx| {
+                                let val = *v;
+                                let sid = sid_write.clone();
+                                st_write.update(cx, |s, cx| {
+                                    s.store.config.set_scenario_capability(
+                                        &sid,
+                                        ScenarioCapabilityKind::WorkspaceWrite,
+                                        val,
+                                    );
+                                    s.store.save_config();
+                                    cx.notify();
+                                });
+                            }),
+                        ))
+                        .child(matrix_switch_cell(
+                            Switch::new(ElementId::Name(
+                                format!("set-scen-ext-read-{scenario_id}").into(),
+                            ))
+                            .small()
+                            .checked(eff.allow_external_reads)
+                            .on_change(move |v, _, cx| {
+                                let val = *v;
+                                let sid = sid_read.clone();
+                                st_read.update(cx, |s, cx| {
+                                    s.store.config.set_scenario_capability(
+                                        &sid,
+                                        ScenarioCapabilityKind::ExternalReads,
+                                        val,
+                                    );
+                                    s.store.save_config();
+                                    cx.notify();
+                                });
+                            }),
+                        ))
+                        .child(matrix_switch_cell(
+                            Switch::new(ElementId::Name(
+                                format!("set-scen-net-{scenario_id}").into(),
+                            ))
+                            .small()
+                            .checked(eff.allow_network)
+                            .on_change(move |v, _, cx| {
+                                let val = *v;
+                                let sid = sid_net.clone();
+                                st_net.update(cx, |s, cx| {
+                                    s.store.config.set_scenario_capability(
+                                        &sid,
+                                        ScenarioCapabilityKind::Network,
+                                        val,
+                                    );
+                                    s.store.save_config();
+                                    cx.notify();
+                                });
+                            }),
+                        ))
+                        .when(has_any_override, |row| {
+                            row.child(
+                                h_flex()
+                                    .w(px(58.0))
+                                    .flex_shrink_0()
+                                    .justify_end()
+                                    .when(customized, |slot| {
+                                        slot.child(
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("set-scen-reset-{scenario_id}").into(),
+                                                ),
+                                                tr(locale, "Reset", "恢复"),
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                let sid = sid_reset.clone();
+                                                st_reset.update(cx, |s, cx| {
+                                                    s.store.config.reset_scenario_capabilities(&sid);
+                                                    s.store.save_config();
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        )
+                                    }),
+                            )
+                        })
                         .test_support()
                 })),
         )
-        .child(
-            div()
-                .text_size(palette.fonts.xs)
-                .line_height(gpui_kit::relative(1.45))
-                .text_color(palette.text_muted)
-                .child(match locale {
-                    Locale::ZhCn => "安全红线：即使全面放开场景能力，M10 仍会保护 .env / 私钥 / docker.sock 及高危破坏性命令；未开启「工作区外直接读取」时，常规模式会弹窗审批（支持本会话永久允许），完全访问模式直接放行。",
-                    Locale::EnUs => "Hard redlines: M10 still protects .env / private keys / docker.sock and destructive commands. When Direct External Reads is off, Act mode prompts with session grants while Full Access passes through directly.",
-                }),
-        )
         .test_support()
         .into_any_element()
+}
+
+fn matrix_col_header(label: &'static str, palette: &DesktopPalette) -> impl IntoElement {
+    div()
+        .w(px(74.0))
+        .flex_shrink_0()
+        .text_center()
+        .text_size(palette.fonts.micro)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .text_color(palette.text_muted)
+        .child(label)
+}
+
+fn matrix_switch_cell(switch: Switch) -> impl IntoElement {
+    h_flex()
+        .w(px(74.0))
+        .flex_shrink_0()
+        .justify_center()
+        .items_center()
+        .child(switch)
 }

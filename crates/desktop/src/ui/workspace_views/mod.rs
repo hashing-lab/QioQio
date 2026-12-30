@@ -38,7 +38,6 @@ use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, code_theme_mini_swatch,
     icon_button, numeric_stepper_with_reset, segmented_control, select_menu_row, select_trigger,
 };
-use crate::ui::code_view::render_treesitter_code_card;
 use crate::ui::provider_modal::{ANTI_ABUSE_TOOLTIP, BLOCKED_ABUSE_CHANNELS, PROVIDER_TEMPLATES};
 
 const SETTINGS_CODE_PREVIEW_SNIPPET: &str = r#"/// Independent TextMate syntax preview
@@ -220,6 +219,7 @@ pub use settings::{
     render_mcp_add_modal, render_remote_access_modal, render_remote_access_view,
     render_settings_view, render_skill_add_modal,
 };
+pub(crate) use settings::merged_local_skills_count;
 pub(crate) use settings::modules_row::render_module_row;
 
 fn detail_kv(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {

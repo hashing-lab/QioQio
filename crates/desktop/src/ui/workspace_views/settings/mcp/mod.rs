@@ -16,6 +16,24 @@ use super::super::*;
 use crate::infra::http_client::GatewayMcpSummary;
 use crate::state::{CapabilityScopeFilter, McpAddTab, McpProbeState};
 
+pub(super) fn friendly_mcp_transport(kind: qioqio_profiles::capabilities::McpTransportKind) -> &'static str {
+    use qioqio_profiles::capabilities::McpTransportKind;
+    match kind {
+        McpTransportKind::Stdio => "stdio",
+        McpTransportKind::StreamableHttp => "Streamable HTTP",
+        McpTransportKind::Sse => "SSE",
+    }
+}
+
+pub(super) fn friendly_mcp_transport_str(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stdio" => "stdio".to_owned(),
+        "streamable_http" | "streamable-http" | "http" => "Streamable HTTP".to_owned(),
+        "sse" => "SSE".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
 fn matches_mcp_query(
     query: &str,
     name: &str,
@@ -194,6 +212,20 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
         None => None,
     };
 
+    let untrusted_project_preview: Vec<String> = all_local
+        .iter()
+        .filter(|srv| !srv.trusted && srv.scope == Some(CapabilityScope::Project))
+        .take(3)
+        .map(|srv| {
+            let ep = srv.config.endpoint_display();
+            if ep.is_empty() {
+                srv.config.name.clone()
+            } else {
+                format!("{} ({ep})", srv.config.name)
+            }
+        })
+        .collect();
+
     let total_all = all_local.len() + all_gw.len();
     let shown_all = filtered_local.len() + filtered_gw.len();
     let live_err = store.live_integrations_error.clone();
@@ -282,8 +314,8 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                     "MCP",
                     Some(tr(
                         locale,
-                        "Local-first MCP servers (stdio / Streamable HTTP / SSE), 0600 secrets, and Gateway governance.",
-                        "本地优先的 MCP 服务器（stdio / Streamable HTTP / SSE）、0600 凭据隔离与网关治理。",
+                        "Manage local, project, and external MCP tool servers. Secrets stay in private local storage.",
+                        "管理本地、项目与外部 MCP 工具服务器，凭据仅保存在本机私有存储。",
                     )),
                     palette,
                 ))
@@ -362,60 +394,90 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
         // Project `.mcp.json` trust status banner
         .when_some(project_trust, |col, trust| match trust {
             ProjectMcpTrustState::Untrusted { server_count, .. }
-            | ProjectMcpTrustState::ChangedSinceTrust { server_count, .. } => col.child(
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .py_2p5()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .rounded_lg()
-                    .bg(palette.warning.opacity(0.10))
-                    .border_1()
-                    .border_color(palette.warning.opacity(0.32))
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(LucideIcon::ShieldAlert)
-                                    .size(palette.icon(14.0))
-                                    .text_color(palette.warning),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(palette.fonts.xs)
-                                    .text_color(palette.text_primary)
-                                    .child(match locale {
-                                        Locale::ZhCn => format!(
-                                            "当前项目存在未信任或已变更的 .mcp.json（{server_count} 个服务器）。为防克隆仓库自动执行命令，需手动信任后才会在会话中加载。"
-                                        ),
-                                        Locale::EnUs => format!(
-                                            "Project .mcp.json ({server_count} server(s)) is untrusted or modified since last approval. Trust it explicitly before sessions load it."
-                                        ),
-                                    }),
-                            ),
-                    )
-                    .child(
-                        action_button(
-                            "set-mcp-trust-project",
-                            tr(locale, "Trust Project .mcp.json", "信任项目 .mcp.json"),
-                            ControlTone::Primary,
-                            ControlSize::Compact,
-                            palette,
+            | ProjectMcpTrustState::ChangedSinceTrust { server_count, .. } => {
+                let preview_line = if untrusted_project_preview.is_empty() {
+                    None
+                } else {
+                    Some(match locale {
+                        Locale::ZhCn => {
+                            format!("待审核项：{}", untrusted_project_preview.join(" · "))
+                        }
+                        Locale::EnUs => {
+                            format!("Pending review: {}", untrusted_project_preview.join(" · "))
+                        }
+                    })
+                };
+                col.child(
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2p5()
+                        .gap_3()
+                        .items_center()
+                        .justify_between()
+                        .rounded_lg()
+                        .bg(palette.warning.opacity(0.10))
+                        .border_1()
+                        .border_color(palette.warning.opacity(0.32))
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div().pt(px(2.0)).child(
+                                        Icon::new(LucideIcon::ShieldAlert)
+                                            .size(palette.icon(14.0))
+                                            .text_color(palette.warning),
+                                    ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_primary)
+                                                .child(match locale {
+                                                    Locale::ZhCn => format!(
+                                                        "当前项目存在未信任或已变更的 .mcp.json（{server_count} 个服务器）。核对下方命令后再信任，未信任前不会加载。"
+                                                    ),
+                                                    Locale::EnUs => format!(
+                                                        "Project .mcp.json ({server_count} server(s)) is untrusted or changed. Review the command(s) below before trusting."
+                                                    ),
+                                                }),
+                                        )
+                                        .when_some(preview_line, |c, line| {
+                                            c.child(
+                                                div()
+                                                    .truncate()
+                                                    .font_family(palette.mono_font_family)
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_secondary)
+                                                    .child(line),
+                                            )
+                                        }),
+                                ),
                         )
-                        .on_click(move |_, _, cx| {
-                            st_trust.update(cx, |s, cx| {
-                                s.trust_active_project_mcp(cx);
-                            });
-                        }),
-                    ),
-            ),
+                        .child(
+                            action_button(
+                                "set-mcp-trust-project",
+                                tr(locale, "Trust Project .mcp.json", "信任项目 .mcp.json"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_trust.update(cx, |s, cx| {
+                                    s.trust_active_project_mcp(cx);
+                                });
+                            }),
+                        ),
+                )
+            }
             ProjectMcpTrustState::TrustedByLedger { .. } => col.child(
                 h_flex()
                     .w_full()
@@ -484,7 +546,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                         action_button(
                             "set-mcp-reload-session",
                             tr(locale, "Reload Active Session", "重载当前会话 MCP"),
-                            ControlTone::Primary,
+                            ControlTone::Secondary,
                             ControlSize::Compact,
                             palette,
                         )
@@ -732,20 +794,25 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                                                     .text_size(palette.fonts.micro)
                                                     .font_family(palette.mono_font_family)
                                                     .text_color(palette.text_muted)
-                                                    .child(item.config.transport.as_str()),
+                                                    .child(friendly_mcp_transport(
+                                                        item.config.transport,
+                                                    )),
                                             )
                                             .when(!item.trusted && !item.read_only, |r| {
-                                                r.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px_1p5()
-                                                        .py(px(1.0))
-                                                        .rounded_sm()
-                                                        .bg(palette.warning.opacity(0.16))
-                                                        .text_size(palette.fonts.micro)
-                                                        .text_color(palette.warning)
-                                                        .child(tr(locale, "Untrusted", "未信任")),
-                                                )
+                                                r.child(crate::ui::controls::status_label(
+                                                    if enabled {
+                                                        tr(
+                                                            locale,
+                                                            "Untrusted · Not loaded",
+                                                            "未信任 · 暂不加载",
+                                                        )
+                                                    } else {
+                                                        tr(locale, "Untrusted", "未信任")
+                                                    },
+                                                    palette.warning,
+                                                    palette.warning,
+                                                    palette,
+                                                ))
                                             }),
                                     )
                                     .when(!ep.is_empty(), |c| {
@@ -863,12 +930,13 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                         } else {
                             tr(locale, "Disabled", "已停用").to_owned()
                         };
-                        let endpoint_meta = if srv.transport.trim().is_empty() {
+                        let trp_label = friendly_mcp_transport_str(&srv.transport);
+                        let endpoint_meta = if trp_label.trim().is_empty() {
                             srv.command_or_url.clone()
                         } else if srv.command_or_url.trim().is_empty() {
-                            srv.transport.clone()
+                            trp_label
                         } else {
-                            format!("{} · {}", srv.transport, srv.command_or_url)
+                            format!("{trp_label} · {}", srv.command_or_url)
                         };
                         h_flex()
                             .id(ElementId::Name(format!("set-mcp-row-{}", srv.id).into()))

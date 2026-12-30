@@ -58,28 +58,28 @@ pub(super) fn render_settings_environment_tab(
     } else if blocking > 0 {
         match locale {
             Locale::ZhCn => format!(
-                "存在 {blocking} 项阻塞问题，修复后才能正常执行对话回合（检测时间 {checked_at}）。"
+                "{blocking} 项阻塞 · {warnings} 项需关注 · {ready} 项就绪 · {optional_missing} 项可选未装 · 检测于 {checked_at}"
             ),
             Locale::EnUs => format!(
-                "{blocking} blocking issue(s) must be fixed before live chat turns can succeed (checked {checked_at})."
+                "{blocking} blocking · {warnings} attention · {ready} ready · {optional_missing} optional missing · checked {checked_at}"
             ),
         }
     } else if warnings > 0 {
         match locale {
             Locale::ZhCn => format!(
-                "0 项阻塞问题 · {warnings} 项需要注意 · {ready} 项就绪（检测时间 {checked_at}）。"
+                "0 项阻塞 · {warnings} 项需关注 · {ready} 项就绪 · {optional_missing} 项可选未装 · 检测于 {checked_at}"
             ),
             Locale::EnUs => format!(
-                "0 blocking issues · {warnings} item(s) need attention · {ready} ready (checked {checked_at})."
+                "0 blocking · {warnings} attention · {ready} ready · {optional_missing} optional missing · checked {checked_at}"
             ),
         }
     } else {
         match locale {
             Locale::ZhCn => format!(
-                "实时对话与编码环境就绪 · {ready} 项就绪，{optional_missing} 项可选缺失（检测时间 {checked_at}）。"
+                "环境就绪 · {ready} 项就绪 · {optional_missing} 项可选未装 · 检测于 {checked_at}"
             ),
             Locale::EnUs => format!(
-                "Environment ready for live chat & coding · {ready} ready, {optional_missing} optional missing (checked {checked_at})."
+                "Environment ready · {ready} ready · {optional_missing} optional missing · checked {checked_at}"
             ),
         }
     };
@@ -95,11 +95,7 @@ pub(super) fn render_settings_environment_tab(
                 .child(
                     v_flex().flex_1().min_w_0().child(
                         flat_section_heading(
-                            tr(
-                                locale,
-                                "Environment & Self-Check",
-                                "环境与自检",
-                            ),
+                            tr(locale, "Environment", "环境"),
                             Some(tr(
                                 locale,
                                 "Checks local runtimes, credentials, and ACP agents.",
@@ -119,8 +115,8 @@ pub(super) fn render_settings_environment_tab(
                                     "env-chk-autofix",
                                     tr(
                                         locale,
-                                        "Auto-Fix Safe Items",
-                                        "一键修复安全项",
+                                        "Auto-Fix Standard Items",
+                                        "自动修复常规项",
                                     ),
                                     ControlTone::Primary,
                                     ControlSize::Default,
@@ -161,78 +157,41 @@ pub(super) fn render_settings_environment_tab(
                         ),
                 ),
         )
-        // Honest top summary banner + counts
+        // Single flat status strip (zero duplicate KPI grid)
         .child(
-            v_flex()
-                .p_3p5()
-                .gap_2()
-                .rounded_xl()
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .px_3p5()
+                .py_2p5()
+                .gap_2p5()
+                .items_center()
+                .rounded_lg()
                 .bg(palette.bg_surface)
                 .border_1()
                 .border_color(if blocking > 0 {
-                    palette.danger
+                    palette.danger.opacity(0.45)
                 } else if warnings > 0 {
-                    palette.warning
+                    palette.warning.opacity(0.45)
                 } else {
-                    palette.border
+                    palette.border_subtle
                 })
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            div()
-                                .w(px(8.0))
-                                .h(px(8.0))
-                                .rounded_full()
-                                .bg(banner_color),
-                        )
-                        .child(
-                            div()
-                                .text_size(palette.fonts.sm)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(banner_text),
-                        ),
+                    div()
+                        .flex_shrink_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(banner_color),
                 )
                 .child(
-                    h_flex()
-                        .gap_6()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(palette.border_subtle)
-                        .children(
-                            [
-                                (tr(locale, "Blocking", "阻塞"), blocking.to_string()),
-                                (tr(locale, "Attention", "待关注"), warnings.to_string()),
-                                (tr(locale, "Ready", "就绪"), ready.to_string()),
-                                (
-                                    tr(locale, "Optional missing", "可选缺失"),
-                                    optional_missing.to_string(),
-                                ),
-                            ]
-                            .into_iter()
-                            .map(|(lbl, val)| {
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .truncate()
-                                            .child(lbl),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.lg)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(palette.text_primary)
-                                            .child(val),
-                                    )
-                            }),
-                        ),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(palette.fonts.xs)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(palette.text_primary)
+                        .child(banner_text),
                 ),
         )
         .child(Details::new(
@@ -270,10 +229,12 @@ pub(super) fn render_settings_environment_tab(
                             .child(cat.label_for(locale)),
                     )
                     .children(cat_items.into_iter().map(|item| {
-                        let display_title = if locale == Locale::ZhCn
-                            && item.title == "Model & Agent Credentials"
-                        {
-                            "模型与智能体凭据".to_owned()
+                        let display_title = if locale == Locale::ZhCn {
+                            match item.title.as_str() {
+                                "Model & Agent Credentials" => "模型与智能体凭据".to_owned(),
+                                "Model Providers & Keychain" => "模型供应商与密钥库".to_owned(),
+                                _ => item.title.clone(),
+                            }
                         } else {
                             item.title.clone()
                         };
@@ -283,6 +244,17 @@ pub(super) fn render_settings_environment_tab(
                             EnvCheckSeverity::Warning => palette.warning,
                             EnvCheckSeverity::OptionalMissing => palette.text_muted,
                         };
+                        let sev_label = match item.severity {
+                            EnvCheckSeverity::OptionalMissing => {
+                                tr(locale, "Not installed (optional)", "未安装（可选）")
+                            }
+                            EnvCheckSeverity::Warning => tr(locale, "Needs attention", "需关注"),
+                            other => other.label_for(locale),
+                        };
+                        let show_inline_reason = matches!(
+                            item.severity,
+                            EnvCheckSeverity::Blocking | EnvCheckSeverity::Warning
+                        ) && !item.detail.is_empty();
                         let is_busy = busy_id.as_deref()
                             == Some(item.id.as_str());
                         let item_id = item.id.clone();
@@ -320,13 +292,22 @@ pub(super) fn render_settings_environment_tab(
                                                     .child(display_title),
                                             )
                                             .child(crate::ui::controls::status_label(
-                                                item.severity.label_for(locale),
+                                                sev_label,
                                                 palette.text_secondary,
                                                 status_tone,
                                                 palette,
                                             )),
                                     )
-                                    .when(!item.detail.is_empty(), |col| {
+                                    .when(show_inline_reason, |col| {
+                                        col.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(palette.fonts.xs)
+                                                .text_color(palette.text_secondary)
+                                                .child(item.detail.clone()),
+                                        )
+                                    })
+                                    .when(!item.detail.is_empty() && !show_inline_reason, |col| {
                                         col.child(Details::new(
                                             detail_id,
                                             tr(locale, "Details", "详情"),
@@ -389,72 +370,57 @@ fn render_research_channels_env_card(
     let readiness = store.research_channel_readiness(locale);
     let st_probe = app_state.clone();
     let st_open = app_state.clone();
-    let (dot_col, badge_bg, badge_fg, badge_lbl) = if readiness.api_ready || readiness.extension_online {
+    let (dot_col, status_lbl) = if readiness.api_ready && readiness.extension_online {
+        (palette.success, tr(locale, "Ready", "已就绪"))
+    } else if readiness.api_ready {
         (
             palette.success,
-            palette.success_soft,
-            palette.success,
-            tr(locale, "Ready", "就绪"),
+            tr(locale, "Search API ready · Extension offline", "搜索 API 可用 · 扩展离线"),
         )
+    } else if readiness.extension_online {
+        (palette.success, tr(locale, "Extension online", "浏览器扩展在线"))
     } else {
-        (
-            palette.warning,
-            palette.warning_soft,
-            palette.warning,
-            tr(locale, "Attention", "待配置"),
-        )
+        (palette.warning, tr(locale, "Not configured", "待配置"))
     };
 
     h_flex()
         .id("env-research-channels-card")
         .w_full()
         .min_w_0()
-        .p_3p5()
+        .py_3()
         .gap_3()
         .items_center()
         .justify_between()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
+        .border_t_1()
+        .border_b_1()
         .border_color(palette.border_subtle)
         .child(
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
+                .gap_0p5()
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_2()
-                        .child(div().size(px(7.0)).rounded_full().bg(dot_col))
+                        .gap_2p5()
+                        .flex_wrap()
                         .child(
                             div()
                                 .text_size(palette.fonts.sm)
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(tr(locale, "Research Search Channels", "深度研究检索通道")),
-                        )
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(badge_bg)
-                                .text_size(palette.fonts.micro)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(badge_fg)
-                                .child(badge_lbl),
-                        ),
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Web Research Channels", "深度研究检索通道")),
+                        )
+                        .child(crate::ui::controls::status_label(
+                            status_lbl,
+                            palette.text_secondary,
+                            dot_col,
+                            palette,
+                        )),
                 )
                 .child(
                     div()
                         .text_size(palette.fonts.xs)
-                        .text_color(palette.text_secondary)
-                        .child(readiness.summary_line),
-                )
-                .child(
-                    div()
-                        .text_size(palette.fonts.micro)
                         .text_color(palette.text_muted)
                         .child(readiness.detail_line),
                 ),
@@ -467,7 +433,7 @@ fn render_research_channels_env_card(
                     action_button(
                         "env-research-probe-btn",
                         tr(locale, "Probe", "检测"),
-                        ControlTone::Ghost,
+                        ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
                     )
@@ -517,11 +483,11 @@ pub(super) fn render_settings_gateway_tab(
     v_flex()
         .gap_6()
         .child(flat_section_heading(
-            tr(locale, "Security & Approvals", "安全与审批"),
+            tr(locale, "Security", "安全"),
             Some(tr(
                 locale,
-                "Configure per-scenario capabilities and review recent approval decisions. Core M10 credential and docker.sock redlines always stay active.",
-                "管理各场景的默认权限与能力，并查看本会话审批历史；核心凭据与 docker.sock 红线始终受 M10 保护。",
+                "Configure per-scenario permissions and review recent approval decisions. Built-in safety guards always protect credentials and docker.sock.",
+                "管理各场景默认权限并查看本会话审批历史；核心凭据与 docker.sock 红线始终受内置安全守卫保护。",
             )),
             palette,
         ))
@@ -659,38 +625,40 @@ pub(super) fn render_settings_models_tab(
     let st_offline_rec = app_state.clone();
     let st_restart_svc = app_state.clone();
 
+    let gw_disconnected = live_status.is_none();
     let proxy_summary = match &live_status {
         Some(st) => match st.system_proxy.state {
             qioqio_contract::api::HealthState::Ok => tr(
                 locale,
-                "System proxy takeover is active.",
-                "系统代理接管当前处于开启状态。",
+                "System proxy takeover is active. Changes affect OS-level proxy settings and require confirmation.",
+                "系统代理接管当前已开启。此项变更会影响操作系统级代理设置，需经显式确认。",
             ),
             qioqio_contract::api::HealthState::Disabled => tr(
                 locale,
-                "Optional system proxy takeover is not enabled (normal for direct workspace use).",
-                "可选系统代理接管未启用（直连工作区模式下的正常状态）。",
+                "Optional system proxy takeover is off (normal for direct workspace use). Enabling affects OS-level proxy settings.",
+                "可选系统代理接管未启用（直连工作区模式下的正常状态）。开启会影响操作系统级代理设置。",
             ),
             _ => tr(
                 locale,
                 "System proxy requires attention. Use Restore System Proxy to revert cleanly.",
-                "系统代理状态异常，请点击“恢复系统代理”以安全回滚。",
+                "系统代理状态异常，请点击「恢复系统代理」以安全回滚。",
             ),
         },
         None => tr(
             locale,
-            "qioqiod is not connected. Start the local background service to manage network routing.",
-            "qioqiod 未连接。请启动本地后台服务以管理网络路由。",
+            "qioqiod is not connected. Start the local background service to manage proxy and network routing.",
+            "qioqiod 未连接。请先启动本地后台服务以管理代理与网络路由。",
         ),
     };
+    let remote_url_has_val = !remote_url_in.read(cx).value().trim().is_empty();
     v_flex()
         .gap_5()
         .child(flat_section_heading(
-            tr(locale, "Network & Service", "网络与服务"),
+            tr(locale, "Network", "网络"),
             Some(tr(
                 locale,
-                "Actions here affect OS-level proxy settings and require explicit confirmation.",
-                "此处的配置会影响操作系统级代理设置，需经显式确认后生效。",
+                "Manage local proxy takeover, root CA, outbound remote connections, and inbound remote access.",
+                "管理本地代理接管、根证书、连接远程服务与允许其他设备访问本机。",
             )),
             palette,
         ))
@@ -728,6 +696,31 @@ pub(super) fn render_settings_models_tab(
                         .flex_wrap()
                         .child(
                             action_button(
+                                "set-net-start-qioqiod",
+                                tr(
+                                    locale,
+                                    "Start / Connect qioqiod",
+                                    "启动 / 连接 qioqiod",
+                                ),
+                                if gw_disconnected {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click({
+                                let st_start = st_restart_svc.clone();
+                                move |_, _, cx| {
+                                    st_start.update(cx, |s, cx| {
+                                        s.start_or_connect_qioqiod(cx);
+                                    });
+                                }
+                            }),
+                        )
+                        .child(
+                            action_button(
                                 "set-net-refresh",
                                 tr(
                                     locale,
@@ -752,6 +745,7 @@ pub(super) fn render_settings_models_tab(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(gw_disconnected)
                             .on_click(move |_, _, cx| {
                                 st_restore.update(cx, |s, cx| {
                                     s.run_gateway_proxy_action(true, cx);
@@ -770,47 +764,11 @@ pub(super) fn render_settings_models_tab(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(gw_disconnected)
                             .on_click(move |_, _, cx| {
                                 st_retake.update(cx, |s, cx| {
                                     s.run_gateway_proxy_action(false, cx);
                                 });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "set-net-offline-recovery",
-                                t(locale, UiText::SettingsOfflineRestore),
-                                ControlTone::Ghost,
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_offline_rec.update(cx, |s, cx| {
-                                    s.store.delete_confirm_modal =
-                                        Some(DeleteConfirmTarget::RestoreProxy);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "set-net-start-qioqiod",
-                                tr(
-                                    locale,
-                                    "Start / Connect qioqiod",
-                                    "启动 / 连接 qioqiod",
-                                ),
-                                ControlTone::Ghost,
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .on_click({
-                                let st_start = st_restart_svc.clone();
-                                move |_, _, cx| {
-                                    st_start.update(cx, |s, cx| {
-                                        s.start_or_connect_qioqiod(cx);
-                                    });
-                                }
                             }),
                         )
                         .child(
@@ -825,11 +783,28 @@ pub(super) fn render_settings_models_tab(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(gw_disconnected)
                             .on_click(move |_, _, cx| {
-                                    st_restart_svc.update(cx, |s, cx| {
-                                        s.restart_local_daemon(cx);
-                                    });
-                                }),
+                                st_restart_svc.update(cx, |s, cx| {
+                                    s.restart_local_daemon(cx);
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
+                                "set-net-offline-recovery",
+                                t(locale, UiText::SettingsOfflineRestore),
+                                ControlTone::Secondary,
+                                ControlSize::Default,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_offline_rec.update(cx, |s, cx| {
+                                    s.store.delete_confirm_modal =
+                                        Some(DeleteConfirmTarget::RestoreProxy);
+                                    cx.notify();
+                                });
+                            }),
                         ),
                 ),
         )
@@ -845,43 +820,52 @@ pub(super) fn render_settings_models_tab(
                 .border_color(palette.border_subtle)
                 .child(
                     v_flex()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
-                            div()
-                                .text_size(palette.fs(13.5))
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(tr(
-                                    locale,
-                                    "Local Gateway Root CA",
-                                    "本地网关根证书 (CA)",
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(
+                                            locale,
+                                            "Local Gateway Root CA",
+                                            "本地网关根证书 (CA)",
+                                        )),
+                                )
+                                .child(crate::ui::controls::status_label(
+                                    if ca_status.initialized {
+                                        tr(locale, "Initialized", "已初始化")
+                                    } else {
+                                        tr(locale, "Not initialized", "未初始化")
+                                    },
+                                    if ca_status.initialized {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                    if ca_status.initialized {
+                                        palette.success
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                    palette,
                                 )),
                         )
                         .child(
                             div()
-                                .text_size(palette.fs(12.0))
-                                .text_color(if ca_status.initialized {
-                                    palette.success
-                                } else {
-                                    palette.text_muted
-                                })
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
                                 .child(if ca_status.initialized {
-                                    match locale {
-                                        Locale::ZhCn => format!(
-                                            "已初始化 · {ca_path_str}"
-                                        ),
-                                        Locale::EnUs => format!(
-                                            "Initialized · {ca_path_str}"
-                                        ),
-                                    }
+                                    ca_path_str
                                 } else {
                                     match locale {
-                                        Locale::ZhCn => format!(
-                                            "未初始化 · 预期路径 {ca_path_str}"
-                                        ),
-                                        Locale::EnUs => format!(
-                                            "Not initialized · Expected at {ca_path_str}"
-                                        ),
+                                        Locale::ZhCn => format!("预期路径：{ca_path_str}"),
+                                        Locale::EnUs => format!("Expected path: {ca_path_str}"),
                                     }
                                 }),
                         ),
@@ -915,20 +899,22 @@ pub(super) fn render_settings_models_tab(
                                 });
                             }),
                         )
-                        .child(
-                            crate::ui::controls::QuietCopyButton::new(
-                                "set-net-ca-copy",
-                                tr(
-                                    locale,
-                                    "Copy CA Path",
-                                    "复制证书路径",
+                        .when(ca_status.initialized, |row| {
+                            row.child(
+                                crate::ui::controls::QuietCopyButton::new(
+                                    "set-net-ca-copy",
+                                    tr(
+                                        locale,
+                                        "Copy CA Path",
+                                        "复制证书路径",
+                                    ),
+                                    ca_path_copy,
+                                    ControlTone::Ghost,
+                                    ControlSize::Default,
+                                    palette,
                                 ),
-                                ca_path_copy,
-                                ControlTone::Ghost,
-                                ControlSize::Default,
-                                palette,
-                            ),
-                        ),
+                            )
+                        }),
                 )
         })
         .child({
@@ -954,8 +940,8 @@ pub(super) fn render_settings_models_tab(
                                 .text_color(palette.text_primary)
                                 .child(tr(
                                     locale,
-                                    "Remote Pairing (Native SSH / WebSocket)",
-                                    "远程连接配对（原生 SSH / WebSocket）",
+                                    "Connect to Remote Service (SSH / WebSocket)",
+                                    "连接远程服务（SSH / WebSocket）",
                                 )),
                         )
                         .child(
@@ -964,66 +950,74 @@ pub(super) fn render_settings_models_tab(
                                 .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Connect via native ssh://[user@]host[:port]/path or remote ws:// / wss:// daemon. Saved targets store URIs only; session tokens stay in memory.",
-                                    "支持原生 ssh://[user@]host[:port]/path 或远程 ws:// / wss:// 守护进程。已保存目标仅保留地址，会话令牌仅驻留内存。",
+                                    "Outbound connection to a remote ssh:// or ws:// / wss:// daemon. Saved targets store addresses only; tokens stay in memory.",
+                                    "从本机出站连接到远端 ssh:// 或 ws:// / wss:// 守护进程。已保存目标仅保留地址，令牌仅驻留内存。",
                                 )),
                         ),
                 )
                 .when(!ssh_config_hosts.is_empty(), |col| {
-                    col.child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(palette.fs(11.5))
-                                    .text_color(palette.text_muted)
-                                    .child(tr(
-                                        locale,
-                                        "Quick-fill from ~/.ssh/config:",
-                                        "从 ~/.ssh/config 快速填入：",
-                                    )),
-                            )
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .gap_1p5()
-                                    .children(ssh_config_hosts.into_iter().take(8).enumerate().map(
-                                        |(idx, entry)| {
-                                            let uri = entry.default_ssh_uri();
-                                            let label = format!(
-                                                "{} ({})",
-                                                entry.alias,
-                                                entry.display_detail()
-                                            );
-                                            let url_in_pick = remote_url_in.clone();
-                                            action_button(
-                                                ElementId::Name(
-                                                    format!("set-net-ssh-cfg-{idx}").into(),
-                                                ),
-                                                label,
-                                                ControlTone::Secondary,
-                                                ControlSize::Compact,
-                                                palette,
-                                            )
-                                            .on_click(move |_, window, cx| {
-                                                let target_uri = uri.clone();
-                                                url_in_pick.update(cx, |i, cx| {
-                                                    i.set_value(target_uri, window, cx);
-                                                });
-                                            })
-                                        },
-                                    )),
-                            ),
-                    )
+                    let host_count = ssh_config_hosts.len();
+                    let label = match locale {
+                        Locale::ZhCn => format!("从 ~/.ssh/config 填入 ({host_count})"),
+                        Locale::EnUs => format!("Quick-fill from ~/.ssh/config ({host_count})"),
+                    };
+                    col.child(Details::new(
+                        "set-net-ssh-quickfill",
+                        label,
+                        h_flex()
+                            .w_full()
+                            .pt_1()
+                            .flex_wrap()
+                            .gap_1p5()
+                            .children(ssh_config_hosts.into_iter().take(12).enumerate().map(
+                                |(idx, entry)| {
+                                    let uri = entry.default_ssh_uri();
+                                    let detail = entry.display_detail();
+                                    let label = if detail.is_empty() || detail == entry.alias {
+                                        entry.alias.clone()
+                                    } else {
+                                        format!("{} · {detail}", entry.alias)
+                                    };
+                                    let url_in_pick = remote_url_in.clone();
+                                    action_button(
+                                        ElementId::Name(
+                                            format!("set-net-ssh-cfg-{idx}").into(),
+                                        ),
+                                        label,
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let target_uri = uri.clone();
+                                        url_in_pick.update(cx, |i, cx| {
+                                            i.set_value(target_uri, window, cx);
+                                        });
+                                    })
+                                },
+                            )),
+                        palette,
+                    ))
                 })
                 .child(
                     h_flex()
-                        .gap_2()
-                        .items_center()
+                        .gap_3()
+                        .items_end()
                         .child(
-                            div()
+                            v_flex()
                                 .flex_1()
                                 .min_w(px(220.0))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Remote Address (ssh:// or ws:// / wss://)",
+                                            "远程地址（ssh:// 或 ws:// / wss://）",
+                                        )),
+                                )
                                 .child(with_input_edit_context_menu(
                                     Input::new(remote_url_in).small(),
                                     remote_url_in,
@@ -1031,8 +1025,19 @@ pub(super) fn render_settings_models_tab(
                                 )),
                         )
                         .child(
-                            div()
+                            v_flex()
                                 .w(px(270.0))
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Session Token (optional, memory only)",
+                                            "会话令牌（可选，仅驻留内存）",
+                                        )),
+                                )
                                 .child(with_input_edit_context_menu(
                                     Input::new(remote_tok_in).small(),
                                     remote_tok_in,
@@ -1047,10 +1052,15 @@ pub(super) fn render_settings_models_tab(
                             action_button(
                                 "set-net-ws-connect",
                                 tr(locale, "Connect", "连接"),
-                                ControlTone::Primary,
+                                if !gw_disconnected && remote_url_has_val {
+                                    ControlTone::Primary
+                                } else {
+                                    ControlTone::Secondary
+                                },
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(!remote_url_has_val)
                             .on_click(move |_, window, cx| {
                                 let ws_url = url_in_conn.read(cx).value().to_string();
                                 let tok_raw = tok_in_conn.read(cx).value().to_string();
@@ -1079,6 +1089,7 @@ pub(super) fn render_settings_models_tab(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(!remote_url_has_val)
                             .on_click(move |_, _, cx| {
                                     let ws_url = url_in_save.read(cx).value().to_string();
                                     let host_label = ws_url

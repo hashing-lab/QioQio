@@ -57,7 +57,7 @@ impl ModuleDurability {
     #[must_use]
     pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::Substrate => tr(locale, "Substrate", "基础基座"),
+            Self::Substrate => tr(locale, "Substrate", "基础层"),
             Self::Capability => tr(locale, "Capability", "能力增强"),
             Self::Scaffold => tr(locale, "Scaffold", "临时脚手架"),
         }

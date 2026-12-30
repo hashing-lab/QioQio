@@ -73,7 +73,7 @@ fn render_option_card(
     scope: ModuleScope,
     target_project_id: Option<String>,
     target_thread_id: Option<String>,
-    parent_enabled: bool,
+    _parent_enabled: bool,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
@@ -95,18 +95,9 @@ fn render_option_card(
         .id(ElementId::Name(format!("set-mod-opt-row-{opt_key}").into()))
         .w_full()
         .min_w_0()
-        .px_3()
         .py_2p5()
-        .gap_2()
-        .rounded_lg()
-        .bg(pal.bg_surface)
-        .border_1()
-        .border_color(if is_ov {
-            pal.accent.opacity(0.32)
-        } else {
-            pal.border_subtle
-        })
-        .when(!parent_enabled, |card| card.opacity(0.78))
+        .gap_1p5()
+        .map(|s| crate::ui::controls::style_flat_section(s, &pal))
         .child(
             h_flex()
                 .w_full()
@@ -128,22 +119,18 @@ fn render_option_card(
                                 .child(
                                     div()
                                         .text_size(pal.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(pal.text_primary)
                                         .child(spec.title_for(locale)),
                                 )
-                                .when_some(spec.badge_for(locale), |row, badge| {
+                                .when(is_ov, |row| {
                                     row.child(
                                         div()
                                             .flex_shrink_0()
-                                            .px_1p5()
-                                            .py(px(1.0))
-                                            .rounded_sm()
-                                            .bg(pal.accent_soft)
                                             .text_size(pal.fonts.micro)
                                             .font_weight(gpui_kit::FontWeight::MEDIUM)
                                             .text_color(pal.accent)
-                                            .child(badge),
+                                            .child(format!("· {prov_label}")),
                                     )
                                 }),
                         )
@@ -151,87 +138,15 @@ fn render_option_card(
                             div()
                                 .text_size(pal.fonts.micro)
                                 .line_height(gpui_kit::relative(1.45))
-                                .text_color(pal.text_secondary)
+                                .text_color(pal.text_muted)
                                 .child(spec.desc_for(locale)),
                         ),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(
-                            format!("set-mod-opt-sw-hit-{opt_key}").into(),
-                        ))
-                        .flex_shrink_0()
-                        .pt(px(1.0))
-                        .child(
-                            Switch::new(ElementId::Name(
-                                format!("set-mod-opt-sw-{opt_key}").into(),
-                            ))
-                            .checked(opt.effective)
-                            .on_change(move |_, _, cx| {
-                                let p_ref = pid_toggle.clone();
-                                let t_ref = tid_toggle.clone();
-                                st_toggle.update(cx, |s, cx| {
-                                    s.store.toggle_module_option_override(
-                                        scope,
-                                        p_ref.as_deref(),
-                                        t_ref.as_deref(),
-                                        opt_key,
-                                    );
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .test_support(),
-                ),
-        )
-        .child(
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .pt_1()
-                .border_t_1()
-                .border_color(pal.border_subtle.opacity(0.65))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .font_family(pal.mono_font_family)
-                        .text_size(pal.fonts.micro)
-                        .text_color(pal.text_muted)
-                        .child(spec.toml_key),
                 )
                 .child(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(if is_ov {
-                                    pal.accent_soft
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .border_1()
-                                .border_color(if is_ov {
-                                    pal.accent.opacity(0.28)
-                                } else {
-                                    pal.border_subtle
-                                })
-                                .text_size(pal.fonts.micro)
-                                .text_color(if is_ov {
-                                    pal.accent
-                                } else {
-                                    pal.text_muted
-                                })
-                                .child(prov_label),
-                        )
+                        .gap_1()
                         .when(is_ov, |row| {
                             row.child(
                                 icon_button(
@@ -261,7 +176,35 @@ fn render_option_card(
                                     });
                                 }),
                             )
-                        }),
+                        })
+                        .child(
+                            div()
+                                .id(ElementId::Name(
+                                    format!("set-mod-opt-sw-hit-{opt_key}").into(),
+                                ))
+                                .flex_shrink_0()
+                                .pt(px(1.0))
+                                .child(
+                                    Switch::new(ElementId::Name(
+                                        format!("set-mod-opt-sw-{opt_key}").into(),
+                                    ))
+                                    .checked(opt.effective)
+                                    .on_change(move |_, _, cx| {
+                                        let p_ref = pid_toggle.clone();
+                                        let t_ref = tid_toggle.clone();
+                                        st_toggle.update(cx, |s, cx| {
+                                            s.store.toggle_module_option_override(
+                                                scope,
+                                                p_ref.as_deref(),
+                                                t_ref.as_deref(),
+                                                opt_key,
+                                            );
+                                            cx.notify();
+                                        });
+                                    }),
+                                )
+                                .test_support(),
+                        ),
                 ),
         )
         .test_support()
@@ -406,10 +349,20 @@ pub(super) fn render_module_inspector(
                                     div()
                                         .min_w_0()
                                         .truncate()
-                                        .font_family(pal.mono_font_family)
                                         .text_size(pal.fonts.micro)
                                         .text_color(pal.text_muted)
-                                        .child(spec.id),
+                                        .child(format!(
+                                            "{} · {}",
+                                            spec.durability.short_label_for(locale),
+                                            match spec.kv_impact {
+                                                ModuleKvImpact::Live => {
+                                                    tr(locale, "Live", "热生效")
+                                                }
+                                                ModuleKvImpact::ResetPrefix => {
+                                                    tr(locale, "Resets prefix", "切换时重建前缀")
+                                                }
+                                            }
+                                        )),
                                 ),
                         ),
                 )
@@ -431,12 +384,12 @@ pub(super) fn render_module_inspector(
         // Scrollable Inspector Body
         .child(
             v_flex()
-                .id("set-mod-inspector-scroll")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
                 .p_4()
                 .gap_4()
+                .overflow_y_scrollbar()
+                .id("set-mod-inspector-scroll")
                 // 1. Overview & Master Switch
                 .child(
                     v_flex()
@@ -730,6 +683,25 @@ pub(super) fn render_module_inspector(
                                         )),
                                 ),
                         )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(pal.fonts.micro)
+                                        .text_color(pal.text_muted)
+                                        .child(tr(locale, "Module ID", "模块标识")),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(pal.mono_font_family)
+                                        .text_size(pal.fonts.micro)
+                                        .text_color(pal.text_muted)
+                                        .child(spec.id),
+                                ),
+                        )
                         .when_some(toml_preview, |col, preview| {
                             col.child(
                                 v_flex()
@@ -745,11 +717,19 @@ pub(super) fn render_module_inspector(
                                         div()
                                             .text_size(pal.fonts.micro)
                                             .text_color(pal.text_muted)
-                                            .child(tr(
-                                                locale,
-                                                "Effective TOML Overlay",
-                                                "生效配置片段 (TOML)",
-                                            )),
+                                            .child(if state.effective {
+                                                tr(
+                                                    locale,
+                                                    "Effective TOML Overlay",
+                                                    "生效配置片段 (TOML)",
+                                                )
+                                            } else {
+                                                tr(
+                                                    locale,
+                                                    "Saved options (module currently off)",
+                                                    "已保存参数（当前模块未启用）",
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()

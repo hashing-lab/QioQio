@@ -158,15 +158,12 @@ pub(super) fn render_settings_sidebar(
     };
     let query = store.settings_search_query.trim().to_ascii_lowercase();
     let provider_count = store.live_providers.iter().filter(|p| p.enabled).count();
-    let skill_count = store
-        .capabilities_ui
-        .skills
-        .len()
-        .max(store.local_skills.len())
-        + store
-            .live_capabilities
-            .as_ref()
-            .map_or(0, |c| c.skills.len());
+    let skill_count =
+        crate::ui::workspace_views::merged_local_skills_count(store)
+            + store
+                .live_capabilities
+                .as_ref()
+                .map_or(0, |c| c.skills.len());
     let mcp_count = store.capabilities_ui.mcp_catalog.servers.len()
         + store
             .live_capabilities

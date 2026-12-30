@@ -350,7 +350,7 @@ pub struct DesktopPalette {
 impl DesktopPalette {
     /// Shared backdrop for task-blocking desktop overlays (including Kit dialogs).
     pub fn modal_scrim(&self) -> Hsla {
-        rgba(if self.is_dark { 0x00000088 } else { 0x00000058 }).into()
+        rgba(if self.is_dark { 0x0000008C } else { 0x00000066 }).into()
     }
 
     /// Search dims the workspace less than a dialog that blocks the current task.
@@ -522,6 +522,34 @@ impl DesktopPalette {
         self.bg_surface
     }
 
+    /// Elevated fill for the active segment inside a recessed `segmented_control` track so the
+    /// chosen option stays unmistakable in both light and dark themes (including inside modals).
+    #[must_use]
+    pub fn segmented_active_bg(&self) -> Hsla {
+        match self.theme {
+            ResolvedTheme::QioQioMidnight => rgb(0x363E4A).into(),
+            ResolvedTheme::Night => rgb(0x2D3036).into(),
+            ResolvedTheme::QioQioCream | ResolvedTheme::Light => self.bg_surface_elevated,
+        }
+    }
+
+    /// Crisp 1px border around the active segment inside a recessed `segmented_control` track.
+    #[must_use]
+    pub fn segmented_active_border(&self) -> Hsla {
+        if self.is_dark {
+            rgba(0xFFFF_FF26).into()
+        } else {
+            self.border
+        }
+    }
+
+    /// Subtle outer rim border for secondary buttons on dark elevated surfaces so buttons
+    /// never melt into modal cards or inspector backgrounds.
+    #[must_use]
+    pub fn dark_secondary_button_border(&self) -> Hsla {
+        rgba(0xFFFF_FF1E).into()
+    }
+
     /// QioQio Midnight (Signature Dark): warm graphite `#15181D` canvas, `#191C21` sidebar,
     /// `#20242B` card surface, `#292E36` elevated, `#F3ECE3` ivory text, `#78B4E5` Qio Blue accent.
     pub fn qioqio_midnight() -> Self {
@@ -555,8 +583,8 @@ impl DesktopPalette {
             border_subtle: rgb(0x2B3037).into(),
             border_focus: rgb(0x78B4E5).into(),
             text_primary: rgb(0xF3ECE3).into(),
-            text_secondary: rgb(0xB7BAC1).into(),
-            text_muted: rgb(0x9499A4).into(),
+            text_secondary: rgb(0xC2C6CE).into(),
+            text_muted: rgb(0x9FA6B3).into(),
             accent: rgb(0x78B4E5).into(),
             on_accent: rgb(0x141A20).into(),
             accent_soft: rgb(0x263748).into(),
@@ -666,8 +694,8 @@ impl DesktopPalette {
             border_subtle: rgb(0xECEEEF).into(),
             border_focus: rgb(0x26282C).into(),
             text_primary: rgb(0x202124).into(),
-            text_secondary: rgb(0x50545B).into(),
-            text_muted: rgb(0x666E78).into(),
+            text_secondary: rgb(0x4B5058).into(),
+            text_muted: rgb(0x5E6670).into(),
             accent: rgb(0x26282C).into(),
             on_accent: rgb(0xFFFFFF).into(),
             accent_soft: rgb(0xE7E8EA).into(),
@@ -1009,10 +1037,10 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
         ResolvedTheme::QioQioMidnight => (
             rgb(0x8DC0EA).into(),
             rgb(0x62A3DA).into(),
-            rgb(0x272C34).into(),
-            rgb(0x303640).into(),
-            rgb(0x38404B).into(),
-            rgb(0x363C46).into(),
+            rgb(0x323844).into(),
+            rgb(0x3B4352).into(),
+            rgb(0x444D5E).into(),
+            rgb(0x323842).into(),
             rgba(0xF08B9124).into(),
             rgba(0xF08B9136).into(),
             rgb(0xF08B91).into(),
@@ -1023,10 +1051,10 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
         ResolvedTheme::Night => (
             rgb(0xF2F3F5).into(),
             rgb(0xCFD1D5).into(),
-            rgb(0x202225).into(),
-            rgb(0x282A2E).into(),
-            rgb(0x313338).into(),
-            rgb(0x323439).into(),
+            rgb(0x292C31).into(),
+            rgb(0x32363C).into(),
+            rgb(0x3B4048).into(),
+            rgb(0x303237).into(),
             rgba(0xF08B9124).into(),
             rgba(0xF08B9136).into(),
             rgb(0xF08B91).into(),
@@ -1040,7 +1068,7 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgb(0xEFEAE2).into(),
             rgb(0xE6E0D6).into(),
             rgb(0xDDD5C9).into(),
-            rgb(0xD6CEC3).into(),
+            rgb(0xC8BFB3).into(),
             rgba(0xB33E4524).into(),
             rgba(0xB33E4534).into(),
             rgb(0x9E262E).into(),
@@ -1054,7 +1082,7 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgb(0xF0F1F3).into(),
             rgb(0xE5E7EB).into(),
             rgb(0xDBDDE2).into(),
-            rgb(0xD4D7DD).into(),
+            rgb(0xC8CCD4).into(),
             rgba(0xB33E4524).into(),
             rgba(0xB33E4534).into(),
             rgb(0x9E262E).into(),
@@ -1063,7 +1091,11 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
             rgb(0xFFFFFF).into(),
         ),
     };
-    let switch_thumb: Hsla = rgb(0xFFFFFF).into();
+    let switch_thumb: Hsla = if p.is_dark {
+        rgb(0xCBD2DC).into()
+    } else {
+        rgb(0xFFFFFF).into()
+    };
     Theme::update(cx, |theme| {
         theme.radius = p.controls.radius_md;
         theme.window_radius = px(10.0);

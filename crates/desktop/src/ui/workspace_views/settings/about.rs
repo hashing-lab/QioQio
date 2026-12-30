@@ -66,8 +66,8 @@ pub(super) fn render_settings_about_tab(
                                         .text_color(palette.text_muted)
                                         .child(tr(
                                             locale,
-                                            "Pure Rust GPUI Agent Workbench",
-                                            "纯 Rust GPUI 智能体工作台",
+                                            "Native Agent Workbench",
+                                            "原生智能体工作台",
                                         )),
                                 ),
                         ),
@@ -78,24 +78,9 @@ pub(super) fn render_settings_about_tab(
                         .items_center()
                         .gap_2()
                         .child(
-                            div()
-                                .id("set-about-version")
-                                .px_2()
-                                .py_0p5()
-                                .rounded_md()
-                                .bg(palette.bg_surface)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .text_size(palette.fonts.xs)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(version.clone())
-                                .test_support(),
-                        )
-                        .child(
                             crate::ui::controls::QuietCopyButton::new(
                                 "set-about-copy-version",
-                                tr(locale, "Copy", "复制"),
+                                tr(locale, "Copy Version", "复制版本号"),
                                 version_for_copy,
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
@@ -106,11 +91,35 @@ pub(super) fn render_settings_about_tab(
         )
         .child(
             settings_group_card(palette)
-                .child(flat_info_row(
-                    tr(locale, "Version", "版本号"),
-                    &version,
-                    palette,
-                ))
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .py_3()
+                        .justify_between()
+                        .items_center()
+                        .gap_4()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(palette.fs(13.0))
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Version", "版本号")),
+                        )
+                        .child(
+                            div()
+                                .id("set-about-version")
+                                .flex_shrink_0()
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fs(12.0))
+                                .text_color(palette.text_muted)
+                                .child(version)
+                                .test_support(),
+                        ),
+                )
                 .child(flat_info_row(
                     tr(locale, "Package", "组件包"),
                     pkg_name,

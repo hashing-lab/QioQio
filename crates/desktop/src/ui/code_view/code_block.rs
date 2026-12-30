@@ -671,7 +671,7 @@ pub fn render_code_card_with_header(
         .into_any_element()
 }
 
-/// Standard fenced code block card used by Chat Markdown and Settings appearance preview.
+/// Standard fenced code block card used by Chat Markdown.
 pub fn render_treesitter_code_card(
     app_state: &Entity<AppState>,
     key: &str,
@@ -684,6 +684,30 @@ pub fn render_treesitter_code_card(
     render_code_card_with_header(
         app_state, key, None, language, code, None, false, false, None, palette, locale,
     )
+}
+
+/// Quiet read-only syntax preview card (no copy or save chrome) for Settings appearance preview.
+pub fn render_treesitter_code_preview(
+    key: &str,
+    language: &str,
+    code: &str,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let ct = palette.code_theme;
+    v_flex()
+        .id(ElementId::Name(format!("code-preview-{key}").into()))
+        .w_full()
+        .min_w_0()
+        .rounded_lg()
+        .bg(ct.bg)
+        .border_1()
+        .border_color(ct.border)
+        .overflow_hidden()
+        .px_3p5()
+        .py_3()
+        .child(render_selectable_code_body_compact(key, language, code, palette))
+        .test_support()
+        .into_any_element()
 }
 
 /// Fenced code block card for Chat Markdown with `Ctrl+F` / `Cmd+F` search range highlights

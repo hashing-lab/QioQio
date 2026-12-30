@@ -41,7 +41,7 @@ fn matches_scope_filter(kind: &CapabilitySourceKind, filter: CapabilityScopeFilt
 
 /// Builds the merged local/managed skill list, also preserving any directly-injected
 /// `store.local_skills` entries (e.g. from unit tests) not yet in `capabilities_ui.skills`.
-fn merged_local_skills(store: &crate::state::DesktopStore) -> Vec<SkillEntry> {
+pub(crate) fn merged_local_skills(store: &crate::state::DesktopStore) -> Vec<SkillEntry> {
     let mut out = store.capabilities_ui.skills.clone();
     let existing_paths: HashSet<PathBuf> = out.iter().map(|s| s.path.clone()).collect();
     for ls in &store.local_skills {
@@ -75,6 +75,10 @@ fn merged_local_skills(store: &crate::state::DesktopStore) -> Vec<SkillEntry> {
         });
     }
     out
+}
+
+pub(crate) fn merged_local_skills_count(store: &crate::state::DesktopStore) -> usize {
+    merged_local_skills(store).len()
 }
 
 /// Full-height Master-Detail `Settings → Skill` surface.
@@ -501,7 +505,29 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                                                     })
                                                     .child(format!("${}", sk.name)),
                                             )
-                                            .child(
+                                            .child({
+                                                let already_mentions_ro = sk
+                                                    .source_label
+                                                    .contains("只读")
+                                                    || sk
+                                                        .source_label
+                                                        .to_ascii_lowercase()
+                                                        .contains("read-only");
+                                                let badge_text = if sk.read_only
+                                                    && !already_mentions_ro
+                                                {
+                                                    match locale {
+                                                        Locale::ZhCn => {
+                                                            format!("{} · 只读", sk.source_label)
+                                                        }
+                                                        Locale::EnUs => format!(
+                                                            "{} · Read-only",
+                                                            sk.source_label
+                                                        ),
+                                                    }
+                                                } else {
+                                                    sk.source_label.clone()
+                                                };
                                                 div()
                                                     .flex_shrink_0()
                                                     .px_1p5()
@@ -512,16 +538,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                                                     .border_color(palette.border_subtle)
                                                     .text_size(palette.fonts.micro)
                                                     .text_color(palette.text_muted)
-                                                    .child(sk.source_label.clone()),
-                                            )
-                                            .when(sk.read_only, |r| {
-                                                r.child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .text_size(palette.fonts.micro)
-                                                        .text_color(palette.text_muted)
-                                                        .child(tr(locale, "Read-only", "只读")),
-                                                )
+                                                    .child(badge_text)
                                             })
                                             .when(has_update, |r| {
                                                 r.child(
@@ -588,8 +605,8 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                                             ElementId::Name(
                                                 format!("int-attach-sk-{}", sk.name).into(),
                                             ),
-                                            tr(locale, "Attach $skill", "附加 $skill"),
-                                            ControlTone::Secondary,
+                                            tr(locale, "Use", "引用"),
+                                            ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
                                         )

@@ -12,6 +12,8 @@ pub fn render_resources_view(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let active_tab = store.resources_tab;
+    let live_gw = store.http_client.gateway_config();
+    let gw_disconnected = live_gw.is_none();
     let live_providers = store.live_providers.clone();
     let selected_pid = store.selected_provider_id.clone();
     let test_results = store.provider_test_results.clone();
@@ -35,6 +37,8 @@ pub fn render_resources_view(
     let st_nav = app_state.clone();
     let st_dry_run = app_state.clone();
     let st_usage_refresh = app_state.clone();
+    let st_route_start_gw = app_state.clone();
+    let st_usage_start_gw = app_state.clone();
 
     let key_in = inputs.provider_key.clone();
     let _ = &inputs.oauth_code;
@@ -94,11 +98,49 @@ pub fn render_resources_view(
                                 let dry_in_run = dry_in.clone();
                                 v_flex()
                                     .gap_5()
-                                    .child(flat_section_heading(
-                                        t(locale, UiText::RoutingTitle),
-                                        Some(t(locale, UiText::RoutingSub)),
-                                        palette,
-                                    ))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_wrap()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_3()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(flat_section_heading(
+                                                        tr(locale, "Routing", "路由"),
+                                                        Some(if gw_disconnected {
+                                                            tr(
+                                                                locale,
+                                                                "qioqiod is offline. Connect the local gateway to test or toggle routing rules.",
+                                                                "qioqiod 未连接。启动本地后台服务后可预演与管理路由规则。",
+                                                            )
+                                                        } else {
+                                                            t(locale, UiText::RoutingSub)
+                                                        }),
+                                                        palette,
+                                                    )),
+                                            )
+                                            .when(gw_disconnected, |row| {
+                                                row.child(
+                                                    action_button(
+                                                        "res-routing-start-daemon",
+                                                        t(locale, UiText::ProvidersStartDaemon),
+                                                        ControlTone::Primary,
+                                                        ControlSize::Default,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        st_route_start_gw.update(cx, |s, cx| {
+                                                            s.start_or_connect_qioqiod(cx);
+                                                        });
+                                                    }),
+                                                )
+                                            }),
+                                    )
                                     // Live Route Dry-Run tester (POST /api/rules/dry-run)
                                     .child(
                                         settings_group_card(palette)
@@ -119,7 +161,9 @@ pub fn render_resources_view(
                                                         div()
                                                             .w(px(280.0))
                                                             .child(with_input_edit_context_menu(
-                                                                Input::new(&dry_in).small(),
+                                                                Input::new(&dry_in)
+                                                                    .small()
+                                                                    .disabled(gw_disconnected),
                                                                 &dry_in,
                                                                 app_state,
                                                             )),
@@ -132,6 +176,7 @@ pub fn render_resources_view(
                                                             ControlSize::Default,
                                                             palette,
                                                         )
+                                                        .disabled(gw_disconnected)
                                                         .on_click(move |_, _, cx| {
                                                                 let raw = dry_in_run.read(cx).value().to_string();
                                                                 let model = if raw.trim().is_empty() {
@@ -145,6 +190,18 @@ pub fn render_resources_view(
                                                             }),
                                                     ),
                                             )
+                                            .when(gw_disconnected, |col| {
+                                                col.child(
+                                                    div()
+                                                        .text_size(palette.fonts.micro)
+                                                        .text_color(palette.text_muted)
+                                                        .child(tr(
+                                                            locale,
+                                                            "Requires an active qioqiod connection.",
+                                                            "需先启动并连接 qioqiod 才能执行路由预演。",
+                                                        )),
+                                                )
+                                            })
                                             .children(dry_run_err.map(|err| {
                                                 div()
                                                     .text_size(palette.fs(12.0))
@@ -204,12 +261,16 @@ pub fn render_resources_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(match locale {
-                                                        Locale::ZhCn => {
-                                                            format!("路由规则 ({})", live_rules.len())
-                                                        }
-                                                        Locale::EnUs => {
-                                                            format!("Routing Rules ({})", live_rules.len())
+                                                    .child(if gw_disconnected && live_rules.is_empty() {
+                                                        tr(locale, "Routing Rules", "路由规则").to_owned()
+                                                    } else {
+                                                        match locale {
+                                                            Locale::ZhCn => {
+                                                                format!("路由规则 ({})", live_rules.len())
+                                                            }
+                                                            Locale::EnUs => {
+                                                                format!("Routing Rules ({})", live_rules.len())
+                                                            }
                                                         }
                                                     }),
                                             )
@@ -219,11 +280,19 @@ pub fn render_resources_view(
                                                         .py_4()
                                                         .text_size(palette.fs(13.0))
                                                         .text_color(palette.text_muted)
-                                                        .child(tr(
-                                                            locale,
-                                                            "No routing rules loaded from qioqiod.",
-                                                            "尚未从 qioqiod 加载路由规则。",
-                                                        )),
+                                                        .child(if gw_disconnected {
+                                                            tr(
+                                                                locale,
+                                                                "qioqiod is offline. Start the local service to load live routing rules.",
+                                                                "qioqiod 未连接。启动本地后台服务后将加载实时路由规则。",
+                                                            )
+                                                        } else {
+                                                            tr(
+                                                                locale,
+                                                                "No custom routing rules configured; requests follow the default route.",
+                                                                "当前暂无自定义路由规则，请求将按默认策略路由。",
+                                                            )
+                                                        }),
                                                 )
                                             })
                                             .children(live_rules.into_iter().map(|rule| {
@@ -366,11 +435,11 @@ pub fn render_resources_view(
                                                         .text_color(palette.text_primary)
                                                         .child(match locale {
                                                             Locale::ZhCn => format!(
-                                                                "模型目录 ({})",
+                                                                "网关模型目录 ({})",
                                                                 live_catalog.len()
                                                             ),
                                                             Locale::EnUs => format!(
-                                                                "Model Catalog ({})",
+                                                                "Gateway Model Catalog ({})",
                                                                 live_catalog.len()
                                                             ),
                                                         }),
@@ -421,38 +490,47 @@ pub fn render_resources_view(
                                     .into_any_element()
                             }
                             ResourcesTab::Usage => {
-                                let (reqs, tin, tout, errs) = live_usage
-                                    .as_ref()
-                                    .map(|r| {
-                                        (
-                                            r.buckets.iter().map(|b| b.requests).sum::<u64>(),
-                                            r.buckets.iter().map(|b| b.tokens_in).sum::<u64>(),
-                                            r.buckets.iter().map(|b| b.tokens_out).sum::<u64>(),
-                                            r.buckets.iter().map(|b| b.errors).sum::<u64>(),
-                                        )
-                                    })
-                                    .unwrap_or((0, 0, 0, 0));
-                                let coverage = live_usage
-                                    .as_ref()
-                                    .and_then(|r| r.coverage.as_ref())
-                                    .map(|c| match locale {
-                                        Locale::ZhCn => format!(
-                                            "已计费 {} / {} 次请求（绝不伪造未定价调用费用）。",
-                                            c.priced_requests, c.total_requests
-                                        ),
-                                        Locale::EnUs => format!(
-                                            "Priced {} of {} requests (unpriced calls are never fabricated).",
-                                            c.priced_requests, c.total_requests
-                                        ),
-                                    })
-                                    .unwrap_or_else(|| {
-                                        tr(
-                                            locale,
-                                            "Live Gateway usage telemetry. Unknown prices remain unreported.",
-                                            "实时网关用量遥测，未公布定价的模型不估算费用。",
-                                        )
-                                        .to_owned()
-                                    });
+                                let usage_loaded = live_usage.is_some();
+                                let (reqs_s, tin_s, tout_s, errs_s) = match &live_usage {
+                                    Some(r) => (
+                                        r.buckets.iter().map(|b| b.requests).sum::<u64>().to_string(),
+                                        r.buckets.iter().map(|b| b.tokens_in).sum::<u64>().to_string(),
+                                        r.buckets.iter().map(|b| b.tokens_out).sum::<u64>().to_string(),
+                                        r.buckets.iter().map(|b| b.errors).sum::<u64>().to_string(),
+                                    ),
+                                    None => ("—".into(), "—".into(), "—".into(), "—".into()),
+                                };
+                                let coverage = if gw_disconnected && !usage_loaded {
+                                    tr(
+                                        locale,
+                                        "qioqiod is offline; usage telemetry is unavailable until connected.",
+                                        "qioqiod 未连接，启动本地后台服务后可查看实时用量遥测。",
+                                    )
+                                    .to_owned()
+                                } else {
+                                    live_usage
+                                        .as_ref()
+                                        .and_then(|r| r.coverage.as_ref())
+                                        .map(|c| match locale {
+                                            Locale::ZhCn => format!(
+                                                "已计费 {} / {} 次请求（未公布定价的模型不估算费用）。",
+                                                c.priced_requests, c.total_requests
+                                            ),
+                                            Locale::EnUs => format!(
+                                                "Priced {} of {} requests (unpriced calls are never fabricated).",
+                                                c.priced_requests, c.total_requests
+                                            ),
+                                        })
+                                        .unwrap_or_else(|| {
+                                            tr(
+                                                locale,
+                                                "Live Gateway usage telemetry. Unknown prices remain unreported.",
+                                                "实时网关用量遥测，未公布定价的模型不估算费用。",
+                                            )
+                                            .to_owned()
+                                        })
+                                };
+                                let total_recent = live_requests.len();
                                 let mut prov_counts: std::collections::BTreeMap<String, usize> =
                                     std::collections::BTreeMap::new();
                                 for req in &live_requests {
@@ -468,38 +546,68 @@ pub fn render_resources_view(
                                     .gap_5()
                                     .child(
                                         h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .flex_wrap()
                                             .justify_between()
                                             .items_center()
-                                            .child(flat_section_heading(
-                                                t(locale, UiText::UsageTitle),
-                                                Some(&coverage),
-                                                palette,
-                                            ))
+                                            .gap_3()
                                             .child(
-                                                action_button(
-                                                    "res-usage-refresh",
-                                                    t(locale, UiText::ProvidersRefresh),
-                                                    ControlTone::Secondary,
-                                                    ControlSize::Default,
-                                                    palette,
-                                                )
-                                                .on_click(move |_, _, cx| {
-                                                        st_usage_refresh.update(cx, |s, cx| {
-                                                            s.refresh_gateway_providers(cx);
-                                                        });
-                                                    }),
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(flat_section_heading(
+                                                        tr(locale, "Usage", "用量"),
+                                                        Some(&coverage),
+                                                        palette,
+                                                    )),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .gap_2()
+                                                    .when(gw_disconnected, |row| {
+                                                        row.child(
+                                                            action_button(
+                                                                "res-usage-start-daemon",
+                                                                t(locale, UiText::ProvidersStartDaemon),
+                                                                ControlTone::Primary,
+                                                                ControlSize::Default,
+                                                                palette,
+                                                            )
+                                                            .on_click(move |_, _, cx| {
+                                                                st_usage_start_gw.update(cx, |s, cx| {
+                                                                    s.start_or_connect_qioqiod(cx);
+                                                                });
+                                                            }),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        action_button(
+                                                            "res-usage-refresh",
+                                                            t(locale, UiText::ProvidersRefresh),
+                                                            ControlTone::Secondary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                                st_usage_refresh.update(cx, |s, cx| {
+                                                                    s.refresh_gateway_providers(cx);
+                                                                });
+                                                            }),
+                                                    ),
                                             ),
                                     )
-                                    // 4 KPI Summary Cards
+                                    // 4 KPI Summary Columns (honest "—" when telemetry not loaded)
                                     .child(
                                         h_flex()
                                             .w_full()
                                             .min_w_0()
                                             .gap_3()
-                                            .child(metric_col(t(locale, UiText::UsageRequests), &reqs.to_string(), palette))
-                                            .child(metric_col(t(locale, UiText::UsageInputTokens), &tin.to_string(), palette))
-                                            .child(metric_col(t(locale, UiText::UsageOutputTokens), &tout.to_string(), palette))
-                                            .child(metric_col(t(locale, UiText::UsageErrors), &errs.to_string(), palette)),
+                                            .child(metric_col(t(locale, UiText::UsageRequests), &reqs_s, palette))
+                                            .child(metric_col(t(locale, UiText::UsageInputTokens), &tin_s, palette))
+                                            .child(metric_col(t(locale, UiText::UsageOutputTokens), &tout_s, palette))
+                                            .child(metric_col(t(locale, UiText::UsageErrors), &errs_s, palette)),
                                     )
                                     // Proportional provider bar breakdown (when telemetry exists)
                                     .when(!prov_counts.is_empty(), |col| {
@@ -507,6 +615,19 @@ pub fn render_resources_view(
                                             settings_group_card(palette)
                                                 .py_3()
                                                 .gap_2()
+                                                .child(
+                                                    div()
+                                                        .text_size(palette.fonts.micro)
+                                                        .text_color(palette.text_muted)
+                                                        .child(match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "按供应商分布（统计范围：最近 {total_recent} 条请求）"
+                                                            ),
+                                                            Locale::EnUs => format!(
+                                                                "Provider share (last {total_recent} requests)"
+                                                            ),
+                                                        }),
+                                                )
                                                 .children(prov_counts.into_iter().take(6).map(|(prov, cnt)| {
                                                     let pct = ((cnt as f32 / max_prov_hits as f32) * 100.0).clamp(8.0, 100.0);
                                                     h_flex()
@@ -555,11 +676,15 @@ pub fn render_resources_view(
                                                     .text_size(palette.fs(13.0))
                                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                     .text_color(palette.text_primary)
-                                                    .child(format!(
-                                                        "{} ({})",
-                                                        t(locale, UiText::UsageRecentRequests),
-                                                        live_requests.len()
-                                                    )),
+                                                    .child(if gw_disconnected && live_requests.is_empty() {
+                                                        t(locale, UiText::UsageRecentRequests).to_owned()
+                                                    } else {
+                                                        format!(
+                                                            "{} ({})",
+                                                            t(locale, UiText::UsageRecentRequests),
+                                                            live_requests.len()
+                                                        )
+                                                    }),
                                             )
                                             .when(live_requests.is_empty(), |this| {
                                                 this.child(
@@ -567,7 +692,15 @@ pub fn render_resources_view(
                                                         .py_4()
                                                         .text_size(palette.fs(12.5))
                                                         .text_color(palette.text_muted)
-                                                        .child(t(locale, UiText::UsageEmpty)),
+                                                        .child(if gw_disconnected {
+                                                            tr(
+                                                                locale,
+                                                                "qioqiod is offline. Start the local service to inspect recent gateway traffic.",
+                                                                "qioqiod 未连接。启动本地后台服务后将显示近期网关请求记录。",
+                                                            )
+                                                        } else {
+                                                            t(locale, UiText::UsageEmpty)
+                                                        }),
                                                 )
                                             })
                                             .children(live_requests.iter().map(|req| {
@@ -641,10 +774,13 @@ pub fn render_resources_view(
         .when(active_tab == ResourcesTab::Providers, |row| {
             row.when_some(selected_provider, |row, prov| {
                 let test_res = test_results.get(&prov.id).cloned();
+                let key_has_input = !key_in.read(cx).value().trim().is_empty();
                 row.child(render_provider_inspector(
                     app_state,
                     prov,
                     &key_in,
+                    key_has_input,
+                    gw_disconnected,
                     test_res,
                     locale,
                     palette,

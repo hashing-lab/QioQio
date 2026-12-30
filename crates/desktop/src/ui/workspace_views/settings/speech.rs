@@ -377,33 +377,47 @@ pub(super) fn render_speech_settings_section(
                     h_flex()
                         .flex_shrink_0()
                         .items_center()
-                        .gap_1p5()
-                        .child(
+                        .gap_2()
+                        .child(if selected {
+                            h_flex()
+                                .id(ElementId::Name(
+                                    format!("speech-settings-use-{}", model.slug()).into(),
+                                ))
+                                .items_center()
+                                .gap_1()
+                                .px_1p5()
+                                .child(
+                                    Icon::new(LucideIcon::Check)
+                                        .size(palette.icon(13.0))
+                                        .text_color(palette.accent),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.accent)
+                                        .child(tr(locale, "Active", "当前使用")),
+                                )
+                                .test_support()
+                                .into_any_element()
+                        } else {
                             action_button(
                                 ElementId::Name(
                                     format!("speech-settings-use-{}", model.slug()).into(),
                                 ),
-                                if selected {
-                                    tr(locale, "Active", "当前使用")
-                                } else {
-                                    tr(locale, "Use", "切换使用")
-                                },
-                                if selected {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                tr(locale, "Use", "切换使用"),
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .disabled(selected)
                             .on_click(move |_, _, cx| {
                                 st_use.update(cx, |s, cx| {
                                     s.store.set_speech_model(model);
                                     cx.notify();
                                 });
-                            }),
-                        )
+                            })
+                            .into_any_element()
+                        })
                         .child(
                             icon_button(
                                 ElementId::Name(
@@ -413,8 +427,16 @@ pub(super) fn render_speech_settings_section(
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .tooltip(tr(locale, "Delete local model", "删除本地模型"))
-                            .accessibility_label(tr(locale, "Delete local model", "删除本地模型"))
+                            .tooltip(tr(
+                                locale,
+                                "Delete downloaded model files (re-download anytime)",
+                                "删除已下载的模型文件（可随时重新下载）",
+                            ))
+                            .accessibility_label(tr(
+                                locale,
+                                "Delete downloaded model files",
+                                "删除已下载的模型文件",
+                            ))
                             .on_click(move |_, _, cx| {
                                 st_del.update(cx, |s, cx| {
                                     s.store.delete_speech_model(model);

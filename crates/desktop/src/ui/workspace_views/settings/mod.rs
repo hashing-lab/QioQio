@@ -17,6 +17,7 @@ pub use remote_hub_panel::render_remote_access_modal;
 mod remote_hub_sections;
 mod scenario_capabilities;
 mod skills;
+pub(crate) use skills::merged_local_skills_count;
 pub use skills::render_skill_add_modal;
 mod speech;
 mod typography_panel;
@@ -136,7 +137,7 @@ pub fn render_settings_view(
                         cx,
                     ),
                     SettingsTab::GitWorktrees => {
-                        render_settings_git_worktrees_tab(app_state, palette, cx)
+                        render_settings_git_worktrees_tab(app_state, palette, window, cx)
                     }
                     SettingsTab::StorageToml => {
                         render_settings_storage_toml_tab(app_state, palette, cx)

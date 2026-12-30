@@ -161,119 +161,127 @@ pub fn render_integrations_view_with_inputs(
                                                 ),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(palette.fs(12.0))
-                                        .text_color(if gw_endpoint_label.is_some() {
-                                            palette.success
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .child(gw_endpoint_label.unwrap_or_else(|| {
-                                            tr(
-                                                int_locale,
-                                                "qioqiod is not connected. Start qioqiod before pairing the Chrome extension.",
-                                                "qioqiod 尚未连接，请先启动 qioqiod 再配对 Chrome 扩展。",
-                                            )
-                                            .to_owned()
-                                        })),
-                                )
-                                .child(
+                                .child({
+                                    let is_connected = gw_endpoint_label.is_some();
+                                    let status_msg = gw_endpoint_label.unwrap_or_else(|| {
+                                        tr(
+                                            int_locale,
+                                            "qioqiod is offline. Start qioqiod before pairing the Chrome extension.",
+                                            "qioqiod 未连接。请先启动本地后台服务，再配对 Chrome 扩展。",
+                                        )
+                                        .to_owned()
+                                    });
                                     v_flex()
-                                        .border_t_1()
-                                        .border_color(palette.border_subtle)
-                                        .when(pairs.is_empty(), |col| {
+                                        .gap_2()
+                                        .child(crate::ui::controls::status_label(
+                                            status_msg,
+                                            palette.text_secondary,
+                                            if is_connected {
+                                                palette.success
+                                            } else {
+                                                palette.text_muted
+                                            },
+                                            palette,
+                                        ))
+                                        .when(is_connected || !pairs.is_empty(), |col| {
                                             col.child(
-                                                div()
-                                                    .py_6()
-                                                    .text_size(palette.fs(13.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child(tr(
-                                                        int_locale,
-                                                        "No pending browser extension pairing requests. Start pairing from the QioQio Chrome extension to approve here.",
-                                                        "暂无待审批的浏览器扩展配对请求。在 QioQio Chrome 扩展中发起配对后可在此批准。",
-                                                    )),
+                                                v_flex()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .when(pairs.is_empty(), |inner| {
+                                                        inner.child(
+                                                            div()
+                                                                .py_4()
+                                                                .text_size(palette.fs(12.5))
+                                                                .text_color(palette.text_muted)
+                                                                .child(tr(
+                                                                    int_locale,
+                                                                    "No pending pairing requests. Start pairing from the QioQio Chrome extension to approve here.",
+                                                                    "暂无待审批的浏览器扩展配对请求。在 QioQio Chrome 扩展中发起配对后可在此批准。",
+                                                                )),
+                                                        )
+                                                    })
+                                                    .children(pairs.into_iter().map(|sess| {
+                                                        let pid_ok = sess.pair_id.clone();
+                                                        let pid_no = sess.pair_id.clone();
+                                                        let st_ok = app_state.clone();
+                                                        let st_no = app_state.clone();
+                                                        h_flex()
+                                                            .py_3()
+                                                            .justify_between()
+                                                            .items_center()
+                                                            .border_b_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .child(
+                                                                v_flex()
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(13.5))
+                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                            .text_color(palette.text_primary)
+                                                                            .child(
+                                                                                sess.extension_name
+                                                                                    .unwrap_or_else(|| sess.extension_id.clone()),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(palette.fs(12.0))
+                                                                            .text_color(palette.text_muted)
+                                                                            .child(sess.extension_origin),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                h_flex()
+                                                                    .gap_2()
+                                                                    .child(
+                                                                        action_button(
+                                                                            ElementId::Name(
+                                                                                format!("ext-ok-{}", sess.pair_id).into(),
+                                                                            ),
+                                                                            tr(
+                                                                                int_locale,
+                                                                                "Approve",
+                                                                                "批准",
+                                                                            ),
+                                                                            ControlTone::Primary,
+                                                                            ControlSize::Compact,
+                                                                            palette,
+                                                                        )
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let id = pid_ok.clone();
+                                                                            st_ok.update(cx, |s, cx| {
+                                                                                s.decide_extension_pair(id, true, cx);
+                                                                            });
+                                                                        }),
+                                                                    )
+                                                                    .child(
+                                                                        action_button(
+                                                                            ElementId::Name(
+                                                                                format!("ext-no-{}", sess.pair_id).into(),
+                                                                            ),
+                                                                            tr(
+                                                                                int_locale,
+                                                                                "Reject",
+                                                                                "拒绝",
+                                                                            ),
+                                                                            ControlTone::Secondary,
+                                                                            ControlSize::Compact,
+                                                                            palette,
+                                                                        )
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let id = pid_no.clone();
+                                                                            st_no.update(cx, |s, cx| {
+                                                                                s.decide_extension_pair(id, false, cx);
+                                                                            });
+                                                                        }),
+                                                                    ),
+                                                            )
+                                                    })),
                                             )
                                         })
-                                        .children(pairs.into_iter().map(|sess| {
-                                            let pid_ok = sess.pair_id.clone();
-                                            let pid_no = sess.pair_id.clone();
-                                            let st_ok = app_state.clone();
-                                            let st_no = app_state.clone();
-                                            h_flex()
-                                                .py_3()
-                                                .justify_between()
-                                                .items_center()
-                                                .border_b_1()
-                                                .border_color(palette.border_subtle)
-                                                .child(
-                                                    v_flex()
-                                                        .gap_0p5()
-                                                        .child(
-                                                            div()
-                                                                .text_size(palette.fs(13.5))
-                                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                .text_color(palette.text_primary)
-                                                                .child(
-                                                                    sess.extension_name
-                                                                        .unwrap_or_else(|| sess.extension_id.clone()),
-                                                                ),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(palette.fs(12.0))
-                                                                .text_color(palette.text_muted)
-                                                                .child(sess.extension_origin),
-                                                        ),
-                                                )
-                                                .child(
-                                                    h_flex()
-                                                        .gap_2()
-                                                        .child(
-                                                            action_button(
-                                                                ElementId::Name(
-                                                                    format!("ext-ok-{}", sess.pair_id).into(),
-                                                                ),
-                                                                tr(
-                                                                    int_locale,
-                                                                    "Approve",
-                                                                    "批准",
-                                                                ),
-                                                                ControlTone::Primary,
-                                                                ControlSize::Compact,
-                                                                palette,
-                                                            )
-                                                            .on_click(move |_, _, cx| {
-                                                                let id = pid_ok.clone();
-                                                                st_ok.update(cx, |s, cx| {
-                                                                    s.decide_extension_pair(id, true, cx);
-                                                                });
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            action_button(
-                                                                ElementId::Name(
-                                                                    format!("ext-no-{}", sess.pair_id).into(),
-                                                                ),
-                                                                tr(
-                                                                    int_locale,
-                                                                    "Reject",
-                                                                    "拒绝",
-                                                                ),
-                                                                ControlTone::Secondary,
-                                                                ControlSize::Compact,
-                                                                palette,
-                                                            )
-                                                            .on_click(move |_, _, cx| {
-                                                                let id = pid_no.clone();
-                                                                st_no.update(cx, |s, cx| {
-                                                                    s.decide_extension_pair(id, false, cx);
-                                                                });
-                                                            }),
-                                                        ),
-                                                )
-                                        })),
-                                )
+                                })
                                 .child(render_web_research_settings_section(
                                     app_state,
                                     inputs,
@@ -286,11 +294,11 @@ pub fn render_integrations_view_with_inputs(
                             IntegrationsTab::Endpoints => v_flex()
                                 .gap_5()
                                 .child(flat_section_heading(
-                                    tr(int_locale, "Endpoints & Bypass", "端点与直连绕过"),
+                                    tr(int_locale, "Endpoints", "端点"),
                                     Some(tr(
                                         int_locale,
-                                        "Registered LLM endpoint allowlist and passthrough bypass domains.",
-                                        "已注册的模型端点白名单与直连透传绕过域名。",
+                                        "Manage registered LLM endpoints routed through the local gateway and direct-bypass hostnames. Turning an endpoint off stops gateway interception for its hosts.",
+                                        "管理经由本地网关路由的模型端点与直连绕过域名。关闭端点开关将停止网关代理对应域名；右键条目可复制或删除。",
                                     )),
                                     palette,
                                 ))
@@ -352,7 +360,11 @@ pub fn render_integrations_view_with_inputs(
                                                                 .text_size(palette.fs(13.0))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(palette.text_primary)
-                                                                .child(ep.id.clone()),
+                                                                .child(if hosts_str.trim().is_empty() {
+                                                                    ep.id.clone()
+                                                                } else {
+                                                                    hosts_str.clone()
+                                                                }),
                                                         )
                                                         .child(
                                                             div()
@@ -360,7 +372,7 @@ pub fn render_integrations_view_with_inputs(
                                                                 .text_color(palette.text_muted)
                                                                 .child(format!(
                                                                     "{} · {}",
-                                                                    ep.adapter, hosts_str
+                                                                    ep.adapter, ep.id
                                                                 )),
                                                         ),
                                                 )
@@ -463,6 +475,17 @@ pub fn render_integrations_view_with_inputs(
                                                             snap.global.len()
                                                         ),
                                                     }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .pb_1()
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_muted)
+                                                    .child(tr(
+                                                        int_locale,
+                                                        "Traffic to these hosts bypasses the local gateway proxy directly (managed via qioqiod config).",
+                                                        "以下域名的流量将直接绕过本地网关代理（通过 qioqiod 配置文件维护）。",
+                                                    )),
                                             )
                                             .child(
                                                 div()

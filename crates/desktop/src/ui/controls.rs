@@ -112,7 +112,15 @@ pub fn control_button(
     let btn = Button::new(id);
     let btn = match tone {
         ControlTone::Primary => btn.primary(),
-        ControlTone::Secondary => btn.secondary(),
+        ControlTone::Secondary => {
+            if palette.is_dark {
+                btn.secondary()
+                    .border_1()
+                    .border_color(palette.dark_secondary_button_border())
+            } else {
+                btn.secondary()
+            }
+        }
         ControlTone::Ghost => btn.ghost(),
         ControlTone::Danger => btn.danger(),
     };
@@ -486,6 +494,9 @@ pub fn segmented_control(
     let inset = px(2.0);
     let item_radius = (m.radius_md - inset).max(px(0.0));
 
+    let active_bg = pal.segmented_active_bg();
+    let active_border = pal.segmented_active_border();
+
     h_flex()
         .id(track_id)
         .h(h)
@@ -505,6 +516,14 @@ pub fn segmented_control(
                 .rounded(ButtonRounded::Size(item_radius))
                 .selected(active)
                 .toggled(active)
+                .when(active, |b| {
+                    b.bg(active_bg)
+                        .border_1()
+                        .border_color(active_border)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                })
+                .when(!active, |b| b.text_color(pal.text_secondary))
                 .when_some(opt.icon, |btn, icon| {
                     btn.icon(Icon::new(icon).size(m.icon_sm))
                 })

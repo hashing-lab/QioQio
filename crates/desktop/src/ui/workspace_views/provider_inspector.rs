@@ -1,9 +1,12 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_provider_inspector(
     app_state: &Entity<AppState>,
     prov: GatewayProviderSummary,
     key_input: &Entity<InputState>,
+    key_has_input: bool,
+    gw_disconnected: bool,
     test_res: Option<qioqio_contract::api::ProviderTestResult>,
     locale: Locale,
     palette: &DesktopPalette,
@@ -30,21 +33,21 @@ pub(super) fn render_provider_inspector(
         .or_else(|| prov.discovered_models.clone())
         .unwrap_or_default();
     let copy_url = prov.base_url.clone();
-    let (key_badge_bg, key_badge_fg, key_badge_label) = if prov.key_stored {
+    let (key_dot, key_fg, key_label) = if prov.key_stored {
         (
-            palette.success_soft,
             palette.success,
+            palette.text_secondary,
             tr(locale, "Stored", "已存密钥链"),
         )
     } else if prov.is_local() {
         (
-            palette.bg_sidebar,
+            palette.text_muted,
             palette.text_muted,
             tr(locale, "Optional", "可选"),
         )
     } else {
         (
-            palette.warning_soft,
+            palette.warning,
             palette.warning,
             tr(locale, "Missing", "未配置"),
         )
@@ -124,16 +127,15 @@ pub(super) fn render_provider_inspector(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .p_3p5()
-                .gap_3()
+                .px_4()
+                .py_3p5()
+                .gap_4()
                 .overflow_y_scrollbar()
                 .id("prov-insp-scroll")
-                // Card 1: Status & Endpoint
+                // Section 1: Status & Endpoint
                 .child(
                     v_flex()
-                        .p_3p5()
                         .gap_3()
-                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                         .child(
                             h_flex()
                                 .justify_between()
@@ -152,10 +154,20 @@ pub(super) fn render_provider_inspector(
                                             div()
                                                 .text_size(palette.fonts.micro)
                                                 .text_color(palette.text_muted)
-                                                .child(if prov.enabled {
-                                                    tr(locale, "Active in QioQio Gateway", "已在 QioQio 网关中启用")
-                                                } else {
+                                                .child(if !prov.enabled {
                                                     tr(locale, "Disabled for routing", "已暂停路由")
+                                                } else if gw_disconnected {
+                                                    tr(
+                                                        locale,
+                                                        "Enabled in config · Gateway offline",
+                                                        "配置已启用 · 网关未连接",
+                                                    )
+                                                } else {
+                                                    tr(
+                                                        locale,
+                                                        "Active in QioQio Gateway",
+                                                        "已在 QioQio 网关中启用",
+                                                    )
                                                 }),
                                         ),
                                 )
@@ -175,10 +187,7 @@ pub(super) fn render_provider_inspector(
                         )
                         .child(
                             v_flex()
-                                .pt_2p5()
-                                .gap_1p5()
-                                .border_t_1()
-                                .border_color(palette.border_subtle)
+                                .gap_1()
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -201,22 +210,23 @@ pub(super) fn render_provider_inspector(
                                     div()
                                         .px_2p5()
                                         .py_1p5()
-                                        .rounded_lg()
-                                        .bg(palette.bg_sidebar)
+                                        .rounded_md()
+                                        .bg(palette.bg_surface)
                                         .border_1()
                                         .border_color(palette.border_subtle)
-                                        .text_size(palette.fonts.xs)
+                                        .font_family(palette.mono_font_family)
+                                        .text_size(palette.fonts.micro)
                                         .text_color(palette.text_primary)
                                         .child(prov.base_url.clone()),
                                 ),
                         ),
                 )
-                // Card 2: Credentials (OS Keychain)
+                // Section 2: Credentials (OS Keychain)
                 .child(
                     v_flex()
-                        .p_3p5()
+                        .pt_3p5()
                         .gap_2p5()
-                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
+                        .map(|s| crate::ui::controls::style_flat_section(s, palette))
                         .child(
                             h_flex()
                                 .items_center()
@@ -233,17 +243,12 @@ pub(super) fn render_provider_inspector(
                                             "API 密钥（系统密钥链）",
                                         )),
                                 )
-                                .child(
-                                    div()
-                                        .px_2()
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(key_badge_bg)
-                                        .text_size(palette.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(key_badge_fg)
-                                        .child(key_badge_label),
-                                ),
+                                .child(crate::ui::controls::status_label(
+                                    key_label,
+                                    key_fg,
+                                    key_dot,
+                                    palette,
+                                )),
                         )
                         .child(
                             div()
@@ -252,8 +257,8 @@ pub(super) fn render_provider_inspector(
                                 .child(if prov.key_stored {
                                     tr(
                                         locale,
-                                        "Stored securely in OS Keychain. Never written to TOML.",
-                                        "密钥已安全保存在系统密钥链中，绝不会回显或写入 TOML 文件。",
+                                        "Stored in OS Keychain. Never written to config files.",
+                                        "已保存在系统密钥链中，不写入明文配置文件。",
                                     )
                                 } else if prov.is_local() {
                                     tr(
@@ -265,7 +270,7 @@ pub(super) fn render_provider_inspector(
                                     tr(
                                         locale,
                                         "Paste a key below to store directly in OS Keychain.",
-                                        "尚未保存 API 密钥，粘贴密钥后将直接存入系统密钥链。",
+                                        "尚未保存 API 密钥，粘贴后将直接存入系统密钥链。",
                                     )
                                 }),
                         )
@@ -281,10 +286,15 @@ pub(super) fn render_provider_inspector(
                                     action_button(
                                         "prov-insp-save-key",
                                         tr(locale, "Save to Keychain", "保存到密钥链"),
-                                        ControlTone::Primary,
+                                        if key_has_input {
+                                            ControlTone::Primary
+                                        } else {
+                                            ControlTone::Secondary
+                                        },
                                         ControlSize::Default,
                                         palette,
                                     )
+                                    .disabled(!key_has_input)
                                     .on_click(move |_, window, cx| {
                                         let secret = key_in_save.read(cx).value().to_string();
                                         if secret.trim().is_empty() {
@@ -307,8 +317,8 @@ pub(super) fn render_provider_inspector(
                                     row.child(
                                         action_button(
                                             "prov-insp-clear-key",
-                                            tr(locale, "Clear Key", "清除密钥"),
-                                            ControlTone::Secondary,
+                                            tr(locale, "Clear Stored Key", "清除已存密钥"),
+                                            ControlTone::Ghost,
                                             ControlSize::Default,
                                             palette,
                                         )
@@ -322,12 +332,12 @@ pub(super) fn render_provider_inspector(
                                 }),
                         ),
                 )
-                // Card 3: Live Connection Test & Discovered Models
+                // Section 3: Live Connection Test & Discovered Models
                 .child(
                     v_flex()
-                        .p_3p5()
+                        .pt_3p5()
                         .gap_2p5()
-                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
+                        .map(|s| crate::ui::controls::style_flat_section(s, palette))
                         .child(
                             div()
                                 .text_size(palette.fs(12.5))
@@ -358,7 +368,7 @@ pub(super) fn render_provider_inspector(
                                     action_button(
                                         "prov-insp-discover",
                                         tr(locale, "Discover Models", "探测模型列表"),
-                                        ControlTone::Ghost,
+                                        ControlTone::Secondary,
                                         ControlSize::Default,
                                         palette,
                                     )
@@ -464,9 +474,10 @@ pub(super) fn render_provider_inspector(
                                                     .px_2()
                                                     .py(px(2.0))
                                                     .rounded_md()
-                                                    .bg(palette.bg_sidebar)
+                                                    .bg(palette.bg_surface)
                                                     .border_1()
                                                     .border_color(palette.border_subtle)
+                                                    .font_family(palette.mono_font_family)
                                                     .text_size(palette.fonts.micro)
                                                     .text_color(palette.text_secondary)
                                                     .child(m)
@@ -477,7 +488,7 @@ pub(super) fn render_provider_inspector(
                                                         .px_2()
                                                         .py(px(2.0))
                                                         .rounded_md()
-                                                        .bg(palette.bg_sidebar)
+                                                        .bg(palette.bg_surface)
                                                         .text_size(palette.fonts.micro)
                                                         .text_color(palette.text_muted)
                                                         .child(format!("+{overflow}")),
@@ -487,14 +498,13 @@ pub(super) fn render_provider_inspector(
                             )
                         }),
                 )
-                // Card 4: Danger zone
+                // Section 4: Danger zone
                 .child(
                     h_flex()
-                        .px_3p5()
-                        .py_2p5()
+                        .pt_3p5()
                         .items_center()
                         .justify_between()
-                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
+                        .map(|s| crate::ui::controls::style_flat_section(s, palette))
                         .child(
                             div()
                                 .text_size(palette.fonts.xs)

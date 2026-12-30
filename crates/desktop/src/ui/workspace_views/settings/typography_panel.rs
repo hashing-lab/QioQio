@@ -27,35 +27,39 @@ pub(super) fn render_ui_typography_section(
     let st_reset = app_state.clone();
 
     v_flex()
-        .gap_3()
+        .pt_2()
+        .gap_2()
         .child(
             h_flex()
                 .w_full()
                 .items_center()
                 .justify_between()
                 .gap_3()
-                .child(flat_section_heading(
-                    tr(locale, "Typography", "字体"),
-                    None,
-                    palette,
-                ))
                 .child(
-                    action_button(
-                        "set-ui-font-reset",
-                        tr(locale, "Reset defaults", "恢复默认"),
-                        ControlTone::Ghost,
-                        ControlSize::Compact,
-                        palette,
+                    div()
+                        .text_size(palette.fonts.sm)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(palette.text_primary)
+                        .child(tr(locale, "Typography", "字体")),
+                )
+                .when(!is_all_default, |row| {
+                    row.child(
+                        action_button(
+                            "set-ui-font-reset",
+                            tr(locale, "Reset defaults", "恢复默认"),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::RotateCcw))
+                        .on_click(move |_, _, cx| {
+                            st_reset.update(cx, |s, cx| {
+                                s.store.reset_ui_typography_defaults();
+                                cx.notify();
+                            });
+                        }),
                     )
-                    .disabled(is_all_default)
-                    .icon(Icon::new(LucideIcon::RotateCcw))
-                    .on_click(move |_, _, cx| {
-                        st_reset.update(cx, |s, cx| {
-                            s.store.reset_ui_typography_defaults();
-                            cx.notify();
-                        });
-                    }),
-                ),
+                }),
         )
         .child(
             settings_group_card(palette)
@@ -149,11 +153,17 @@ fn render_script_font_row(
         None
     };
 
+    let trigger_display = if requested.is_none() {
+        format!("{} · {display_name}", tr(locale, "Auto", "自动"))
+    } else {
+        display_name.clone()
+    };
+
     let right_control: AnyElement = if let Some(search_input) = ui_font_search {
         build_font_picker_popover(
             app_state,
             role,
-            &display_name,
+            &trigger_display,
             open_target == Some(role),
             search_input,
             palette,
@@ -168,7 +178,7 @@ fn render_script_font_row(
                     .text_size(palette.fs(13.0))
                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                     .text_color(palette.text_primary)
-                    .child(display_name)
+                    .child(trigger_display)
                     .test_support(),
             )
             .when_some(status_note, |col, note| {

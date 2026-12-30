@@ -78,6 +78,8 @@ pub(super) fn render_integrations_agents_tab(
                             v_flex()
                                 .w_full()
                                 .min_w_0()
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
                                 .when(starts_group, |group| {
                                     group.child(
                                         div()
@@ -99,8 +101,6 @@ pub(super) fn render_integrations_agents_tab(
                                 .gap_3()
                                 .justify_between()
                                 .items_center()
-                                .border_b_1()
-                                .border_color(palette.border_subtle)
                                 .child(
                                     h_flex()
                                         .flex_1()
@@ -190,7 +190,7 @@ pub(super) fn render_integrations_agents_tab(
                                                         format!("int-acp-reprobe-{b:?}").into(),
                                                     ),
                                                     t(int_locale, UiText::AcpReprobeModels),
-                                                    ControlTone::Secondary,
+                                                    ControlTone::Ghost,
                                                     ControlSize::Compact,
                                                     palette,
                                                 )
@@ -215,7 +215,7 @@ pub(super) fn render_integrations_agents_tab(
                                                     format!("int-acp-use-{b:?}").into(),
                                                 ),
                                                 t(int_locale, UiText::AcpUse),
-                                                ControlTone::Ghost,
+                                                ControlTone::Secondary,
                                                 ControlSize::Compact,
                                                 palette,
                                             )

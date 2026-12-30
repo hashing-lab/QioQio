@@ -120,16 +120,72 @@ impl HeadlessHarness {
     }
 
     fn settle_frames(&mut self) {
-        for _ in 0..3 {
+        for _ in 0..4 {
             self.cx
                 .update_window(self.handle, |_, window, cx| window.render_frame(cx))
                 .expect("render headless frame");
-            self.cx.advance_clock(Duration::from_millis(16));
+            self.cx.advance_clock(Duration::from_millis(80));
             self.cx.run_until_parked();
         }
         self.cx
             .update_window(self.handle, |_, window, cx| window.render_frame(cx))
             .expect("final headless frame");
+    }
+
+    fn park_pointer(&mut self) {
+        use gpui_kit::{InputEvent as _, MouseMoveEvent, point};
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.dispatch_event(
+                    MouseMoveEvent {
+                        position: point(px(2.0), px(2.0)),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .expect("park pointer");
+        self.settle_frames();
+    }
+
+    fn click_and_type(&mut self, id: impl Into<ElementId>, text: &str) {
+        let id = id.into();
+        let val = text.to_owned();
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.click(id, cx);
+                window.input(&val, cx);
+                window.render_frame(cx);
+            })
+            .expect("click and type into element");
+        self.settle_frames();
+    }
+
+    fn assert_contained_in(&mut self, child_id: &str, parent_id: &str, context: &str) {
+        self.settle_frames();
+        let c_id = ElementId::Name(child_id.to_owned().into());
+        let p_id = ElementId::Name(parent_id.to_owned().into());
+        self.cx
+            .update_window(self.handle, |_, window, _| {
+                let child = window
+                    .try_find(c_id)
+                    .unwrap_or_else(|| panic!("{context}: missing child `{child_id}`"))
+                    .bounds();
+                let parent = window
+                    .try_find(p_id)
+                    .unwrap_or_else(|| panic!("{context}: missing parent `{parent_id}`"))
+                    .bounds();
+                assert!(
+                    child.left() >= parent.left() - px(1.0)
+                        && child.right() <= parent.right() + px(1.0)
+                        && child.top() >= parent.top() - px(1.0)
+                        && child.bottom() <= parent.bottom() + px(1.0),
+                    "{context}: `{child_id}` ({child:?}) clipped outside `{parent_id}` ({parent:?})"
+                );
+            })
+            .expect("assert element containment");
     }
 
     fn update_store<R>(&mut self, f: impl FnOnce(&mut DesktopStore) -> R) -> R {
@@ -185,6 +241,25 @@ impl HeadlessHarness {
                 window.render_frame(cx);
             })
             .expect("scroll offscreen element");
+        self.settle_frames();
+    }
+
+    fn scroll_at(&mut self, x: f32, y: f32, delta_y: f32) {
+        use gpui_kit::{InputEvent as _, ScrollDelta, ScrollEvent, point};
+        self.cx
+            .update_window(self.handle, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollEvent {
+                        position: point(px(x), px(y)),
+                        delta: ScrollDelta::Pixels(point(px(0.0), px(delta_y))),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.render_frame(cx);
+            })
+            .expect("scroll offscreen coordinate");
         self.settle_frames();
     }
 
@@ -4902,4 +4977,954 @@ fn capture_summary_reply_outline_shots() {
         h.settle_frames();
         h.capture_png(&out_dir.join(format!("summary_reply_outline_{suffix}.png")));
     }
+}
+
+/// Captures a comprehensive, exhaustive screenshot set of EVERY Settings page, sub-tab,
+/// scrolled lower section, pinned right-hand inspector, modal/dialog (and modal sub-tabs),
+/// sidebar search, and Cream/Midnight/Classic Light theme variants for cross-agent UI review.
+///
+/// Run via:
+/// ```bash
+/// QIOQIO_HEADLESS_SHOT_DIR=/data/git/qioqio-harness/qa-output/settings-audit \
+///   cargo test --offline -p qioqio-desktop --test headless_screenshots capture_all_settings_audit_shots -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "Exhaustive Settings UI audit screenshot capture"]
+fn capture_all_settings_audit_shots() {
+    use qioqio_desktop::domain::ModuleScope;
+    use qioqio_desktop::infra::env_check::{
+        DetectedCredentialKind, DetectedLocalCredential, EnvCheckCategory, EnvCheckItem,
+        EnvCheckReport, EnvCheckSeverity, EnvFixAction,
+    };
+    use qioqio_desktop::state::{
+        DeleteConfirmTarget, IntegrationsTab, McpAddTab, ProviderModalTab, ResourcesTab,
+        SkillAddTab,
+    };
+    use qioqio_profiles::capabilities::{
+        CapabilityScope, CapabilitySourceKind, McpCatalogSnapshot, McpDiscoveryItem,
+        McpSecretsSummary, McpServerRecord, McpTransportKind, ProjectMcpTrustState, SkillEntry,
+    };
+
+    let out_dir = std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("qa-output/settings-audit"));
+    std::fs::create_dir_all(&out_dir).expect("create settings-audit output dir");
+
+    let viewport = size(px(1440.0), px(900.0));
+
+    let seed_rich_settings = |s: &mut DesktopStore| {
+        s.clear_toasts();
+        s.set_language(LanguagePreference::ZhCn);
+        s.primary_mode = PrimaryMode::Settings;
+        s.settings_tab = SettingsTab::General;
+
+        // 1. Rich realistic Providers (healthy, needs key, unreachable, local, OAuth)
+        s.live_providers = vec![
+            GatewayProviderSummary {
+                id: "anthropic".into(),
+                name: "Anthropic".into(),
+                base_url: "https://api.anthropic.com".into(),
+                protocol: "anthropic".into(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "healthy".into(),
+                p50: Some(144.0),
+                err_rate: Some(0.0),
+                last_error: None,
+                discovered_models: Some(vec![
+                    "claude-sonnet-4-5".into(),
+                    "claude-opus-4-5".into(),
+                    "claude-haiku-4-5".into(),
+                ]),
+                auth_type: Some("api_key".into()),
+            },
+            GatewayProviderSummary {
+                id: "codex-oauth".into(),
+                name: "Codex / ChatGPT OAuth".into(),
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                protocol: "openai-compat".into(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "healthy".into(),
+                p50: Some(118.0),
+                err_rate: Some(0.0),
+                last_error: None,
+                discovered_models: Some(vec!["gpt-5.3-codex".into(), "gpt-5.2".into()]),
+                auth_type: Some("oauth".into()),
+            },
+            GatewayProviderSummary {
+                id: "deepseek".into(),
+                name: "DeepSeek".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                protocol: "openai-compat".into(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "healthy".into(),
+                p50: Some(133.0),
+                err_rate: Some(0.0),
+                last_error: None,
+                discovered_models: Some(vec!["deepseek-chat".into(), "deepseek-reasoner".into()]),
+                auth_type: Some("api_key".into()),
+            },
+            GatewayProviderSummary {
+                id: "openrouter".into(),
+                name: "OpenRouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                protocol: "openai-compat".into(),
+                key_stored: true,
+                local: Some(false),
+                enabled: true,
+                health: "unreachable".into(),
+                p50: None,
+                err_rate: Some(1.0),
+                last_error: Some("connection timed out after 5000ms".into()),
+                discovered_models: Some(vec!["anthropic/claude-3.7-sonnet".into()]),
+                auth_type: Some("api_key".into()),
+            },
+            GatewayProviderSummary {
+                id: "bigmodel-glm".into(),
+                name: "BigModel (GLM Official)".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                protocol: "openai-compat".into(),
+                key_stored: false,
+                local: Some(false),
+                enabled: true,
+                health: "unconfigured".into(),
+                p50: None,
+                err_rate: None,
+                last_error: None,
+                discovered_models: None,
+                auth_type: Some("api_key".into()),
+            },
+            GatewayProviderSummary {
+                id: "ollama-local".into(),
+                name: "Ollama 本地服务".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                protocol: "openai-compat".into(),
+                key_stored: false,
+                local: Some(true),
+                enabled: true,
+                health: "healthy".into(),
+                p50: Some(18.0),
+                err_rate: Some(0.0),
+                last_error: None,
+                discovered_models: Some(vec!["qwen2.5-coder:32b".into()]),
+                auth_type: Some("local".into()),
+            },
+        ];
+
+        // 2. Sanitized realistic Scanned Local Credentials (8 items incl. long names/sources)
+        s.detected_local_credentials = vec![
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::OAuthSubscription,
+                provider_id: "codex-oauth".into(),
+                display_name: "Codex / ChatGPT OAuth Subscription".into(),
+                base_url: "https://chatgpt.com/backend-api/codex".into(),
+                protocol: "openai-compat".into(),
+                local: false,
+                source_label: "Codex CLI · ~/.codex/auth.json".into(),
+                masked_key: "demo.user@example.invalid".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: Some("codex".into()),
+                account_identity: Some("demo.user@example.invalid".into()),
+                plan_type: Some("Pro".into()),
+                models: vec!["gpt-5.3-codex".into()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "anthropic".into(),
+                display_name: "Claude Code (settings.json)".into(),
+                base_url: "https://api.anthropic.com".into(),
+                protocol: "anthropic".into(),
+                local: false,
+                source_label: "Claude Code · ~/.claude/settings.json".into(),
+                masked_key: "sk-ant...9xYz".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["claude-sonnet-4-5".into()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "qwen-local-demo".into(),
+                display_name: "qwen 本地网关 (ZCode)".into(),
+                base_url: "http://192.168.1.92:8080/v1".into(),
+                protocol: "openai-compat".into(),
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/provider_config.json".into(),
+                masked_key: "sk-loc...7712".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["qwen3-coder".into()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "deepseek".into(),
+                display_name: "DeepSeek (ZCode)".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                protocol: "openai-compat".into(),
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/provider_config.json".into(),
+                masked_key: "sk-ds0...38f7".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["deepseek-reasoner".into()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "openrouter".into(),
+                display_name: "OpenRouter (ZCode)".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                protocol: "openai-compat".into(),
+                local: false,
+                source_label: "ZCode · ~/.zcode/v2/provider_config.json".into(),
+                masked_key: "sk-or-...ea97".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["anthropic/claude-sonnet-4".into()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::ApiKey,
+                provider_id: "volc-ark-demo".into(),
+                display_name: "火山方舟 Agent Plan (未导入示例)".into(),
+                base_url: "https://ark.cn-beijing.volces.com/api/v3".into(),
+                protocol: "openai-compat".into(),
+                local: false,
+                source_label: "环境变量 · ARK_API_KEY".into(),
+                masked_key: "ark-52...b14a".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["doubao-seed-code".into()],
+            },
+            DetectedLocalCredential {
+                kind: DetectedCredentialKind::LocalServer,
+                provider_id: "ollama-local".into(),
+                display_name: "Ollama (127.0.0.1:11434)".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                protocol: "openai-compat".into(),
+                local: true,
+                source_label: "本地服务探测".into(),
+                masked_key: "local".into(),
+                api_key: None,
+                refresh_token: None,
+                adapter_id: None,
+                account_identity: None,
+                plan_type: None,
+                models: vec!["qwen2.5-coder:32b".into()],
+            },
+        ];
+
+        // 3. Routing rules, catalog, usage report & recent requests (strictly validated qioqio_contract::api structs)
+        s.live_rules = vec![
+            qioqio_contract::api::Rule {
+                id: "rule-audit-heavy".into(),
+                name: "Code Audit → DeepSeek Reasoner".into(),
+                enabled: true,
+                origin: qioqio_contract::api::RuleOrigin::Custom,
+                order: 10,
+                match_: qioqio_contract::api::RuleMatch {
+                    model: Some("deepseek-*".into()),
+                    ..Default::default()
+                },
+                action: qioqio_contract::api::RuleAction::Route {
+                    model: "deepseek-reasoner".into(),
+                    provider: "deepseek".into(),
+                    fallback_provider: None,
+                },
+                hits24h: 34,
+                last_hit_at: None,
+                updated_at: None,
+            },
+            qioqio_contract::api::Rule {
+                id: "rule-local-fallback".into(),
+                name: "Offline Fallback → Ollama".into(),
+                enabled: false,
+                origin: qioqio_contract::api::RuleOrigin::Custom,
+                order: 20,
+                match_: qioqio_contract::api::RuleMatch::default(),
+                action: qioqio_contract::api::RuleAction::Route {
+                    model: "qwen2.5-coder:32b".into(),
+                    provider: "ollama-local".into(),
+                    fallback_provider: None,
+                },
+                hits24h: 0,
+                last_hit_at: None,
+                updated_at: None,
+            },
+            qioqio_contract::api::Rule {
+                id: "default".into(),
+                name: "Default Workspace Route".into(),
+                enabled: true,
+                origin: qioqio_contract::api::RuleOrigin::Default,
+                order: 100,
+                match_: qioqio_contract::api::RuleMatch::default(),
+                action: qioqio_contract::api::RuleAction::Keep,
+                hits24h: 148,
+                last_hit_at: None,
+                updated_at: None,
+            },
+        ];
+
+        s.live_model_catalog = serde_json::from_value(serde_json::json!([
+            { "id": "claude-sonnet-4-5", "label": "Claude Sonnet 4.5", "context": "200K", "providers": ["anthropic"], "enabled": true },
+            { "id": "gpt-5.3-codex", "label": "GPT-5.3 Codex", "context": "256K", "providers": ["codex-oauth"], "enabled": true },
+            { "id": "deepseek-reasoner", "label": "DeepSeek R1 / Reasoner", "context": "128K", "providers": ["deepseek"], "enabled": true }
+        ]))
+        .expect("valid live_model_catalog seed");
+
+        s.live_usage_report = Some(qioqio_contract::api::UsageReport {
+            buckets: vec![
+                qioqio_contract::api::UsageBucket {
+                    key: "anthropic".into(),
+                    tokens_in: 182_400,
+                    tokens_out: 24_680,
+                    cached: 91_200,
+                    requests: 42,
+                    errors: 0,
+                    cost_estimate: Some(1.84),
+                    priced_requests: 42,
+                    unpriced_requests: 0,
+                    missing_usage_requests: 0,
+                },
+                qioqio_contract::api::UsageBucket {
+                    key: "deepseek".into(),
+                    tokens_in: 96_200,
+                    tokens_out: 18_400,
+                    cached: 32_000,
+                    requests: 26,
+                    errors: 1,
+                    cost_estimate: Some(0.21),
+                    priced_requests: 26,
+                    unpriced_requests: 0,
+                    missing_usage_requests: 0,
+                },
+                qioqio_contract::api::UsageBucket {
+                    key: "codex-oauth".into(),
+                    tokens_in: 54_100,
+                    tokens_out: 9_120,
+                    cached: 18_000,
+                    requests: 14,
+                    errors: 0,
+                    cost_estimate: None,
+                    priced_requests: 0,
+                    unpriced_requests: 14,
+                    missing_usage_requests: 0,
+                },
+            ],
+            coverage: Some(qioqio_contract::api::UsageCoverageSummary {
+                total_requests: 82,
+                observed_usage_requests: 82,
+                missing_usage_requests: 0,
+                unparsed_or_passthrough_requests: 0,
+                priced_requests: 68,
+                unpriced_requests: 14,
+                note: "14 OAuth requests have no per-token pricing".into(),
+            }),
+        });
+
+        s.live_recent_requests = serde_json::from_value(serde_json::json!([
+            { "id": "req-01", "ts": 1798614000000u64, "agentLabel": "QioQio Native", "host": "api.anthropic.com", "path": "/v1/messages", "method": "POST", "originalModel": "claude-sonnet-4-5", "actualModel": "claude-sonnet-4-5", "provider": "anthropic", "strategy": "route", "trace": [], "status": "ok", "code": 200, "latency": 1420.0, "requestModified": false },
+            { "id": "req-02", "ts": 1798613700000u64, "agentLabel": "QioQio Native", "host": "api.deepseek.com", "path": "/v1/chat/completions", "method": "POST", "originalModel": "deepseek-reasoner", "actualModel": "deepseek-reasoner", "provider": "deepseek", "strategy": "route", "trace": [], "status": "ok", "code": 200, "latency": 2180.0, "requestModified": false },
+            { "id": "req-03", "ts": 1798613100000u64, "agentLabel": "Codex ACP", "host": "openrouter.ai", "path": "/api/v1/chat/completions", "method": "POST", "originalModel": "claude-3.7-sonnet", "actualModel": "claude-3.7-sonnet", "provider": "openrouter", "strategy": "route", "trace": [], "status": "error", "code": 504, "latency": 5002.0, "requestModified": false }
+        ]))
+        .expect("valid live_recent_requests seed");
+
+        // 4. Skills catalog (Global, Project, External read-only)
+        s.capabilities_ui.skills = vec![
+            SkillEntry {
+                key: "global:qioqio-desktop-ui".into(),
+                slug: "qioqio-desktop-ui".into(),
+                name: "qioqio-desktop-ui".into(),
+                description: "Native Rust GPUI + gpui-kit design system, anti-AI-slop review workflow, desktop microcopy standards, and GPU screenshot loop.".into(),
+                version: Some("1.4.0".into()),
+                scope: Some(CapabilityScope::Global),
+                source_kind: CapabilitySourceKind::QioQioGlobal,
+                source_label: "~/.qioqio/skills".into(),
+                read_only: false,
+                enabled: true,
+                path: PathBuf::from("/home/demo/.qioqio/skills/qioqio-desktop-ui/SKILL.md"),
+                dir: PathBuf::from("/home/demo/.qioqio/skills/qioqio-desktop-ui"),
+                content_hash: "a1b2c3d4".into(),
+                has_references: true,
+                has_scripts: true,
+                extra_files: vec!["references/design-system.md".into(), "scripts/audit_ui_slop.py".into()],
+                upstream: None,
+                shadowed_by: None,
+            },
+            SkillEntry {
+                key: "project:smart-contract-audit".into(),
+                slug: "smart-contract-audit".into(),
+                name: "smart-contract-audit".into(),
+                description: "Smart contract security audit playbook covering reentrancy, rounding invariants, flashloan oracle manipulation, and Foundry PoC verification.".into(),
+                version: Some("2.1.0".into()),
+                scope: Some(CapabilityScope::Project),
+                source_kind: CapabilitySourceKind::QioQioProject,
+                source_label: "项目 .qioqio/skills".into(),
+                read_only: false,
+                enabled: true,
+                path: PathBuf::from("/workspace/qioqio-harness/.qioqio/skills/smart-contract-audit/SKILL.md"),
+                dir: PathBuf::from("/workspace/qioqio-harness/.qioqio/skills/smart-contract-audit"),
+                content_hash: "e5f60718".into(),
+                has_references: true,
+                has_scripts: false,
+                extra_files: vec!["references/defi-patterns.md".into()],
+                upstream: None,
+                shadowed_by: None,
+            },
+            SkillEntry {
+                key: "external:ctf-pentest".into(),
+                slug: "ctf-pentest".into(),
+                name: "ctf-pentest".into(),
+                description: "Read-only built-in offensive security and CTF workflow playbook with tmux/bash_pty guardrails.".into(),
+                version: None,
+                scope: None,
+                source_kind: CapabilitySourceKind::ExternalReadOnly,
+                source_label: "外部只读 · Claude Code".into(),
+                read_only: true,
+                enabled: false,
+                path: PathBuf::from("/home/demo/.claude/skills/ctf-pentest/SKILL.md"),
+                dir: PathBuf::from("/home/demo/.claude/skills/ctf-pentest"),
+                content_hash: "99aabbcc".into(),
+                has_references: false,
+                has_scripts: false,
+                extra_files: Vec::new(),
+                upstream: None,
+                shadowed_by: None,
+            },
+        ];
+        s.capabilities_ui.skills_selected_key = Some("global:qioqio-desktop-ui".into());
+
+        // 5. MCP catalog (Global stdio, Project untrusted HTTP, External read-only)
+        s.capabilities_ui.mcp_catalog = McpCatalogSnapshot {
+            project_trust: Some(ProjectMcpTrustState::Untrusted {
+                sha256: "9b4f12cd8e01".into(),
+                server_count: 1,
+            }),
+            project_mcp_path: Some(PathBuf::from("/workspace/qioqio-harness/.mcp.json")),
+            global_mcp_path: PathBuf::from("/home/demo/.qioqio/mcp.json"),
+            servers: vec![
+                McpDiscoveryItem {
+                    key: "global:context7".into(),
+                    scope: Some(CapabilityScope::Global),
+                    source_kind: CapabilitySourceKind::QioQioGlobal,
+                    source_label: "全局 ~/.qioqio/mcp.json".into(),
+                    read_only: false,
+                    trusted: true,
+                    config: McpServerRecord {
+                        name: "context7".into(),
+                        transport: McpTransportKind::Stdio,
+                        command: Some("npx".into()),
+                        args: vec!["-y".into(), "@upstash/context7-mcp".into()],
+                        cwd: None,
+                        url: None,
+                        env_keys: vec!["CONTEXT7_API_KEY".into()],
+                        header_keys: Vec::new(),
+                        tool_prefix: Some("ctx7".into()),
+                        deferred: true,
+                        disabled: false,
+                        target_agents: vec!["claude-code".into(), "codex".into()],
+                        note: Some("Up-to-date framework & crate documentation lookup.".into()),
+                    },
+                    config_path: PathBuf::from("/home/demo/.qioqio/mcp.json"),
+                    secrets_summary: McpSecretsSummary {
+                        env_keys: vec!["CONTEXT7_API_KEY".into()],
+                        header_keys: Vec::new(),
+                    },
+                    shadowed_by: None,
+                },
+                McpDiscoveryItem {
+                    key: "project:postgres-readonly".into(),
+                    scope: Some(CapabilityScope::Project),
+                    source_kind: CapabilitySourceKind::QioQioProject,
+                    source_label: "项目 .mcp.json".into(),
+                    read_only: false,
+                    trusted: false,
+                    config: McpServerRecord {
+                        name: "postgres-readonly".into(),
+                        transport: McpTransportKind::StreamableHttp,
+                        command: None,
+                        args: Vec::new(),
+                        cwd: None,
+                        url: Some("http://127.0.0.1:8788/mcp".into()),
+                        env_keys: Vec::new(),
+                        header_keys: vec!["Authorization".into()],
+                        tool_prefix: None,
+                        deferred: false,
+                        disabled: false,
+                        target_agents: Vec::new(),
+                        note: Some("Read-only staging SQL schema & query explorer.".into()),
+                    },
+                    config_path: PathBuf::from("/workspace/qioqio-harness/.mcp.json"),
+                    secrets_summary: McpSecretsSummary::default(),
+                    shadowed_by: None,
+                },
+                McpDiscoveryItem {
+                    key: "external:chrome-devtools".into(),
+                    scope: None,
+                    source_kind: CapabilitySourceKind::ExternalReadOnly,
+                    source_label: "外部只读 · ~/.claude.json".into(),
+                    read_only: true,
+                    trusted: true,
+                    config: McpServerRecord {
+                        name: "chrome-devtools".into(),
+                        transport: McpTransportKind::Stdio,
+                        command: Some("npx".into()),
+                        args: vec!["chrome-devtools-mcp@latest".into()],
+                        cwd: None,
+                        url: None,
+                        env_keys: Vec::new(),
+                        header_keys: Vec::new(),
+                        tool_prefix: None,
+                        deferred: true,
+                        disabled: true,
+                        target_agents: Vec::new(),
+                        note: None,
+                    },
+                    config_path: PathBuf::from("/home/demo/.claude.json"),
+                    secrets_summary: McpSecretsSummary::default(),
+                    shadowed_by: None,
+                },
+            ],
+        };
+        s.capabilities_ui.mcp_selected_key = Some("global:context7".into());
+
+        // 6. Endpoints & Bypass for Extensions -> Endpoints
+        s.live_endpoints = serde_json::from_value(serde_json::json!([
+            { "id": "ep-anthropic", "name": "Anthropic Official", "provider": "anthropic", "hosts": ["api.anthropic.com"], "ports": [443], "protocols": ["https"], "adapter": "anthropic", "routes": [], "enabled": true, "custom": false },
+            { "id": "ep-openai", "name": "OpenAI / Codex", "provider": "openai", "hosts": ["api.openai.com", "chatgpt.com"], "ports": [443], "protocols": ["https"], "adapter": "openai_responses", "routes": [], "enabled": true, "custom": false }
+        ]))
+        .unwrap_or_default();
+        s.live_bypass = serde_json::from_value(serde_json::json!({
+            "global": ["localhost", "127.0.0.1", "*.internal.corp"],
+            "endpoints": [],
+            "apps": []
+        }))
+        .ok();
+
+        // 7. Environment Self-Check report (realistic Ready + Warning + OptionalMissing items)
+        s.env_check_report = Some(EnvCheckReport {
+            checked_at: "15:18:04".into(),
+            items: vec![
+                EnvCheckItem {
+                    id: "core-harness".into(),
+                    category: EnvCheckCategory::CoreRuntime,
+                    title: "qioqio-harness Engine".into(),
+                    severity: EnvCheckSeverity::Ready,
+                    detail: "Found at /usr/local/bin/qioqio-harness (v0.8.0)".into(),
+                    fix_action: None,
+                },
+                EnvCheckItem {
+                    id: "core-daemon".into(),
+                    category: EnvCheckCategory::CoreRuntime,
+                    title: "qioqiod Background Daemon".into(),
+                    severity: EnvCheckSeverity::Ready,
+                    detail: "Connected at http://127.0.0.1:47311 · 6 providers ready".into(),
+                    fix_action: None,
+                },
+                EnvCheckItem {
+                    id: "cred-keychain".into(),
+                    category: EnvCheckCategory::Credentials,
+                    title: "Model Providers & Keychain".into(),
+                    severity: EnvCheckSeverity::Warning,
+                    detail: "1 provider (OpenRouter) timed out during health probe; 1 legacy plaintext key can be migrated.".into(),
+                    fix_action: Some(EnvFixAction::MigrateLegacyCredentials),
+                },
+                EnvCheckItem {
+                    id: "acp-claude".into(),
+                    category: EnvCheckCategory::AcpAgents,
+                    title: "Claude Code ACP".into(),
+                    severity: EnvCheckSeverity::Ready,
+                    detail: "Found at ~/.local/bin/claude".into(),
+                    fix_action: None,
+                },
+                EnvCheckItem {
+                    id: "tool-sg".into(),
+                    category: EnvCheckCategory::WorkspaceTools,
+                    title: "ast-grep (sg)".into(),
+                    severity: EnvCheckSeverity::OptionalMissing,
+                    detail: "Optional structural code search binary not found on PATH.".into(),
+                    fix_action: Some(EnvFixAction::CopyInstallCommand {
+                        command: "cargo install ast-grep --locked".into(),
+                        label: "Copy Install Cmd".into(),
+                    }),
+                },
+            ],
+        });
+    };
+
+    // ==================== A. QioQio Cream (Default Brand Theme): Full Exhaustive Sweep ====================
+    let mut h = HeadlessHarness::launch(viewport, ThemePreference::QioQioCream, PresetId::IdleWorkspace);
+    h.update_store(seed_rich_settings);
+
+    // 01. General (full top-to-bottom scroll sweep + popovers)
+    h.capture_png(&out_dir.join("01a_general_top.png"));
+    h.scroll_at(820.0, 460.0, -700.0);
+    h.capture_png(&out_dir.join("01b_general_speech_and_fonts.png"));
+    h.click("set-ui-cjk-font-btn");
+    h.capture_png(&out_dir.join("01d_general_font_picker_popover.png"));
+    h.click("set-font-picker-auto");
+    h.scroll_at(820.0, 460.0, -680.0);
+    h.capture_png(&out_dir.join("01c_general_code_and_toggles.png"));
+    h.click("set-code-theme-btn");
+    h.capture_png(&out_dir.join("01e_general_code_theme_popover.png"));
+    h.click("set-code-theme-btn");
+    h.scroll_at(820.0, 460.0, -900.0);
+    h.capture_png(&out_dir.join("01f_general_toggles_lower.png"));
+
+    // 02. Models (Providers top & bottom, Provider Inspector, Routing, Usage + ALL Modals)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::ModelProviders;
+        s.resources_tab = ResourcesTab::Providers;
+        s.selected_provider_id = None;
+    });
+    h.capture_png(&out_dir.join("02a_models_providers_top.png"));
+    h.scroll_at(820.0, 460.0, -800.0);
+    h.capture_png(&out_dir.join("02a2_models_providers_bottom.png"));
+    h.scroll_at(820.0, 460.0, 1200.0);
+
+    h.update_store(|s| {
+        s.selected_provider_id = Some("anthropic".into());
+    });
+    h.capture_png(&out_dir.join("02b_models_providers_inspector.png"));
+
+    h.update_store(|s| {
+        s.selected_provider_id = None;
+        s.resources_tab = ResourcesTab::Routing;
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("02c_models_routing.png"));
+
+    h.update_store(|s| {
+        s.resources_tab = ResourcesTab::Usage;
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("02d_models_usage.png"));
+
+    // Also capture honest offline Routing & Usage empty/disconnected states
+    let saved_rules_usage = h.update_store(|s| {
+        (
+            std::mem::take(&mut s.live_rules),
+            s.live_usage_report.take(),
+            std::mem::take(&mut s.live_recent_requests),
+        )
+    });
+    h.update_store(|s| {
+        s.resources_tab = ResourcesTab::Routing;
+    });
+    h.capture_png(&out_dir.join("02c_offline_routing.png"));
+    h.update_store(|s| {
+        s.resources_tab = ResourcesTab::Usage;
+    });
+    h.capture_png(&out_dir.join("02d_offline_usage.png"));
+    h.update_store(move |s| {
+        s.live_rules = saved_rules_usage.0;
+        s.live_usage_report = saved_rules_usage.1;
+        s.live_recent_requests = saved_rules_usage.2;
+    });
+
+    // Modals over Models -> Providers
+    h.update_store(|s| {
+        s.resources_tab = ResourcesTab::Providers;
+        s.credential_scan_modal_open = true;
+    });
+    h.park_pointer();
+    h.assert_contained_in("cred-modal-rescan", "cred-scan-modal", "02e cream 14px");
+    h.assert_contained_in("cred-modal-close-x", "cred-scan-modal", "02e cream 14px");
+    h.capture_png(&out_dir.join("02e_modal_credential_scan.png"));
+
+    h.update_store(|s| {
+        s.credential_scan_modal_open = false;
+        s.add_provider_open = true;
+        s.editing_provider_id = None;
+        s.provider_modal_tab = ProviderModalTab::ApiKey;
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("02f_modal_provider_add_apikey.png"));
+
+    // Use real tab click so Ollama local defaults populate properly
+    h.click("add-prov-tab-local");
+    h.park_pointer();
+    h.capture_png(&out_dir.join("02g_modal_provider_add_local.png"));
+
+    h.click("add-prov-tab-oauth");
+    h.park_pointer();
+    h.capture_png(&out_dir.join("02h_modal_provider_add_oauth.png"));
+
+    h.update_store(|s| {
+        s.editing_provider_id = Some("anthropic".into());
+        s.provider_modal_tab = ProviderModalTab::ApiKey;
+    });
+    h.capture_png(&out_dir.join("02i_modal_provider_edit.png"));
+
+    h.update_store(|s| {
+        s.add_provider_open = false;
+        s.editing_provider_id = None;
+        s.delete_confirm_modal = Some(DeleteConfirmTarget::Provider {
+            id: "openrouter".into(),
+            name: "OpenRouter".into(),
+        });
+    });
+    h.capture_png(&out_dir.join("02j_modal_delete_provider_confirm.png"));
+    h.update_store(|s| {
+        s.delete_confirm_modal = None;
+    });
+
+    // 03. Skill (List + Inspector + 4 Add Modal tabs)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Skills;
+        s.capabilities_ui.skills_selected_key = Some("global:qioqio-desktop-ui".into());
+    });
+    h.capture_png(&out_dir.join("03a_skills_list_inspector.png"));
+
+    for (tab, file) in [
+        (SkillAddTab::Local, "03b_modal_skill_add_local.png"),
+        (SkillAddTab::RemoteUrl, "03c_modal_skill_add_remote.png"),
+        (SkillAddTab::Zip, "03d_modal_skill_add_zip.png"),
+        (SkillAddTab::Blank, "03e_modal_skill_add_blank.png"),
+    ] {
+        h.update_store(|s| {
+            s.open_skill_add_modal(tab);
+        });
+        h.capture_png(&out_dir.join(file));
+    }
+    h.update_store(|s| {
+        s.capabilities_ui.skill_add_modal = None;
+    });
+
+    // 04. MCP (List + Inspector + 2 Add Modal tabs)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Mcp;
+        s.capabilities_ui.mcp_selected_key = Some("global:context7".into());
+    });
+    h.capture_png(&out_dir.join("04a_mcp_list_inspector.png"));
+
+    for (tab, file) in [
+        (McpAddTab::Form, "04b_modal_mcp_add_form.png"),
+        (McpAddTab::JsonImport, "04c_modal_mcp_add_json.png"),
+    ] {
+        h.update_store(|s| {
+            s.open_mcp_add_modal(tab);
+        });
+        h.capture_png(&out_dir.join(file));
+    }
+    h.update_store(|s| {
+        s.capabilities_ui.mcp_add_modal = None;
+    });
+
+    // 05. Extensions (Agents, Browser top & bottom, Endpoints)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Extensions;
+        s.integrations_tab = IntegrationsTab::Agents;
+    });
+    h.capture_png(&out_dir.join("05a_extensions_agents.png"));
+
+    h.update_store(|s| {
+        s.integrations_tab = IntegrationsTab::Browser;
+    });
+    h.capture_png(&out_dir.join("05b_extensions_browser_top.png"));
+    h.scroll_at(820.0, 460.0, -700.0);
+    h.capture_png(&out_dir.join("05c_extensions_browser_bottom.png"));
+
+    h.update_store(|s| {
+        s.integrations_tab = IntegrationsTab::Endpoints;
+    });
+    h.capture_png(&out_dir.join("05d_extensions_endpoints.png"));
+
+    // 06. Modules (Global + std inspector, Project, Session, M15 Fact Cloud, M16 Asset Space)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Modules;
+        s.modules_scope = ModuleScope::Global;
+        s.modules_expanded_id = Some("m11_multi_agent_orchestrator".into());
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06a_modules_global_inspector.png"));
+
+    h.update_store(|s| {
+        s.modules_scope = ModuleScope::Project;
+        s.modules_expanded_id = None;
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06b_modules_project.png"));
+
+    h.update_store(|s| {
+        s.modules_scope = ModuleScope::Session;
+        s.modules_expanded_id = None;
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06c_modules_session.png"));
+
+    h.update_store(|s| {
+        s.modules_scope = ModuleScope::Global;
+        s.modules_expanded_id = Some("m15_fact_cloud".into());
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06d_modules_inspector_m15_fact_cloud.png"));
+    h.scroll_at(1260.0, 500.0, -640.0);
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06d2_modules_inspector_m15_bottom.png"));
+
+    h.update_store(|s| {
+        s.modules_expanded_id = Some("m16_asset_space".into());
+    });
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06e_modules_inspector_m16_asset_space.png"));
+    h.scroll_at(1260.0, 500.0, -640.0);
+    h.park_pointer();
+    h.capture_png(&out_dir.join("06e2_modules_inspector_m16_bottom.png"));
+
+    // 07. Environment (top + scrolled bottom)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Environment;
+    });
+    h.scroll_at(820.0, 460.0, 3000.0);
+    h.capture_png(&out_dir.join("07a_environment_top.png"));
+    h.scroll_at(820.0, 460.0, -760.0);
+    h.capture_png(&out_dir.join("07b_environment_bottom.png"));
+
+    // 08. Security (top + scrolled bottom)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Gateway;
+    });
+    h.scroll_at(820.0, 460.0, 3000.0);
+    h.capture_png(&out_dir.join("08a_security_top.png"));
+    h.scroll_at(820.0, 460.0, -760.0);
+    h.capture_png(&out_dir.join("08b_security_bottom.png"));
+
+    // 09. Network (top + scrolled bottom + Remote Access modal)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::Models;
+    });
+    h.scroll_at(820.0, 460.0, 3000.0);
+    h.capture_png(&out_dir.join("09a_network_top.png"));
+    h.scroll_at(820.0, 460.0, -760.0);
+    h.capture_png(&out_dir.join("09b_network_bottom.png"));
+    h.update_store(|s| {
+        s.remote_access_modal_open = true;
+    });
+    h.capture_png(&out_dir.join("09c_modal_remote_access.png"));
+    h.update_store(|s| {
+        s.remote_access_modal_open = false;
+    });
+
+    // 10. Workspace (top + scrolled bottom + Remote SSH modal)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::GitWorktrees;
+    });
+    h.scroll_at(820.0, 460.0, 3000.0);
+    h.capture_png(&out_dir.join("10a_workspace_top.png"));
+    h.scroll_at(820.0, 460.0, -760.0);
+    h.capture_png(&out_dir.join("10b_workspace_bottom.png"));
+    h.update_store(|s| {
+        s.remote_ssh_modal.open = true;
+        s.remote_ssh_modal.host_spec = "dev@192.168.1.50".into();
+        s.remote_ssh_modal.current_path = "/srv/work".into();
+    });
+    h.capture_png(&out_dir.join("10c_modal_remote_ssh.png"));
+    h.update_store(|s| {
+        s.remote_ssh_modal.open = false;
+    });
+
+    // 11. Advanced (default + expanded service/storage details)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::StorageToml;
+    });
+    h.scroll_at(820.0, 460.0, 3000.0);
+    h.park_pointer();
+    h.capture_png(&out_dir.join("11a_advanced_top.png"));
+    h.click("set-diag-runtime-paths");
+    h.park_pointer();
+    h.capture_png(&out_dir.join("11b_advanced_expanded_details.png"));
+
+    // 12. About
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::About;
+    });
+    h.scroll_at(820.0, 460.0, 3000.0);
+    h.park_pointer();
+    h.capture_png(&out_dir.join("12_about.png"));
+
+    // 13a. Settings Sidebar Search Filtering (genuinely typed into settings-nav-search)
+    h.update_store(|s| {
+        s.settings_tab = SettingsTab::General;
+    });
+    h.click_and_type("settings-nav-search", "代理");
+    h.park_pointer();
+    h.capture_png(&out_dir.join("13a_settings_sidebar_search.png"));
+
+    // ==================== B. QioQio Midnight (Dark Brand Theme) Cross-Check ====================
+    let mut h_dark = HeadlessHarness::launch(viewport, ThemePreference::QioQioMidnight, PresetId::IdleWorkspace);
+    h_dark.update_store(seed_rich_settings);
+    h_dark.park_pointer();
+    h_dark.capture_png(&out_dir.join("13b_dark_midnight_general.png"));
+
+    h_dark.update_store(|s| {
+        s.settings_tab = SettingsTab::ModelProviders;
+        s.resources_tab = ResourcesTab::Providers;
+        s.selected_provider_id = Some("anthropic".into());
+    });
+    h_dark.park_pointer();
+    h_dark.capture_png(&out_dir.join("13c_dark_midnight_models_providers.png"));
+
+    h_dark.update_store(|s| {
+        s.selected_provider_id = None;
+        s.credential_scan_modal_open = true;
+    });
+    h_dark.park_pointer();
+    h_dark.assert_contained_in("cred-modal-rescan", "cred-scan-modal", "13d midnight 14px");
+    h_dark.assert_contained_in("cred-modal-close-x", "cred-scan-modal", "13d midnight 14px");
+    h_dark.capture_png(&out_dir.join("13d_dark_midnight_credential_scan.png"));
+
+    h_dark.update_store(|s| {
+        s.credential_scan_modal_open = false;
+        s.settings_tab = SettingsTab::Modules;
+        s.modules_scope = ModuleScope::Global;
+        s.modules_expanded_id = Some("m11_multi_agent_orchestrator".into());
+    });
+    h_dark.park_pointer();
+    h_dark.capture_png(&out_dir.join("13e_dark_midnight_modules.png"));
+
+    // ==================== C. Classic Light Cross-Check (User's Reported Theme) ====================
+    let mut h_light = HeadlessHarness::launch(viewport, ThemePreference::Light, PresetId::IdleWorkspace);
+    h_light.update_store(seed_rich_settings);
+    h_light.update_store(|s| {
+        s.settings_tab = SettingsTab::ModelProviders;
+        s.resources_tab = ResourcesTab::Providers;
+    });
+    h_light.park_pointer();
+    h_light.capture_png(&out_dir.join("13f_classic_light_models_providers.png"));
+
+    h_light.update_store(|s| {
+        s.credential_scan_modal_open = true;
+    });
+    h_light.park_pointer();
+    h_light.assert_contained_in("cred-modal-rescan", "cred-scan-modal", "13g light 14px");
+    h_light.assert_contained_in("cred-modal-close-x", "cred-scan-modal", "13g light 14px");
+    h_light.capture_png(&out_dir.join("13g_classic_light_credential_scan.png"));
+
+    // Reproduce 18px font scale and assert right-side Refresh/Close stay strictly inside modal
+    h_light.update_store(|s| {
+        s.set_ui_font_size(18.0);
+    });
+    h_light.park_pointer();
+    h_light.assert_contained_in("cred-modal-rescan", "cred-scan-modal", "13h light 18px");
+    h_light.assert_contained_in("cred-modal-close-x", "cred-scan-modal", "13h light 18px");
+    h_light.capture_png(&out_dir.join("13h_classic_light_credential_scan_18px.png"));
 }

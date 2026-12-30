@@ -540,7 +540,7 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
         s.set_ui_font_size(16.0);
         s.set_code_font_size(13.0);
     });
-    ui.scroll(cx, "set-language-row", -480.0);
+    ui.scroll_settings_into_view(cx, "set-font-stepper", 100.0, 320.0);
 
     ui.assert_visible(cx, "set-font-stepper");
     ui.assert_visible(cx, "set-font-dec");
@@ -549,39 +549,27 @@ fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
 
     // 16 -> 14 via 2 dec clicks
     for _ in 0..2 {
+        ui.scroll_settings_into_view(cx, "set-font-dec", 80.0, 760.0);
         ui.click(cx, "set-font-dec");
     }
     assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 14.0).abs() < 0.01);
 
-    // 14 -> 20 via 6 inc clicks
+    // 14 -> 20 via 6 inc clicks (re-scroll as larger typography expands sections above)
     for _ in 0..6 {
+        ui.scroll_settings_into_view(cx, "set-font-inc", 80.0, 760.0);
         ui.click(cx, "set-font-inc");
     }
     assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 20.0).abs() < 0.01);
 
     // 20 -> 16 via 4 dec clicks
     for _ in 0..4 {
+        ui.scroll_settings_into_view(cx, "set-font-dec", 80.0, 760.0);
         ui.click(cx, "set-font-dec");
     }
     assert!((ui.store_read(cx, |s| s.config.font_size_ui) - 16.0).abs() < 0.01);
 
     // Scroll down to Code Font Size stepper and test 13 -> 12 -> 13
-    {
-        use gpui_kit::AppContext as _;
-        use gpui_kit::test::TestWindowExt as _;
-        cx.update_window(ui.handle.into(), |_, window, cx| {
-            window.scroll(
-                ElementId::Name("set-font-stepper".into()),
-                gpui_kit::ScrollDelta::Pixels(gpui_kit::Point::new(
-                    gpui_kit::px(0.0),
-                    gpui_kit::px(-500.0),
-                )),
-                cx,
-            );
-            window.render_frame(cx);
-        })
-        .expect("scroll settings down");
-    }
+    ui.scroll_settings_into_view(cx, "set-code-size-stepper", 100.0, 760.0);
     ui.assert_visible(cx, "set-code-size-stepper");
     ui.assert_horizontally_aligned(cx, "set-code-size-dec", "set-code-size-inc", 3.0);
     ui.click(cx, "set-code-size-dec");
@@ -2267,7 +2255,7 @@ fn ui_settings_code_theme_switcher_and_page_back(cx: &mut TestAppContext) {
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
     ui.assert_absent(cx, "hdr-page-back");
     ui.assert_visible(cx, "rail-mode-Workspace");
-    ui.scroll(cx, "set-language-row", -680.0);
+    ui.scroll_settings_into_view(cx, "set-code-theme-btn", 120.0, 720.0);
     ui.assert_visible(cx, "set-code-theme-btn");
 
     ui.click(cx, "set-code-theme-btn");
@@ -2405,7 +2393,7 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
         s.set_code_font_size(CODE_FONT_SIZE_DEFAULT);
     });
     ui.navigate_rail(cx, PrimaryMode::Settings);
-    ui.scroll(cx, "set-language-row", -320.0);
+    ui.scroll_settings_into_view(cx, "set-font-inc", 100.0, 760.0);
     ui.assert_visible(cx, "set-font-inc");
     ui.assert_absent(cx, "set-font-reset");
 
@@ -2421,7 +2409,7 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
     ui.assert_absent(cx, "set-font-reset");
 
     // Scroll down over Code & Markdown section -> step Code font size up -> verify persistence -> reset
-    ui.scroll(cx, "set-font-stepper", -560.0);
+    ui.scroll_settings_into_view(cx, "set-code-size-inc", 100.0, 760.0);
     ui.assert_visible(cx, "set-code-size-inc");
     ui.assert_absent(cx, "set-code-size-reset");
     ui.click(cx, "set-code-size-inc");
@@ -2701,8 +2689,7 @@ fn ui_code_font_reset_tooltip_matches_default_13_5(cx: &mut TestAppContext) {
 
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
     ui.navigate_rail(cx, PrimaryMode::Settings);
-    ui.scroll(cx, "set-language-row", -480.0);
-    ui.scroll(cx, "set-font-stepper", -500.0);
+    ui.scroll_settings_into_view(cx, "set-code-size-inc", 100.0, 760.0);
     ui.click(cx, "set-code-size-inc");
     ui.assert_visible(cx, "set-code-size-reset");
     ui.click(cx, "set-code-size-reset");
@@ -3487,6 +3474,40 @@ fn ui_mixed_latin_cjk_shaping_uses_independent_fonts_in_gpui_text_system() {
 }
 
 #[cfg(target_os = "linux")]
+fn scroll_headless_settings_into_view(
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+    target: &str,
+    min_top_y: f32,
+    max_bottom_y: f32,
+) {
+    use gpui_kit::{InputEvent as _, ScrollDelta, ScrollEvent, point, test::TestWindowExt as _};
+    let eid = ElementId::Name(target.to_owned().into());
+    for _ in 0..24 {
+        let b = window.find(eid.clone()).bounds();
+        let top = f32::from(b.top());
+        let bottom = f32::from(b.bottom());
+        if top >= min_top_y && bottom <= max_bottom_y {
+            return;
+        }
+        let delta = if bottom > max_bottom_y {
+            -((bottom - max_bottom_y).clamp(80.0, 260.0))
+        } else {
+            (min_top_y - top).clamp(80.0, 260.0)
+        };
+        window.dispatch_event(
+            ScrollEvent {
+                position: point(px(820.0), px(460.0)),
+                delta: ScrollDelta::Pixels(point(px(0.0), px(delta))),
+                ..Default::default()
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.render_frame(cx);
+    }
+}
+
 #[test]
 fn ui_font_picker_arrow_reveals_last_font_before_enter() {
     use gpui_kit::test::TestWindowExt as _;
@@ -3505,6 +3526,7 @@ fn ui_font_picker_arrow_reveals_last_font_before_enter() {
     cx.update_window(handle, |_, window, cx| {
         window.click("rail-mode-Settings", cx);
         window.render_frame(cx);
+        scroll_headless_settings_into_view(window, cx, "set-ui-latin-font-btn", 100.0, 620.0);
         window.click("set-ui-latin-font-btn", cx);
         window.render_frame(cx);
         window.click("set-font-picker-search", cx);
@@ -3549,6 +3571,7 @@ fn ui_font_picker_leaves_composition_keys_to_the_input_method() {
     cx.update_window(handle, |_, window, cx| {
         window.click("rail-mode-Settings", cx);
         window.render_frame(cx);
+        scroll_headless_settings_into_view(window, cx, "set-ui-cjk-font-btn", 100.0, 620.0);
         window.click("set-ui-cjk-font-btn", cx);
         window.render_frame(cx);
         window.click("set-font-picker-search", cx);
@@ -3638,6 +3661,10 @@ fn ui_typography_settings_modes_font_picker_preview_and_isolation() {
         cx.update(|cx| app_state.read(cx).store.config.ui_typography.mode),
         UiFontMode::Custom
     );
+    cx.update_window(handle, |_, window, cx| {
+        scroll_headless_settings_into_view(window, cx, "set-ui-latin-font-row", 100.0, 520.0);
+    })
+    .expect("scroll typography rows into view");
     assert!(find(&mut cx, "set-ui-latin-font-row").visible());
     assert!(find(&mut cx, "set-ui-cjk-font-row").visible());
     assert!(find(&mut cx, "set-font-stepper").visible());
@@ -3645,24 +3672,14 @@ fn ui_typography_settings_modes_font_picker_preview_and_isolation() {
 
     // Scroll down gently so Typography Preview is inside the scroll viewport
     cx.update_window(handle, |_, window, cx| {
-        window.scroll(
-            ElementId::Name("set-ui-latin-font-row".into()),
-            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(-360.0))),
-            cx,
-        );
-        window.render_frame(cx);
+        scroll_headless_settings_into_view(window, cx, "set-ui-font-preview", 100.0, 960.0);
     })
     .expect("scroll settings down");
     assert!(find(&mut cx, "set-ui-font-preview").visible());
 
     // Scroll back up so the Font Picker buttons are visible
     cx.update_window(handle, |_, window, cx| {
-        window.scroll(
-            ElementId::Name("set-ui-latin-font-row".into()),
-            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.0), px(360.0))),
-            cx,
-        );
-        window.render_frame(cx);
+        scroll_headless_settings_into_view(window, cx, "set-ui-latin-font-btn", 100.0, 520.0);
     })
     .expect("scroll settings back up");
 
@@ -6100,8 +6117,8 @@ fn ui_floating_popover_placement_and_auto_flip(cx: &mut TestAppContext) {
     ui.click(cx, "set-lang-zh");
     ui.assert_absent(cx, "set-lang-zh");
 
-    // Scroll so CJK Font is near the top and Code Theme is near the bottom of the 800px window
-    ui.scroll(cx, "set-language-row", -680.0);
+    // Scroll so CJK Font is near the top of the 800px window -> opens BELOW trigger
+    ui.scroll_settings_into_view(cx, "set-ui-cjk-font-btn", 80.0, 260.0);
     let cjk_trigger = ui.bounds(cx, "set-ui-cjk-font-btn");
     ui.click(cx, "set-ui-cjk-font-btn");
     ui.assert_visible(cx, "set-font-picker-search");
@@ -6113,7 +6130,8 @@ fn ui_floating_popover_placement_and_auto_flip(cx: &mut TestAppContext) {
     ui.click(cx, "set-font-picker-auto");
     ui.assert_absent(cx, "set-font-picker-search");
 
-    // Code Theme button is near the bottom of the 800px window -> 340px menu MUST auto-flip ABOVE!
+    // Scroll so Code Theme button is near the bottom of the 800px window -> 340px menu MUST auto-flip ABOVE!
+    ui.scroll_settings_into_view(cx, "set-code-theme-btn", 580.0, 760.0);
     let code_theme_trigger = ui.bounds(cx, "set-code-theme-btn");
     ui.click(cx, "set-code-theme-btn");
     ui.assert_visible(cx, "set-code-theme-auto");

@@ -13,7 +13,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
@@ -97,6 +97,9 @@ pub fn render_remote_ssh_modal(
     }
 
     let current_host_val = host_input.read(cx).value().trim().to_owned();
+    let has_host = !current_host_val.is_empty();
+    let is_connected = modal.remote_os.is_some() && !modal.current_path.is_empty();
+    let total_ssh_hosts = ssh_hosts.len();
     let dir_entries: Vec<_> = modal.entries.iter().filter(|e| e.is_dir).cloned().collect();
     let total_files = modal.entries.len().saturating_sub(dir_entries.len());
 
@@ -198,10 +201,10 @@ pub fn render_remote_ssh_modal(
                     let status = host_statuses
                         .get(&alias)
                         .or_else(|| host_statuses.get(&detail));
-                    let dot_color = match status {
-                        Some(RemoteHostStatus::Connected { .. }) => palette.success,
-                        Some(RemoteHostStatus::Error(_)) => palette.danger,
-                        _ => palette.border,
+                    let status_dot = match status {
+                        Some(RemoteHostStatus::Connected { .. }) => Some(palette.success),
+                        Some(RemoteHostStatus::Error(_)) => Some(palette.danger),
+                        _ => None,
                     };
                     let host_in = host_input.clone();
                     let st_pick = app_state.clone();
@@ -210,9 +213,10 @@ pub fn render_remote_ssh_modal(
                         .id(ElementId::Name(format!("rssh-host-{idx}").into()))
                         .w_full()
                         .min_w_0()
+                        .min_h(px(40.0))
                         .cursor_pointer()
                         .px_2p5()
-                        .py_2()
+                        .py_1p5()
                         .rounded(px(7.0))
                         .gap_2()
                         .items_center()
@@ -237,13 +241,15 @@ pub fn render_remote_ssh_modal(
                                 cx.notify();
                             });
                         })
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .size(px(7.0))
-                                .rounded_full()
-                                .bg(dot_color),
-                        )
+                        .when_some(status_dot, |row, dot| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .size(px(6.0))
+                                    .rounded_full()
+                                    .bg(dot),
+                            )
+                        })
                         .child(
                             v_flex()
                                 .flex_1()
@@ -278,7 +284,23 @@ pub fn render_remote_ssh_modal(
                                 }),
                         )
                 })),
-        );
+        )
+        .when(total_ssh_hosts > 8, |rail| {
+            rail.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.text_muted)
+                    .child(match locale {
+                        Locale::ZhCn => format!("共 {total_ssh_hosts} 台主机 · 滚动查看更多"),
+                        Locale::EnUs => format!("{total_ssh_hosts} hosts · Scroll for more"),
+                    }),
+            )
+        });
 
     // Right pane: Host bar + Path toolbar + Actionable Error + Directory explorer
     let right_pane = v_flex()
@@ -324,13 +346,20 @@ pub fn render_remote_ssh_modal(
                                     "remote-ssh-connect-btn",
                                     if modal.loading {
                                         tr(locale, "Connecting…", "连接中…")
+                                    } else if is_connected {
+                                        tr(locale, "Reconnect", "重新连接")
                                     } else {
                                         tr(locale, "Connect", "连接")
                                     },
-                                    ControlTone::Primary,
+                                    if is_connected {
+                                        ControlTone::Secondary
+                                    } else {
+                                        ControlTone::Primary
+                                    },
                                     ControlSize::Default,
                                     palette,
                                 )
+                                .disabled(!has_host || modal.loading)
                                 .on_click(move |_, _, cx| {
                                     let host = host_for_conn.read(cx).value().to_string();
                                     let path = path_for_conn.read(cx).value().to_string();
@@ -389,6 +418,7 @@ pub fn render_remote_ssh_modal(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .disabled(!is_connected || modal.loading)
                                 .tooltip(tr(locale, "Parent directory", "上级目录"))
                                 .on_click(move |_, window, cx| {
                                     let host = host_for_up.read(cx).value().to_string();
@@ -413,7 +443,7 @@ pub fn render_remote_ssh_modal(
                                 .flex_1()
                                 .min_w_0()
                                 .child(with_input_edit_context_menu(
-                                    Input::new(&path_input).small(),
+                                    Input::new(&path_input).small().disabled(!has_host),
                                     &path_input,
                                     app_state,
                                 )),
@@ -426,6 +456,7 @@ pub fn render_remote_ssh_modal(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .disabled(!is_connected || modal.loading)
                                 .tooltip(tr(locale, "Refresh folder", "刷新目录"))
                                 .on_click(move |_, _, cx| {
                                     let host = host_for_ref.read(cx).value().to_string();
@@ -684,7 +715,23 @@ pub fn render_remote_ssh_modal(
                                 .text_color(palette.text_muted),
                         )
                 })),
-        );
+        )
+        .when(total_ssh_hosts > 8, |rail| {
+            rail.child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(palette.border_subtle)
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.text_muted)
+                    .child(match locale {
+                        Locale::ZhCn => format!("共 {total_ssh_hosts} 台主机 · 滚动查看更多"),
+                        Locale::EnUs => format!("{total_ssh_hosts} hosts · Scroll for more"),
+                    }),
+            )
+        });
 
     let modal_card = style_dialog_panel(
         v_flex()
@@ -808,8 +855,8 @@ pub fn render_remote_ssh_modal(
                                     .text_color(palette.text_muted)
                                     .child(tr(
                                         locale,
-                                        "Zero API keys stored on remote server",
-                                        "远端服务器零 API 密钥落盘",
+                                        "API keys stay on this machine only",
+                                        "API 密钥仅保留在本机，不写入远端",
                                     )),
                             ),
                     ),
@@ -838,10 +885,15 @@ pub fn render_remote_ssh_modal(
                         action_button(
                             "remote-ssh-open-project-btn",
                             tr(locale, "Open Remote Project", "打开远程项目"),
-                            ControlTone::Primary,
+                            if is_connected {
+                                ControlTone::Primary
+                            } else {
+                                ControlTone::Secondary
+                            },
                             ControlSize::Default,
                             palette,
                         )
+                        .disabled(!is_connected || modal.loading)
                         .on_click(move |_, _, cx| {
                             let host = host_for_open.read(cx).value().to_string();
                             let path_typed = path_for_open.read(cx).value().to_string();

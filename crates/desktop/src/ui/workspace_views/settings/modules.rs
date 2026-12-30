@@ -266,11 +266,11 @@ pub(super) fn render_settings_modules_tab(
                 .flex_wrap()
                 .child(
                     v_flex().flex_1().min_w_0().child(flat_section_heading(
-                        tr(locale, "Hot-Plug Modules", "热插拔模块"),
+                        tr(locale, "Modules", "模块"),
                         Some(tr(
                             locale,
-                            "Configure M01–M18 plugins and per-module capability options with Global → Project → Session inheritance. Select any module to open its configurator.",
-                            "按全局 → 项目 → 会话三层继承管理 M01–M18 模块与能力参数；点击任意模块展开右侧配置面板，项目层自动同步至 .qioqio/profile.toml。",
+                            "Manage M01–M18 modules with Global → Project → Session inheritance. Select a module to inspect or tune options.",
+                            "按全局 → 项目 → 会话三层继承管理 M01–M18 模块；点击任意模块可在右侧面板调整参数。",
                         )),
                         palette,
                     )),
@@ -648,7 +648,7 @@ pub(super) fn render_settings_modules_tab(
                             .child(tr(
                                 locale,
                                 "Create or select a thread first to configure session-scoped module overrides.",
-                                "请先新建或选择一个对话，再为该会话单独配置热插拔模块。",
+                                "请先新建或选择一个对话，再为该会话单独覆盖模块配置。",
                             )),
                     ),
             )
@@ -782,13 +782,13 @@ pub(super) fn render_settings_modules_tab(
                     settings_group_card(palette).child(setting_toggle_row(
                         tr(
                             locale,
-                            "Adaptive Harness routing (M6)",
-                            "自适应 Harness 路由 (M6)",
+                            "Adaptive plugin loading",
+                            "智能精简插件加载",
                         ),
                         tr(
                             locale,
-                            "Defers heavy hook plugins on lightweight read-only prompts while keeping security guards and KV-cache prefixes intact.",
-                            "在轻量只读提示词下延后加载重型钩子插件，同时完整保留安全校验与 KV 缓存前缀。",
+                            "Skips heavy plugin hooks on lightweight read-only prompts while keeping safety guards and KV-cache prefixes intact.",
+                            "在轻量只读提问时跳过重型插件钩子以提升响应速度，同时完整保留安全校验与缓存前缀。",
                         ),
                         "set-modules-adaptive-routing",
                         adaptive_routing,

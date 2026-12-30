@@ -1,5 +1,5 @@
 use super::super::*;
-use crate::domain::{ModuleKvImpact, ModuleScope, ResolvedModuleState};
+use crate::domain::{ModuleScope, ResolvedModuleState};
 
 #[must_use]
 pub(crate) fn module_icon(module_id: &str) -> LucideIcon {
@@ -160,19 +160,6 @@ pub(crate) fn render_module_row(
                                 })
                                 .child(spec.title_for(locale)),
                         )
-                        .when(spec.kv_impact == ModuleKvImpact::ResetPrefix, |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(pal.bg_row_hover)
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .child(tr(locale, "Prefix", "重建前缀")),
-                            )
-                        })
                         .when(is_safety_off, |row| {
                             row.child(
                                 div()
@@ -302,37 +289,23 @@ pub(crate) fn render_module_row(
         .flex_shrink_0()
         .items_center()
         .gap_2()
-        .child(
-            div()
-                .id(ElementId::Name(format!("{id_prefix}-prov-{mod_id}").into()))
-                .px_2()
-                .py(px(2.0))
-                .rounded_md()
-                .bg(if is_local_override {
-                    pal.accent_soft
-                } else {
-                    gpui_kit::transparent_black()
-                })
-                .border_1()
-                .border_color(if is_local_override {
-                    pal.accent.opacity(0.28)
-                } else {
-                    pal.border_subtle
-                })
-                .text_size(pal.fonts.micro)
-                .font_weight(if is_local_override {
-                    gpui_kit::FontWeight::MEDIUM
-                } else {
-                    gpui_kit::FontWeight::NORMAL
-                })
-                .text_color(if is_local_override {
-                    pal.accent
-                } else {
-                    pal.text_muted
-                })
-                .child(provenance_label)
-                .test_support(),
-        )
+        .when(is_local_override, |row| {
+            row.child(
+                div()
+                    .id(ElementId::Name(format!("{id_prefix}-prov-{mod_id}").into()))
+                    .px_2()
+                    .py(px(2.0))
+                    .rounded_md()
+                    .bg(pal.accent_soft)
+                    .border_1()
+                    .border_color(pal.accent.opacity(0.28))
+                    .text_size(pal.fonts.micro)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(pal.accent)
+                    .child(provenance_label)
+                    .test_support(),
+            )
+        })
         .child(reset_slot)
         .child(
             div()

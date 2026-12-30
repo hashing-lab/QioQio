@@ -22,7 +22,8 @@ use crate::state::AppState;
 use crate::state::remote_workspace::DesktopRemoteHubHandle;
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, ControlTone, action_button, icon_button, style_surface_card,
+    ControlSize, ControlTone, action_button, icon_button, status_label, style_dialog_panel,
+    style_flat_section, style_surface_card,
 };
 use crate::ui::motion;
 use crate::ui::qr_code::{encode_qr_code, render_qr_code};
@@ -91,6 +92,68 @@ fn remote_status_meta(
     }
 }
 
+/// Shared flat open-scope summary displayed BEFORE enabling Remote Access in both
+/// the Workspace modal and the Network settings section.
+fn render_remote_open_scope_summary(
+    store: &crate::state::DesktopStore,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> impl IntoElement {
+    let open_projects = store.projects.iter().filter(|p| !p.is_remote()).count();
+    let extra_roots = store.config.remote_hub.allowed_browse_roots.len();
+    let scope_line = match locale {
+        Locale::ZhCn => {
+            if extra_roots > 0 {
+                format!(
+                    "开放范围：当前 {open_projects} 个已打开本地项目 + {extra_roots} 个附加授权文件夹。"
+                )
+            } else {
+                format!("开放范围：当前 {open_projects} 个已打开本地项目（可在下方高级设置中调整目录）。")
+            }
+        }
+        Locale::EnUs => {
+            if extra_roots > 0 {
+                format!(
+                    "Exposed scope: {open_projects} open local project(s) + {extra_roots} extra folder(s)."
+                )
+            } else {
+                format!(
+                    "Exposed scope: {open_projects} open local project(s) (adjustable in Advanced Settings below)."
+                )
+            }
+        }
+    };
+    let safety_line = tr(
+        locale,
+        "Every new device must match a 6-digit code and be approved on this screen; click Turn Off anytime to disconnect immediately.",
+        "每台新设备均需核对 6 位确认码并在本机点击允许后才可访问；可随时点击「关闭远程」立即断开。",
+    );
+
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .px_3()
+        .py_2p5()
+        .gap_1()
+        .rounded_lg()
+        .bg(palette.bg_sidebar)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .text_size(palette.fonts.xs)
+                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .text_color(palette.text_primary)
+                .child(scope_line),
+        )
+        .child(
+            div()
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_muted)
+                .child(safety_line),
+        )
+}
+
 /// Renders the floating Remote Access modal dialog over the current workspace.
 pub fn render_remote_access_modal(
     app_state: &Entity<AppState>,
@@ -103,7 +166,7 @@ pub fn render_remote_access_modal(
     let hub = store.desktop_remote_hub.clone();
     let is_live = hub.is_some();
     let pal = *palette;
-    let (status_summary, status_fg, status_bg) = remote_status_meta(hub.as_ref(), locale, palette);
+    let (status_summary, status_fg, _status_bg) = remote_status_meta(hub.as_ref(), locale, palette);
 
     let st_backdrop = app_state.clone();
     let st_close_x = app_state.clone();
@@ -124,18 +187,16 @@ pub fn render_remote_access_modal(
             });
         })
         .child(motion::animate_modal_card(
-            v_flex()
-                .id("remote-access-modal-dialog")
-                .w(px(600.0))
-                .max_w(px(640.0))
-                .max_h(px(660.0))
-                .rounded_2xl()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_click(|_, _, cx| cx.stop_propagation())
+            style_dialog_panel(
+                v_flex()
+                    .id("remote-access-modal-dialog")
+                    .w(px(580.0))
+                    .max_w(px(620.0))
+                    .max_h(px(660.0))
+                    .overflow_hidden()
+                    .on_click(|_, _, cx| cx.stop_propagation()),
+                &pal,
+            )
                 // Header
                 .child(
                     h_flex()
@@ -151,46 +212,18 @@ pub fn render_remote_access_modal(
                                 .items_center()
                                 .gap_2()
                                 .child(
-                                    Icon::new(LucideIcon::Smartphone)
-                                        .size(pal.icon(16.0))
-                                        .text_color(if is_live {
-                                            pal.accent
-                                        } else {
-                                            pal.text_secondary
-                                        }),
-                                )
-                                .child(
                                     div()
-                                        .text_size(pal.fonts.sm)
+                                        .text_size(pal.fonts.body)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(pal.text_primary)
                                         .child(tr(locale, "Remote Access", "远程访问")),
                                 )
-                                .when(is_live, |row| {
-                                    row.child(
-                                        h_flex()
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .gap_1()
-                                            .px_2()
-                                            .py(px(1.5))
-                                            .rounded_full()
-                                            .bg(status_bg)
-                                            .child(
-                                                div()
-                                                    .size(px(6.0))
-                                                    .rounded_full()
-                                                    .bg(status_fg),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(pal.fonts.micro)
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(status_fg)
-                                                    .child(status_summary),
-                                            ),
-                                    )
-                                }),
+                                .child(status_label(
+                                    status_summary,
+                                    if is_live { pal.text_secondary } else { pal.text_muted },
+                                    status_fg,
+                                    palette,
+                                )),
                         )
                         .child(
                             h_flex()
@@ -228,7 +261,7 @@ pub fn render_remote_access_modal(
                                 ),
                         ),
                 )
-                // Scrollable Body
+                // Scrollable Body (flat, zero nested cards)
                 .child(
                     v_flex()
                         .id("remote-access-modal-body")
@@ -242,52 +275,35 @@ pub fn render_remote_access_modal(
                             body.child(
                                 v_flex()
                                     .w_full()
-                                    .py_6()
-                                    .px_4()
-                                    .items_center()
                                     .gap_3()
-                                    .map(|s| style_surface_card(s, palette))
                                     .child(
-                                        div()
-                                            .size(px(48.0))
-                                            .rounded_2xl()
-                                            .bg(pal.accent_soft)
-                                            .border_1()
-                                            .border_color(pal.accent.opacity(0.28))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
+                                        v_flex()
+                                            .gap_1()
                                             .child(
-                                                Icon::new(LucideIcon::Smartphone)
-                                                    .size(pal.icon(22.0))
-                                                    .text_color(pal.accent),
+                                                div()
+                                                    .text_size(pal.fonts.sm)
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(pal.text_primary)
+                                                    .child(tr(
+                                                        locale,
+                                                        "Allow your phone or browser to access this machine",
+                                                        "允许手机或浏览器访问本机工作区",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(pal.fonts.xs)
+                                                    .text_color(pal.text_muted)
+                                                    .child(tr(
+                                                        locale,
+                                                        "Connect over an encrypted channel to continue threads and inspect workspaces remotely.",
+                                                        "开启后可通过手机或浏览器加密访问本机工作区，继续对话或查看任务状态。",
+                                                    )),
                                             ),
                                     )
+                                    .child(render_remote_open_scope_summary(store, locale, palette))
                                     .child(
-                                        div()
-                                            .text_size(pal.fonts.sm)
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .text_color(pal.text_primary)
-                                            .child(tr(
-                                                locale,
-                                                "Continue from your phone or browser",
-                                                "用手机或浏览器随时继续你的工作",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .max_w(px(400.0))
-                                            .text_center()
-                                            .text_size(pal.fonts.xs)
-                                            .text_color(pal.text_muted)
-                                            .child(tr(
-                                                locale,
-                                                "Privately encrypted from end to end, automatically choosing the fastest route wherever you are.",
-                                                "全程加密传输，无论在家还是外出，都会自动为你选择最快的连接线路。",
-                                            )),
-                                    )
-                                    .child(
-                                        div().pt_1().child(
+                                        h_flex().pt_0p5().child(
                                             action_button(
                                                 "remote-modal-start",
                                                 tr(locale, "Enable Remote Access", "开启远程访问"),
@@ -325,7 +341,7 @@ pub fn render_remote_access_modal(
         ))
 }
 
-/// Renders the unified Remote Access section (used in Settings).
+/// Renders the unified Remote Access section (used in Settings → Network).
 pub(super) fn render_remote_hub_settings_section(
     app_state: &Entity<AppState>,
     relay_url_in: Option<&Entity<InputState>>,
@@ -336,114 +352,65 @@ pub(super) fn render_remote_hub_settings_section(
     let locale = store.active_locale();
     let hub = store.desktop_remote_hub.clone();
     let is_live = hub.is_some();
+    let gw_disconnected = store.live_runtime_status.is_none();
 
     let st_toggle = app_state.clone();
-    let (status_summary, status_fg, status_bg) = remote_status_meta(hub.as_ref(), locale, palette);
+    let (status_summary, status_fg, _status_bg) = remote_status_meta(hub.as_ref(), locale, palette);
 
     v_flex()
         .w_full()
         .min_w_0()
-        .gap_4()
-        // 1. Compact Master Status Card
+        .py_3p5()
+        .gap_3p5()
+        // 1. Flat Inbound Header Row (matches Network page style_flat_section)
         .child(
             h_flex()
                 .w_full()
                 .min_w_0()
-                .p_4()
                 .justify_between()
                 .items_center()
                 .gap_3()
-                .map(|s| style_surface_card(s, palette))
                 .child(
-                    h_flex()
+                    v_flex()
                         .flex_1()
                         .min_w_0()
-                        .items_center()
-                        .gap_3()
+                        .gap_0p5()
                         .child(
-                            div()
-                                .size(px(38.0))
-                                .flex_shrink_0()
-                                .rounded_xl()
-                                .bg(if is_live {
-                                    palette.accent_soft
-                                } else {
-                                    palette.bg_sidebar
-                                })
-                                .border_1()
-                                .border_color(if is_live {
-                                    palette.accent.opacity(0.28)
-                                } else {
-                                    palette.border_subtle
-                                })
-                                .flex()
+                            h_flex()
                                 .items_center()
-                                .justify_center()
-                                .child(
-                                    Icon::new(LucideIcon::Smartphone)
-                                        .size(palette.icon(18.0))
-                                        .text_color(if is_live {
-                                            palette.accent
-                                        } else {
-                                            palette.text_secondary
-                                        }),
-                                ),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(palette.fonts.sm)
-                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                .text_color(palette.text_primary)
-                                                .child(tr(
-                                                    locale,
-                                                    "Remote Access",
-                                                    "远程访问",
-                                                )),
-                                        )
-                                        .child(
-                                            h_flex()
-                                                .flex_shrink_0()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_2()
-                                                .py(px(1.5))
-                                                .rounded_full()
-                                                .bg(status_bg)
-                                                .child(
-                                                    div()
-                                                        .size(px(6.0))
-                                                        .rounded_full()
-                                                        .bg(status_fg),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.micro)
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(status_fg)
-                                                        .child(status_summary),
-                                                ),
-                                        ),
-                                )
+                                .gap_2()
                                 .child(
                                     div()
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.text_muted)
+                                        .truncate()
+                                        .text_size(palette.fs(13.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
                                         .child(tr(
                                             locale,
-                                            "Continue on your phone or browser from anywhere. Privately encrypted with automatic best-route connection.",
-                                            "用手机或浏览器随时继续你的工作，全程加密，自动选择最快线路。",
+                                            "Allow Other Devices to Access This Machine (Remote Access)",
+                                            "允许其他设备访问本机（远程访问）",
                                         )),
-                                ),
+                                )
+                                .child(status_label(
+                                    status_summary,
+                                    if is_live {
+                                        palette.text_secondary
+                                    } else {
+                                        palette.text_muted
+                                    },
+                                    status_fg,
+                                    palette,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_muted)
+                                .child(tr(
+                                    locale,
+                                    "Inbound encrypted access from your phone or browser. Each new device requires approval.",
+                                    "开启入站远程访问后，可通过手机或浏览器加密连接本机工作区；每台新设备均需审批。",
+                                )),
                         ),
                 )
                 .child(div().flex_shrink_0().child(if is_live {
@@ -461,7 +428,11 @@ pub(super) fn render_remote_hub_settings_section(
                     action_button(
                         "set-remote-hub-start",
                         tr(locale, "Enable Remote Access", "开启远程访问"),
-                        ControlTone::Primary,
+                        if gw_disconnected {
+                            ControlTone::Secondary
+                        } else {
+                            ControlTone::Primary
+                        },
                         ControlSize::Default,
                         palette,
                     )
@@ -473,7 +444,11 @@ pub(super) fn render_remote_hub_settings_section(
                     })
                 })),
         )
-        // 2. Hero Pairing / Instant Approval Card (only when live)
+        // Open scope summary visible BEFORE enabling
+        .when(!is_live, |col| {
+            col.child(render_remote_open_scope_summary(store, locale, palette))
+        })
+        // 2. Hero Pairing / Instant Approval (only when live)
         .when_some(hub.as_ref(), |col, hub_handle| {
             col.child(render_pairing_hero_card(
                 app_state,
@@ -482,7 +457,7 @@ pub(super) fn render_remote_hub_settings_section(
                 palette,
             ))
         })
-        // 3. Connected Devices (Admin by default, clean list)
+        // 3. Connected Devices
         .when_some(hub.as_ref(), |col, hub_handle| {
             col.child(render_devices_card(
                 app_state,
@@ -491,8 +466,14 @@ pub(super) fn render_remote_hub_settings_section(
                 palette,
             ))
         })
-        // 4. Collapsed Advanced Settings (folders + optional custom server address)
-        .child(render_advanced_card(app_state, relay_url_in, palette, cx))
+        // 4. Collapsed Advanced Settings (flat hairline section)
+        .child(style_flat_section(
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .child(render_advanced_card(app_state, relay_url_in, palette, cx)),
+            palette,
+        ))
 }
 
 fn render_pairing_hero_card(
@@ -690,7 +671,7 @@ fn render_pairing_hero_card(
                                 .size(palette.icon(12.0))
                                 .text_color(palette.accent),
                         )
-                        .child(tr(locale, "Encrypted · Auto fastest route", "全程加密 · 自动优选线路")),
+                        .child(tr(locale, "End-to-end encrypted", "全程加密传输")),
                 ),
         )
         .child(
@@ -751,8 +732,8 @@ fn render_pairing_hero_card(
                         .text_color(palette.text_secondary)
                         .child(tr(
                             locale,
-                            "Scan with your phone camera, or open directly in a browser. Works anywhere — automatically uses direct connection when possible.",
-                            "用手机相机或微信扫一扫左侧二维码，也可直接在浏览器中打开；无论在家还是外出，都会自动为你选择最快线路。",
+                            "Scan with your phone camera, or open directly in a browser over an encrypted connection.",
+                            "用手机相机扫码，或直接在浏览器中打开加密连接。",
                         )),
                 )
                 .child(

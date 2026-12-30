@@ -17,7 +17,7 @@ use crate::infra::config::DEFAULT_PUBLIC_REMOTE_URL;
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::with_input_edit_context_menu;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, style_surface_card};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, style_flat_section};
 
 pub(super) fn render_devices_card(
     app_state: &Entity<AppState>,
@@ -30,9 +30,9 @@ pub(super) fn render_devices_card(
     v_flex()
         .w_full()
         .min_w_0()
-        .p_4()
+        .pt_3p5()
         .gap_2p5()
-        .map(|s| style_surface_card(s, palette))
+        .map(|s| style_flat_section(s, palette))
         .child(
             h_flex()
                 .w_full()
@@ -164,10 +164,9 @@ pub(super) fn render_advanced_card(
     v_flex()
         .w_full()
         .min_w_0()
-        .px_4()
-        .py_3()
+        .pt_3()
         .gap_3()
-        .map(|s| style_surface_card(s, palette))
+        .map(|s| style_flat_section(s, palette))
         .child(
             h_flex()
                 .id("remote-hub-adv-toggle")

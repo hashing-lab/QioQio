@@ -31,12 +31,23 @@ pub(super) fn render_web_viewer_settings_section(
     let st_clear = app_state.clone();
     let clear_flag_btn = clear_flag.cloned();
 
-    let detected_hint = match detected_chromium {
-        Some(path) => path.display().to_string(),
-        None => tr(
+    let detected_hint = match (&web_cfg.custom_browser_path, detected_chromium) {
+        (Some(_), _) => tr(
             locale,
-            "No local Chromium found (falls back to Static Reader on Linux)",
-            "未检测到本地 Chromium（Linux 将回退静态阅读器）",
+            "Using custom Chromium executable path.",
+            "正在使用自定义 Chromium 路径。",
+        )
+        .to_owned(),
+        (None, Some(_)) => tr(
+            locale,
+            "Auto-detected local Chromium when empty.",
+            "留空时自动探测本地 Chromium。",
+        )
+        .to_owned(),
+        (None, None) => tr(
+            locale,
+            "No local Chromium found (falls back to Static Reader on Linux).",
+            "未检测到本地 Chromium（Linux 将回退静态阅读器）。",
         )
         .to_owned(),
     };
@@ -212,7 +223,7 @@ pub(super) fn render_web_viewer_settings_section(
                             )
                         }),
                 )
-                // Row 3: Default incognito + clear data
+                // Row 3: Default incognito (standard right-aligned toggle row)
                 .child(
                     h_flex()
                         .w_full()
@@ -221,12 +232,13 @@ pub(super) fn render_web_viewer_settings_section(
                         .gap_3()
                         .justify_between()
                         .items_center()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
                         .child(
-                            h_flex()
+                            v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .gap_3()
-                                .items_center()
+                                .gap_0p5()
                                 .child(
                                     div()
                                         .text_size(palette.fs(13.5))
@@ -239,16 +251,59 @@ pub(super) fn render_web_viewer_settings_section(
                                         )),
                                 )
                                 .child(
-                                    Switch::new("web-settings-incognito")
-                                        .checked(web_cfg.default_incognito)
-                                        .on_click(move |v, _, cx| {
-                                            st_incog.update(cx, |s, cx| {
-                                                s.store.config.web_viewer.default_incognito = *v;
-                                                s.store.sync_web_viewer_settings();
-                                                let _ = s.store.config.save(&s.store.config_path);
-                                                cx.notify();
-                                            });
-                                        }),
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Open new right-dock web preview tabs without persisted cookies.",
+                                            "在右栏新建网页预览标签时不保留登录态与 Cookie。",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            Switch::new("web-settings-incognito")
+                                .checked(web_cfg.default_incognito)
+                                .on_click(move |v, _, cx| {
+                                    st_incog.update(cx, |s, cx| {
+                                        s.store.config.web_viewer.default_incognito = *v;
+                                        s.store.sync_web_viewer_settings();
+                                        let _ = s.store.config.save(&s.store.config_path);
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
+                )
+                // Row 4: Site data management (separated from incognito toggle)
+                .child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .py_2p5()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(locale, "Site Data", "站点数据")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(tr(
+                                            locale,
+                                            "Clear cookies, local storage, and cache stored by the embedded web preview.",
+                                            "清除内嵌网页浏览器保存的 Cookie、本地存储与缓存。",
+                                        )),
                                 ),
                         )
                         .child(

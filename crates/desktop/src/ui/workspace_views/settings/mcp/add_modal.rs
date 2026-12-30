@@ -7,6 +7,7 @@ use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use qioqio_profiles::capabilities::{CapabilityScope, ConflictPolicy, McpTransportKind};
 
+use super::friendly_mcp_transport;
 use super::super::super::*;
 use crate::state::{ACP_TARGET_AGENT_OPTIONS, McpAddModalState, McpAddTab};
 use crate::ui::controls::{style_dialog_panel, style_surface_card};
@@ -190,13 +191,12 @@ pub fn render_mcp_add_modal(
         vec![
             SegmentedOption {
                 id: "mcp-add-scope-global".into(),
-                label: tr(locale, "Global ($QIOQIO_HOME/mcp.json)", "全局（$QIOQIO_HOME/mcp.json）")
-                    .into(),
+                label: tr(locale, "Global Config", "全局配置").into(),
                 icon: None,
             },
             SegmentedOption {
                 id: "mcp-add-scope-project".into(),
-                label: tr(locale, "Project (.mcp.json)", "当前项目（.mcp.json）").into(),
+                label: tr(locale, "Project (.mcp.json)", "当前项目 (.mcp.json)").into(),
                 icon: None,
             },
         ],
@@ -236,12 +236,12 @@ pub fn render_mcp_add_modal(
             },
             SegmentedOption {
                 id: "mcp-add-tr-http".into(),
-                label: "streamable_http".into(),
+                label: "Streamable HTTP".into(),
                 icon: None,
             },
             SegmentedOption {
                 id: "mcp-add-tr-sse".into(),
-                label: "sse".into(),
+                label: "SSE".into(),
                 icon: None,
             },
         ],
@@ -324,6 +324,19 @@ pub fn render_mcp_add_modal(
     let env_read = env_ta.clone();
     let headers_read = headers_ta.clone();
 
+    let has_advanced_values = !draft.cwd.trim().is_empty()
+        || !draft.tool_prefix.trim().is_empty()
+        || !draft.note.trim().is_empty()
+        || draft.deferred
+        || !draft.target_agents.is_empty();
+    let adv_open_state = window.use_keyed_state(
+        ElementId::Name(format!("{key_prefix}-adv-open").into()),
+        cx,
+        |_, _| has_advanced_values,
+    );
+    let adv_open = *adv_open_state.read(cx);
+    let adv_open_toggle = adv_open_state.clone();
+
     let max_body_h = (f32::from(window.viewport_size().height) - 230.0).clamp(280.0, 580.0);
 
     div()
@@ -392,8 +405,21 @@ pub fn render_mcp_add_modal(
                         .px_5()
                         .py_4()
                         .gap_3p5()
-                        .children(tab_bar)
-                        .child(scope_control)
+                        .when_some(tab_bar, |col, bar| {
+                            col.child(h_flex().items_center().child(bar))
+                        })
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.text_secondary)
+                                        .child(tr(locale, "Save to", "写入位置")),
+                                )
+                                .child(scope_control),
+                        )
                         .child(match draft.tab {
                             McpAddTab::Form => v_flex()
                                 .w_full()
@@ -479,25 +505,10 @@ pub fn render_mcp_add_modal(
                                                 div()
                                                     .text_size(palette.fonts.xs)
                                                     .text_color(palette.text_secondary)
-                                                    .child(tr(locale, "Working Directory", "工作目录（可选）")),
-                                            )
-                                            .child(with_input_edit_context_menu(
-                                                Input::new(&cwd_in).small(),
-                                                &cwd_in,
-                                                app_state,
-                                            )),
-                                    )
-                                    .child(
-                                        v_flex()
-                                            .gap_1()
-                                            .child(
-                                                div()
-                                                    .text_size(palette.fonts.xs)
-                                                    .text_color(palette.text_secondary)
                                                     .child(tr(
                                                         locale,
-                                                        "Env Secrets (KEY=VALUE per line, saved to 0600 mcp-secrets.json)",
-                                                        "环境变量与凭据（每行 KEY=VALUE，值隔离存至 0600 mcp-secrets.json）",
+                                                        "Env Secrets (KEY=VALUE per line, stored locally only)",
+                                                        "环境变量与凭据（每行 KEY=VALUE，仅存于本机私有存储）",
                                                     )),
                                             )
                                             .child(Textarea::new(&env_ta).small()),
@@ -528,148 +539,197 @@ pub fn render_mcp_add_modal(
                                                     .text_color(palette.text_secondary)
                                                     .child(tr(
                                                         locale,
-                                                        "HTTP Headers (Header: Value per line, saved to 0600 mcp-secrets.json)",
-                                                        "HTTP Headers（每行 Header: Value，隔离存至 0600 mcp-secrets.json）",
+                                                        "HTTP Headers (Header: Value per line, stored locally only)",
+                                                        "HTTP Headers（每行 Header: Value，仅存于本机私有存储）",
                                                     )),
                                             )
                                             .child(Textarea::new(&headers_ta).small()),
                                     )
                                 })
-                                // Advanced options (toolPrefix, deferred, note)
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .gap_3()
-                                        .items_end()
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_secondary)
-                                                        .child(tr(locale, "Tool Prefix", "工具名前缀（可选）")),
-                                                )
-                                                .child(with_input_edit_context_menu(
-                                                    Input::new(&prefix_in).small(),
-                                                    &prefix_in,
-                                                    app_state,
-                                                )),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_secondary)
-                                                        .child(tr(locale, "Note", "备注")),
-                                                )
-                                                .child(with_input_edit_context_menu(
-                                                    Input::new(&note_in).small(),
-                                                    &note_in,
-                                                    app_state,
-                                                )),
-                                        ),
-                                )
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(palette.text_secondary)
-                                                .child(tr(
-                                                    locale,
-                                                    "Defer tool schemas (discover on demand via tool_search)",
-                                                    "延迟加载工具 Schema（按需通过 tool_search 发现以节省上下文）",
-                                                )),
-                                        )
-                                        .child(
-                                            Switch::new("mcp-add-deferred")
-                                                .checked(draft.deferred)
-                                                .small()
-                                                .on_click(move |checked, _, cx| {
-                                                    st_deferred.update(cx, |s, cx| {
-                                                        if let Some(m) = s
-                                                            .store
-                                                            .capabilities_ui
-                                                            .mcp_add_modal
-                                                            .as_mut()
-                                                        {
-                                                            m.deferred = *checked;
-                                                        }
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                        ),
-                                )
-                                // Opt-in ACP Target Agents
+                                // Collapsible Advanced options (cwd, toolPrefix, note, deferred, ACP passthrough)
                                 .child(
                                     v_flex()
-                                        .gap_1p5()
+                                        .w_full()
+                                        .pt_2()
+                                        .gap_2p5()
+                                        .map(|s| crate::ui::controls::style_flat_section(s, palette))
                                         .child(
-                                            div()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(palette.text_secondary)
-                                                .child(tr(
+                                            action_button(
+                                                "mcp-add-adv-toggle",
+                                                tr(
                                                     locale,
-                                                    "Also forward to ACP agents (session/new mcpServers)",
-                                                    "同时透传给外部 ACP Agent（仅通过协议透传，不改写外部配置）",
-                                                )),
+                                                    "Advanced Options",
+                                                    "高级选项（工作目录 / 前缀 / 延迟加载 / ACP 透传）",
+                                                ),
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .icon(Icon::new(if adv_open {
+                                                LucideIcon::ChevronDown
+                                            } else {
+                                                LucideIcon::ChevronRight
+                                            }))
+                                            .on_click(move |_, _, cx| {
+                                                adv_open_toggle.update(cx, |open, cx| {
+                                                    *open = !*open;
+                                                    cx.notify();
+                                                });
+                                            }),
                                         )
-                                        .child(h_flex().flex_wrap().gap_3().children(
-                                            ACP_TARGET_AGENT_OPTIONS.iter().map(|(id, label)| {
-                                                let checked = draft
-                                                    .target_agents
-                                                    .iter()
-                                                    .any(|a| a == id || a == "*");
-                                                let aid = (*id).to_owned();
-                                                let st_ag = app_state.clone();
+                                        .when(adv_open, |adv| {
+                                            adv.when(draft.transport == McpTransportKind::Stdio, |c| {
+                                                c.child(
+                                                    v_flex()
+                                                        .gap_1()
+                                                        .child(
+                                                            div()
+                                                                .text_size(palette.fonts.xs)
+                                                                .text_color(palette.text_secondary)
+                                                                .child(tr(locale, "Working Directory", "工作目录（可选）")),
+                                                        )
+                                                        .child(with_input_edit_context_menu(
+                                                            Input::new(&cwd_in).small(),
+                                                            &cwd_in,
+                                                            app_state,
+                                                        )),
+                                                )
+                                            })
+                                            .child(
+                                                h_flex()
+                                                    .w_full()
+                                                    .gap_3()
+                                                    .items_end()
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fonts.xs)
+                                                                    .text_color(palette.text_secondary)
+                                                                    .child(tr(locale, "Tool Prefix", "工具名前缀（可选）")),
+                                                            )
+                                                            .child(with_input_edit_context_menu(
+                                                                Input::new(&prefix_in).small(),
+                                                                &prefix_in,
+                                                                app_state,
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        v_flex()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .gap_1()
+                                                            .child(
+                                                                div()
+                                                                    .text_size(palette.fonts.xs)
+                                                                    .text_color(palette.text_secondary)
+                                                                    .child(tr(locale, "Note", "备注")),
+                                                            )
+                                                            .child(with_input_edit_context_menu(
+                                                                Input::new(&note_in).small(),
+                                                                &note_in,
+                                                                app_state,
+                                                            )),
+                                                    ),
+                                            )
+                                            .child(
                                                 h_flex()
                                                     .items_center()
-                                                    .gap_1p5()
-                                                    .child(
-                                                        Checkbox::new(ElementId::Name(
-                                                            format!("mcp-add-agent-{id}").into(),
-                                                        ))
-                                                        .checked(checked)
-                                                        .on_click(move |_, _, cx| {
-                                                            let a = aid.clone();
-                                                            st_ag.update(cx, |s, cx| {
-                                                                if let Some(m) = s
-                                                                    .store
-                                                                    .capabilities_ui
-                                                                    .mcp_add_modal
-                                                                    .as_mut()
-                                                                {
-                                                                    if let Some(pos) = m
-                                                                        .target_agents
-                                                                        .iter()
-                                                                        .position(|x| x == &a)
-                                                                    {
-                                                                        m.target_agents.remove(pos);
-                                                                    } else {
-                                                                        m.target_agents.push(a);
-                                                                    }
-                                                                }
-                                                                cx.notify();
-                                                            });
-                                                        }),
-                                                    )
+                                                    .justify_between()
                                                     .child(
                                                         div()
                                                             .text_size(palette.fonts.xs)
                                                             .text_color(palette.text_secondary)
-                                                            .child(*label),
+                                                            .child(tr(
+                                                                locale,
+                                                                "Defer tool schemas (discover on demand via tool_search)",
+                                                                "延迟加载工具 Schema（按需发现以节省上下文）",
+                                                            )),
                                                     )
-                                            }),
-                                        )),
+                                                    .child(
+                                                        Switch::new("mcp-add-deferred")
+                                                            .checked(draft.deferred)
+                                                            .small()
+                                                            .on_click(move |checked, _, cx| {
+                                                                st_deferred.update(cx, |s, cx| {
+                                                                    if let Some(m) = s
+                                                                        .store
+                                                                        .capabilities_ui
+                                                                        .mcp_add_modal
+                                                                        .as_mut()
+                                                                    {
+                                                                        m.deferred = *checked;
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            }),
+                                                    ),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fonts.xs)
+                                                            .text_color(palette.text_secondary)
+                                                            .child(tr(
+                                                                locale,
+                                                                "Also forward to ACP agents (session/new mcpServers)",
+                                                                "同时透传给外部 ACP Agent（仅通过协议透传，不改写外部配置）",
+                                                            )),
+                                                    )
+                                                    .child(h_flex().flex_wrap().gap_3().children(
+                                                        ACP_TARGET_AGENT_OPTIONS.iter().map(|(id, label)| {
+                                                            let checked = draft
+                                                                .target_agents
+                                                                .iter()
+                                                                .any(|a| a == id || a == "*");
+                                                            let aid = (*id).to_owned();
+                                                            let st_ag = app_state.clone();
+                                                            h_flex()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    Checkbox::new(ElementId::Name(
+                                                                        format!("mcp-add-agent-{id}").into(),
+                                                                    ))
+                                                                    .checked(checked)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let a = aid.clone();
+                                                                        st_ag.update(cx, |s, cx| {
+                                                                            if let Some(m) = s
+                                                                                .store
+                                                                                .capabilities_ui
+                                                                                .mcp_add_modal
+                                                                                .as_mut()
+                                                                            {
+                                                                                if let Some(pos) = m
+                                                                                    .target_agents
+                                                                                    .iter()
+                                                                                    .position(|x| x == &a)
+                                                                                {
+                                                                                    m.target_agents.remove(pos);
+                                                                                } else {
+                                                                                    m.target_agents.push(a);
+                                                                                }
+                                                                            }
+                                                                            cx.notify();
+                                                                        });
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(palette.fonts.xs)
+                                                                        .text_color(palette.text_secondary)
+                                                                        .child(*label),
+                                                                )
+                                                        }),
+                                                    )),
+                                            )
+                                        }),
                                 )
                                 .into_any_element(),
                             McpAddTab::JsonImport => {
@@ -783,9 +843,34 @@ pub fn render_mcp_add_modal(
                                                         }),
                                                     ),
                                             )
-                                            .child(conflict_control),
+                                            .child(
+                                                h_flex()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .child(
+                                                        div()
+                                                            .text_size(palette.fonts.micro)
+                                                            .text_color(palette.text_muted)
+                                                            .child(tr(locale, "On conflict:", "同名时")),
+                                                    )
+                                                    .child(conflict_control),
+                                            ),
                                     )
-                                    .child(Textarea::new(&json_ta).small())
+                                    .child(
+                                        v_flex()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_muted)
+                                                    .child(tr(
+                                                        locale,
+                                                        "Paste MCP JSON below (placeholder shows format example only), then click Parse & Preview.",
+                                                        "在下方粘贴 MCP JSON 配置（框内淡色内容仅为格式示例），然后点击「解析并预览」。",
+                                                    )),
+                                            )
+                                            .child(Textarea::new(&json_ta).small()),
+                                    )
                                     .when(!draft.json_candidates.is_empty(), |col| {
                                         col.child(
                                             v_flex()
@@ -875,16 +960,23 @@ pub fn render_mcp_add_modal(
                                                                                 .text_size(palette.fonts.micro)
                                                                                 .font_family(palette.mono_font_family)
                                                                                 .text_color(palette.text_muted)
-                                                                                .child(c.record.transport.as_str()),
+                                                                                .child(friendly_mcp_transport(
+                                                                                    c.record.transport,
+                                                                                )),
                                                                         )
                                                                         .when(sec_count > 0, |r| {
                                                                             r.child(
                                                                                 div()
                                                                                     .text_size(palette.fonts.micro)
                                                                                     .text_color(palette.accent)
-                                                                                    .child(format!(
-                                                                                        "{sec_count} secret(s) → 0600"
-                                                                                    )),
+                                                                                    .child(match locale {
+                                                                                        Locale::ZhCn => format!(
+                                                                                            "{sec_count} 项凭据隔离存储"
+                                                                                        ),
+                                                                                        Locale::EnUs => format!(
+                                                                                            "{sec_count} secret(s) isolated"
+                                                                                        ),
+                                                                                    }),
                                                                             )
                                                                         })
                                                                         .when(c.already_exists, |r| {

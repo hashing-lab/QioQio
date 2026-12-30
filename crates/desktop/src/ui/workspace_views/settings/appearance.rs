@@ -34,7 +34,7 @@ pub(super) fn render_settings_appearance_tab(
     v_flex()
         .gap_4()
         .child(flat_section_heading(
-            t(locale, UiText::SettingsGeneralTitle),
+            tr(locale, "General", "通用"),
             None,
             palette,
         ))
@@ -165,7 +165,11 @@ pub(super) fn render_settings_appearance_tab(
                                 div()
                                     .text_size(palette.fs(12.0))
                                     .text_color(palette.text_muted)
-                                    .child(t(locale, UiText::SettingsBrandVariantDesc)),
+                                    .child(tr(
+                                        locale,
+                                        "Choose Cream, Midnight, or Follow System.",
+                                        "奶油白 (Cream)、暖石墨 (Midnight)，或跟随系统。",
+                                    )),
                             ),
                     )
                     .child({
@@ -311,18 +315,42 @@ pub(super) fn render_settings_appearance_tab(
                             .test_support()
                     }),
             )
-            .child(super::web_viewer::render_web_viewer_settings_section(
-                app_state,
-                web_custom_browser_path,
-                web_clear_flag,
-                palette,
-                cx,
-            ))
-            .child(super::speech::render_speech_settings_section(
-                app_state,
-                palette,
-                cx,
-            ))
+            .child(
+                v_flex()
+                    .pt_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(palette.fonts.sm)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child(tr(locale, "Browser", "浏览器")),
+                    )
+                    .child(super::web_viewer::render_web_viewer_settings_section(
+                        app_state,
+                        web_custom_browser_path,
+                        web_clear_flag,
+                        palette,
+                        cx,
+                    )),
+            )
+            .child(
+                v_flex()
+                    .pt_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(palette.fonts.sm)
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_color(palette.text_primary)
+                            .child(tr(locale, "Voice", "语音")),
+                    )
+                    .child(super::speech::render_speech_settings_section(
+                        app_state,
+                        palette,
+                        cx,
+                    )),
+            )
             .child(super::render_ui_typography_section(
                 app_state,
                 font_stepper_focus,
@@ -331,11 +359,14 @@ pub(super) fn render_settings_appearance_tab(
                 palette,
                 cx,
             ))
-            .child(flat_section_heading(
-                t(locale, UiText::SettingsCodeSectionTitle),
-                Some(t(locale, UiText::SettingsCodeThemeDesc)),
-                palette,
-            ))
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(palette.fonts.sm)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .child(tr(locale, "Code", "代码")),
+            )
             .child({
                 let code_pref = cfg.code_theme;
                 let resolved_code = code_pref.resolve(palette.theme);
@@ -369,7 +400,6 @@ pub(super) fn render_settings_appearance_tab(
                 let pal_ct = *palette;
                 let pal_cf = *palette;
                 let fonts_for_pop = mono_fonts.clone();
-                let preview_highlighter = crate::infra::syntax::global_highlighter();
                 let preview_lang = store.settings_code_preview_lang;
 
                 settings_group_card(palette)
@@ -399,7 +429,19 @@ pub(super) fn render_settings_appearance_tab(
                                         div()
                                             .text_size(palette.fs(12.0))
                                             .text_color(palette.text_muted)
-                                            .child(t(locale, UiText::SettingsCodeThemeDesc)),
+                                            .child(if code_pref == CodeThemePreference::Auto {
+                                                tr(
+                                                    locale,
+                                                    "Switches automatically with the active app appearance.",
+                                                    "随应用外观自动切换，预览同步生效。",
+                                                )
+                                            } else {
+                                                tr(
+                                                    locale,
+                                                    "Uses this code palette regardless of app appearance.",
+                                                    "固定使用所选代码配色，不随应用外观切换。",
+                                                )
+                                            }),
                                     ),
                             )
                             .child(
@@ -428,8 +470,8 @@ pub(super) fn render_settings_appearance_tab(
                                                     .overflow_y_scrollbar()
                                                     .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                                                     .gap(px(2.0))
-                                                    .children(CodeThemePreference::ALL.iter().copied().map(
-                                                        |pref| {
+                                                    .children(CodeThemePreference::ALL.iter().copied().enumerate().flat_map(
+                                                        |(idx, pref)| {
                                                             let pop_row = pop.clone();
                                                             let st_row = st_ct.clone();
                                                             let selected = code_pref == pref;
@@ -444,7 +486,7 @@ pub(super) fn render_settings_appearance_tab(
                                                             } else {
                                                                 pref.label_en().to_owned()
                                                             };
-                                                            select_menu_row(
+                                                            let row_el = select_menu_row(
                                                                 ElementId::Name(
                                                                     format!("set-code-theme-{}", pref.id_slug()).into(),
                                                                 ),
@@ -464,7 +506,17 @@ pub(super) fn render_settings_appearance_tab(
                                                                     });
                                                                     pop_row.update(cx, |p, cx| p.dismiss(window, cx));
                                                                 },
-                                                            )
+                                                            );
+                                                            let mut items: Vec<AnyElement> =
+                                                                vec![row_el.into_any_element()];
+                                                            if idx == 0 {
+                                                                items.push(
+                                                                    crate::ui::controls::bubble_divider(
+                                                                        &pal_ct,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            items
                                                         },
                                                     )),
                                                 &pal_ct,
@@ -745,10 +797,7 @@ pub(super) fn render_settings_appearance_tab(
                                                 div()
                                                     .text_size(palette.fonts.micro)
                                                     .text_color(palette.text_muted)
-                                                    .child(format!(
-                                                        "{} · tm-themes v1.12.12 · MIT",
-                                                        palette.code_theme.id.display_name()
-                                                    )),
+                                                    .child(palette.code_theme.id.display_name()),
                                             ),
                                     ),
                             )
@@ -758,18 +807,23 @@ pub(super) fn render_settings_appearance_tab(
                                     "toml" => SETTINGS_TOML_PREVIEW_SNIPPET,
                                     _ => SETTINGS_CODE_PREVIEW_SNIPPET,
                                 };
-                                render_treesitter_code_card(
-                                    app_state,
+                                crate::ui::code_view::render_treesitter_code_preview(
                                     &format!("settings-code-preview-{preview_lang}"),
                                     preview_lang,
                                     snippet,
-                                    preview_highlighter,
                                     palette,
-                                    locale,
                                 )
                             }),
                     )
             })
+            .child(
+                div()
+                    .pt_2()
+                    .text_size(palette.fonts.sm)
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .text_color(palette.text_primary)
+                    .child(tr(locale, "Behavior", "行为")),
+            )
             .child(
                 settings_group_card(palette)
                     .child(setting_toggle_row(
@@ -803,7 +857,7 @@ pub(super) fn render_settings_appearance_tab(
                         tr(
                             locale,
                             "Predict an actionable follow-up prompt in the empty input box after each turn (press Tab to accept).",
-                            "每轮回复结束后在空输入框中预测下一条可执行指令（按 Tab 键一键接受）。",
+                            "每轮回复结束后在空输入框中预测下一条可执行指令（按 Tab 键接受）。",
                         ),
                         "set-view-auto-next-step",
                         cfg.auto_next_step_suggestion,
@@ -819,8 +873,16 @@ pub(super) fn render_settings_appearance_tab(
                         },
                     ))
                     .child(setting_toggle_row(
-                        t(locale, UiText::SettingsCloseBehaviorLabel),
-                        t(locale, UiText::SettingsCloseBehaviorDesc),
+                        tr(
+                            locale,
+                            "Hide window to background on close",
+                            "关闭窗口时隐藏到后台",
+                        ),
+                        tr(
+                            locale,
+                            "When off, closing the window quits Desktop; the background qioqiod service keeps running.",
+                            "关闭此选项时退出桌面端，后台 qioqiod 服务不受影响。",
+                        ),
                         "set-view-close-behavior",
                         cfg.close_behavior == WindowCloseBehavior::HideToBackground,
                         palette,
@@ -853,24 +915,7 @@ pub(super) fn render_settings_appearance_tab(
                                 });
                             }
                         },
-                    ))
-                    .child(
-                        v_flex()
-                            .py_3p5()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .text_size(palette.fs(13.5))
-                                    .text_color(palette.text_primary)
-                                    .child(t(locale, UiText::SettingsAutoSaveLabel)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(palette.fs(12.0))
-                                    .text_color(palette.text_muted)
-                                    .child(t(locale, UiText::SettingsAutoSaveDesc)),
-                            ),
-                    ),
+                    )),
             )
             .into_any_element()
 

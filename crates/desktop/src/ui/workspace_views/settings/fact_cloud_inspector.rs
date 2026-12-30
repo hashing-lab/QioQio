@@ -10,11 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
-use gpui_kit::Hsla;
-use qioqio_facts::{
-    FactRecord, FactStore, FactUiSnapshot, LifecycleState, OriginRef, ReviseAction,
-    ReviseFactRequest,
-};
+use qioqio_facts::{FactStore, FactUiSnapshot};
 use qioqio_profiles::QioqioHome;
 
 use super::super::*;
@@ -109,136 +105,6 @@ fn load_cached_snapshot() -> (PathBuf, Result<Option<FactUiSnapshot>, String>) {
     out
 }
 
-fn render_metric_cell(
-    label: &str,
-    value: usize,
-    fg: Hsla,
-    bg: Hsla,
-    palette: &DesktopPalette,
-) -> AnyElement {
-    v_flex()
-        .flex_1()
-        .min_w_0()
-        .px_2()
-        .py_1p5()
-        .gap_0p5()
-        .rounded_md()
-        .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.28))
-        .child(
-            div()
-                .text_size(palette.fonts.micro)
-                .text_color(palette.text_muted)
-                .child(label.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(palette.fonts.xs)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(fg)
-                .child(format!("{value}")),
-        )
-        .into_any_element()
-}
-
-fn render_fact_preview_row(
-    app_state: &Entity<AppState>,
-    facts_dir: PathBuf,
-    fact: &FactRecord,
-    locale: Locale,
-    palette: &DesktopPalette,
-) -> AnyElement {
-    let pal = *palette;
-    let fact_id = fact.id.clone();
-    let is_staged = fact.lifecycle == LifecycleState::Staged;
-    let is_contested = fact.dispute_state == qioqio_facts::DisputeState::Contested;
-    let title = fact.title.clone();
-    let meta_line = format!(
-        "{} · {} · {}",
-        fact.vault,
-        fact.kind.as_str(),
-        fact.verification_status.as_str()
-    );
-    let st_approve = app_state.clone();
-
-    h_flex()
-        .w_full()
-        .px_2p5()
-        .py_2()
-        .gap_2()
-        .items_center()
-        .justify_between()
-        .map(|surface| crate::ui::controls::style_surface_card(surface, &pal))
-        .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_size(pal.fonts.xs)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(pal.text_primary)
-                        .truncate()
-                        .child(title),
-                )
-                .child(
-                    h_flex()
-                        .gap_1p5()
-                        .items_center()
-                        .child(
-                            div()
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .truncate()
-                                .child(meta_line),
-                        )
-                        .when(is_contested, |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_sm()
-                                    .bg(pal.danger_soft)
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.danger)
-                                    .child(tr(locale, "Contested", "存在争议")),
-                            )
-                        }),
-                ),
-        )
-        .when(is_staged, |row| {
-            let approve_id = fact_id.clone();
-            let dir_for_click = facts_dir.clone();
-            row.child(
-                action_button(
-                    ElementId::Name(format!("m15-approve-{}", fact_id).into()),
-                    tr(locale, "Approve", "入库确认"),
-                    ControlTone::Secondary,
-                    ControlSize::Compact,
-                    palette,
-                )
-                .on_click(move |_, _, cx| {
-                    if let Ok(store) = FactStore::open_dir(&dir_for_click) {
-                        let _ = store.revise_fact(ReviseFactRequest {
-                            fact_id: approve_id.clone(),
-                            actor: OriginRef::human("desktop_ui"),
-                            reason: "Approved staged fact from Desktop M15 inspector".to_owned(),
-                            authorized_write_vault: None,
-                            action: ReviseAction::ApproveStaged {
-                                mark_verified: true,
-                            },
-                        });
-                        MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
-                        st_approve.update(cx, |_, cx| cx.notify());
-                    }
-                }),
-            )
-        })
-        .into_any_element()
-}
-
 pub fn render_fact_cloud_live_section(
     app_state: &Entity<AppState>,
     locale: Locale,
@@ -252,78 +118,73 @@ pub fn render_fact_cloud_live_section(
     v_flex()
         .id("set-mod-m15-fact-cloud-live")
         .w_full()
+        .min_w_0()
         .gap_2()
-        .pt_2()
+        .pt_3()
         .border_t_1()
         .border_color(pal.border_subtle)
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
                         .gap_1p5()
                         .child(
                             Icon::new(LucideIcon::Globe)
                                 .size(pal.icon(13.0))
-                                .text_color(pal.accent),
+                                .text_color(pal.text_secondary),
                         )
                         .child(
                             div()
+                                .truncate()
                                 .text_size(pal.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(pal.text_primary)
-                                .child(tr(
-                                    locale,
-                                    "Local Fact Cloud Status",
-                                    "本地事实云实时状态",
-                                )),
+                                .child(tr(locale, "Fact Cloud Status", "事实云状态")),
                         ),
                 )
                 .child(
-                    h_flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            action_button(
-                                ElementId::Name("m15-open-fact-cloud-explorer".into()),
-                                tr(locale, "Open Explorer", "打开事实云工作台"),
-                                ControlTone::Primary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::LayoutDashboard))
-                            .on_click(move |_, _, cx| {
-                                st_open_explorer.update(cx, |s, cx| {
-                                    s.open_fact_cloud_explorer_live(0.0, cx);
-                                    cx.notify();
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                ElementId::Name("m15-fact-cloud-refresh".into()),
-                                tr(locale, "Refresh", "刷新"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::RotateCcw))
-                            .on_click(move |_, _, cx| {
-                                MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
-                                st_refresh.update(cx, |_, cx| cx.notify());
-                            }),
-                        ),
+                    icon_button(
+                        ElementId::Name("m15-fact-cloud-refresh".into()),
+                        LucideIcon::RotateCcw,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .tooltip(tr(locale, "Refresh status", "刷新状态"))
+                    .on_click(move |_, _, cx| {
+                        MANUAL_REFRESH_GEN.fetch_add(1, Ordering::Relaxed);
+                        st_refresh.update(cx, |_, cx| cx.notify());
+                    }),
                 ),
+        )
+        .child(
+            action_button(
+                ElementId::Name("m15-open-fact-cloud-explorer".into()),
+                tr(locale, "Open Fact Cloud Explorer", "打开事实云工作台"),
+                ControlTone::Secondary,
+                ControlSize::Compact,
+                palette,
+            )
+            .w_full()
+            .icon(Icon::new(LucideIcon::LayoutDashboard))
+            .on_click(move |_, _, cx| {
+                st_open_explorer.update(cx, |s, cx| {
+                    s.open_fact_cloud_explorer_live(0.0, cx);
+                    cx.notify();
+                });
+            }),
         )
         .child(match snap_res {
             Err(err) => div()
                 .w_full()
                 .px_3()
-                .py_2p5()
+                .py_2()
                 .rounded_lg()
                 .bg(pal.danger_soft)
                 .border_1()
@@ -337,10 +198,7 @@ pub fn render_fact_cloud_live_section(
                 .into_any_element(),
             Ok(None) => v_flex()
                 .w_full()
-                .px_3()
-                .py_2p5()
                 .gap_1()
-                .map(|surface| crate::ui::controls::style_surface_card(surface, &pal))
                 .child(
                     div()
                         .text_size(pal.fonts.xs)
@@ -348,24 +206,18 @@ pub fn render_fact_cloud_live_section(
                         .text_color(pal.text_primary)
                         .child(tr(
                             locale,
-                            "Local fact store is empty (not initialized yet)",
+                            "Local fact store is not initialized yet",
                             "本地事实库尚未初始化",
                         )),
                 )
                 .child(
                     div()
                         .text_size(pal.fonts.micro)
-                        .line_height(gpui_kit::relative(1.45))
                         .text_color(pal.text_muted)
-                        .child(format!(
-                            "{}: {} · {}",
-                            tr(locale, "Path", "路径"),
-                            facts_dir.display(),
-                            tr(
-                                locale,
-                                "Use `qioqio-harness fact add` or enable M15 in a session.",
-                                "可通过 `qioqio-harness fact add` 录入或在会话中启用 M15 自动沉淀。"
-                            )
+                        .child(tr(
+                            locale,
+                            "Enable M15 in a session or open the Fact Cloud Explorer to start recording verified facts.",
+                            "在会话中启用 M15 或打开事实云工作台即可开始沉淀已验证事实。",
                         )),
                 )
                 .into_any_element(),
@@ -382,102 +234,100 @@ pub fn render_fact_cloud_live_section(
                         .unwrap_or(0);
                 let negatives = st.by_kind.get("negative_finding").copied().unwrap_or(0);
                 let staged = st.by_lifecycle.get("staged").copied().unwrap_or(0);
-
-                // Prioritize staged facts first so users can approve them directly, then recent active.
-                let mut preview: Vec<&FactRecord> = snap
-                    .facts
-                    .iter()
-                    .filter(|f| f.lifecycle == LifecycleState::Staged)
-                    .collect();
-                for f in &snap.facts {
-                    if preview.len() >= 6 {
-                        break;
-                    }
-                    if f.lifecycle != LifecycleState::Staged {
-                        preview.push(f);
-                    }
-                }
-                preview.truncate(6);
-
                 let vault_summary = st
                     .by_vault
                     .iter()
                     .map(|(k, v)| format!("{k} ({v})"))
                     .collect::<Vec<_>>()
                     .join(" · ");
+                let display_dir = crate::infra::git::shorten_display_path(&facts_dir);
+                let full_dir = facts_dir.display().to_string();
 
                 v_flex()
                     .w_full()
-                    .gap_2()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(pal.fonts.xs)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(pal.text_primary)
+                            .child(match locale {
+                                Locale::ZhCn => format!(
+                                    "{} 条事实 · {} 条已验证 · {} 条负向界定 · {} 条待审",
+                                    st.total_facts, verified, negatives, staged
+                                ),
+                                Locale::EnUs => format!(
+                                    "{} facts · {} verified · {} negative · {} staged",
+                                    st.total_facts, verified, negatives, staged
+                                ),
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(pal.fonts.micro)
+                            .text_color(pal.text_muted)
+                            .child(match locale {
+                                Locale::ZhCn => format!(
+                                    "{} 条关系边 · {} 条争议{}",
+                                    st.total_edges,
+                                    st.contested_count,
+                                    if vault_summary.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {vault_summary}")
+                                    }
+                                ),
+                                Locale::EnUs => format!(
+                                    "{} edges · {} contested{}",
+                                    st.total_edges,
+                                    st.contested_count,
+                                    if vault_summary.is_empty() {
+                                        String::new()
+                                    } else {
+                                        format!(" · {vault_summary}")
+                                    }
+                                ),
+                            }),
+                    )
+                    .when(staged > 0, |col| {
+                        col.child(
+                            div()
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.warning)
+                                .child(match locale {
+                                    Locale::ZhCn => format!(
+                                        "有 {staged} 条待审记录，可在事实云工作台查看并确认入库。"
+                                    ),
+                                    Locale::EnUs => format!(
+                                        "{staged} staged fact(s) pending review in the Fact Cloud Explorer."
+                                    ),
+                                }),
+                        )
+                    })
                     .child(
                         h_flex()
                             .w_full()
-                            .gap_1p5()
-                            .child(render_metric_cell(
-                                tr(locale, "Facts", "事实总数"),
-                                st.total_facts,
-                                pal.accent,
-                                pal.accent_soft,
-                                palette,
-                            ))
-                            .child(render_metric_cell(
-                                tr(locale, "Verified", "已验证"),
-                                verified,
-                                pal.success,
-                                pal.success_soft,
-                                palette,
-                            ))
-                            .child(render_metric_cell(
-                                tr(locale, "Negatives", "负向界定"),
-                                negatives,
-                                pal.purple,
-                                pal.purple_soft,
-                                palette,
-                            ))
-                            .child(render_metric_cell(
-                                tr(locale, "Staged", "待审暂存"),
-                                staged,
-                                if staged > 0 { pal.warning } else { pal.text_secondary },
-                                if staged > 0 { pal.warning_soft } else { pal.bg_surface },
-                                palette,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_size(pal.fonts.micro)
-                            .text_color(pal.text_muted)
-                            .child(format!(
-                                "db v{} · ledger #{} · {} {} · {} {}{}",
-                                st.db_schema_version,
-                                st.ledger_version,
-                                st.total_edges,
-                                tr(locale, "edges", "条关系边"),
-                                st.contested_count,
-                                tr(locale, "contested", "条争议"),
-                                if vault_summary.is_empty() {
-                                    String::new()
-                                } else {
-                                    format!(" · {vault_summary}")
-                                }
-                            )),
-                    )
-                    .when(!preview.is_empty(), |col| {
-                        col.children(preview.into_iter().map(|fact| {
-                            render_fact_preview_row(
-                                app_state,
-                                facts_dir.clone(),
-                                fact,
-                                locale,
-                                palette,
+                            .min_w_0()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(pal.mono_font_family)
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_muted)
+                                    .truncate()
+                                    .child(display_dir),
                             )
-                        }))
-                    })
-                    .child(
-                        div()
-                            .font_family(pal.mono_font_family)
-                            .text_size(pal.fonts.micro)
-                            .text_color(pal.text_muted)
-                            .child("CLI: qioqio-harness fact ui  |  MCP: qioqio-harness fact-mcp"),
+                            .child(crate::ui::controls::QuietCopyIcon::new(
+                                "m15-copy-facts-dir",
+                                full_dir,
+                                tr(locale, "Copy path", "复制路径"),
+                                &pal,
+                            )),
                     )
                     .into_any_element()
             }

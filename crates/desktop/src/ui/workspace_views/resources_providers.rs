@@ -26,8 +26,18 @@ pub(super) fn render_providers_tab(
     let prov_search_query = store.provider_search_query.trim().to_ascii_lowercase();
 
     let conn_sub = match &live_gw {
-        Some(_) => t(locale, UiText::ProvidersConnectedSub).to_owned(),
-        None => t(locale, UiText::ProvidersDisconnectedSub).to_owned(),
+        Some(_) => tr(
+            locale,
+            "Connected to local qioqiod gateway.",
+            "已连接本地 qioqiod 网关。",
+        )
+        .to_owned(),
+        None => tr(
+            locale,
+            "qioqiod is offline; showing local cached configuration.",
+            "qioqiod 未连接，以下为本地缓存配置。",
+        )
+        .to_owned(),
     };
     let st_start_gw = app_state.clone();
     let st_scan_creds = app_state.clone();
@@ -69,7 +79,7 @@ pub(super) fn render_providers_tab(
                         .flex_1()
                         .min_w_0()
                         .child(flat_section_heading(
-                            t(locale, UiText::ProvidersTitle),
+                            tr(locale, "Providers", "供应商"),
                             Some(&conn_sub),
                             palette,
                         )),
@@ -185,32 +195,20 @@ pub(super) fn render_providers_tab(
                     .gap_3()
                     .items_center()
                     .justify_between()
-                    .rounded_xl()
+                    .rounded_lg()
                     .bg(palette.accent_soft.opacity(0.45))
                     .border_1()
                     .border_color(palette.accent.opacity(0.28))
                     .child(
                         h_flex()
-                            .gap_2p5()
+                            .gap_2()
                             .items_center()
                             .min_w_0()
                             .flex_1()
                             .child(
-                                div()
-                                    .size(px(26.0))
-                                    .flex_shrink_0()
-                                    .rounded_lg()
-                                    .bg(palette.bg_surface)
-                                    .border_1()
-                                    .border_color(palette.accent.opacity(0.25))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(LucideIcon::Sparkles)
-                                            .size(palette.icon(13.5))
-                                            .text_color(palette.accent),
-                                    ),
+                                Icon::new(LucideIcon::KeyRound)
+                                    .size(palette.icon(14.0))
+                                    .text_color(palette.accent),
                             )
                             .child(
                                 div()
@@ -218,10 +216,14 @@ pub(super) fn render_providers_tab(
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .truncate()
-                                    .child(format!(
-                                        "{} ({unimported_count})",
-                                        t(locale, UiText::ProvidersDetectedTitle)
-                                    )),
+                                    .child(match locale {
+                                        Locale::ZhCn => {
+                                            format!("发现 {unimported_count} 项本机凭据待导入")
+                                        }
+                                        Locale::EnUs => format!(
+                                            "{unimported_count} local credential(s) ready to import"
+                                        ),
+                                    }),
                             ),
                     )
                     .child(
@@ -310,47 +312,58 @@ pub(super) fn render_providers_tab(
                     let edit_url_in = url_in.clone();
                     let edit_key_in = add_key_in.clone();
                     let edit_model_in = test_model_in.clone();
-                    let (dot_color, pill_bg, pill_fg, status_text) = if !prov.enabled {
+                    let (dot_color, status_fg, status_text) = if !prov.enabled {
                         (
                             palette.text_muted,
-                            palette.bg_sidebar,
                             palette.text_muted,
                             tr(locale, "Disabled", "已停用").to_owned(),
                         )
                     } else if prov.health.eq_ignore_ascii_case("down") {
                         (
                             palette.danger,
-                            palette.danger_soft,
                             palette.danger,
                             tr(locale, "Unreachable", "不可达").to_owned(),
                         )
                     } else if prov.key_stored {
-                        let latency = prov
-                            .p50
-                            .map(|ms| format!(" · {:.0} ms", ms))
-                            .unwrap_or_default();
-                        (
-                            palette.success,
-                            palette.success_soft,
-                            palette.success,
-                            match locale {
-                                Locale::ZhCn => format!("密钥链就绪{latency}"),
-                                Locale::EnUs => format!("Keychain ready{latency}"),
-                            },
-                        )
+                        if gw_disconnected {
+                            (
+                                palette.text_muted,
+                                palette.text_secondary,
+                                tr(locale, "Key stored · Offline", "已存密钥 · 离线").to_owned(),
+                            )
+                        } else {
+                            let latency = prov
+                                .p50
+                                .map(|ms| format!(" · {:.0} ms", ms))
+                                .unwrap_or_default();
+                            (
+                                palette.success,
+                                palette.text_secondary,
+                                match locale {
+                                    Locale::ZhCn => format!("已存密钥{latency}"),
+                                    Locale::EnUs => format!("Key stored{latency}"),
+                                },
+                            )
+                        }
                     } else if prov.is_local() {
-                        (
-                            palette.success,
-                            palette.success_soft,
-                            palette.success,
-                            tr(locale, "Local · Ready", "本地服务 · 就绪").to_owned(),
-                        )
+                        if gw_disconnected {
+                            (
+                                palette.text_muted,
+                                palette.text_secondary,
+                                tr(locale, "Local · Offline", "本地服务 · 离线").to_owned(),
+                            )
+                        } else {
+                            (
+                                palette.success,
+                                palette.text_secondary,
+                                tr(locale, "Local · Ready", "本地服务 · 就绪").to_owned(),
+                            )
+                        }
                     } else {
                         (
                             palette.warning,
-                            palette.warning_soft,
                             palette.warning,
-                            tr(locale, "API key needed", "需要 API 密钥").to_owned(),
+                            tr(locale, "API key needed", "需配置密钥").to_owned(),
                         )
                     };
 
@@ -439,29 +452,12 @@ pub(super) fn render_providers_tab(
                                 .gap_2()
                                 .items_center()
                                 .flex_shrink_0()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .px_2()
-                                        .py(px(2.5))
-                                        .rounded_full()
-                                        .bg(pill_bg)
-                                        .child(
-                                            div()
-                                                .w(px(5.5))
-                                                .h(px(5.5))
-                                                .rounded_full()
-                                                .bg(dot_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.micro)
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(pill_fg)
-                                                .child(status_text),
-                                        ),
-                                )
+                                .child(crate::ui::controls::status_label(
+                                    status_text,
+                                    status_fg,
+                                    dot_color,
+                                    palette,
+                                ))
                                 .child(
                                     div()
                                         .w(px(1.0))
@@ -678,7 +674,19 @@ pub(super) fn render_providers_tab(
                         div()
                             .text_size(palette.fonts.xs)
                             .text_color(palette.text_muted)
-                            .child(t(locale, UiText::ProvidersSubscriptionsEmpty)),
+                            .child(if gw_disconnected {
+                                tr(
+                                    locale,
+                                    "qioqiod is offline. Start the local gateway to manage hosted OAuth subscriptions (imported local CLI OAuth credentials appear in the provider list above).",
+                                    "qioqiod 未连接。启动本地网关后可管理托管 OAuth 订阅与自动续期（已导入的本机 CLI OAuth 凭据显示在上方供应商列表）。",
+                                )
+                            } else {
+                                tr(
+                                    locale,
+                                    "No gateway-hosted OAuth subscriptions yet (imported local CLI OAuth credentials appear in the provider list above).",
+                                    "暂无通过本地网关托管的 OAuth 订阅（从本机工具导入的 OAuth 凭据见上方供应商列表）。",
+                                )
+                            }),
                     )
                 })
                 .children(live_subs.into_iter().map(|sub| {
@@ -848,11 +856,35 @@ pub(super) fn render_providers_tab(
                     v_flex()
                         .gap(px(2.0))
                         .child(
-                            div()
-                                .text_size(palette.fs(13.0))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .text_color(palette.text_primary)
-                                .child(t(locale, UiText::ProvidersLocalProxyTitle)),
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.0))
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.text_primary)
+                                        .child(t(locale, UiText::ProvidersLocalProxyTitle)),
+                                )
+                                .child(crate::ui::controls::status_label(
+                                    if gw_disconnected {
+                                        tr(locale, "qioqiod offline", "未连接 qioqiod")
+                                    } else {
+                                        tr(locale, "Listening", "已监听")
+                                    },
+                                    if gw_disconnected {
+                                        palette.text_muted
+                                    } else {
+                                        palette.text_secondary
+                                    },
+                                    if gw_disconnected {
+                                        palette.text_muted
+                                    } else {
+                                        palette.success
+                                    },
+                                    palette,
+                                )),
                         )
                         .child(
                             div()
@@ -866,18 +898,20 @@ pub(super) fn render_providers_tab(
                         .gap_1()
                         .child(
                             div()
-                                .text_size(palette.fs(12.0))
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.micro)
                                 .text_color(palette.text_secondary)
                                 .child(format!(
-                                    "OpenAI API:     {proxy_base}/v1   (/chat/completions, /responses, /models)"
+                                    "OpenAI API:     {proxy_base}/v1  (/chat/completions, /responses, /models)"
                                 )),
                         )
                         .child(
                             div()
-                                .text_size(palette.fs(12.0))
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.micro)
                                 .text_color(palette.text_secondary)
                                 .child(format!(
-                                    "Anthropic API:  {proxy_base}      (/v1/messages)"
+                                    "Anthropic API:  {proxy_base}  (/v1/messages)"
                                 )),
                         ),
                 )
@@ -910,7 +944,7 @@ pub(super) fn render_providers_tab(
                                 "res-proxy-copy-curl",
                                 t(locale, UiText::ProvidersProxyCopyCurl),
                                 curl_cmd,
-                                ControlTone::Ghost,
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             ),
@@ -937,7 +971,7 @@ pub(super) fn render_providers_tab(
                             format!("res-blocked-channel-{}", ch.id).into(),
                         ))
                         .cursor_not_allowed()
-                        .opacity(0.55)
+                        .opacity(0.76)
                         .py_2p5()
                         .gap_3()
                         .justify_between()
