@@ -128,29 +128,18 @@ pub(super) fn render_scenario_row(
                 .items_center()
                 .gap_1()
                 .child(
-                    div()
-                        .px_1p5()
-                        .py_0p5()
-                        .rounded_sm()
-                        .bg(if is_specialized {
-                            palette.accent_soft
+                    inline_label(label, palette.fonts.micro, palette)
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .text_color(if is_specialized {
+                            palette.accent
                         } else {
-                            palette.bg_row_hover
-                        })
-                        .child(
-                            inline_label(label, palette.fonts.micro, palette)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(if is_specialized {
-                                    palette.accent
-                                } else {
-                                    palette.text_secondary
-                                }),
-                        ),
+                            palette.text_muted
+                        }),
                 )
                 .child(
-                    Icon::new(LucideIcon::ChevronDown)
+                    Icon::new(LucideIcon::ChevronsUpDown)
                         .size(palette.icon(11.0))
-                        .text_color(palette.text_muted),
+                        .text_color(palette.text_muted.opacity(0.72)),
                 ),
         )
         .test_support()

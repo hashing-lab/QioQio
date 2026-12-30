@@ -291,11 +291,6 @@ pub(super) fn render_process_fold_disclosure(
     let st_toggle = app_state.clone();
     let tid = turn_id.to_owned();
     let key = fold_key;
-    let label_color = if has_error {
-        palette.danger
-    } else {
-        palette.text_muted
-    };
 
     v_flex()
         .w_full()
@@ -311,15 +306,12 @@ pub(super) fn render_process_fold_disclosure(
                     .px_1()
                     .py_0p5()
                     .rounded_md()
-                    .text_size(palette.fonts.body)
+                    .text_size(palette.fonts.sm)
                     .font_weight(gpui_kit::FontWeight::NORMAL)
-                    .text_color(label_color)
+                    .text_color(palette.text_muted)
                     .hover(|s| {
-                        s.bg(palette.bg_row_hover).text_color(if has_error {
-                            palette.danger
-                        } else {
-                            palette.text_secondary
-                        })
+                        s.bg(palette.bg_row_hover.opacity(0.65))
+                            .text_color(palette.text_secondary)
                     })
                     .on_click(move |_, _, cx| {
                         let k = key.clone();
@@ -333,7 +325,16 @@ pub(super) fn render_process_fold_disclosure(
                             cx.notify();
                         });
                     })
-                    .child(label)
+                    .when(has_error, |row| {
+                        row.child(
+                            div()
+                                .size(px(5.5))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(palette.danger.opacity(0.8)),
+                        )
+                    })
+                    .child(inline_label(label, palette.fonts.sm, palette))
                     .child(
                         Icon::new(if is_expanded {
                             LucideIcon::ChevronDown
@@ -341,7 +342,7 @@ pub(super) fn render_process_fold_disclosure(
                             LucideIcon::ChevronRight
                         })
                         .size(palette.icon(11.0))
-                        .text_color(palette.text_muted),
+                        .text_color(palette.text_muted.opacity(0.75)),
                     )
                     .test_support(),
             ),
@@ -351,10 +352,10 @@ pub(super) fn render_process_fold_disclosure(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .ml_1()
+                    .ml(px(8.0))
                     .pl_3()
                     .py_0p5()
-                    .border_l_2()
+                    .border_l_1()
                     .border_color(palette.border_subtle)
                     .gap_1p5()
                     .children(children),

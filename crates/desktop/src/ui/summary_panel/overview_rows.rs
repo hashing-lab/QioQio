@@ -230,16 +230,9 @@ pub(super) fn render_top_nav_rows(
                 ))
                 .when_some(count_badge, |row, cnt| {
                     row.child(
-                        div()
+                        inline_label(cnt, palette.fonts.micro, palette)
                             .flex_shrink_0()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(palette.bg_row_hover)
-                            .child(
-                                inline_label(cnt, palette.fonts.micro, palette)
-                                    .text_color(palette.text_muted),
-                            ),
+                            .text_color(palette.text_muted.opacity(0.8)),
                     )
                 })
                 .test_support(),
@@ -279,16 +272,9 @@ pub(super) fn render_top_nav_rows(
                 ))
                 .when_some(count_badge, |row, cnt| {
                     row.child(
-                        div()
+                        inline_label(cnt, palette.fonts.micro, palette)
                             .flex_shrink_0()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_full()
-                            .bg(palette.bg_row_hover)
-                            .child(
-                                inline_label(cnt, palette.fonts.micro, palette)
-                                    .text_color(palette.text_muted),
-                            ),
+                            .text_color(palette.text_muted.opacity(0.8)),
                     )
                 })
                 .test_support(),
@@ -342,21 +328,14 @@ pub(super) fn render_top_nav_rows(
                         .gap_1()
                         .when_some(count_badge, |row, cnt| {
                             row.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(palette.bg_row_hover)
-                                    .child(
-                                        inline_label(cnt, palette.fonts.micro, palette)
-                                            .text_color(palette.text_muted),
-                                    ),
+                                inline_label(cnt, palette.fonts.micro, palette)
+                                    .text_color(palette.text_muted.opacity(0.8)),
                             )
                         })
                         .child(
                             Icon::new(IconName::ChevronRight)
-                                .size(palette.icon(12.5))
-                                .text_color(palette.text_muted),
+                                .size(palette.icon(12.0))
+                                .text_color(palette.text_muted.opacity(0.65)),
                         ),
                 )
                 .test_support(),

@@ -1180,14 +1180,14 @@ pub fn render_messages_timeline(
                 // elevated cleanly above the bottom fade scrim without shifting scroll layout.
                 .when(show_scroll_bottom, |wrap| {
                     let label = t(locale, UiText::ScrollToBottom);
-                    let btn_size = palette.controls.large_h;
+                    let btn_size = palette.controls.default_h;
                     let border_idle = floating_bubble_border(palette);
                     wrap.child(
                         div()
                             .absolute()
                             .left_0()
                             .right_0()
-                            .bottom_3()
+                            .bottom_2()
                             .pl(px(gutters.timeline_scroll_pl))
                             .pr(px(target_pr))
                             .flex()
@@ -1212,8 +1212,8 @@ pub fn render_messages_timeline(
                                     .shadow(floating_bubble_shadow(palette))
                                     .child(
                                         Icon::new(LucideIcon::ArrowDown)
-                                            .size(palette.icon(17.0))
-                                            .text_color(palette.text_primary),
+                                            .size(palette.icon(14.5))
+                                            .text_color(palette.text_secondary),
                                     )
                                     .accessibility_label(label)
                                     .tooltip(label)

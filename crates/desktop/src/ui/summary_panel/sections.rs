@@ -11,8 +11,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::domain::{
@@ -82,40 +82,30 @@ pub(super) fn collapsible_section_header_row(
     };
 
     h_flex()
+        .id(toggle_id)
         .w_full()
         .min_w_0()
-        .px_1()
+        .cursor_pointer()
+        .px_2()
+        .min_h(palette.controls.compact_h)
+        .rounded(palette.controls.radius_md)
         .items_center()
         .justify_between()
-        .gap_1()
+        .gap_1p5()
+        .hover(|s| s.bg(palette.bg_row_hover))
+        .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+        .on_click(move |_, _, cx| {
+            st_toggle.update(cx, |s, cx| {
+                s.store.summary_expand.toggle_section_collapsed(section);
+                cx.notify();
+            });
+        })
         .child(
             h_flex()
-                .id(toggle_id)
                 .flex_1()
                 .min_w_0()
-                .cursor_pointer()
-                .px_1()
-                .min_h(palette.controls.compact_h)
-                .rounded(palette.controls.radius_md)
                 .items_center()
                 .gap_1p5()
-                .hover(|s| s.bg(palette.bg_row_hover))
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .on_click(move |_, _, cx| {
-                    st_toggle.update(cx, |s, cx| {
-                        s.store.summary_expand.toggle_section_collapsed(section);
-                        cx.notify();
-                    });
-                })
-                .child(
-                    Icon::new(if collapsed {
-                        LucideIcon::ChevronRight
-                    } else {
-                        LucideIcon::ChevronDown
-                    })
-                    .size(palette.icon(11.5))
-                    .text_color(palette.text_muted),
-                )
                 .child(
                     Icon::new(icon)
                         .size(palette.controls.icon_sm)
@@ -126,10 +116,33 @@ pub(super) fn collapsible_section_header_row(
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_secondary),
                 )
-                .when_some(meta, |row, value| row.child(section_count(value, palette)))
-                .test_support(),
+                .when_some(meta, |row, value| row.child(section_count(value, palette))),
         )
-        .when_some(trailing, gpui_kit::ParentElement::child)
+        .child(
+            h_flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap_1()
+                .when_some(trailing, |right, tr_el| {
+                    right.child(
+                        div()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(tr_el),
+                    )
+                })
+                .child(
+                    Icon::new(if collapsed {
+                        LucideIcon::ChevronRight
+                    } else {
+                        LucideIcon::ChevronDown
+                    })
+                    .size(palette.icon(11.5))
+                    .text_color(palette.text_muted.opacity(0.75)),
+                ),
+        )
+        .test_support()
         .into_any_element()
 }
 
@@ -589,7 +602,8 @@ pub(super) fn render_schedule_section(
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .px_2()
+                    .pl(px(26.0))
+                    .pr_2()
                     .py_0p5()
                     .child(
                         div()
@@ -597,8 +611,8 @@ pub(super) fn render_schedule_section(
                             .cursor_pointer()
                             .rounded_sm()
                             .text_size(palette.fonts.micro)
-                            .text_color(palette.accent)
-                            .hover(gpui_kit::Styled::underline)
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.text_color(palette.text_primary))
                             .on_click(move |_, _, cx| {
                                 st_more.update(cx, |s, cx| {
                                     s.store
@@ -751,7 +765,7 @@ pub(super) fn render_milestones_section(
                     .size(px(11.0))
                     .rounded_full()
                     .border_1()
-                    .border_color(palette.border)
+                    .border_color(palette.text_muted.opacity(0.45))
                     .into_any_element(),
             };
             body = body.child(
@@ -799,7 +813,8 @@ pub(super) fn render_milestones_section(
                     .w_full()
                     .items_center()
                     .justify_between()
-                    .px_2()
+                    .pl(px(26.0))
+                    .pr_2()
                     .py_0p5()
                     .child(
                         div()
@@ -807,8 +822,8 @@ pub(super) fn render_milestones_section(
                             .cursor_pointer()
                             .rounded_sm()
                             .text_size(palette.fonts.micro)
-                            .text_color(palette.accent)
-                            .hover(gpui_kit::Styled::underline)
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.text_color(palette.text_primary))
                             .on_click(move |_, _, cx| {
                                 st_more.update(cx, |s, cx| {
                                     s.store

@@ -75,8 +75,11 @@ pub(crate) fn summarize_tool_group(
         return (label, true, has_error);
     }
 
-    if entries.iter().any(|entry| matches!(entry.status, ToolStatus::Cancelled | ToolStatus::Unconfirmed)) {
-        return (tr(locale, "Work log · incomplete", "执行记录 · 未完成").to_owned(), false, has_error);
+    if entries.iter().any(|entry| entry.status == ToolStatus::Cancelled) {
+        return (tr(locale, "Interrupted", "已中断").to_owned(), false, has_error);
+    }
+    if entries.iter().any(|entry| entry.status == ToolStatus::Unconfirmed) {
+        return (tr(locale, "Unconfirmed", "待确认").to_owned(), false, has_error);
     }
 
     let mut reads = 0usize;
@@ -107,34 +110,36 @@ pub(crate) fn summarize_tool_group(
     match locale {
         Locale::ZhCn => {
             if reads > 0 && searches > 0 {
-                parts.push(format!("浏览了 {} 处", reads + searches));
+                parts.push(format!("浏览 {} 处", reads + searches));
             } else if reads > 0 {
-                parts.push(format!("读取了 {reads} 个文件"));
+                parts.push(format!("读取 {reads} 个文件"));
             } else if searches > 0 {
-                parts.push(format!("搜索了 {searches} 次"));
+                parts.push(format!("搜索 {searches} 次"));
             }
             if edits > 0 {
-                parts.push(format!("编辑了 {edits} 个文件"));
+                parts.push(format!("编辑 {edits} 个文件"));
             }
             if commands > 0 {
-                parts.push(format!("运行了 {commands} 条命令"));
+                parts.push(format!("运行 {commands} 条命令"));
             }
             if subagents > 0 {
-                parts.push(format!("委派了 {subagents} 个子任务"));
+                parts.push(format!("委派 {subagents} 个子任务"));
             }
             if blackboard_ops > 0 {
-                parts.push(format!("更新了 {blackboard_ops} 条黑板"));
+                parts.push(format!("更新 {blackboard_ops} 条黑板"));
             }
             if steer_ops > 0 {
-                parts.push(format!("发送了 {steer_ops} 条纠偏"));
+                parts.push(format!("发送 {steer_ops} 条纠偏"));
             }
             if tools > 0 {
-                parts.push(format!("调用了 {tools} 个工具"));
+                parts.push(format!("调用 {tools} 个工具"));
             }
             let joined = if parts.is_empty() {
-                format!("执行了 {} 步", entries.len())
+                format!("执行 {} 步", entries.len())
+            } else if parts.len() >= 3 {
+                format!("{}、{}等 {} 步", parts[0], parts[1], entries.len())
             } else {
-                parts.join("，")
+                parts.join("、")
             };
             (joined, false, has_error)
         }
@@ -224,6 +229,8 @@ pub(crate) fn summarize_tool_group(
             }
             let joined = if parts.is_empty() {
                 format!("{} steps", entries.len())
+            } else if parts.len() >= 3 {
+                format!("{}, {} ({} steps)", parts[0], parts[1], entries.len())
             } else {
                 parts.join(", ")
             };
@@ -720,13 +727,11 @@ pub(super) fn render_tool_group(
     }
     let completed = !entries.is_empty()
         && entries.iter().all(|entry| entry.status == ToolStatus::Success);
-    if collapsed && is_primary_group && completed {
-        summary_label = tr(locale, "Completed", "已完成").to_owned();
-    } else if !is_running && !has_error {
+    if !is_running && !has_error {
         if entries.iter().any(|entry| entry.status == ToolStatus::Unconfirmed) {
-            summary_label = tr(locale, "Unconfirmed steps", "有步骤未确认").to_owned();
+            summary_label = tr(locale, "Unconfirmed steps", "有步骤待确认").to_owned();
         } else if entries.iter().any(|entry| entry.status == ToolStatus::Cancelled) {
-            summary_label = tr(locale, "Execution stopped", "执行已中止").to_owned();
+            summary_label = tr(locale, "Interrupted", "已中断").to_owned();
         }
     }
     let group_icon = if entries.iter().all(|e| e.title.eq_ignore_ascii_case("screenshot")) {
@@ -767,8 +772,7 @@ pub(super) fn render_tool_group(
     let turn_id_footer_toggle = turn_id.to_owned();
     let group_id_footer_toggle = group_id.map(str::to_owned);
     let st_footer_toggle = app_state.clone();
-    let show_group_bottom_collapse =
-        entries.len() > 1 || entries.iter().any(|e| e.expanded);
+    let show_group_bottom_collapse = entries.len() > 1;
     let grp_collapse_id: SharedString = format!(
         "{id_prefix}wl-grp-collapse-{turn_id}-{}",
         group_id.unwrap_or("primary")
@@ -787,7 +791,7 @@ pub(super) fn render_tool_group(
                 .px_1()
                 .py_0p5()
                 .rounded_md()
-                .text_size(palette.fonts.body)
+                .text_size(palette.fonts.sm)
                 .text_color(if is_running {
                     palette.text_secondary
                 } else {
@@ -829,16 +833,16 @@ pub(super) fn render_tool_group(
                         } else {
                             group_icon
                         })
-                        .size(palette.icon(13.0))
+                        .size(palette.icon(12.5))
                         .text_color(if has_error {
-                            palette.danger
+                            palette.danger.opacity(0.85)
                         } else {
                             palette.text_muted.opacity(0.82)
                         }),
                     )
                 })
                 .child(
-                    inline_label(summary_label, palette.fonts.body, palette)
+                    inline_label(summary_label, palette.fonts.sm, palette)
                         .min_w_0()
                         .truncate(),
                 )
@@ -848,7 +852,7 @@ pub(super) fn render_tool_group(
                     } else {
                         LucideIcon::ChevronDown
                     })
-                    .size(palette.icon(11.5))
+                    .size(palette.icon(11.0))
                     .text_color(palette.text_muted.opacity(0.7)),
                 )
                 .test_support(),
@@ -857,7 +861,7 @@ pub(super) fn render_tool_group(
             col.child(motion::animate_expand_reveal(
                 v_flex()
                     // Align the rail with the expanded process, not the message body.
-                    .ml(px(10.0))
+                    .ml(px(8.0))
                     .pl_3()
                     .py_0p5()
                     .border_l_1()
@@ -1007,9 +1011,7 @@ fn render_tool_step_row(
         }
         (!tip_parts.is_empty()).then(|| tip_parts.join(" · "))
     };
-    let target_color = if is_failed {
-        palette.danger
-    } else if entry.expanded {
+    let target_color = if entry.expanded {
         palette.text_primary
     } else {
         palette.text_secondary
@@ -1032,9 +1034,9 @@ fn render_tool_step_row(
                 .px_1p5()
                 .py(px(3.0))
                 .rounded_md()
-                .text_size(palette.fonts.body)
+                .text_size(palette.fonts.sm)
                 .text_color(if is_failed {
-                    palette.danger
+                    palette.danger.opacity(0.88)
                 } else {
                     palette.text_muted
                 })
@@ -1096,7 +1098,7 @@ fn render_tool_step_row(
                     )))
                 })
                 .child(
-                    inline_label(parts.verb, palette.fonts.body, palette)
+                    inline_label(parts.verb, palette.fonts.sm, palette)
                         .flex_shrink_0(),
                 )
                 .when_some(parts.preview_file_path.clone(), |row, file_path| {
@@ -1120,11 +1122,7 @@ fn render_tool_step_row(
                             .py(px(1.0))
                             .rounded_sm()
                             .bg(palette.bg_row_hover.opacity(0.6))
-                            .text_color(if is_failed {
-                                palette.danger
-                            } else {
-                                palette.text_primary
-                            })
+                            .text_color(palette.text_primary)
                             .hover(|s| {
                                 s.bg(palette.accent_soft)
                                     .text_color(palette.accent)
@@ -1145,7 +1143,7 @@ fn render_tool_step_row(
                                 palette,
                             )))
                             .child(
-                                inline_label(parts.target.clone(), palette.fonts.body, palette)
+                                inline_label(parts.target.clone(), palette.fonts.sm, palette)
                                     .min_w_0()
                                     .truncate(),
                             )
@@ -1154,7 +1152,7 @@ fn render_tool_step_row(
                 })
                 .when(parts.preview_file_path.is_none(), |row| {
                     row.child(
-                        inline_label(parts.target.clone(), palette.fonts.body, palette)
+                        inline_label(parts.target.clone(), palette.fonts.sm, palette)
                             .min_w_0()
                             .truncate()
                             .text_color(target_color),
@@ -1166,7 +1164,7 @@ fn render_tool_step_row(
                             .flex_shrink_0()
                             .gap_1()
                             .font_family(palette.mono_font_family)
-                            .text_size(palette.fonts.body)
+                            .text_size(palette.fonts.sm)
                             .child(
                                 div()
                                     .text_color(palette.diff_add_fg)
@@ -1201,10 +1199,13 @@ fn render_tool_step_row(
             let key = format!("{id_prefix}{turn_id}-{}", entry.id);
             let card_bg = palette.bg_terminal;
             let output_fg = if is_failed {
-                palette.danger.opacity(0.88)
+                palette.danger.opacity(0.85)
             } else {
                 palette.text_secondary
             };
+            let total_card_lines = entry.target.lines().count() + preview.lines().count();
+            let show_card_footer =
+                is_blackboard || entry.diff_stats.is_some() || total_card_lines >= 6;
 
             col.child(
                 v_flex()
@@ -1215,10 +1216,11 @@ fn render_tool_step_row(
                     .mb_1()
                     .px_3()
                     .py_2p5()
-                    .gap_2()
+                    .gap_1p5()
                     .rounded(palette.controls.radius_md)
                     .bg(card_bg)
-                    .when(is_failed, |card| card.border_1().border_color(palette.danger.opacity(0.42)))
+                    .border_1()
+                    .border_color(palette.border_subtle)
                     .overflow_hidden()
                     .when(has_target, |card| {
                         card.child(
@@ -1239,7 +1241,7 @@ fn render_tool_step_row(
                                                 div()
                                                     .flex_shrink_0()
                                                     .font_family(palette.mono_font_family)
-                                                    .text_size(palette.fonts.body)
+                                                    .text_size(palette.fonts.code)
                                                     .line_height(gpui_kit::relative(1.5))
                                                     .text_color(palette.text_muted)
                                                     .child("$"),
@@ -1290,7 +1292,7 @@ fn render_tool_step_row(
                                                 if is_bash { "bash" } else { "" },
                                                 &entry.target,
                                                 palette.text_primary,
-                                                palette.fonts.body,
+                                                palette.fonts.code,
                                                 false,
                                                 palette,
                                             );
@@ -1369,7 +1371,7 @@ fn render_tool_step_row(
                                     "",
                                     &preview,
                                     output_fg,
-                                    palette.fonts.body,
+                                    palette.fonts.code,
                                     false,
                                     palette,
                                 ))
@@ -1385,80 +1387,82 @@ fn render_tool_step_row(
                                 }),
                         )
                     })
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .pt_1()
-                            .border_t_1()
-                            .border_color(palette.border_subtle.opacity(0.6))
-                            .items_center()
-                            .justify_end()
-                            .gap_1()
-                            .when(is_blackboard, |bar| {
-                                let key_jump = bb_target_key.clone();
-                                bar.child(
+                    .when(show_card_footer, |card| {
+                        card.child(
+                            h_flex()
+                                .w_full()
+                                .pt_1()
+                                .border_t_1()
+                                .border_color(palette.border_subtle.opacity(0.6))
+                                .items_center()
+                                .justify_end()
+                                .gap_1()
+                                .when(is_blackboard, |bar| {
+                                    let key_jump = bb_target_key.clone();
+                                    bar.child(
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
+                                            ),
+                                            tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .icon(Icon::new(LucideIcon::Database))
+                                        .on_click(move |_, _, cx| {
+                                            let opt_key =
+                                                (!key_jump.is_empty()).then_some(key_jump.as_str());
+                                            st_bb.update(cx, |s, cx| {
+                                                s.store.open_blackboard_at_key(opt_key);
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                })
+                                .when(entry.diff_stats.is_some(), |bar| {
+                                    bar.child(
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
+                                            ),
+                                            tr(locale, "View in Diff", "查看变更"),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .icon(Icon::new(LucideIcon::FileDiff))
+                                        .on_click(move |_, _, cx| {
+                                            st_diff.update(cx, |s, cx| {
+                                                s.store.right_dock_open = true;
+                                                s.store.right_dock_tab = RightDockTab::Diff;
+                                                cx.notify();
+                                            });
+                                        }),
+                                    )
+                                })
+                                .child(
                                     action_button(
-                                        ElementId::Name(
-                                            format!("{id_prefix}wl-open-bb-{}", entry.id).into(),
-                                        ),
-                                        tr(locale, "Open in Blackboard", "在黑板中查看"),
+                                        ElementId::Name(format!("wl-card-collapse-{key}").into()),
+                                        tr(locale, "Collapse", "收起"),
                                         ControlTone::Ghost,
                                         ControlSize::Compact,
                                         palette,
                                     )
-                                    .icon(Icon::new(LucideIcon::Database))
+                                    .icon(Icon::new(LucideIcon::ChevronUp))
+                                    .tooltip(tr(locale, "Collapse details", "收起详情"))
                                     .on_click(move |_, _, cx| {
-                                        let opt_key =
-                                            (!key_jump.is_empty()).then_some(key_jump.as_str());
-                                        st_bb.update(cx, |s, cx| {
-                                            s.store.open_blackboard_at_key(opt_key);
+                                        cx.stop_propagation();
+                                        let t = tid_collapse.clone();
+                                        let e = eid_collapse.clone();
+                                        st_collapse_card.update(cx, |s, cx| {
+                                            s.store.toggle_work_log_entry_expanded(&t, &e);
                                             cx.notify();
                                         });
                                     }),
-                                )
-                            })
-                            .when(entry.diff_stats.is_some(), |bar| {
-                                bar.child(
-                                    action_button(
-                                        ElementId::Name(
-                                            format!("{id_prefix}wl-open-diff-{}", entry.id).into(),
-                                        ),
-                                        tr(locale, "View in Diff", "查看变更"),
-                                        ControlTone::Ghost,
-                                        ControlSize::Compact,
-                                        palette,
-                                    )
-                                    .icon(Icon::new(LucideIcon::FileDiff))
-                                    .on_click(move |_, _, cx| {
-                                        st_diff.update(cx, |s, cx| {
-                                            s.store.right_dock_open = true;
-                                            s.store.right_dock_tab = RightDockTab::Diff;
-                                            cx.notify();
-                                        });
-                                    }),
-                                )
-                            })
-                            .child(
-                                action_button(
-                                    ElementId::Name(format!("wl-card-collapse-{key}").into()),
-                                    tr(locale, "Collapse", "收起"),
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .icon(Icon::new(LucideIcon::ChevronUp))
-                                .tooltip(tr(locale, "Collapse details", "收起详情"))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let t = tid_collapse.clone();
-                                    let e = eid_collapse.clone();
-                                    st_collapse_card.update(cx, |s, cx| {
-                                        s.store.toggle_work_log_entry_expanded(&t, &e);
-                                        cx.notify();
-                                    });
-                                }),
-                            ),
-                    )
+                                ),
+                        )
+                    })
                     .test_support(),
             )
         })
@@ -1486,7 +1490,7 @@ mod tests {
             delegated_agent: None,
         };
         let (zh, _, _) = summarize_tool_group(&[&steer], Locale::ZhCn);
-        assert!(zh.contains("发送了 1 条纠偏"), "got: {zh}");
+        assert!(zh.contains("发送 1 条纠偏"), "got: {zh}");
         assert!(!zh.contains("黑板"), "steer must not say 黑板: {zh}");
 
         let (en, _, _) = summarize_tool_group(&[&steer], Locale::EnUs);
@@ -1495,5 +1499,35 @@ mod tests {
             !en.to_ascii_lowercase().contains("blackboard"),
             "steer must not say blackboard: {en}"
         );
+    }
+
+    #[test]
+    fn work_log_summary_distills_multi_category_lists_and_cancelled_steps() {
+        let mk = |id: &str, kind: ToolKind, status: ToolStatus| WorkLogEntry {
+            id: id.to_owned(),
+            kind,
+            status,
+            title: String::new(),
+            target: String::new(),
+            duration_ms: 0,
+            summary: String::new(),
+            detail_output: String::new(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        };
+        let e1 = mk("s1", ToolKind::Search, ToolStatus::Success);
+        let e2 = mk("c1", ToolKind::Bash, ToolStatus::Failed);
+        let e3 = mk("b1", ToolKind::Blackboard, ToolStatus::Success);
+        let e4 = mk("m1", ToolKind::Mcp, ToolStatus::Success);
+        let (zh, _, has_err) = summarize_tool_group(&[&e1, &e2, &e3, &e4], Locale::ZhCn);
+        assert!(has_err);
+        assert_eq!(zh, "搜索 1 次、运行 1 条命令等 4 步");
+
+        let cancelled = mk("x1", ToolKind::Bash, ToolStatus::Cancelled);
+        let (zh_c, _, _) = summarize_tool_group(&[&cancelled], Locale::ZhCn);
+        assert_eq!(zh_c, "已中断");
+        let (en_c, _, _) = summarize_tool_group(&[&cancelled], Locale::EnUs);
+        assert_eq!(en_c, "Interrupted");
     }
 }

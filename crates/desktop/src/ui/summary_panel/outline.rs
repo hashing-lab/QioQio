@@ -23,7 +23,7 @@ use crate::state::app_state::markdown_visible_text;
 use crate::state::{AppState, SummarySectionKind};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::open_context_menu;
-use crate::ui::controls::{inline_label, style_floating_panel};
+use crate::ui::controls::{inline_label, style_workspace_floating_panel};
 use crate::ui::messages_timeline::process_fold::{
     SegmentDisplayItem, plan_turn_segment_display,
 };
@@ -452,7 +452,7 @@ pub(super) fn render_reply_outline_card(
         )
         .test_support();
 
-    let mut card = style_floating_panel(
+    let mut card = style_workspace_floating_panel(
         v_flex()
             .id("thread-outline-card")
             .w(px(SUMMARY_CARD_WIDTH_PX))
@@ -515,18 +515,6 @@ pub(super) fn render_reply_outline_card(
                             cx,
                         );
                     })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(2.0))
-                            .h(px(12.0))
-                            .rounded_full()
-                            .bg(if is_active {
-                                palette.accent
-                            } else {
-                                gpui_kit::transparent_black()
-                            }),
-                    )
                     .child(
                         inline_label(heading.title.clone(), palette.fonts.xs, palette)
                             .flex_1()

@@ -874,7 +874,7 @@ fn render_thinking_disclosure(
                         .px_1()
                         .py_0p5()
                         .rounded_md()
-                        .text_size(palette.fonts.body)
+                        .text_size(palette.fonts.sm)
                         .font_weight(if tb.is_active {
                             gpui_kit::FontWeight::MEDIUM
                         } else {
@@ -903,7 +903,7 @@ fn render_thinking_disclosure(
                         .when(tb.is_active, |row| {
                             row.child(render_thinking_indicator(palette, Some(ElementId::Name(anim_id))))
                         })
-                        .child(inline_label(think_label, palette.fonts.body, palette))
+                        .child(inline_label(think_label, palette.fonts.sm, palette))
                         .when(!tb.is_active, |row| {
                             row.child(
                                 Icon::new(if tb.expanded {
@@ -911,7 +911,7 @@ fn render_thinking_disclosure(
                                 } else {
                                     LucideIcon::ChevronRight
                                 })
-                                .size(palette.icon(11.5))
+                                .size(palette.icon(11.0))
                                 .text_color(palette.text_muted.opacity(0.7)),
                             )
                         })
@@ -928,9 +928,9 @@ fn render_thinking_disclosure(
                     app_state,
                     sel_id.as_ref(),
                     clean_text,
-                    palette.fonts.body,
+                    palette.fonts.sm,
                     palette.text_secondary,
-                    gpui_kit::relative(1.58),
+                    gpui_kit::relative(1.55),
                     hl,
                     ctx.scroll_handle,
                     palette,
@@ -942,10 +942,10 @@ fn render_thinking_disclosure(
                 TextView::markdown(ElementId::Name(sel_id), clean_text)
                     .selectable(true)
                     .style(markdown_text_view_style(palette))
-                    .inline_code_style(markdown_inline_code_refinement(palette.fonts.body, palette))
+                    .inline_code_style(markdown_inline_code_refinement(palette.fonts.sm, palette))
                     .blockquote_style(markdown_blockquote_refinement(palette))
-                    .line_height(gpui_kit::relative(1.58))
-                    .text_size(palette.fonts.body)
+                    .line_height(gpui_kit::relative(1.55))
+                    .text_size(palette.fonts.sm)
                     .text_color(palette.text_secondary)
                     .into_any_element()
             };
@@ -954,9 +954,9 @@ fn render_thinking_disclosure(
                     .id(ElementId::Name(body_id))
                     .w_full()
                     .min_w_0()
-                    .ml(px(10.0))
+                    .ml(px(8.0))
                     .pl_3()
-                    .py_1()
+                    .py_0p5()
                     .border_l_1()
                     .border_color(palette.border_subtle)
                     .child(think_el)

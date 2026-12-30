@@ -9,7 +9,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::i18n::{Locale, tr};
@@ -171,14 +171,14 @@ pub(super) fn render_mission_queue_section(
                 let st_more = app_state.clone();
                 let hidden = total_units.saturating_sub(budget.preview_limit);
                 body = body.child(
-                    h_flex().w_full().px_2().py_0p5().child(
+                    h_flex().w_full().pl(px(26.0)).pr_2().py_0p5().child(
                         div()
                             .id("sum-mission-expand-toggle")
                             .cursor_pointer()
                             .rounded_sm()
                             .text_size(palette.fonts.micro)
-                            .text_color(palette.accent)
-                            .hover(gpui_kit::Styled::underline)
+                            .text_color(palette.text_muted)
+                            .hover(|s| s.text_color(palette.text_primary))
                             .on_click(move |_, _, cx| {
                                 st_more.update(cx, |s, cx| {
                                     s.store

@@ -777,6 +777,15 @@ pub fn floating_bubble_shadow(palette: &DesktopPalette) -> Vec<BoxShadow> {
                 .blur_radius(px(3.0))
                 .spread_radius(px(-1.0)),
         ]
+    } else if palette.theme == crate::domain::ResolvedTheme::QioQioCream {
+        vec![
+            BoxShadow::new(px(0.0), px(8.0), hsla(34.0 / 360.0, 0.16, 0.22, 0.06))
+                .blur_radius(px(9.0))
+                .spread_radius(px(-2.0)),
+            BoxShadow::new(px(0.0), px(2.0), hsla(34.0 / 360.0, 0.16, 0.22, 0.035))
+                .blur_radius(px(2.5))
+                .spread_radius(px(-1.0)),
+        ]
     } else {
         vec![
             BoxShadow::new(px(0.0), px(8.0), hsla(0.0, 0.0, 0.0, 0.08))
@@ -850,6 +859,59 @@ pub fn style_surface_card<E: gpui_kit::Styled>(element: E, palette: &DesktopPale
 #[must_use]
 pub fn style_floating_panel<E: gpui_kit::Styled>(element: E, palette: &DesktopPalette) -> E {
     style_floating_bubble(element, palette).rounded(px(FLOATING_PANEL_RADIUS))
+}
+
+/// Whisper-soft elevation shadow for persistent right-side workspace cards (Summary / Outline)
+/// so they lift gently above the canvas without casting a heavy popup smudge.
+#[must_use]
+pub fn workspace_floating_panel_shadow(palette: &DesktopPalette) -> Vec<BoxShadow> {
+    if palette.is_dark {
+        vec![
+            BoxShadow::new(px(0.0), px(6.0), hsla(0.0, 0.0, 0.0, 0.30))
+                .blur_radius(px(10.0))
+                .spread_radius(px(-2.0)),
+            BoxShadow::new(px(0.0), px(1.5), hsla(0.0, 0.0, 0.0, 0.18))
+                .blur_radius(px(2.5))
+                .spread_radius(px(-1.0)),
+        ]
+    } else if palette.theme == crate::domain::ResolvedTheme::QioQioCream {
+        vec![
+            BoxShadow::new(px(0.0), px(6.0), hsla(34.0 / 360.0, 0.16, 0.24, 0.045))
+                .blur_radius(px(10.0))
+                .spread_radius(px(-2.0)),
+            BoxShadow::new(px(0.0), px(1.5), hsla(34.0 / 360.0, 0.16, 0.24, 0.025))
+                .blur_radius(px(2.5))
+                .spread_radius(px(-1.0)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.0), px(6.0), hsla(0.0, 0.0, 0.0, 0.05))
+                .blur_radius(px(10.0))
+                .spread_radius(px(-2.0)),
+            BoxShadow::new(px(0.0), px(1.5), hsla(0.0, 0.0, 0.0, 0.03))
+                .blur_radius(px(2.5))
+                .spread_radius(px(-1.0)),
+        ]
+    }
+}
+
+/// Persistent right-side workspace floating card (Summary / Outline) matching the composer's
+/// calm `bg_surface` fill with a hairline rim and whisper-soft ambient shadow.
+#[must_use]
+pub fn style_workspace_floating_panel<E: gpui_kit::Styled>(
+    element: E,
+    palette: &DesktopPalette,
+) -> E {
+    element
+        .rounded(px(FLOATING_PANEL_RADIUS))
+        .bg(palette.floating_panel_bg())
+        .border_1()
+        .border_color(if palette.is_dark {
+            floating_bubble_border(palette)
+        } else {
+            palette.border_subtle
+        })
+        .shadow(workspace_floating_panel_shadow(palette))
 }
 
 pub(crate) const FLOATING_PANEL_RADIUS: f32 = 14.0;

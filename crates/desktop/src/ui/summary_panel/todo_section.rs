@@ -256,30 +256,36 @@ pub(super) fn render_todos_section(
         let completed_total = snap.completed_todos.len();
         if completed_total > 0 {
             if pending_total == 0 {
-                let done_limit = if expanded {
-                    budget.expanded_limit.min(completed_total)
-                } else {
-                    budget.preview_limit.min(completed_total)
-                };
-                for item in snap.completed_todos.iter().take(done_limit) {
-                    body = body.child(render_completed_todo_row(item, locale, palette));
+                let st_toggle_done = app_state.clone();
+                body = body.child(render_all_done_summary_row(
+                    st_toggle_done,
+                    completed_total,
+                    expanded,
+                    locale,
+                    palette,
+                ));
+                if expanded {
+                    let done_limit = budget.expanded_limit.min(completed_total);
+                    for item in snap.completed_todos.iter().take(done_limit) {
+                        body = body.child(render_completed_todo_row(item, locale, palette));
+                    }
+                    if completed_total > done_limit {
+                        let rem = completed_total - done_limit;
+                        body = body.child(
+                            div()
+                                .w_full()
+                                .pl(px(26.0))
+                                .pr_2()
+                                .py_0p5()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .child(match locale {
+                                    Locale::EnUs => format!("+{rem} more"),
+                                    Locale::ZhCn => format!("还有 {rem} 项"),
+                                }),
+                        );
+                    }
                 }
-                if completed_total > budget.preview_limit {
-                    let st_more = app_state.clone();
-                    let hidden_count = completed_total.saturating_sub(budget.preview_limit);
-                    let extra_capped = expanded
-                        .then(|| completed_total.saturating_sub(done_limit))
-                        .filter(|&n| n > 0);
-                    body = body.child(render_expand_toggle_row(
-                        st_more,
-                        expanded,
-                        hidden_count,
-                        extra_capped,
-                        locale,
-                        palette,
-                    ));
-                }
-                body = body.child(render_all_done_footer(locale, palette));
             } else {
                 let st_done_toggle = app_state.clone();
                 let completed_label = match locale {
@@ -366,7 +372,8 @@ fn render_expand_toggle_row(
         .w_full()
         .items_center()
         .justify_between()
-        .px_2()
+        .pl(px(26.0))
+        .pr_2()
         .py_0p5()
         .child(
             div()
@@ -374,8 +381,8 @@ fn render_expand_toggle_row(
                 .cursor_pointer()
                 .rounded_sm()
                 .text_size(palette.fonts.micro)
-                .text_color(palette.accent)
-                .hover(gpui_kit::Styled::underline)
+                .text_color(palette.text_muted)
+                .hover(|s| s.text_color(palette.text_primary))
                 .on_click(move |_, _, cx| {
                     app_state.update(cx, |s, cx| {
                         s.store
@@ -408,26 +415,65 @@ fn render_expand_toggle_row(
         .into_any_element()
 }
 
-fn render_all_done_footer(locale: Locale, palette: &DesktopPalette) -> AnyElement {
+fn render_all_done_summary_row(
+    app_state: Entity<AppState>,
+    completed_total: usize,
+    expanded: bool,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let summary_text = match locale {
+        Locale::EnUs => format!("All {completed_total} done"),
+        Locale::ZhCn => format!("全部 {completed_total} 项已完成"),
+    };
+    let toggle_text = if expanded {
+        tr(locale, "Hide", "收起")
+    } else {
+        tr(locale, "View", "查看")
+    };
+
     h_flex()
         .id("sum-todo-all-done")
         .w_full()
         .px_2()
-        .pt_0p5()
+        .py_0p5()
         .items_center()
-        .gap_1()
+        .justify_between()
+        .gap_2()
         .child(
-            Icon::new(LucideIcon::CircleCheck)
-                .size(palette.icon(11.0))
-                .text_color(palette.success),
+            h_flex()
+                .min_w_0()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Icon::new(LucideIcon::CircleCheck)
+                        .size(palette.icon(12.0))
+                        .text_color(palette.success),
+                )
+                .child(
+                    inline_label(summary_text, palette.fonts.xs, palette)
+                        .text_color(palette.text_secondary),
+                ),
         )
         .child(
-            inline_label(
-                tr(locale, "All done", "已全部完成"),
-                palette.fonts.micro,
-                palette,
-            )
-            .text_color(palette.success),
+            div()
+                .id("sum-next-expand-toggle")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .rounded_sm()
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_muted)
+                .hover(|s| s.text_color(palette.text_primary))
+                .on_click(move |_, _, cx| {
+                    app_state.update(cx, |s, cx| {
+                        s.store
+                            .summary_expand
+                            .toggle_section_expanded(SummarySectionKind::NextSteps);
+                        cx.notify();
+                    });
+                })
+                .child(toggle_text)
+                .test_support(),
         )
         .test_support()
         .into_any_element()

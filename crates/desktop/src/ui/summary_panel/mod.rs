@@ -28,7 +28,9 @@ use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, style_floating_bubble};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, bubble_divider, style_workspace_floating_panel,
+};
 use crate::ui::motion::{self, SessionDotKind};
 
 mod live_views;
@@ -702,7 +704,7 @@ fn render_summary_pill(
         .next_schedule_ms
         .map(|ms| format_countdown_label(now_ms, ms, locale));
 
-    let pill_inner = style_floating_bubble(
+    let pill_inner = style_workspace_floating_panel(
         h_flex()
             .id("thread-summary-pill")
             .cursor_pointer()
@@ -954,6 +956,7 @@ fn render_summary_card(
         .max_h(px(body_max_h))
         .overflow_y_scrollbar()
         .px_2p5()
+        .pt_1p5()
         .pb_2p5()
         .gap_1p5();
 
@@ -1118,6 +1121,7 @@ fn render_summary_card(
     if let Some(action) = action {
         body = body.child(bubble_divider(palette));
         let (label, icon) = action.kind.copy(locale);
+        let is_error_action = action.kind == TurnActionKind::Error;
         let state = app_state.clone();
         let scroll = scroll.clone();
         let id = action.id.to_owned();
@@ -1132,22 +1136,52 @@ fn render_summary_card(
                 .py_1p5()
                 .rounded_md()
                 .items_center()
+                .justify_between()
                 .gap_2()
-                .bg(palette.accent_soft)
-                .hover(|s| s.bg(palette.bg_row_hover))
+                .bg(if is_error_action {
+                    palette.danger_soft.opacity(0.45)
+                } else {
+                    palette.accent_soft
+                })
+                .when(is_error_action, |row| {
+                    row.border_1().border_color(palette.danger.opacity(0.24))
+                })
+                .hover(|s| {
+                    s.bg(if is_error_action {
+                        palette.danger_soft.opacity(0.75)
+                    } else {
+                        palette.bg_row_hover
+                    })
+                })
                 .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx))
                 .child(
-                    Icon::new(icon)
-                        .size(palette.icon(13.5))
-                        .text_color(palette.accent),
-                )
-                .child(
-                    crate::ui::controls::inline_label(label, palette.fonts.xs, palette)
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary),
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Icon::new(icon)
+                                .size(palette.icon(13.5))
+                                .text_color(if is_error_action {
+                                    palette.danger
+                                } else {
+                                    palette.accent
+                                }),
+                        )
+                        .child(
+                            crate::ui::controls::inline_label(label, palette.fonts.xs, palette)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary),
+                        ),
+                )
+                .child(
+                    Icon::new(LucideIcon::ChevronRight)
+                        .size(palette.icon(11.5))
+                        .text_color(palette.text_muted.opacity(0.7)),
                 )
                 .test_support(),
         );
@@ -1254,7 +1288,7 @@ fn render_summary_card(
         ));
     }
 
-    let card = crate::ui::controls::style_floating_panel(
+    let card = style_workspace_floating_panel(
         v_flex()
             .id("thread-summary-card")
             .w(px(SUMMARY_CARD_WIDTH_PX))
@@ -1271,7 +1305,9 @@ fn render_summary_card(
             .min_w_0()
             .px_3()
             .pt_2p5()
-            .pb_1p5()
+            .pb_2()
+            .border_b_1()
+            .border_color(palette.border_subtle.opacity(0.6))
             .items_center()
             .justify_between()
             .gap_2()

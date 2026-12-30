@@ -3035,6 +3035,354 @@ fn capture_headless_showcase_screenshots() {
         }
     }
 
+    if should_run(&filter, "timeline_distill_review") {
+        use qioqio_desktop::domain::{
+            ErrorKind, SessionStatus, ThinkingBlock, TimelineItem, ToolKind, ToolStatus,
+            TurnSegment, WorkLogEntry,
+        };
+        let mk_entry = |id: &str, kind: ToolKind, status: ToolStatus, title: &str, target: &str, detail: &str, expanded: bool| WorkLogEntry {
+            id: id.to_owned(),
+            kind,
+            status,
+            title: title.to_owned(),
+            target: target.to_owned(),
+            duration_ms: 180,
+            summary: String::new(),
+            detail_output: detail.to_owned(),
+            expanded,
+            diff_stats: None,
+            delegated_agent: None,
+        };
+
+        // Scene A: Interrupted turn + expanded failed 1-command box + ErrorBanner (repro of user shot 1)
+        for (theme, name) in [
+            (ThemePreference::Light, "light"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.right_dock_open = false;
+                s.terminal_open = false;
+                let tid = s.active_thread_id.clone().expect("active thread");
+                if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    th.title = "Swerve.fi swUSD 稳定币池掏空事件 Post-Mortem".to_owned();
+                    th.status = SessionStatus::Error;
+                }
+                let e_prev_1 = mk_entry("e-prev-1", ToolKind::Search, ToolStatus::Success, "rg", "CALLBACK", "0 matches", false);
+                let e_prev_2 = mk_entry("e-prev-2", ToolKind::Search, ToolStatus::Success, "rg", "flashloan_attack", "1 match", false);
+                let e_fail = mk_entry(
+                    "e-fail-1",
+                    ToolKind::Bash,
+                    ToolStatus::Failed,
+                    "Bash",
+                    "sed -n '/test_09_flashloan_attack()/,/^Suite/p' /tmp/t09.log | head -30",
+                    "[Turn interrupted before tool completion]",
+                    true,
+                );
+                s.timelines.insert(
+                    tid,
+                    vec![
+                        TimelineItem::AssistantTurn {
+                            id: "t-int-1".to_owned(),
+                            model_id: "glm-5.3".to_owned(),
+                            agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                            participant: None,
+                            task_worktree_id: None,
+                            thinking: None,
+                            work_log: vec![e_prev_1, e_prev_2, e_fail],
+                            work_log_collapsed: false,
+                            markdown: String::new(),
+                            segments: vec![
+                                TurnSegment::Markdown {
+                                    id: "m-0".to_owned(),
+                                    text: "闪贷 swap 在进入回调前就 revert 了（连 CALLBACK 事件都没打出来）。查 trace 定位原因：".to_owned(),
+                                },
+                                TurnSegment::ToolGroup {
+                                    id: "g-prev".to_owned(),
+                                    entry_ids: vec!["e-prev-1".to_owned(), "e-prev-2".to_owned()],
+                                    collapsed: true,
+                                },
+                                TurnSegment::Thinking(ThinkingBlock {
+                                    text: "The grep found nothing — the trace doesn't show the swap call with that signature format (maybe it's decoded differently). Let me look at the full trace of the test.".to_owned(),
+                                    duration_ms: 800,
+                                    expanded: true,
+                                    is_active: false,
+                                }),
+                                TurnSegment::ToolGroup {
+                                    id: "g-fail".to_owned(),
+                                    entry_ids: vec!["e-fail-1".to_owned()],
+                                    collapsed: false,
+                                },
+                            ],
+                            is_streaming: false,
+                            duration_ms: 3400,
+                            tokens_in: 1200,
+                            tokens_out: 240,
+                            cached_tokens: 0,
+                            cost_usd: 0.0,
+                        },
+                        TimelineItem::ErrorBanner {
+                            id: "err-interrupted".to_owned(),
+                            error_kind: ErrorKind::ExecutionFailed,
+                            title: "本轮未能完成".to_owned(),
+                            detail: "daemon stream closed: Turn interrupted before tool completion (exit code 130).".to_owned(),
+                            recoverable: true,
+                            dismissed: false,
+                        },
+                    ],
+                );
+            });
+            h.capture_png(&out_dir.join(format!("timeline_distill_interrupted_{name}.png")));
+            if name == "light" {
+                h.click("err-details-err-interrupted");
+                h.capture_png(&out_dir.join("timeline_distill_interrupted_diag_light.png"));
+            }
+        }
+
+        // Scene B: Multi-step folded process rows + inline narration + expanded thinking (repro of user shot 2)
+        for (theme, name) in [
+            (ThemePreference::Light, "light"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            let mut h = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.right_dock_open = false;
+                s.terminal_open = false;
+                let tid = s.active_thread_id.clone().expect("active thread");
+                if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    th.title = "DeFi 协议数学机理与链上取证分析".to_owned();
+                    th.status = SessionStatus::Completed;
+                }
+                let e_cancel = mk_entry("ec-1", ToolKind::Bash, ToolStatus::Cancelled, "Bash", "cast tx", "cancelled", false);
+                let mut wl = vec![e_cancel];
+                for i in 1..=4 {
+                    wl.push(mk_entry(&format!("es-{i}"), ToolKind::Search, ToolStatus::Success, "rg", "pool", "ok", false));
+                }
+                wl.push(mk_entry("eb-1", ToolKind::Bash, ToolStatus::Success, "Bash", "cast call", "ok", false));
+                wl.push(mk_entry("eb-2", ToolKind::Bash, ToolStatus::Failed, "Bash", "cat spill.txt", "blocked", false));
+                wl.push(mk_entry("ebb-1", ToolKind::Blackboard, ToolStatus::Success, "bb", "fact/d_value", "ok", false));
+                wl.push(mk_entry("em-1", ToolKind::Mcp, ToolStatus::Success, "mcp", "rpc_trace", "ok", false));
+                wl.push(mk_entry("em-2", ToolKind::Mcp, ToolStatus::Success, "mcp", "abi_decode", "ok", false));
+                wl.push(mk_entry("er-1", ToolKind::Read, ToolStatus::Success, "read", "gist.md", "ok", false));
+
+                s.timelines.insert(
+                    tid,
+                    vec![
+                        TimelineItem::UserMessage {
+                            id: "u-ms-1".to_owned(),
+                            text: "请结合 https://etherscan.io/tx/0x217e94736f39a023ef03971b53995d11950fb030527ec1edadff1e48b59f7524 分析精度损失与掏空链路。".to_owned(),
+                            chips: Vec::new(),
+                            timestamp: "13:18".to_owned(),
+                            target_member_handles: Vec::new(),
+                        },
+                        TimelineItem::AssistantTurn {
+                            id: "t-ms-1".to_owned(),
+                            model_id: "hy4.1-flash".to_owned(),
+                            agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::AcpCodeBuddy),
+                            participant: None,
+                            task_worktree_id: None,
+                            thinking: None,
+                            work_log: wl,
+                            work_log_collapsed: false,
+                            markdown: String::new(),
+                            segments: vec![
+                                TurnSegment::Thinking(ThinkingBlock {
+                                    text: "Load harness state and inspect MCP schemas.".to_owned(),
+                                    duration_ms: 400,
+                                    expanded: false,
+                                    is_active: false,
+                                }),
+                                TurnSegment::ToolGroup {
+                                    id: "g-cancel".to_owned(),
+                                    entry_ids: vec!["ec-1".to_owned()],
+                                    collapsed: true,
+                                },
+                                TurnSegment::Markdown {
+                                    id: "m-1".to_owned(),
+                                    text: "I'll start by checking the harness state and loading MCP tool schemas, then gather on-chain evidence.".to_owned(),
+                                },
+                                TurnSegment::Thinking(ThinkingBlock {
+                                    text: "Gather on-chain trace and decode calldata.".to_owned(),
+                                    duration_ms: 900,
+                                    expanded: false,
+                                    is_active: false,
+                                }),
+                                TurnSegment::ToolGroup {
+                                    id: "g-many".to_owned(),
+                                    entry_ids: vec![
+                                        "es-1".to_owned(), "es-2".to_owned(), "es-3".to_owned(), "es-4".to_owned(),
+                                        "eb-1".to_owned(), "eb-2".to_owned(), "ebb-1".to_owned(),
+                                        "em-1".to_owned(), "em-2".to_owned(),
+                                    ],
+                                    collapsed: true,
+                                },
+                                TurnSegment::Markdown {
+                                    id: "m-2".to_owned(),
+                                    text: "The workspace is empty; prior on-chain evidence lived in a spill file that policy blocks. Let me identify the incident from the todo specifics before continuing.".to_owned(),
+                                },
+                                TurnSegment::ToolGroup {
+                                    id: "g-read".to_owned(),
+                                    entry_ids: vec!["er-1".to_owned()],
+                                    collapsed: true,
+                                },
+                                TurnSegment::Thinking(ThinkingBlock {
+                                    text: "Hmm, \"35-step ~1.41x geometric swap\" — maybe this relates to a **Balancer V2 ComposableStablePool** exploit (2023-08, \"D value下降\" from gist above: Balancer V2 composable stable pool rounding exploit).".to_owned(),
+                                    duration_ms: 1200,
+                                    expanded: true,
+                                    is_active: false,
+                                }),
+                            ],
+                            is_streaming: false,
+                            duration_ms: 5200,
+                            tokens_in: 3400,
+                            tokens_out: 680,
+                            cached_tokens: 0,
+                            cost_usd: 0.0,
+                        },
+                    ],
+                );
+            });
+            h.capture_png(&out_dir.join(format!("timeline_distill_multistep_{name}.png")));
+        }
+    }
+
+    if should_run(&filter, "summary_distill_review") {
+        use qioqio_desktop::domain::{
+            ErrorKind, MilestoneSource, MilestoneStatus, SessionStatus, TaskSource, TaskStepStatus,
+            ThreadMilestone, ThreadTaskItem, TimelineItem,
+        };
+        for (theme, name) in [
+            (ThemePreference::Light, "light"),
+            (ThemePreference::QioQioMidnight, "midnight"),
+        ] {
+            // Card 1: Top card + Floating Outline (`目录 4`, active heading without redundant bar)
+            let mut h1 = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h1.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.right_dock_open = false;
+                s.terminal_open = false;
+                let tid = s.active_thread_id.clone().expect("active thread");
+                if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    th.title = "GLM-5.3 跑 sec-bench 基准测试".to_owned();
+                    th.scenario_id = Some("minimal".to_owned());
+                    th.status = SessionStatus::Completed;
+                }
+                s.timelines.insert(
+                    tid.clone(),
+                    vec![TimelineItem::AssistantTurn {
+                        id: "t-sum-out".to_owned(),
+                        model_id: "glm-5.3".to_owned(),
+                        agent_backend: Some(qioqio_desktop::infra::service::AgentBackend::Native),
+                        participant: None,
+                        task_worktree_id: None,
+                        thinking: None,
+                        work_log: Vec::new(),
+                        work_log_collapsed: false,
+                        markdown: "## 最终汇报（本轮会话窗口结束）\n\n### ✅ 基准测试已启动并持续运行中\n\n详细运行日志已落盘。\n\n### 📊 运行 8 分钟时的进度快照\n\n已完成首轮 4 个任务。\n\n### 🔁 之后的进度跟踪\n\n可在后台定时检查剩余任务状态。".to_owned(),
+                        segments: Vec::new(),
+                        is_streaming: false,
+                        duration_ms: 1200,
+                        tokens_in: 800,
+                        tokens_out: 300,
+                        cached_tokens: 0,
+                        cost_usd: 0.0,
+                    }],
+                );
+                s.active_outline_heading_idx = Some(3);
+            });
+            h1.capture_png(&out_dir.join(format!("summary_distill_outline_{name}.png")));
+
+            // Card 2: Specialized scenario + Recovery banner + All-Done Todos 7/7 + Milestones 1/4
+            let mut h2 = HeadlessHarness::launch(std_size, theme, PresetId::IdleWorkspace);
+            h2.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.right_dock_open = false;
+                s.terminal_open = false;
+                let tid = s.active_thread_id.clone().expect("active thread");
+                if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    th.title = "Swerve.fi swUSD 稳定币池掏空事件 Post-Mortem".to_owned();
+                    th.scenario_id = Some("cyber".to_owned());
+                    th.status = SessionStatus::Error;
+                }
+                let tasks: Vec<ThreadTaskItem> = (1..=7)
+                    .map(|i| ThreadTaskItem {
+                        id: format!("td-done-{i}"),
+                        thread_id: tid.clone(),
+                        title: if i == 1 {
+                            "恢复交接环境：找回分析产物、重建目录".to_owned()
+                        } else {
+                            format!("完成第 {i} 阶段取证与复现验证")
+                        },
+                        status: TaskStepStatus::Completed,
+                        source: TaskSource::NativePlan,
+                        detail: String::new(),
+                        updated_at_ms: i * 100,
+                    })
+                    .collect();
+                s.thread_tasks.insert(tid.clone(), tasks);
+                s.thread_milestones.insert(
+                    tid.clone(),
+                    vec![
+                        ThreadMilestone {
+                            id: "ms-1".to_owned(),
+                            thread_id: tid.clone(),
+                            title: "定位初始掏空交易".to_owned(),
+                            status: MilestoneStatus::Reached,
+                            source: MilestoneSource::Agent,
+                            checkpoint_git_ref: None,
+                            reached_at_ms: Some(100),
+                        },
+                        ThreadMilestone {
+                            id: "ms-2".to_owned(),
+                            thread_id: tid.clone(),
+                            title: "重建 PoC 工程 + fork 节点".to_owned(),
+                            status: MilestoneStatus::Active,
+                            source: MilestoneSource::Agent,
+                            checkpoint_git_ref: None,
+                            reached_at_ms: None,
+                        },
+                        ThreadMilestone {
+                            id: "ms-3".to_owned(),
+                            thread_id: tid.clone(),
+                            title: "逐池 PoC 复现（sBTC / sETH / swUSD）".to_owned(),
+                            status: MilestoneStatus::Planned,
+                            source: MilestoneSource::Agent,
+                            checkpoint_git_ref: None,
+                            reached_at_ms: None,
+                        },
+                        ThreadMilestone {
+                            id: "ms-4".to_owned(),
+                            thread_id: tid.clone(),
+                            title: "整理最终 Post-Mortem 报告".to_owned(),
+                            status: MilestoneStatus::Planned,
+                            source: MilestoneSource::Agent,
+                            checkpoint_git_ref: None,
+                            reached_at_ms: None,
+                        },
+                    ],
+                );
+                s.timelines.insert(
+                    tid,
+                    vec![TimelineItem::ErrorBanner {
+                        id: "err-sum-1".to_owned(),
+                        error_kind: ErrorKind::ExecutionFailed,
+                        title: "本轮未能完成".to_owned(),
+                        detail: "Turn interrupted before completion.".to_owned(),
+                        recoverable: true,
+                        dismissed: false,
+                    }],
+                );
+            });
+            h2.capture_png(&out_dir.join(format!("summary_distill_tasks_{name}.png")));
+        }
+    }
+
     if should_run(&filter, "agent_status_polish") {
         for (theme, name) in [
             (ThemePreference::QioQioCream, "cream"),

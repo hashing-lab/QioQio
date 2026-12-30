@@ -514,6 +514,14 @@ impl DesktopPalette {
         }
     }
 
+    /// Companion surface fill for persistent right-side floating workspace panels (Summary & Outline),
+    /// matching the theme's primary card/composer surface (`bg_surface`) so panels stay light,
+    /// airy, and cohesive with the workspace instead of glaring cold white or dark muddy beige.
+    #[must_use]
+    pub fn floating_panel_bg(&self) -> Hsla {
+        self.bg_surface
+    }
+
     /// QioQio Midnight (Signature Dark): warm graphite `#15181D` canvas, `#191C21` sidebar,
     /// `#20242B` card surface, `#292E36` elevated, `#F3ECE3` ivory text, `#78B4E5` Qio Blue accent.
     pub fn qioqio_midnight() -> Self {
@@ -571,7 +579,7 @@ impl DesktopPalette {
     }
 
     /// QioQio Cream (Signature Light): warm paper `#FAF7F2` canvas, `#F1ECE5` sidebar,
-    /// `#FFFCF8` card surface, `#FFFFFF` elevated, `#22252C` ink text, `#326DA0` Qio Blue accent.
+    /// `#FFFCF8` card surface, `#FFFDF9` warm elevated, `#22252C` ink text, `#326DA0` Qio Blue accent.
     pub fn qioqio_cream() -> Self {
         let fonts = UiTypography::from_ui_font_size(UI_FONT_SIZE_DEFAULT);
         let controls = ControlMetrics::from_ui_scale(fonts.scale);
@@ -592,7 +600,7 @@ impl DesktopPalette {
             bg_sidebar: rgb(0xF1ECE5).into(),
             bg_titlebar: rgb(0xFAF7F2).into(),
             bg_surface: rgb(0xFFFCF8).into(),
-            bg_surface_elevated: rgb(0xFFFFFF).into(),
+            bg_surface_elevated: rgb(0xFFFDF9).into(),
             bg_message_user: rgb(0xEAE5DD).into(),
             bg_row_hover: rgb(0xEAE5DD).into(),
             bg_row_active: rgb(0xE3EDF5).into(),

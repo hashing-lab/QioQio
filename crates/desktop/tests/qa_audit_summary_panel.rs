@@ -1431,8 +1431,10 @@ fn ui_summary_panel_todo_checklist_completed_toggle_clear_and_slash_todo(cx: &mu
     });
     ui.render(cx);
     ui.assert_visible(cx, "summary-sec-next");
-    ui.assert_visible(cx, "sum-done-td-1");
     ui.assert_visible(cx, "sum-todo-all-done");
+    ui.assert_absent(cx, "sum-done-td-1");
+    ui.click(cx, "sum-next-expand-toggle");
+    ui.assert_visible(cx, "sum-done-td-1");
     ui.assert_absent(cx, "sum-todo-clear-done");
 
     // 5. `/todo` slash commands: `add` works; `done`/`start`/`rm`/`clear` must NOT mutate or delete tasks
