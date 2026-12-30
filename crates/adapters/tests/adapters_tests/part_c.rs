@@ -619,3 +619,94 @@ for line in sys.stdin:
     manager.shutdown_all().await.unwrap();
 }
 
+#[tokio::test]
+async fn regression_acp_wall_timeout_does_not_report_context_snapshot_as_billed_usage() {
+    let tmp = TempDir::new().unwrap();
+    let script_path = tmp.path().join("wall_timeout_snapshot_acp.py");
+    let script = r#"import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        send({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {},
+                "authMethods": [],
+                "agentInfo": {"name": "zcode-snapshot-mock", "version": "0.1.0"}
+            }
+        })
+    elif method == "session/new":
+        send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": "s-snap"}})
+    elif method == "session/prompt":
+        send({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s-snap",
+                "update": {"sessionUpdate": "usage_update", "used": 77564, "size": 1000000}
+            }
+        })
+        time.sleep(5)
+"#;
+    fs::write(&script_path, script).unwrap();
+
+    let bb = Arc::new(InMemoryBlackboardStore::new());
+    let (event_log, _session, ctx) = make_ctx(tmp.path(), None, bb, None);
+    let cfg = AcpAgentAdapterConfig::new("acp-snap", "zcode-mock", "python3")
+        .with_args([script_path.to_str().unwrap()])
+        .with_auto_inject_blackboard_mcp(false);
+    let adapter = AcpAgentAdapter::new(cfg);
+
+    let outcome = adapter
+        .execute(
+            make_task(
+                "hang after emitting context window snapshot",
+                BudgetLimits {
+                    max_wall_secs: 1,
+                    ..BudgetLimits::default()
+                },
+            ),
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        outcome.termination,
+        RunTermination::BudgetExceeded { ref reason } if reason.contains("max_wall_secs")
+    ));
+    assert_eq!(
+        outcome.usage.input_tokens, 0,
+        "wall-timed-out turn without PromptResponse.usage must not report context snapshot as input_tokens"
+    );
+    assert_eq!(outcome.usage.output_tokens, 0);
+    assert_eq!(outcome.usage.cached_tokens, 0);
+
+    let events = event_log.all_events().await.unwrap();
+    let snap = events
+        .iter()
+        .find_map(|e| match &e.payload {
+            EventPayload::ExternalAgentOutput { stream, content, .. } if stream == "usage" => {
+                serde_json::from_str::<Value>(content).ok()
+            }
+            _ => None,
+        })
+        .expect("context snapshot usage event");
+    assert_eq!(snap["is_provider_usage"], json!(false));
+    assert_eq!(snap["used"], json!(77564));
+    assert_eq!(snap["context_used"], json!(77564));
+    assert_eq!(snap["input_tokens"], json!(0));
+}
+

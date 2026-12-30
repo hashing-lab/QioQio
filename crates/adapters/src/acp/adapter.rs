@@ -196,6 +196,29 @@ pub(super) fn merge_usage_max(dst: &mut TokenUsage, src: &TokenUsage) {
     dst.reasoning_tokens = dst.reasoning_tokens.max(src.reasoning_tokens);
 }
 
+/// Computes `(inner_cancel_grace, outer_abort_grace)` for ACP wall-clock deadlines.
+///
+/// Short deadlines (`< 15s`, e.g. handshake-hang tests) keep tight bounds so hung subprocesses
+/// abort promptly; long turns (`>= 15s`) grant a 2.5s inner / 3.0s outer window so ACP agents
+/// can flush `PromptResponse(Cancelled)` with real `PromptResponse.usage`.
+pub(super) fn wall_cancel_grace_windows(
+    max_wall_secs: u64,
+    cancel_grace_ms: u64,
+) -> (std::time::Duration, std::time::Duration) {
+    if max_wall_secs >= 15 {
+        let inner_ms = cancel_grace_ms.max(2_500);
+        (
+            std::time::Duration::from_millis(inner_ms),
+            std::time::Duration::from_millis(inner_ms.saturating_add(500)),
+        )
+    } else {
+        (
+            std::time::Duration::from_millis(cancel_grace_ms),
+            std::time::Duration::from_millis(cancel_grace_ms.min(250)),
+        )
+    }
+}
+
 pub struct AcpAgentAdapter {
     pub(super) config: AcpAgentAdapterConfig,
     pub(super) capabilities: AgentCapabilities,

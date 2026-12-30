@@ -501,6 +501,13 @@ impl AcpAgentAdapter {
             supervisor_rx.borrow().as_ref(),
             Some(AcpSupervisorAction::CancelForSteering { .. })
         );
+        let is_aborted_turn = is_same_session_steer
+            || slot.wall_timed_out
+            || slot.cancelled
+            || matches!(
+                outer_outcome,
+                OuterConnectOutcome::WallTimedOut | OuterConnectOutcome::Cancelled
+            );
         if let Some(pu) = slot.prompt_usage {
             let delta = usage_delta(&pu, &used_tokens);
             if delta != TokenUsage::default() {
@@ -516,6 +523,7 @@ impl AcpAgentAdapter {
                             executor_id: executor_id.clone(),
                             stream: "usage".to_owned(),
                             content: json!({
+                                "is_provider_usage": true,
                                 "input_tokens": used_tokens.input_tokens,
                                 "output_tokens": used_tokens.output_tokens,
                                 "cached_tokens": used_tokens.cached_tokens,
@@ -527,13 +535,14 @@ impl AcpAgentAdapter {
                     ))
                     .await;
             }
-        } else if !is_same_session_steer
+        } else if !is_aborted_turn
             && !saw_provider_usage
             && fallback_context_usage != TokenUsage::default()
         {
-            // Fall back to context-window usage only when neither streamed provider usage
-            // nor `PromptResponse.usage` was supplied for this turn, and skip same-session
-            // steering cancellations so one persistent context window is not summed N times.
+            // Fall back to context-window usage only on non-aborted turns when neither streamed
+            // provider usage nor `PromptResponse.usage` was supplied; never report an unverified
+            // context-window snapshot (`is_provider_usage == false`, `output=0, cached=0`) as
+            // billed `input_tokens` when a wall-timeout/cancel aborted the turn before billing.
             let delta = usage_delta(&fallback_context_usage, &used_tokens);
             if delta != TokenUsage::default() {
                 used_tokens.accumulate(&delta);

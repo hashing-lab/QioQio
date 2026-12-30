@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::adapter::{AcpAgentAdapter, RunResultSlot, StreamItem};
+use super::adapter::{AcpAgentAdapter, RunResultSlot, StreamItem, wall_cancel_grace_windows};
 use super::executor_connect::{
     ActiveToolMap, apply_session_config_option_best_effort, capability_snapshot,
     dispatch_session_notification, emit_capability_event, extract_explicit_effort,
@@ -68,6 +68,7 @@ struct PersistentTurnRequest {
     supervisor_rx: watch::Receiver<Option<AcpSupervisorAction>>,
     result_slot: Arc<Mutex<RunResultSlot>>,
     wall_deadline: Option<tokio::time::Instant>,
+    wall_grace_ms: u64,
     reply_tx: oneshot::Sender<Result<(), agent_client_protocol::Error>>,
 }
 
@@ -339,6 +340,7 @@ impl AcpAgentAdapter {
                             &first_req.result_slot,
                             first_req.wall_deadline,
                             grace_ms,
+                            first_req.wall_grace_ms,
                         )
                         .await;
                         if let Ok(mut g) = active_sink.lock() {
@@ -448,6 +450,7 @@ impl AcpAgentAdapter {
                             &req.result_slot,
                             req.wall_deadline,
                             grace_ms,
+                            req.wall_grace_ms,
                         )
                         .await;
                         // Resilience for ACP agents (e.g. CodeBuddy) whose post-cancel abort
@@ -483,6 +486,7 @@ impl AcpAgentAdapter {
                                 &req.result_slot,
                                 req.wall_deadline,
                                 grace_ms,
+                                req.wall_grace_ms,
                             )
                             .await;
                         }
@@ -535,6 +539,10 @@ impl AcpAgentAdapter {
             .and_then(serde_json::Value::as_bool)
             == Some(true);
 
+        let grace_ms = self.config.cancel_grace_ms;
+        let (wall_inner_grace, wall_outer_grace) =
+            wall_cancel_grace_windows(st.max_wall_secs, grace_ms);
+        let wall_grace_ms = u64::try_from(wall_inner_grace.as_millis()).unwrap_or(grace_ms);
         let (reply_tx, reply_rx) = oneshot::channel();
         let req = PersistentTurnRequest {
             first_turn_prompt,
@@ -553,6 +561,7 @@ impl AcpAgentAdapter {
             supervisor_rx: st.supervisor_rx.clone(),
             result_slot: Arc::clone(&st.result_slot),
             wall_deadline,
+            wall_grace_ms,
             reply_tx,
         };
 
@@ -573,9 +582,7 @@ impl AcpAgentAdapter {
                 .data("persistent ACP worker channel closed")));
         }
 
-        let grace_ms = self.config.cancel_grace_ms;
         let outer_grace = Duration::from_millis(grace_ms.saturating_add(250));
-        let wall_outer_grace = Duration::from_millis(grace_ms.min(250));
         let token_outer_grace = Duration::from_millis(grace_ms.saturating_add(150));
         let mut outer_budget_rx = st.budget_rx.clone();
         let mut outer_supervisor_rx = st.supervisor_rx.clone();

@@ -6,7 +6,7 @@ use qioqio_core::{
     ExecutionContext, ExecutorKind, TaskId,
 };
 
-use super::adapter::AcpAgentAdapter;
+use super::adapter::{AcpAgentAdapter, wall_cancel_grace_windows};
 use super::executor_phases::OuterConnectOutcome;
 
 /// Env flag (in the adapter's env map) that enables Zed-style persistent ACP
@@ -87,7 +87,7 @@ impl AgentExecutor for AcpAgentAdapter {
             );
 
             let outer_grace = Duration::from_millis(grace_ms.saturating_add(250));
-            let wall_outer_grace = Duration::from_millis(grace_ms.min(250));
+            let (_, wall_outer_grace) = wall_cancel_grace_windows(max_wall_secs, grace_ms);
             let token_outer_grace = Duration::from_millis(grace_ms.saturating_add(150));
             tokio::select! {
                 biased;

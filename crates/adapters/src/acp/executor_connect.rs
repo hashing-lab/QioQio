@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::adapter::{
     AcpAgentAdapter, RunResultSlot, StreamItem, parse_acp_meta_usage,
-    parse_prompt_response_usage,
+    parse_prompt_response_usage, wall_cancel_grace_windows,
 };
 use super::policy::{
     evaluate_sync_policy, extract_content_text, resolve_permission_outcome, to_permission_view,
@@ -1148,10 +1148,10 @@ pub(super) fn dispatch_session_notification(
                 "context_used": context_used,
                 "is_provider_usage": is_provider_usage,
                 "cumulative": cumulative,
-                "input_tokens": stream_usage.input_tokens,
-                "output_tokens": stream_usage.output_tokens,
-                "cached_tokens": stream_usage.cached_tokens,
-                "reasoning_tokens": stream_usage.reasoning_tokens,
+                "input_tokens": if is_provider_usage { stream_usage.input_tokens } else { 0 },
+                "output_tokens": if is_provider_usage { stream_usage.output_tokens } else { 0 },
+                "cached_tokens": if is_provider_usage { stream_usage.cached_tokens } else { 0 },
+                "reasoning_tokens": if is_provider_usage { stream_usage.reasoning_tokens } else { 0 },
             });
             if let Some(cat) = usage_by_category
                 && let Some(obj) = payload.as_object_mut()
@@ -1209,6 +1209,7 @@ pub(super) async fn run_prompt_turn(
     inner_slot: &Arc<Mutex<RunResultSlot>>,
     wall_deadline: Option<tokio::time::Instant>,
     grace_ms: u64,
+    wall_grace_ms: u64,
 ) {
     let prompt_req = PromptRequest::new(
         acp_session_id.clone(),
@@ -1231,7 +1232,7 @@ pub(super) async fn run_prompt_turn(
             }
         } => {
             let _ = cx.send_notification_to(Agent, CancelNotification::new(acp_session_id.clone()));
-            await_cancelled_prompt_usage(&mut prompt_fut, Duration::from_millis(grace_ms), inner_slot).await;
+            await_cancelled_prompt_usage(&mut prompt_fut, Duration::from_millis(wall_grace_ms), inner_slot).await;
             if let Ok(mut guard) = inner_slot.lock() {
                 guard.wall_timed_out = true;
             }
@@ -1371,6 +1372,8 @@ impl AcpAgentAdapter {
         let inner_token = task_token.clone();
         let inner_budget_rx = budget_rx.clone();
         let grace_ms = self.config.cancel_grace_ms;
+        let (wall_inner_grace, _) = wall_cancel_grace_windows(task.budget.max_wall_secs, grace_ms);
+        let wall_grace_ms = u64::try_from(wall_inner_grace.as_millis()).unwrap_or(grace_ms);
 
         Client
             .v1()
@@ -1593,6 +1596,7 @@ impl AcpAgentAdapter {
                     &inner_slot,
                     wall_deadline,
                     grace_ms,
+                    wall_grace_ms,
                 )
                 .await;
 
