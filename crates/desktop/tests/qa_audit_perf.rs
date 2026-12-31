@@ -33,6 +33,7 @@ fn launch_en(cx: &mut gpui_kit::TestAppContext) -> UiDriver {
 fn seed_provider_models(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext, models: &[String]) {
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),

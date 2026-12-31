@@ -165,6 +165,7 @@ fn host_catalog_includes_canonical_scenarios_and_filters_forbidden_ids() {
     }];
     store.live_providers = vec![
         GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "openai".to_owned(),
             name: "OpenAI".to_owned(),
             protocol: "openai".to_owned(),
@@ -180,6 +181,7 @@ fn host_catalog_includes_canonical_scenarios_and_filters_forbidden_ids() {
             auth_type: None,
         },
         GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "antigravity-relay".to_owned(),
             name: "Antigravity".to_owned(),
             protocol: "openai".to_owned(),

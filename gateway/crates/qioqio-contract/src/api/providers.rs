@@ -29,6 +29,28 @@ pub enum ProviderHealth {
     Unknown,
 }
 
+/// Per-provider overrides keyed by the exact upstream model ID.
+/// An empty pair in a PATCH clears the override for that ID.
+pub type ProviderModelLimits = BTreeMap<String, ModelTokenLimits>;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTokenLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+}
+
+impl ModelTokenLimits {
+    #[must_use]
+    pub fn is_valid(self) -> bool {
+        self.context_window != Some(0)
+            && self.max_output_tokens != Some(0)
+            && !matches!((self.context_window, self.max_output_tokens), (Some(c), Some(o)) if o > c)
+    }
+}
+
 /// canonical Provider（**无密钥**：只有 `keyStored` 布尔，永不回显 Key）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +85,8 @@ pub struct ProviderConfig {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_limits: ProviderModelLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

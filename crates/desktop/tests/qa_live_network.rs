@@ -44,6 +44,7 @@ fn setup_live_openrouter(
         s.live_turn_env_overrides
             .push(("OPENROUTER_API_KEY".to_owned(), api_key.to_owned()));
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "openrouter".to_owned(),
             name: "OpenRouter".to_owned(),
             base_url: "https://openrouter.ai/api/v1".to_owned(),

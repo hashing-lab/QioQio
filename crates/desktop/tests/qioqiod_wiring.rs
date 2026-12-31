@@ -96,6 +96,9 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
         let created = store
             .http_client
             .create_provider(&CreateGatewayProviderRequest {
+                model_limits: serde_json::from_value(json!({
+                    "desktop-a":{"contextWindow":131072,"maxOutputTokens":8192}
+                })).unwrap(),
                 id: "desktop-live-test".to_owned(),
                 name: "Desktop Live Test Provider".to_owned(),
                 base_url: "http://127.0.0.1:19999".to_owned(),
@@ -118,6 +121,22 @@ fn desktop_client_drives_live_qioqiod_gateway_and_harness_session_end_to_end() {
             .expect("created provider present");
         assert_eq!(created_prov.display_name(), "Desktop Live Test Provider");
         assert!(!created_prov.key_stored);
+        assert_eq!(created_prov.model_limits["desktop-a"].context_window, Some(131072));
+        assert!(created_prov.discovered_models.as_ref().unwrap().iter().any(|m| m == "desktop-a"));
+        for (value, expected) in [(json!({"maxOutputTokens":4096}), Some(4096)), (json!({}), None)] {
+            let patch = qioqio_desktop::infra::http_client::UpdateGatewayProviderRequest {
+                model_limits: serde_json::from_value(json!({"desktop-a":value})).unwrap(),
+                name: created_prov.name.clone(),
+                base_url: created_prov.base_url.clone(),
+                protocol: created_prov.protocol.clone(),
+                local: true,
+            };
+            store.http_client.update_provider_metadata(&created_prov.id, &patch).await.unwrap();
+            let list = store.http_client.list_providers().await.unwrap();
+            let saved = list.iter().find(|p| p.id == created_prov.id).unwrap();
+            assert_eq!(saved.model_limits.get("desktop-a").and_then(|m| m.max_output_tokens), expected);
+            assert_eq!(saved.model_limits.contains_key("desktop-a"), expected.is_some());
+        }
 
         // M4.2 real Keychain write, provider enable/disable toggle, and Keychain clear (zero secret leak!)
         let test_secret = "sk-qioqio-live-keychain-secret-98765";
@@ -577,6 +596,9 @@ fn oauth_subscriptions_and_cliproxyapi_v1_gateway_end_to_end() {
                         body.len(),
                         body
                     )
+                } else if req_str.starts_with("POST /v1/chat/completions ") {
+                    let body = req_str.split_once("\r\n\r\n").unwrap().1;
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
                 } else if req_str.starts_with("POST /v1/messages ") {
                     let body = r#"{"id":"msg_e2e","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[{"type":"text","text":"LIVE_CLAUDE_OAUTH_OK"}],"stop_reason":"end_turn","usage":{"input_tokens":6,"output_tokens":3}}"#;
                     format!(
@@ -705,6 +727,29 @@ fn oauth_subscriptions_and_cliproxyapi_v1_gateway_end_to_end() {
             .collect();
         assert!(model_ids.contains(&"gpt-5.3-codex"), "missing codex model: {model_ids:?}");
         assert!(model_ids.contains(&"claude-sonnet-4-6"), "missing claude model: {model_ids:?}");
+
+        // A local upstream echoes the forwarded JSON so we can inspect its real budget.
+        client.create_provider(&CreateGatewayProviderRequest {
+            id: "limits-echo".into(),
+            name: "Limits echo".into(),
+            protocol: "openai-compat".into(),
+            base_url: format!("http://127.0.0.1:{mock_port}/v1"),
+            local: true,
+            discovered_models: None,
+            model_limits: serde_json::from_value(json!({
+                "limited-model":{"contextWindow":32768,"maxOutputTokens":2048}
+            })).unwrap(),
+        }).await.unwrap();
+        for (requested, expected) in [(8192, 2048), (256, 256)] {
+            let echoed: serde_json::Value = http.post(format!("{base_url}/v1/chat/completions"))
+                .bearer_auth(&token)
+                .json(&json!({
+                    "model":"limited-model", "max_tokens":requested,
+                    "messages":[{"role":"user","content":"test"}]
+                }))
+                .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            assert_eq!(echoed["max_tokens"], expected);
+        }
 
         // OpenAI /v1/chat/completions routed to Codex OAuth subscription
         let chat_resp: serde_json::Value = http

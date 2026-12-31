@@ -227,6 +227,7 @@ fn resolve_native_provider_prefers_ready_gateway_and_infers_model_provider() {
     );
     // Ready Gateway provider overrides untouched placeholder default
     store.live_providers.push(GatewayProviderSummary {
+        model_limits: Default::default(),
         id: "zhipu-main".to_owned(),
         name: "Zhipu GLM".to_owned(),
         base_url: "https://open.bigmodel.cn/api/paas/v4".to_owned(),
@@ -262,6 +263,30 @@ fn resolve_native_provider_prefers_ready_gateway_and_infers_model_provider() {
 }
 
 #[test]
+fn provider_model_limits_follow_native_route_and_refresh_existing_thread() {
+    let mut store = test_store();
+    store.http_client.configure_gateway(Some(crate::infra::http_client::GatewayEndpointConfig::loopback(
+        18082, Some("offline-test".into()),
+    )));
+    let thread = store.create_thread(None, Some("Model limits".into()));
+    store.set_active_model("example-model");
+    let provider: GatewayProviderSummary = serde_json::from_value(serde_json::json!({
+        "id":"example", "baseUrl":"http://localhost:8080/v1", "local":true,
+        "discoveredModels":["example-model","other"],
+        "modelLimits":{"example-model":{"contextWindow":65536,"maxOutputTokens":2048}}
+    })).unwrap();
+    store.install_provider_list(vec![provider.clone()]);
+    assert_eq!(store.threads.iter().find(|t| t.id == thread).unwrap().context_limit_tokens, 65536);
+    let route = store.resolve_native_harness_route("example-model");
+    assert!(route.extra_env.iter().any(|(k,v)| k == "QIOQIO_CONTEXT_WINDOW" && v == "65536"));
+    assert_eq!(store.known_model_context_limit("other"), 0);
+    let mut cleared = provider;
+    cleared.model_limits.clear();
+    store.install_provider_list(vec![cleared]);
+    assert_eq!(store.active_thread().unwrap().context_limit_tokens, 0);
+}
+
+#[test]
 fn resolve_native_harness_route_proxies_via_qioqiod_for_keychain_providers_and_oauth() {
     let mut store = test_store();
     store.http_client.configure_gateway(Some(
@@ -271,6 +296,7 @@ fn resolve_native_harness_route_proxies_via_qioqiod_for_keychain_providers_and_o
         },
     ));
     store.live_providers.push(GatewayProviderSummary {
+        model_limits: Default::default(),
         id: "claude-code-settings".to_owned(),
         name: "Claude Code (settings.json)".to_owned(),
         base_url: "https://open.bigmodel.cn/api/anthropic".to_owned(),
@@ -358,6 +384,7 @@ fn resolve_native_harness_route_proxies_via_qioqiod_for_keychain_providers_and_o
     // 5. Cross-agent ACP routing through loopback qioqiod /v1 proxy (strictly excluding Antigravity)
     store.live_turn_env_overrides.clear();
     store.live_providers.push(GatewayProviderSummary {
+        model_limits: Default::default(),
         id: "zcode-deepseek".to_owned(),
         name: "DeepSeek (ZCode)".to_owned(),
         base_url: "https://api.deepseek.com/v1".to_owned(),
@@ -3353,6 +3380,7 @@ fn turn_cached_tokens_accumulates_per_step_and_commits_authoritative_total_on_co
 fn codebuddy_turn_error_reports_codebuddy_acp_channel_and_rate_limit_kind() {
     let mut store = test_store();
     store.live_providers = vec![GatewayProviderSummary {
+        model_limits: Default::default(),
         id: "zcode-volcengine".to_owned(),
         name: "火山方舟 Agent Plan (ZCode)".to_owned(),
         base_url: "https://ark.cn-beijing.volces.com/api/v3".to_owned(),

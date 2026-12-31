@@ -245,6 +245,7 @@ impl DesktopShell {
                     &self.provider_url_input,
                     &self.add_provider_key_input,
                     &self.provider_test_model_input,
+                    &self.provider_limits,
                     &self.oauth_code_input,
                     palette,
                     window,

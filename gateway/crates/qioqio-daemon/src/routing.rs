@@ -1381,6 +1381,13 @@ fn build_candidate_facts(
         facts.price_in_per_1m = Some(pi);
         facts.price_out_per_1m = Some(po);
     }
+    if cand.subscription_account_id.is_none()
+        && let Some(window) = cand.model_id.as_ref()
+            .and_then(|id| meta.model_limits.get(id))
+            .and_then(|limits| limits.context_window)
+    {
+        facts.context_window = Some(u64::from(window));
+    }
     facts
 }
 

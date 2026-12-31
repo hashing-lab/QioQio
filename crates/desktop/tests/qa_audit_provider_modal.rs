@@ -292,6 +292,7 @@ fn provider_create_conflict_from_gateway_never_writes_or_tests(cx: &mut gpui_kit
                 state.store.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(port, None)));
                 state.create_gateway_provider_with_key(
                     CreateGatewayProviderRequest {
+                        model_limits: Default::default(),
                         id: "conflict".into(),
                         name: "Conflict".into(),
                         base_url: "https://provider.example/v1".into(),
@@ -310,4 +311,49 @@ fn provider_create_conflict_from_gateway_never_writes_or_tests(cx: &mut gpui_kit
         assert!(ui.store_read(cx, |s| s.add_provider_open && s.add_provider_error
             .as_deref().is_some_and(|err| err.contains("already exists"))));
     }
+}
+
+#[gpui_kit::test]
+fn provider_model_limits_validate_restore_and_reset(cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::state::{PrimaryMode, ResourcesTab, SettingsTab};
+    let ui = launch_en(cx);
+    ui.store_update(cx, |s| {
+        s.primary_mode = PrimaryMode::Settings;
+        s.settings_tab = SettingsTab::ModelProviders;
+        s.resources_tab = ResourcesTab::Providers;
+        s.live_providers = vec![serde_json::from_value(serde_json::json!({
+            "id":"team", "name":"Team", "baseUrl":"https://example.org/v1",
+            "protocol":"openai-compat", "keyStored":true,
+            "modelLimits":{"a":{"contextWindow":131072,"maxOutputTokens":8192},"b":{"contextWindow":65536}}
+        })).unwrap()];
+    });
+    ui.render(cx);
+    ui.click(cx, "res-prov-edit-team");
+    ui.render(cx);
+    assert_eq!(ui.find(cx, "add-prov-model").value(), Some("a"));
+    assert_eq!(ui.find(cx, "add-prov-context").value(), Some("131072"));
+    assert_eq!(ui.find(cx, "add-prov-output").value(), Some("8192"));
+    for invalid in ["0", "-1", "1.5", "4294967296", "131073"] {
+        replace_field(&ui, cx, "add-prov-output", invalid);
+        ui.assert_visible(cx, "add-prov-limit-error");
+        assert_eq!(ui.find(cx, "add-prov-submit").disabled(), Some(true));
+    }
+    ui.click(cx, "add-prov-saved-model-1");
+    ui.render(cx);
+    ui.assert_absent(cx, "add-prov-limit-error");
+    assert_eq!(ui.find(cx, "add-prov-context").value(), Some("65536"));
+    assert_eq!(ui.find(cx, "add-prov-output").value().unwrap_or_default(), "");
+    replace_field(&ui, cx, "add-prov-model", "a");
+    assert_eq!(ui.find(cx, "add-prov-output").value(), Some("8192"));
+    ui.click(cx, "add-prov-cancel");
+    ui.click(cx, "res-prov-add-toggle");
+    ui.render(cx);
+    assert_eq!(ui.find(cx, "add-prov-context").value().unwrap_or_default(), "");
+    ui.click(cx, "add-prov-tab-local");
+    ui.render(cx);
+    replace_field(&ui, cx, "add-prov-context", "4096");
+    ui.assert_visible(cx, "add-prov-limit-error");
+    replace_field(&ui, cx, "add-prov-model", "local-chat");
+    ui.assert_absent(cx, "add-prov-limit-error");
+    assert_ne!(ui.find(cx, "add-prov-submit").disabled(), Some(true));
 }

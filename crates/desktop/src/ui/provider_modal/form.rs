@@ -43,6 +43,7 @@ pub(super) struct Form<'a> {
     pub name: &'a Entity<InputState>,
     pub url: &'a Entity<InputState>,
     pub key: &'a Entity<InputState>,
+    pub limits: &'a LimitInputs,
     pub model: &'a Entity<InputState>,
     pub palette: &'a DesktopPalette,
     pub locale: Locale,
@@ -63,7 +64,9 @@ impl Form<'_> {
                 "add-prov-name" => t(self.locale, UiText::ProvidersDisplayName),
                 "add-prov-url" => t(self.locale, UiText::ProvidersBaseUrl),
                 "add-prov-key" => tr(self.locale, "API key", "API 密钥"),
-                _ => tr(self.locale, "Test model", "测试模型"),
+                "add-prov-context" => tr(self.locale, "Context window (tokens)", "上下文窗口（Token）"),
+                "add-prov-output" => tr(self.locale, "Maximum output (tokens)", "最大输出（Token）"),
+                _ => tr(self.locale, "Model ID", "模型 ID"),
             })
             .small()
             .focus_bordered(false)
@@ -196,6 +199,7 @@ impl Form<'_> {
                 let name = self.name.clone();
                 let url = self.url.clone();
                 let model = self.model.clone();
+                let fields = self.limits.clone();
                 let key = self.key.clone();
                 line = line.child(
                     h_flex()
@@ -251,6 +255,7 @@ impl Form<'_> {
                             }
                             name.update(cx, |i, cx| i.set_value(tpl.name, window, cx));
                             url.update(cx, |i, cx| i.set_value(tpl.base_url, window, cx));
+                            fields.load(Default::default(), window, cx);
                             model.update(cx, |i, cx| {
                                 i.set_value(tpl.default_test_model, window, cx)
                             });

@@ -1,5 +1,13 @@
 use super::*;
 
+fn unconfirmed_limits_message(locale: Locale) -> String {
+    tr(
+        locale,
+        "Provider saved, but limits were not confirmed. Update or restart qioqiod, then edit the provider.",
+        "供应商信息已保存，但未确认模型上限。请更新或重启 qioqiod，再编辑该供应商。",
+    ).to_owned()
+}
+
 impl AppState {
 
     pub fn run_http_probe(&self, cx: &mut Context<Self>) {
@@ -81,6 +89,9 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok((providers_res, subs_res, catalog_res, usage_res, requests_res)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    if let Ok(models) = catalog_res {
+                        this.store.live_model_catalog = models;
+                    }
                     match providers_res {
                         Ok(list) => {
                             if let Some(sel) = &this.store.selected_provider_id
@@ -88,7 +99,7 @@ impl AppState {
                             {
                                 this.store.selected_provider_id = None;
                             }
-                            this.store.live_providers = list;
+                            this.store.install_provider_list(list);
                             this.store.live_providers_error = None;
                             this.store.live_providers_loaded = true;
                         }
@@ -98,9 +109,6 @@ impl AppState {
                     }
                     if let Ok(subs) = subs_res {
                         this.store.live_subscriptions = subs;
-                    }
-                    if let Ok(models) = catalog_res {
-                        this.store.live_model_catalog = models;
                     }
                     match usage_res {
                         Ok(report) => {
@@ -1392,7 +1400,8 @@ impl AppState {
             let mut create_res = client.create_provider(&req).await;
             if let Err(ref first_err) = create_res {
                 let first_chain = format!("{first_err:#}");
-                if Self::should_retry_gateway_transport(&first_chain)
+                if !first_err.is::<crate::infra::http_client::UnconfirmedModelLimits>()
+                    && Self::should_retry_gateway_transport(&first_chain)
                     && Self::ensure_gateway_ready(&client, true).await.is_ok()
                 {
                     create_res = client.create_provider(&req).await;
@@ -1406,7 +1415,9 @@ impl AppState {
                     // The daemon also returns HTTP 400 for duplicate IDs.
                     let conflict = msg.contains("returned HTTP 409")
                         || msg.to_ascii_lowercase().contains("already exists");
-                    if conflict && from_add_form {
+                    if err.is::<crate::infra::http_client::UnconfirmedModelLimits>() {
+                        Err(unconfirmed_limits_message(locale))
+                    } else if conflict && from_add_form {
                         Err(tr(locale,
                             "This provider ID already exists. Choose another name or edit the existing provider.",
                             "供应商标识已存在。请更换显示名称，或编辑已有供应商。",
@@ -1511,6 +1522,7 @@ impl AppState {
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let pid_bg = provider_id.clone();
         let pid_ui = provider_id;
+        let locale = self.store.active_locale();
         let clean_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty());
@@ -1523,14 +1535,20 @@ impl AppState {
             let mut update_res = client.update_provider_metadata(&pid_bg, &req).await;
             if let Err(ref first_err) = update_res {
                 let first_chain = format!("{first_err:#}");
-                if Self::should_retry_gateway_transport(&first_chain)
+                if !first_err.is::<crate::infra::http_client::UnconfirmedModelLimits>()
+                    && Self::should_retry_gateway_transport(&first_chain)
                     && Self::ensure_gateway_ready(&client, true).await.is_ok()
                 {
                     update_res = client.update_provider_metadata(&pid_bg, &req).await;
                 }
             }
             if let Err(err) = update_res {
-                let _ = tx.send(Err(format!("{err:#}")));
+                let message = if err.is::<crate::infra::http_client::UnconfirmedModelLimits>() {
+                    unconfirmed_limits_message(locale)
+                } else {
+                    format!("{err:#}")
+                };
+                let _ = tx.send(Err(message));
                 return;
             }
             if let Some(ref key) = clean_key

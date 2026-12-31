@@ -281,6 +281,7 @@ impl AppState {
                     }
                 } else {
                     let req = CreateGatewayProviderRequest {
+                        model_limits: Default::default(),
                         id: cred.provider_id.clone(),
                         name: cred.display_name.clone(),
                         base_url: cred.base_url.clone(),
@@ -459,6 +460,7 @@ impl AppState {
         }
 
         let req = CreateGatewayProviderRequest {
+            model_limits: Default::default(),
             id: cred.provider_id,
             name: cred.display_name,
             base_url: cred.base_url,
@@ -583,6 +585,7 @@ impl AppState {
                     }
                 } else {
                     let req = CreateGatewayProviderRequest {
+                        model_limits: Default::default(),
                         id: cred.provider_id.clone(),
                         name: cred.display_name.clone(),
                         base_url: cred.base_url.clone(),

@@ -616,6 +616,26 @@ async fn load_fresh_subscription_tokens(
     Ok((effective_acc, tokens))
 }
 
+// Apply the selected provider's limit before protocol translation, preserving
+// any smaller budget requested by the caller (including streaming requests).
+fn cap_provider_output(body: &mut Value, meta: &ProviderMeta, model: &str, default_key: &str) {
+    let Some(cap) = meta.model_limits.get(model).and_then(|v| v.max_output_tokens) else {
+        return;
+    };
+    let Some(obj) = body.as_object_mut() else { return };
+    let mut keys = vec![default_key];
+    if default_key == "max_tokens" && obj.contains_key("max_completion_tokens") {
+        if !obj.contains_key(default_key) {
+            keys.clear();
+        }
+        keys.push("max_completion_tokens");
+    }
+    for key in keys {
+        let limit = obj.get(key).and_then(Value::as_u64).unwrap_or(u64::from(cap));
+        obj.insert(key.to_owned(), json!(limit.min(u64::from(cap))));
+    }
+}
+
 async fn handle_chat_completions(
     rt: &Arc<DaemonRuntime>,
     headers: &HeaderMap,
@@ -714,6 +734,7 @@ async fn handle_chat_completions(
             meta,
             effective_model,
         } => {
+            cap_provider_output(&mut body, &meta, &effective_model, "max_tokens");
             let raw_key = if meta.local {
                 None
             } else {
@@ -913,6 +934,7 @@ async fn handle_responses(
             meta,
             effective_model,
         } => {
+            cap_provider_output(&mut body, &meta, &effective_model, "max_output_tokens");
             let raw_key = if meta.local {
                 None
             } else {
@@ -1101,6 +1123,7 @@ async fn handle_anthropic_messages(
             meta,
             effective_model,
         } => {
+            cap_provider_output(&mut body, &meta, &effective_model, "max_tokens");
             let raw_key = if meta.local {
                 None
             } else {
@@ -1967,6 +1990,28 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[test]
+    fn model_limits_cap_only_matching_upstream_and_keep_lower_budgets() {
+        let meta = ProviderMeta {
+            model_limits: serde_json::from_value(json!({"m": {"maxOutputTokens": 512}})).unwrap(),
+            ..ProviderMeta::default()
+        };
+        for key in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            let default_key = if key == "max_completion_tokens" { "max_tokens" } else { key };
+            for n in [64, 1024] {
+                let mut body = json!({(key): n});
+                cap_provider_output(&mut body, &meta, "other", default_key);
+                assert_eq!(body, json!({(key): n}));
+                cap_provider_output(&mut body, &meta, "m", default_key);
+                assert_eq!(body, json!({(key): n.min(512)}));
+            }
+        }
+        let mut body = json!({"stream":true});
+        cap_provider_output(&mut body, &meta, "m", "max_tokens");
+        assert_eq!(body["max_tokens"], 512);
+        assert_eq!(responses_to_openai_chat(&json!({"max_output_tokens":512}), "m")["max_tokens"], 512);
+    }
 
     #[test]
     fn converts_openai_chat_to_codex_responses_and_parses_sse() {

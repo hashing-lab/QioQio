@@ -70,6 +70,7 @@ pub struct WorkspaceViewInputs<'a> {
     pub provider_url: &'a Entity<InputState>,
     pub add_provider_key: &'a Entity<InputState>,
     pub provider_test_model: &'a Entity<InputState>,
+    pub provider_limits: &'a crate::ui::provider_modal::LimitInputs,
     pub provider_key: &'a Entity<InputState>,
     pub provider_search: &'a Entity<InputState>,
     pub oauth_code: &'a Entity<InputState>,

@@ -1117,12 +1117,15 @@ impl DesktopShell {
                 cx,
             );
         });
+        for field in [&self.provider_limits.context, &self.provider_limits.output] {
+            field.update(cx, |i, cx| i.set_placeholder(tr(locale, "Auto", "自动"), window, cx));
+        }
         self.provider_test_model_input.update(cx, |i, cx| {
             i.set_placeholder(
                 tr(
                     locale,
-                    "Model ID for this test only",
-                    "仅用于本次测试的模型 ID",
+                    "Model ID (optional for testing)",
+                    "模型 ID（仅测试时可留空）",
                 ),
                 window,
                 cx,

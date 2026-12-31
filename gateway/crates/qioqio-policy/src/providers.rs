@@ -144,6 +144,8 @@ pub struct ProviderMeta {
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_limits: qioqio_contract::ProviderModelLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +171,7 @@ impl Default for ProviderMeta {
             config_source: None,
             last_error: None,
             discovered_models: None,
+            model_limits: BTreeMap::new(),
             created_at: None,
             updated_at: None,
         }
@@ -334,6 +337,7 @@ impl ProviderRegistry {
             config_source: provider.config_source.clone(),
             last_error: provider.last_error.clone(),
             discovered_models: provider.discovered_models.clone(),
+            model_limits: provider.model_limits.clone(),
             created_at: provider.created_at,
             updated_at: provider.updated_at,
         }

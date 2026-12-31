@@ -60,6 +60,7 @@ fn ui_live_openrouter_free_full_chat_fork_and_handoff_e2e(cx: &mut TestAppContex
         s.live_turn_env_overrides
             .push(("OPENROUTER_API_KEY".to_owned(), api_key.clone()));
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "openrouter".to_owned(),
             name: "OpenRouter".to_owned(),
             base_url: "https://openrouter.ai/api/v1".to_owned(),

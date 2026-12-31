@@ -15,6 +15,7 @@ mod integrations;
 mod ping_protocol;
 mod provider_probes;
 mod providers;
+pub(crate) use providers::UnconfirmedModelLimits;
 mod routing;
 mod schedules;
 mod subscriptions;

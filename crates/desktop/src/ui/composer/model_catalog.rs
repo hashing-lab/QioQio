@@ -470,10 +470,12 @@ pub fn assemble_model_picker_catalog(
         if seen.insert(m.id.clone()) {
             let brand = BrandIcon::for_provider_or_model(&format!("{} {}", m.id, prov_str));
             let label = clean_model_display_label(&m.label, &m.id);
-            let ctx = (!m.context.trim().is_empty()).then_some(m.context.as_str());
+            let override_ctx = store_snap.configured_model_limits(&m.id)
+                .and_then(|v| v.context_window).map(|n| n.to_string());
+            let ctx = override_ctx.as_deref().or_else(|| (!m.context.trim().is_empty()).then_some(m.context.as_str()));
             let tooltip_detail =
                 format_tooltip_detail(&label, &m.id, &prov_str, ctx, &gw_route_note, None);
-            let subtitle = format!("{prov_str} {} {}", m.id, m.context);
+            let subtitle = format!("{prov_str} {} {}", m.id, ctx.unwrap_or_default());
             rows.push(PickerModelRow {
                 id: m.id.clone(),
                 label,
@@ -582,11 +584,12 @@ pub fn assemble_model_picker_catalog(
                         prov.base_url
                     ));
                     let label = clean_model_display_label(mid, mid);
+                    let ctx = prov.model_limits.get(mid).and_then(|v| v.context_window).map(|n| n.to_string());
                     let tooltip_detail = format_tooltip_detail(
                         &label,
                         mid,
                         &short_tag,
-                        None,
+                        ctx.as_deref(),
                         &gw_route_note,
                         None,
                     );
@@ -869,6 +872,7 @@ mod tests {
 
     fn sample_provider(id: &str, name: &str, base_url: &str, protocol: &str) -> GatewayProviderSummary {
         GatewayProviderSummary {
+            model_limits: Default::default(),
             id: id.to_owned(),
             name: name.to_owned(),
             base_url: base_url.to_owned(),

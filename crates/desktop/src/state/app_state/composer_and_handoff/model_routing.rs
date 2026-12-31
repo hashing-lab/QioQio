@@ -79,11 +79,16 @@ impl DesktopStore {
                 ],
             };
             let route_for_provider = |p: &GatewayProviderSummary, model: String| {
-                if p.protocol.eq_ignore_ascii_case("anthropic") {
+                let window = p.model_limits.get(&model).and_then(|limits| limits.context_window);
+                let mut route = if p.protocol.eq_ignore_ascii_case("anthropic") {
                     route_anthropic(model)
                 } else {
                     route_openai(model)
+                };
+                if let Some(window) = window.filter(|&n| n > 0) {
+                    route.extra_env.push(("QIOQIO_CONTEXT_WINDOW".to_owned(), window.to_string()));
                 }
+                route
             };
             let route_for_subscription =
                 |s: &qioqio_contract::api::SubscriptionAccount, model: String| {
@@ -429,6 +434,48 @@ impl DesktopStore {
         (None, None)
     }
 
+    // Refresh previously cached limits after saving or clearing a model override.
+    // Runtime-reported windows for unrelated models and external agents stay intact.
+    pub(crate) fn install_provider_list(&mut self, list: Vec<GatewayProviderSummary>) {
+        let affected: std::collections::HashSet<_> = self.live_providers.iter().chain(&list)
+            .flat_map(|p| p.model_limits.iter())
+            .filter(|(_, limits)| limits.context_window.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.live_providers = list;
+        if affected.is_empty() {
+            return;
+        }
+        for idx in 0..self.threads.len() {
+            let thread = &self.threads[idx];
+            if thread.agent_backend != AgentBackend::Native || !affected.contains(&thread.model_id) {
+                continue;
+            }
+            let limit = self.known_model_context_limit(&thread.model_id);
+            if limit != thread.context_limit_tokens {
+                let mut next = thread.clone();
+                next.context_limit_tokens = limit;
+                match self.db.upsert_thread(&next) {
+                    Ok(_) => self.threads[idx] = next,
+                    Err(err) => tracing::warn!(error = %err, "failed to store updated context window"),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn configured_model_limits(
+        &self,
+        model_id: &str,
+    ) -> Option<qioqio_contract::ModelTokenLimits> {
+        if !self.live_providers.iter().any(|p| p.model_limits.contains_key(model_id)) {
+            return None;
+        }
+        let (provider, _) = self.resolve_native_provider_and_model(model_id);
+        let provider = provider?;
+        self.live_providers.iter().find(|p| p.id == provider)?
+            .model_limits.get(model_id).copied()
+    }
+
     /// Resolves a model's known context window capacity in tokens from live gateway metadata
     /// or static catalog definitions, returning `0` when unknown (never fabricated).
     #[must_use]
@@ -453,6 +500,9 @@ impl DesktopStore {
                     .map(|v| (v * 1_000_000.0).round() as u64);
             }
             trimmed.parse::<u64>().ok().filter(|n| *n > 0)
+        }
+        if let Some(window) = self.configured_model_limits(model_id).and_then(|m| m.context_window) {
+            return u64::from(window);
         }
         if let Some(live) = self
             .live_model_catalog

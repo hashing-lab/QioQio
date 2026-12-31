@@ -384,6 +384,7 @@ fn seed_handoff_thread(store: &mut DesktopStore) {
 fn seed_sample_providers(store: &mut DesktopStore) {
     store.live_providers.extend([
         GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),
@@ -402,6 +403,7 @@ fn seed_sample_providers(store: &mut DesktopStore) {
             auth_type: Some("api_key".to_owned()),
         },
         GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "openai".to_owned(),
             name: "OpenAI".to_owned(),
             base_url: "https://api.openai.com/v1".to_owned(),
@@ -417,6 +419,7 @@ fn seed_sample_providers(store: &mut DesktopStore) {
             auth_type: Some("oauth".to_owned()),
         },
         GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "deepseek".to_owned(),
             name: "DeepSeek".to_owned(),
             base_url: "https://api.deepseek.com/v1".to_owned(),
@@ -2183,6 +2186,7 @@ fn capture_headless_showcase_screenshots() {
                 .expect("codex sub"),
             );
             s.live_providers.push(GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "anthropic".to_owned(),
                 name: "Anthropic".to_owned(),
                 base_url: "https://api.anthropic.com".to_owned(),
@@ -2202,6 +2206,7 @@ fn capture_headless_showcase_screenshots() {
                 auth_type: Some("api_key".to_owned()),
             });
             s.live_providers.push(GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "zcode-deepseek".to_owned(),
                 name: "DeepSeek (ZCode)".to_owned(),
                 base_url: "https://api.deepseek.com/v1".to_owned(),
@@ -5023,6 +5028,7 @@ fn capture_all_settings_audit_shots() {
         // 1. Rich realistic Providers (healthy, needs key, unreachable, local, OAuth)
         s.live_providers = vec![
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "anthropic".into(),
                 name: "Anthropic".into(),
                 base_url: "https://api.anthropic.com".into(),
@@ -5042,6 +5048,7 @@ fn capture_all_settings_audit_shots() {
                 auth_type: Some("api_key".into()),
             },
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "codex-oauth".into(),
                 name: "Codex / ChatGPT OAuth".into(),
                 base_url: "https://chatgpt.com/backend-api/codex".into(),
@@ -5057,6 +5064,7 @@ fn capture_all_settings_audit_shots() {
                 auth_type: Some("oauth".into()),
             },
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "deepseek".into(),
                 name: "DeepSeek".into(),
                 base_url: "https://api.deepseek.com/v1".into(),
@@ -5072,6 +5080,7 @@ fn capture_all_settings_audit_shots() {
                 auth_type: Some("api_key".into()),
             },
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "openrouter".into(),
                 name: "OpenRouter".into(),
                 base_url: "https://openrouter.ai/api/v1".into(),
@@ -5087,6 +5096,7 @@ fn capture_all_settings_audit_shots() {
                 auth_type: Some("api_key".into()),
             },
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "bigmodel-glm".into(),
                 name: "BigModel (GLM Official)".into(),
                 base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
@@ -5102,6 +5112,7 @@ fn capture_all_settings_audit_shots() {
                 auth_type: Some("api_key".into()),
             },
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "ollama-local".into(),
                 name: "Ollama 本地服务".into(),
                 base_url: "http://127.0.0.1:11434/v1".into(),
@@ -6149,7 +6160,12 @@ fn capture_provider_form_review() {
         ui.click("add-prov-tpl-custom-provider");
         ui.click_and_type("add-prov-name", "Team gateway");
         ui.click_and_type("add-prov-url", "https://models.example.org/v1");
-        for (field, value) in [("add-prov-key", "offline-sample"), ("add-prov-model", "example-chat")] {
+        for (field, value) in [
+            ("add-prov-key", "offline-sample"),
+            ("add-prov-model", "example-chat"),
+            ("add-prov-context", "131072"),
+            ("add-prov-output", "8192"),
+        ] {
             // Scroll the form until the entire input is above the pinned notice.
             for _ in 0..8 {
                 let ready = ui.cx.update_window(ui.handle, |_, window, _| {
@@ -6165,7 +6181,7 @@ fn capture_provider_form_review() {
             ui.click_and_type(field, value);
         }
         ui.park_pointer();
-        for id in ["add-prov-key", "add-prov-model", "add-prov-submit"] {
+        for id in ["add-prov-key", "add-prov-model", "add-prov-context", "add-prov-output", "add-prov-submit"] {
             ui.assert_contained_in(id, "add-prov-panel", name);
         }
         ui.capture_png(&out.join(format!("provider_{name}_custom.png")));

@@ -474,6 +474,7 @@ fn qa_nav_dev_presets_via_store_do_not_break_shell(cx: &mut gpui_kit::TestAppCon
 pub(crate) fn seed_provider(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext) {
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),

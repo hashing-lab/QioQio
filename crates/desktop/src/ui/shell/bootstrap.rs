@@ -84,10 +84,17 @@ impl DesktopShell {
         let provider_test_model_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Model ID for this test only",
-                "仅用于本次测试的模型 ID",
+                "Model ID (optional for testing)",
+                "模型 ID（仅测试时可留空）",
             ))
         });
+        let mut new_limit = || cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(initial_locale, "Auto", "自动"))
+        });
+        let provider_limits = crate::ui::provider_modal::LimitInputs {
+            context: new_limit(),
+            output: new_limit(),
+        };
         let provider_key_input = cx.new(|cx| {
             InputState::new(window, cx).masked(true).placeholder(tr(
                 initial_locale,
@@ -416,6 +423,8 @@ impl DesktopShell {
             &provider_url_input,
             &add_provider_key_input,
             &provider_test_model_input,
+            &provider_limits.context,
+            &provider_limits.output,
             &provider_name_input,
         ] {
             subs.push(cx.subscribe_in(
@@ -423,6 +432,17 @@ impl DesktopShell {
                 window,
                 |this, input, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
+                        if input == &this.provider_test_model_input {
+                            let model = input.read(cx).value();
+                            let store = &this.app_state.read(cx).store;
+                            if let Some(id) = &store.editing_provider_id
+                                && let Some(provider) = store.live_providers.iter().find(|p| &p.id == id)
+                                && !provider.model_limits.is_empty()
+                            {
+                                let saved = provider.model_limits.get(model.trim()).copied().unwrap_or_default();
+                                this.provider_limits.load(saved, window, cx);
+                            }
+                        }
                         let url = this.provider_url_input.read(cx).value();
                         let origin = crate::ui::provider_modal::origin(url.as_ref());
                         let url_changed = input == &this.provider_url_input;
@@ -1052,6 +1072,7 @@ impl DesktopShell {
             provider_url_input,
             add_provider_key_input,
             provider_test_model_input,
+            provider_limits,
             provider_key_input,
             provider_search_input,
             oauth_code_input,

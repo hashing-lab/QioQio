@@ -47,6 +47,7 @@ pub(super) fn render_providers_tab(
     let tpl_url_in = url_in.clone();
     let tpl_key_in = add_key_in.clone();
     let tpl_model_in = test_model_in.clone();
+    let tpl_limits = inputs.provider_limits.clone();
     let existing_ready_ids: std::collections::HashSet<String> =
         live_providers
             .iter()
@@ -164,6 +165,7 @@ pub(super) fn render_providers_tab(
                                     tpl_key_in.update(cx, |i, cx| {
                                         i.set_value("", window, cx);
                                     });
+                                    tpl_limits.load(Default::default(), window, cx);
                                     tpl_model_in.update(cx, |i, cx| {
                                         i.set_value(tpl.default_test_model, window, cx);
                                     });
@@ -312,6 +314,7 @@ pub(super) fn render_providers_tab(
                     let edit_url_in = url_in.clone();
                     let edit_key_in = add_key_in.clone();
                     let edit_model_in = test_model_in.clone();
+                    let edit_limits = inputs.provider_limits.clone();
                     let (dot_color, status_fg, status_text) = if !prov.enabled {
                         (
                             palette.text_muted,
@@ -522,6 +525,8 @@ pub(super) fn render_providers_tab(
                                                         )
                                                         .to_owned()
                                                     });
+                                                let initial_model = p.model_limits.keys().next().cloned().unwrap_or(initial_model);
+                                                edit_limits.load(p.model_limits.get(&initial_model).copied().unwrap_or_default(), window, cx);
                                                 edit_model_in.update(cx, |i, cx| {
                                                     i.set_value(initial_model, window, cx);
                                                 });

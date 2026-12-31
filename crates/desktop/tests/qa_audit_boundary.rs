@@ -296,6 +296,7 @@ fn qa_boundary_provider_http_error_fields(cx: &mut gpui_kit::TestAppContext) {
     let ui = launch_en(cx);
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),

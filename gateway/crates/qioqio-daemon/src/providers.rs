@@ -263,6 +263,29 @@ pub struct ProviderPatchInput {
     pub price: Option<(f64, f64)>,
     pub auth_type: Option<String>,
     pub discovered_models: Option<Vec<String>>,
+    #[serde(default)]
+    pub model_limits: qioqio_contract::ProviderModelLimits,
+}
+
+fn validate_limits(limits: &qioqio_contract::ProviderModelLimits) -> Result<(), String> {
+    for (model, entry) in limits {
+        if model.trim().is_empty() || model != model.trim() || model.chars().any(char::is_control) {
+            return Err("invalid model ID for token limits".into());
+        }
+        if !entry.is_valid() {
+            return Err("token limits must be positive and output cannot exceed context".into());
+        }
+    }
+    Ok(())
+}
+
+fn register_configured_models(meta: &mut ProviderMeta) {
+    for model in meta.model_limits.keys() {
+        let ids = meta.discovered_models.get_or_insert_default();
+        if !ids.contains(model) {
+            ids.push(model.clone());
+        }
+    }
 }
 
 /// Provider 删除错误。
@@ -284,6 +307,9 @@ pub fn create_provider(
     now_ms: f64,
 ) -> Result<ProviderMeta, String> {
     let mut meta = input;
+    validate_limits(&meta.model_limits)?;
+    meta.model_limits.retain(|_, v| *v != qioqio_contract::ModelTokenLimits::default());
+    register_configured_models(&mut meta);
     meta.id = meta.id.trim().to_string();
     if meta.id.is_empty() {
         return Err("provider id cannot be empty".into());
@@ -337,7 +363,16 @@ pub fn patch_provider(
         .providers()
         .map(|p| (*p).clone())
         .unwrap_or_else(ProviderRegistry::empty);
+    validate_limits(&patch.model_limits)?;
     let Some(updated) = reg.patch_in_place(provider_id, |meta| {
+        for (id, limits) in patch.model_limits {
+            if limits == qioqio_contract::ModelTokenLimits::default() {
+                meta.model_limits.remove(&id);
+            } else {
+                meta.model_limits.insert(id, limits);
+            }
+        }
+        register_configured_models(meta);
         if let Some(ref name) = patch.name
             && !name.trim().is_empty()
         {
@@ -1238,6 +1273,38 @@ mod tests {
         assert!(!leaked.contains("sk-ant-live-abcdef123456"));
         assert!(!leaked.contains("my-secret-token"));
         assert!(leaked.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn model_limits_persist_patch_validate_and_clear_independently() {
+        let dir = std::env::temp_dir().join(format!("qioqio-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("providers.json");
+        let plane = PolicyPlane::new(BypassConfig::empty(), OrderedRuleStore::new(), EndpointRegistry::builtin())
+            .with_providers(ProviderRegistry::empty());
+        let meta = ProviderMeta {
+            id: "example".into(), base_url: "http://localhost:1234/v1".into(),
+            model_limits: serde_json::from_str(r#"{"a":{"contextWindow":65536,"maxOutputTokens":2048}}"#).unwrap(),
+            ..ProviderMeta::default()
+        };
+        let created = create_provider(meta, &plane, &path, 0.).unwrap();
+        assert_eq!(created.discovered_models.unwrap(), ["a"]);
+        let patch = |raw: &str| patch_provider("example", serde_json::from_str(raw).unwrap(), &plane, &path, 1.);
+        patch(r#"{"modelLimits":{"b":{"maxOutputTokens":512}}}"#).unwrap();
+        let saved = std::fs::read(&path).unwrap();
+        let doc: qioqio_policy::providers::ProvidersDocument = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(doc.providers[0].model_limits["a"].context_window, Some(65536));
+        assert_eq!(doc.providers[0].model_limits["b"].max_output_tokens, Some(512));
+        for bad in [r#"{"modelLimits":{"a":{"contextWindow":0}}}"#,
+                    r#"{"modelLimits":{"a":{"contextWindow":10,"maxOutputTokens":11}}}"#,
+                    r#"{"modelLimits":{"":{"maxOutputTokens":123}}}"#] {
+            assert!(patch(bad).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), saved);
+        }
+        let after = patch(r#"{"modelLimits":{"a":{}}}"#).unwrap().unwrap();
+        assert!(!after.model_limits.contains_key("a"));
+        assert_eq!(after.model_limits["b"].max_output_tokens, Some(512));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

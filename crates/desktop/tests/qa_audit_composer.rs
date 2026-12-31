@@ -38,6 +38,7 @@ fn seed_provider(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext) {
     use qioqio_desktop::infra::http_client::GatewayProviderSummary;
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),
@@ -587,6 +588,7 @@ fn qa_composer_model_picker_scrolls_keyboard_highlight_into_view(
     let ui = launch_en_empty(cx);
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "offline-fixture".into(),
             name: "Offline fixture".into(),
             base_url: "http://127.0.0.1:9".into(),
@@ -702,6 +704,7 @@ fn qa_composer_model_favorites_removal_keeps_keyboard_highlight_on_same_model(
     ];
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "offline-favorite-fixture".into(),
             name: "Offline fixture".into(),
             base_url: "http://127.0.0.1:9".into(),
@@ -783,6 +786,7 @@ fn qa_model_picker_wheel_stays_local_at_scroll_edges(cx: &mut gpui_kit::TestAppC
     let ui = launch_en_empty(cx);
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "offline-fixture".into(),
             name: "Offline fixture".into(),
             base_url: "http://127.0.0.1:9".into(),

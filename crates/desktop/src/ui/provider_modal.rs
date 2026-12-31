@@ -1,4 +1,6 @@
 mod form;
+mod limits;
+pub use limits::LimitInputs;
 pub(crate) use form::origin;
 
 use std::collections::HashSet;
@@ -247,6 +249,7 @@ pub fn render_provider_modal(
     provider_url: &Entity<InputState>,
     add_provider_key: &Entity<InputState>,
     provider_test_model: &Entity<InputState>,
+    limits: &LimitInputs,
     oauth_code: &Entity<InputState>,
     palette: &DesktopPalette,
     window: &mut Window,
@@ -268,13 +271,14 @@ pub fn render_provider_modal(
     let pending_oauth = store.pending_oauth_flow.clone();
     let preferred_width = px(560.) * palette.ui_scale.min(1.35);
     let width = (window.viewport_size().width - px(32.)).clamp(px(0.), preferred_width);
-    let max_height = (window.viewport_size().height - px(32.)).clamp(px(0.), px(780.));
+    let max_height = (window.viewport_size().height - px(32.)).clamp(px(0.), px(852.));
     let form = form::Form {
         app: app_state,
         name: provider_name,
         url: provider_url,
         key: add_provider_key,
         model: provider_test_model,
+        limits,
         palette,
         locale,
     };
@@ -283,6 +287,14 @@ pub fn render_provider_modal(
     let destination = endpoint.as_ref().map(url::Url::origin);
     let selected = form::selected_template(tpl_idx, url_value.as_ref());
     let existing = editing_id.as_ref().and_then(|id| store.live_providers.iter().find(|p| &p.id == id));
+    let changes = limits.changes(
+        provider_test_model.read(cx).value().as_ref(),
+        existing.map(|p| &p.model_limits),
+        locale,
+        cx,
+    );
+    let limit_error = changes.as_ref().err().copied();
+    let model_limits = changes.unwrap_or_default();
     let changed_saved_target = existing.is_some_and(|p| {
         p.key_stored && origin(&p.base_url) != destination
     });
@@ -320,6 +332,7 @@ pub fn render_provider_modal(
         let u_in = provider_url.clone();
         let k_in = add_provider_key.clone();
         let m_in = provider_test_model.clone();
+        let fields = limits.clone();
         h_flex()
             .id(id)
             .flex_1()
@@ -348,6 +361,7 @@ pub fn render_provider_modal(
                 let local = tab == ProviderModalTab::LocalServer;
                 let restore_api = st.read(cx).store.provider_modal_tab == ProviderModalTab::LocalServer;
                 if local || restore_api {
+                    fields.load(Default::default(), window, cx);
                     let t = &PROVIDER_TEMPLATES[tpl_idx];
                     n_in.update(cx, |i, cx| i.set_value(if local { "Local Ollama" } else { t.name }, window, cx));
                     u_in.update(cx, |i, cx| i.set_value(if local { "http://127.0.0.1:11434/v1" } else { t.base_url }, window, cx));
@@ -631,25 +645,7 @@ pub fn render_provider_modal(
                                                     "接收地址已更改，请重新输入该地址的密钥。")).test_support())
                                         }),
                                 )
-                                .child(
-                                    v_flex()
-                                        .id("add-prov-test-model-field")
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(palette.text_secondary)
-                                                .child(tr(
-                                                    locale,
-                                                    "Test model (optional, only used for this test)",
-                                                    "测试模型（可选，仅用于本次测试）",
-                                                )),
-                                        )
-                                        .child(
-                                            form.input("add-prov-model", provider_test_model, window, cx),
-                                        )
-                                        .test_support(),
-                                )
+                                .child(form.model_fields(window, cx))
                             })
                             // Tab 2: Local Server Presets (Ollama / LM Studio / vLLM)
                             .when(!is_editing && active_tab == ProviderModalTab::LocalServer, |body| {
@@ -668,6 +664,7 @@ pub fn render_provider_modal(
                                             let n_in = provider_name.clone();
                                             let u_in = provider_url.clone();
                                             let m_in = provider_test_model.clone();
+                                            let fields = limits.clone();
                                             let st_l = app_state.clone();
                                             action_button(
                                                 ElementId::Name(
@@ -681,6 +678,7 @@ pub fn render_provider_modal(
                                             .on_click(move |_, window, cx| {
                                                 n_in.update(cx, |i, cx| i.set_value(label, window, cx));
                                                 u_in.update(cx, |i, cx| i.set_value(url, window, cx));
+                                                fields.load(Default::default(), window, cx);
                                                 m_in.update(cx, |i, cx| i.set_value("", window, cx));
                                                 st_l.update(cx, |s, cx| {
                                                     s.store.add_provider_protocol =
@@ -719,25 +717,7 @@ pub fn render_provider_modal(
                                         )
                                         .when(invalid_target, |field| field.child(invalid_address_hint())),
                                 )
-                                .child(
-                                    v_flex()
-                                        .id("add-prov-test-model-field")
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(palette.text_secondary)
-                                                .child(tr(
-                                                    locale,
-                                                    "Test Model (optional — auto-detects first local model)",
-                                                    "测试模型（可选，留空将自动探测首个本地模型）",
-                                                )),
-                                        )
-                                        .child(
-                                            form.input("add-prov-model", provider_test_model, window, cx),
-                                        )
-                                        .test_support(),
-                                )
+                                .child(form.model_fields(window, cx))
                                 .child({
                                     let is_loopback = endpoint.as_ref().is_some_and(form::is_loopback);
                                     div()
@@ -1047,7 +1027,9 @@ pub fn render_provider_modal(
                     // Keep the cost notice and the latest outcome next to the actions,
                     // even when the form is scrolled to the templates.
                     .when_some(
-                        add_error.map(|msg| ("add-prov-error", Err(msg)))
+                        limit_error.filter(|_| active_tab != ProviderModalTab::OAuth)
+                            .map(|msg| ("add-prov-limit-error", Err(msg.to_owned())))
+                            .or_else(|| add_error.map(|msg| ("add-prov-error", Err(msg))))
                             .or_else(|| test_result.map(|res| ("add-prov-test-feedback", res))),
                         |panel, (id, result)| panel.child(form.feedback(id, result, max_height)),
                     )
@@ -1165,7 +1147,7 @@ pub fn render_provider_modal(
                                                     ControlSize::Default,
                                                     palette,
                                                 )
-                                                .disabled(submitting || invalid_target || requires_key || !has_name)
+                                                .disabled(submitting || invalid_target || requires_key || !has_name || limit_error.is_some())
                                                 .on_click(move |_, window, cx| {
                                                         let raw_name = name_for_sub
                                                             .read(cx)
@@ -1203,6 +1185,7 @@ pub fn render_provider_modal(
                                                         }
                                                         if let Some(eid) = edit_id_for_sub.clone() {
                                                             let patch = UpdateGatewayProviderRequest {
+                                                                model_limits: model_limits.clone(),
                                                                 name: clean_name,
                                                                 base_url: effective_url,
                                                                 protocol: submit_proto.clone(),
@@ -1218,6 +1201,7 @@ pub fn render_provider_modal(
                                                             });
                                                         } else {
                                                             let req = CreateGatewayProviderRequest {
+                                                                model_limits: model_limits.clone(),
                                                                 id,
                                                                 name: clean_name,
                                                                 base_url: effective_url,

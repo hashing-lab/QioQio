@@ -10,6 +10,31 @@ use super::{
     UpdateGatewayProviderRequest,
 };
 
+#[derive(Debug, thiserror::Error)]
+#[error("Provider metadata saved, but model limits were not confirmed. Update or restart qioqiod, then edit the provider.")]
+pub(crate) struct UnconfirmedModelLimits;
+
+// Older gateways may silently discard unknown fields. Check the canonical
+// provider returned by POST/PATCH before reporting success to the editor.
+fn verify_model_limits(body: &Value, sent: &qioqio_contract::ProviderModelLimits) -> Result<()> {
+    if sent.is_empty() {
+        return Ok(());
+    }
+    let saved: qioqio_contract::ProviderModelLimits = body
+        .get("modelLimits")
+        .cloned()
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|_| UnconfirmedModelLimits)?
+        .unwrap_or_default();
+    for (model, limits) in sent {
+        if saved.get(model).copied().unwrap_or_default() != *limits {
+            return Err(UnconfirmedModelLimits.into());
+        }
+    }
+    Ok(())
+}
+
 impl AgentHttpClient {
     /// Lists configured providers from live Gateway Control API (`GET /api/providers`).
     pub async fn list_providers(&self) -> Result<Vec<GatewayProviderSummary>> {
@@ -65,6 +90,7 @@ impl AgentHttpClient {
         }
         let body: Value = resp.json().await.unwrap_or(Value::Null);
         self.push_trace("POST", "/api/providers", status, elapsed, &req.id);
+        verify_model_limits(&body, &req.model_limits)?;
         Ok(body)
     }
 
@@ -187,6 +213,10 @@ impl AgentHttpClient {
         if !resp.status().is_success() {
             let err_text = resp.text().await.unwrap_or_default();
             return Err(anyhow!("PATCH {endpoint} returned HTTP {status}: {err_text}"));
+        }
+        if !req.model_limits.is_empty() {
+            let body: Value = resp.json().await.map_err(|_| UnconfirmedModelLimits)?;
+            verify_model_limits(&body, &req.model_limits)?;
         }
         Ok(())
     }

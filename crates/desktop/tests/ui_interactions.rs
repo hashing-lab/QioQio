@@ -35,6 +35,7 @@ fn ui_model_picker_browses_commits_on_select_and_independent_effort_routing(
     let ui = UiDriver::launch_empty_thread(cx);
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),
@@ -1797,6 +1798,7 @@ fn ui_model_picker_hides_static_catalog_by_default_and_highlights_mock_in_dev_mo
     ui.store_update(cx, |s| {
         s.primary_mode = PrimaryMode::Workspace;
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),
@@ -1812,6 +1814,7 @@ fn ui_model_picker_hides_static_catalog_by_default_and_highlights_mock_in_dev_mo
             auth_type: Some("api_key".to_owned()),
         });
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "google".to_owned(),
             name: "Google Gemini".to_owned(),
             base_url: "https://generativelanguage.googleapis.com".to_owned(),
@@ -4569,6 +4572,7 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
             .expect("codex subscription"),
         );
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "zcode-deepseek".to_owned(),
             name: "DeepSeek (ZCode)".to_owned(),
             base_url: "https://api.deepseek.com/v1".to_owned(),
@@ -4584,6 +4588,7 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
             auth_type: Some("api_key".to_owned()),
         });
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "anthropic".to_owned(),
             name: "Anthropic".to_owned(),
             base_url: "https://api.anthropic.com".to_owned(),
@@ -9087,6 +9092,7 @@ fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relay
     ui.store_update(cx, |s| {
         s.live_providers = vec![
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "zcode-openrouter".to_owned(),
                 name: "OpenRouter (ZCode)".to_owned(),
                 base_url: "https://openrouter.ai/api/v1".to_owned(),
@@ -9102,6 +9108,7 @@ fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relay
                 auth_type: Some("api_key".to_owned()),
             },
             GatewayProviderSummary {
+                model_limits: Default::default(),
                 id: "claude-code-settings".to_owned(),
                 name: "Claude Code (settings.json)".to_owned(),
                 base_url: "https://open.bigmodel.cn/api/anthropic".to_owned(),
@@ -9146,6 +9153,7 @@ fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relay
     // NOT surface a bogus `Volcengine` channel badge on the Composer model trigger.
     ui.store_update(cx, |s| {
         s.live_providers.push(GatewayProviderSummary {
+            model_limits: Default::default(),
             id: "zcode-volcengine".to_owned(),
             name: "火山方舟 Agent Plan (ZCode)".to_owned(),
             base_url: "https://ark.cn-beijing.volces.com/api/v3".to_owned(),

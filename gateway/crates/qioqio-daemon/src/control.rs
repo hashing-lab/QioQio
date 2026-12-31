@@ -4576,6 +4576,8 @@ struct CreateProviderReq {
     config_source: Option<String>,
     #[serde(default)]
     discovered_models: Option<Vec<String>>,
+    #[serde(default)]
+    model_limits: qioqio_contract::ProviderModelLimits,
 }
 
 fn default_provider_protocol() -> qioqio_contract::ProviderProtocol {
@@ -4673,6 +4675,7 @@ fn create_provider_handler(
         auth_type: req.auth_type,
         config_source: req.config_source,
         discovered_models: clean_discovered,
+        model_limits: req.model_limits,
         ..qioqio_policy::providers::ProviderMeta::default()
     };
     let now_ms = crate::events::now_unix_ms() as f64;
@@ -9519,6 +9522,7 @@ async fn onboarding_provider_handler(
                     auth_type: None,
                     health: None,
                     discovered_models: meta.discovered_models.clone(),
+                    model_limits: Default::default(),
                 },
                 &rt.plane,
                 &rt.paths.providers_file(),

@@ -21,6 +21,7 @@ fn provider_config_has_no_key_material_field() {
         auth_type: Some("api_key".into()),
         config_source: Some("builtin".into()),
         last_error: None,
+        model_limits: BTreeMap::new(),
         discovered_models: Some(vec!["mock-fast".into()]),
         created_at: None,
         updated_at: None,

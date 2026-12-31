@@ -34,6 +34,8 @@ pub struct GatewayProviderSummary {
     pub last_error: Option<String>,
     #[serde(default)]
     pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_limits: qioqio_contract::ProviderModelLimits,
     #[serde(default)]
     pub auth_type: Option<String>,
 }
@@ -66,6 +68,8 @@ pub struct CreateGatewayProviderRequest {
     pub local: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_limits: qioqio_contract::ProviderModelLimits,
 }
 
 /// Payload for updating an existing provider's metadata via `PATCH /api/providers/{id}`.
@@ -76,6 +80,8 @@ pub struct UpdateGatewayProviderRequest {
     pub base_url: String,
     pub protocol: String,
     pub local: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub model_limits: qioqio_contract::ProviderModelLimits,
 }
 
 /// Lightweight decoded skill summary from `GET /api/capabilities/snapshot`.
