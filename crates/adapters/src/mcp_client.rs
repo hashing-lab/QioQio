@@ -27,6 +27,10 @@ use crate::mcp_http::{
     HttpMcpSession, HttpMcpToolAdapter, McpProbeResult, McpProbedItem, McpProbedTool,
 };
 
+const STDIO_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const STDIO_LIST_TOOLS_TIMEOUT: Duration = Duration::from_secs(30);
+const STDIO_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpTransport {
@@ -420,7 +424,9 @@ impl McpClientManager {
 
     pub(crate) async fn probe_stdio(&self, config: McpServerConfig) -> AdapterResult<McpProbeResult> {
         let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args).envs(&config.env);
+        cmd.args(&config.args)
+            .envs(&config.env)
+            .kill_on_drop(true);
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }
@@ -543,7 +549,9 @@ impl McpClientManager {
         self.ensure_not_connected(&config.name).await?;
 
         let mut cmd = Command::new(&config.command);
-        cmd.args(&config.args).envs(&config.env);
+        cmd.args(&config.args)
+            .envs(&config.env)
+            .kill_on_drop(true);
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }
@@ -579,14 +587,31 @@ impl McpClientManager {
         });
 
         let cancel = CancellationToken::new();
-        let running = match ().serve_with_ct(transport, cancel.clone()).await {
-            Ok(running) => running,
-            Err(err) => {
+        let running = match tokio::time::timeout(
+            STDIO_HANDSHAKE_TIMEOUT,
+            ().serve_with_ct(transport, cancel.clone()),
+        )
+        .await
+        {
+            Ok(Ok(running)) => running,
+            Ok(Err(err)) => {
+                cancel.cancel();
                 if let Some(handle) = stderr_task {
                     handle.abort();
                 }
                 return Err(AdapterError::Mcp(format!(
                     "MCP handshake failed for server '{}': {err}",
+                    config.name
+                )));
+            }
+            Err(_) => {
+                cancel.cancel();
+                if let Some(handle) = stderr_task {
+                    handle.abort();
+                }
+                return Err(AdapterError::Mcp(format!(
+                    "MCP handshake timed out after {}s for server '{}'",
+                    STDIO_HANDSHAKE_TIMEOUT.as_secs(),
                     config.name
                 )));
             }
@@ -661,19 +686,31 @@ impl McpClientManager {
         tags: &[String],
         stderr_task: Option<JoinHandle<()>>,
     ) -> AdapterResult<Vec<Arc<dyn Tool>>> {
-        let remote_tools = match running.list_all_tools().await {
-            Ok(tools) => tools,
-            Err(err) => {
-                cancel.cancel();
-                let _ = running.cancel().await;
-                if let Some(handle) = stderr_task {
-                    handle.abort();
+        let remote_tools =
+            match tokio::time::timeout(STDIO_LIST_TOOLS_TIMEOUT, running.list_all_tools()).await {
+                Ok(Ok(tools)) => tools,
+                Ok(Err(err)) => {
+                    cancel.cancel();
+                    let _ = tokio::time::timeout(STDIO_CLOSE_TIMEOUT, running.cancel()).await;
+                    if let Some(handle) = stderr_task {
+                        handle.abort();
+                    }
+                    return Err(AdapterError::Mcp(format!(
+                        "failed to list tools from MCP server '{server_name}': {err}"
+                    )));
                 }
-                return Err(AdapterError::Mcp(format!(
-                    "failed to list tools from MCP server '{server_name}': {err}"
-                )));
-            }
-        };
+                Err(_) => {
+                    cancel.cancel();
+                    let _ = tokio::time::timeout(STDIO_CLOSE_TIMEOUT, running.cancel()).await;
+                    if let Some(handle) = stderr_task {
+                        handle.abort();
+                    }
+                    return Err(AdapterError::Mcp(format!(
+                        "timed out after {}s listing tools from MCP server '{server_name}'",
+                        STDIO_LIST_TOOLS_TIMEOUT.as_secs()
+                    )));
+                }
+            };
 
         let peer = running.peer().clone();
         let mut adapted: Vec<Arc<dyn Tool>> = Vec::with_capacity(remote_tools.len());
@@ -810,9 +847,22 @@ impl McpClientManager {
                     stderr_task,
                 } => {
                     cancel.cancel();
-                    let close_res = running.close().await.map_err(|err| {
-                        AdapterError::Mcp(format!("failed to close MCP server '{server_name}': {err}"))
-                    });
+                    let close_res = match tokio::time::timeout(STDIO_CLOSE_TIMEOUT, running.close())
+                        .await
+                    {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(err)) => Err(AdapterError::Mcp(format!(
+                            "failed to close MCP server '{server_name}': {err}"
+                        ))),
+                        Err(_) => {
+                            tracing::warn!(
+                                mcp_server = %server_name,
+                                timeout_secs = STDIO_CLOSE_TIMEOUT.as_secs(),
+                                "timed out closing MCP server; dropping child handle"
+                            );
+                            Ok(())
+                        }
+                    };
                     if let Some(mut handle) = stderr_task
                         && tokio::time::timeout(Duration::from_millis(100), &mut handle)
                             .await
@@ -846,12 +896,21 @@ impl McpClientManager {
                     stderr_task,
                 } => {
                     cancel.cancel();
-                    if let Err(err) = running.close().await
-                        && first_err.is_none()
-                    {
-                        first_err = Some(AdapterError::Mcp(format!(
-                            "failed to close MCP server '{name}': {err}"
-                        )));
+                    match tokio::time::timeout(STDIO_CLOSE_TIMEOUT, running.close()).await {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) if first_err.is_none() => {
+                            first_err = Some(AdapterError::Mcp(format!(
+                                "failed to close MCP server '{name}': {err}"
+                            )));
+                        }
+                        Ok(Err(_)) => {}
+                        Err(_) => {
+                            tracing::warn!(
+                                mcp_server = %name,
+                                timeout_secs = STDIO_CLOSE_TIMEOUT.as_secs(),
+                                "timed out closing MCP server during shutdown; dropping child handle"
+                            );
+                        }
                     }
                     if let Some(mut handle) = stderr_task
                         && tokio::time::timeout(Duration::from_millis(100), &mut handle)
