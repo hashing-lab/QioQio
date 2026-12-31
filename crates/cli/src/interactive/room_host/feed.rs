@@ -91,6 +91,18 @@ impl RoomFeedStore {
         self.entries.iter().find(|entry| entry.seq >= target_seq)
     }
 
+    pub(super) fn seq_for_request_id(&self, request_id: &str) -> Option<u64> {
+        let trimmed = request_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.request_id.as_deref() == Some(trimmed))
+            .map(|entry| entry.seq)
+    }
+
     /// Atomically truncates `room_feed.jsonl` to retain only entries with `seq < target_seq`,
     /// returning the new latest seq (`0` when rewound to empty).
     pub(super) fn truncate_before_seq(&mut self, target_seq: u64) -> Result<u64> {

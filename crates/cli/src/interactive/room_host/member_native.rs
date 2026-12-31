@@ -130,18 +130,19 @@ pub(super) async fn execute_native_member_turn(
     }
 
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    {
-        let mut active = slot
-            .active_control
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *active = Some(ActiveTurnControl {
-            cancel_tx,
-            native_controller: Some(native.controller.clone()),
-            acp_steer_tx: None,
-        });
-    }
+    let early_steers = slot.install_active_control(ActiveTurnControl {
+        cancel_tx,
+        native_controller: Some(native.controller.clone()),
+        acp_steer_tx: None,
+    });
     let _control_guard = ActiveControlGuard::new(Arc::clone(slot));
+    for steer in early_steers {
+        native
+            .controller
+            .session()
+            .push_steering(SteeringMessage::new(steer.prompt, "user"))
+            .await?;
+    }
 
     // Drop any leftover controller events emitted before this turn (e.g. startup syncs or
     // cancelled/background notices) so a stale `HostedTurnFinished` can never be misread as
@@ -174,6 +175,9 @@ pub(super) async fn execute_native_member_turn(
     let mut attempts: HashMap<EventId, u64> = HashMap::new();
     let mut cancelled = false;
     let mut last_state = RoomMemberState::Thinking;
+    let mut total_tokens_in = 0u64;
+    let mut total_tokens_out = 0u64;
+    let mut total_steps = 0u32;
 
     loop {
         tokio::select! {
@@ -240,14 +244,60 @@ pub(super) async fn execute_native_member_turn(
                         if cancelled {
                             return Ok(RawTurnResult {
                                 final_text: String::new(),
-                                tokens_in: 0,
-                                tokens_out: 0,
-                                steps: 0,
+                                tokens_in: total_tokens_in,
+                                tokens_out: total_tokens_out,
+                                steps: total_steps,
                                 cancelled: true,
                             });
                         }
                         let outcome = result.map_err(|msg| anyhow!("{msg}"))?;
-                        return Ok(outcome_to_raw(outcome));
+                        let mut raw = outcome_to_raw(outcome);
+                        total_tokens_in = total_tokens_in.saturating_add(raw.tokens_in);
+                        total_tokens_out = total_tokens_out.saturating_add(raw.tokens_out);
+                        total_steps = total_steps.saturating_add(raw.steps);
+
+                        // Safety net: if a steer arrived in the tiny window between engine loop
+                        // exit and `HostedTurnFinished`, immediately continue with the steer so it
+                        // is never stranded undrained.
+                        let mut leftover: Vec<String> = native
+                            .controller
+                            .session()
+                            .drain_steering()
+                            .await
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|s| s.content)
+                            .collect();
+                        leftover.extend(
+                            slot.take_pending_steers()
+                                .into_iter()
+                                .map(|s| s.prompt),
+                        );
+                        if !leftover.is_empty() && !raw.cancelled {
+                            last_state = RoomMemberState::Thinking;
+                            let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+                                member_id: spec.id.clone(),
+                                handle: spec.handle.clone(),
+                                state: RoomMemberState::Thinking,
+                                active_tool: None,
+                                turn_id: Some(turn_id.to_owned()),
+                            });
+                            let follow_prompt = format!("[Steering Update]\n{}", leftover.join("\n"));
+                            native
+                                .controller
+                                .actor_tx
+                                .send(ActorMessage::HostedPrompt {
+                                    prompt: redactor.redact_str(&follow_prompt),
+                                    metadata: BTreeMap::new(),
+                                })
+                                .map_err(|_| anyhow!("member controller actor stopped"))?;
+                            continue;
+                        }
+
+                        raw.tokens_in = total_tokens_in;
+                        raw.tokens_out = total_tokens_out;
+                        raw.steps = total_steps;
+                        return Ok(raw);
                     }
                     _ => {}
                 }

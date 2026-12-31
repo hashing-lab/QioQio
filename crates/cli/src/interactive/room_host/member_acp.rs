@@ -14,7 +14,7 @@ use qioqio_core::{
     SessionOwnerInfo, SessionState, TaskId, TokenUsage, USER_INPUT_REQUEST_ID_KEY,
     USER_INPUT_ROOM_FEED_SEQ_KEY,
 };
-use qioqio_daemon::local_session::{RoomMemberSpec, RoomMemberState};
+use qioqio_daemon::local_session::{LocalSessionOutput, RoomMemberSpec, RoomMemberState};
 use qioqio_plugins::m10_safety_guard::HitlApprover;
 use qioqio_profiles::{AcpPermissionPolicyConfig, BlackboardBackend, RoleBinding};
 use serde_json::json;
@@ -134,18 +134,32 @@ pub(super) async fn execute_acp_member_turn(
 
     loop {
         let (cancel_tx, cancel_rx) = watch::channel(false);
-        {
-            let mut active = slot
-                .active_control
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *active = Some(ActiveTurnControl {
-                cancel_tx,
-                native_controller: None,
-                acp_steer_tx: Some(steer_tx.clone()),
-            });
-        }
+        let early_steers = slot.install_active_control(ActiveTurnControl {
+            cancel_tx,
+            native_controller: None,
+            acp_steer_tx: Some(steer_tx.clone()),
+        });
         let _control_guard = ActiveControlGuard::new(Arc::clone(slot));
+        if !early_steers.is_empty() {
+            let joined = early_steers
+                .iter()
+                .map(|s| s.prompt.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let _ = acp
+                .session
+                .append_event(EventEnvelope::new(
+                    None,
+                    AgentId::from_string(spec.handle.clone()),
+                    acp.executor.kind(),
+                    EventPayload::SteeringInject {
+                        content: joined.clone(),
+                        source: "user".to_owned(),
+                    },
+                ))
+                .await;
+            current_prompt = format!("{current_prompt}\n\n[Steering Update]\n{joined}");
+        }
 
         let prompt_with_history = match pending_prior_history.take() {
             Some(hist) if !hist.is_empty() => {
@@ -259,13 +273,59 @@ pub(super) async fn execute_acp_member_turn(
             }
         }
 
-        if let Ok(next_steer) = steer_rx.try_recv() {
+        let mut merged_steers: Vec<String> = Vec::new();
+        while let Ok(steer) = steer_rx.try_recv() {
+            merged_steers.push(steer);
+        }
+        merged_steers.extend(slot.take_pending_steers().into_iter().map(|s| s.prompt));
+
+        if !merged_steers.is_empty() {
             // Hard-steer: coalesce pending directives and re-prompt the persistent ACP session.
-            let mut merged = vec![next_steer];
-            while let Ok(extra) = steer_rx.try_recv() {
-                merged.push(extra);
+            match &run_res {
+                Ok(outcome) => {
+                    acp.first_turn_done = true;
+                    total_usage.accumulate(&outcome.usage);
+                    total_steps =
+                        total_steps.saturating_add(u32::try_from(outcome.steps).unwrap_or(1));
+                }
+                Err(err) => {
+                    let err_str = err.to_string();
+                    let is_unexpected_exit = err_str.contains("terminated unexpectedly")
+                        || err_str.contains("channel closed");
+                    if is_unexpected_exit && !recovered_once {
+                        recovered_once = true;
+                        tracing::warn!(
+                            member_id = %spec.id,
+                            handle = %spec.handle,
+                            error = %err_str,
+                            "restarting persistent ACP member before applying pending steer"
+                        );
+                        **acp = spawn_acp_member(shared, spec, effective_workdir, generation)?;
+                    }
+                }
             }
-            current_prompt = format!("[Steering Update]\n{}", merged.join("\n"));
+            let joined = merged_steers.join("\n");
+            let _ = acp
+                .session
+                .append_event(EventEnvelope::new(
+                    None,
+                    AgentId::from_string(spec.handle.clone()),
+                    acp.executor.kind(),
+                    EventPayload::SteeringInject {
+                        content: joined.clone(),
+                        source: "user".to_owned(),
+                    },
+                ))
+                .await;
+            last_state = RoomMemberState::Thinking;
+            let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+                member_id: spec.id.clone(),
+                handle: spec.handle.clone(),
+                state: RoomMemberState::Thinking,
+                active_tool: None,
+                turn_id: Some(turn_id.to_owned()),
+            });
+            current_prompt = format!("[Steering Update]\n{joined}");
             continue;
         }
 

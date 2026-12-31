@@ -28,6 +28,27 @@ pub(super) struct ActiveTurnControl {
     pub(super) acp_steer_tx: Option<mpsc::UnboundedSender<String>>,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct PendingSteer {
+    pub(super) prompt: String,
+    pub(super) request_id: Option<String>,
+    pub(super) private: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SteerDelivery {
+    DeliveredLive,
+    QueuedForActiveTurn,
+    MemberIdle,
+}
+
+#[derive(Default)]
+struct SlotSteerState {
+    turn_in_flight: bool,
+    active_control: Option<ActiveTurnControl>,
+    pending_steers: Vec<PendingSteer>,
+}
+
 pub(super) struct ActiveControlGuard {
     slot: Arc<MemberSlot>,
 }
@@ -40,8 +61,48 @@ impl ActiveControlGuard {
 
 impl Drop for ActiveControlGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.slot.active_control.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.slot.steer_state.lock() {
+            guard.active_control = None;
+        }
+    }
+}
+
+pub(super) struct TurnInFlightGuard {
+    slot: Arc<MemberSlot>,
+    armed: bool,
+}
+
+impl TurnInFlightGuard {
+    fn new(slot: Arc<MemberSlot>) -> Self {
+        if let Ok(mut guard) = slot.steer_state.lock() {
+            guard.turn_in_flight = true;
+        }
+        Self { slot, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn clear_and_disarm(&mut self, clear_pending: bool) {
+        if let Ok(mut guard) = self.slot.steer_state.lock() {
+            guard.turn_in_flight = false;
+            guard.active_control = None;
+            if clear_pending {
+                guard.pending_steers.clear();
+            }
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnInFlightGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut guard) = self.slot.steer_state.lock()
+        {
+            guard.turn_in_flight = false;
+            guard.active_control = None;
         }
     }
 }
@@ -52,7 +113,7 @@ pub(super) struct MemberSlot {
     pub(super) runtime_generation: AtomicU64,
     pub(super) exec_lock: AsyncMutex<()>,
     pub(super) runtime: AsyncMutex<Option<MemberRuntime>>,
-    pub(super) active_control: StdMutex<Option<ActiveTurnControl>>,
+    steer_state: StdMutex<SlotSteerState>,
 }
 
 impl MemberSlot {
@@ -67,8 +128,38 @@ impl MemberSlot {
             runtime_generation: AtomicU64::new(0),
             exec_lock: AsyncMutex::new(()),
             runtime: AsyncMutex::new(None),
-            active_control: StdMutex::new(None),
+            steer_state: StdMutex::new(SlotSteerState::default()),
         }
+    }
+
+    pub(super) fn install_active_control(&self, ctrl: ActiveTurnControl) -> Vec<PendingSteer> {
+        let mut guard = self
+            .steer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_control = Some(ctrl);
+        std::mem::take(&mut guard.pending_steers)
+    }
+
+    pub(super) fn take_pending_steers(&self) -> Vec<PendingSteer> {
+        let mut guard = self
+            .steer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut guard.pending_steers)
+    }
+
+    fn finish_turn_or_take_pending(&self) -> Option<Vec<PendingSteer>> {
+        let mut guard = self
+            .steer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.active_control = None;
+        if !guard.pending_steers.is_empty() {
+            return Some(std::mem::take(&mut guard.pending_steers));
+        }
+        guard.turn_in_flight = false;
+        None
     }
 
     pub(super) fn spec_snapshot(&self) -> RoomMemberSpec {
@@ -98,11 +189,12 @@ impl MemberSlot {
     }
 
     pub(super) fn signal_cancel(&self) -> bool {
-        let guard = self
-            .active_control
+        let mut guard = self
+            .steer_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(ctrl) = guard.as_ref() {
+        guard.pending_steers.clear();
+        if let Some(ctrl) = guard.active_control.as_ref() {
             let _ = ctrl.cancel_tx.send(true);
             if let Some(native) = &ctrl.native_controller {
                 let _ = native.send(ControllerCommand::CancelTurn);
@@ -116,41 +208,66 @@ impl MemberSlot {
     pub(super) async fn send_steering(
         &self,
         prompt: &str,
+        request_id: Option<String>,
+        private: bool,
         redactor: &SecretRedactor,
-    ) -> Result<bool> {
+    ) -> Result<SteerDelivery> {
         let trimmed = prompt.trim();
         if trimmed.is_empty() {
-            return Ok(false);
+            return Ok(SteerDelivery::MemberIdle);
         }
         let redacted = redactor.redact_str(trimmed);
-        let (native_opt, acp_opt) = {
-            let guard = self
-                .active_control
+        enum Route {
+            Native(Box<InteractiveSessionController>),
+            Acp(mpsc::UnboundedSender<String>, watch::Sender<bool>),
+            Queued,
+            Idle,
+        }
+        let route = {
+            let mut guard = self
+                .steer_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.as_ref() {
-                Some(ctrl) => (
-                    ctrl.native_controller.clone(),
-                    ctrl.acp_steer_tx
-                        .as_ref()
-                        .map(|tx| (tx.clone(), ctrl.cancel_tx.clone())),
-                ),
-                None => (None, None),
+            if let Some(ctrl) = guard.active_control.as_ref() {
+                if let Some(native) = ctrl.native_controller.clone() {
+                    Route::Native(Box::new(native))
+                } else if let Some(tx) = ctrl.acp_steer_tx.clone() {
+                    Route::Acp(tx, ctrl.cancel_tx.clone())
+                } else {
+                    guard.pending_steers.push(PendingSteer {
+                        prompt: redacted.clone(),
+                        request_id,
+                        private,
+                    });
+                    Route::Queued
+                }
+            } else if guard.turn_in_flight {
+                guard.pending_steers.push(PendingSteer {
+                    prompt: redacted.clone(),
+                    request_id,
+                    private,
+                });
+                Route::Queued
+            } else {
+                Route::Idle
             }
         };
-        if let Some(native) = native_opt {
-            native
-                .session()
-                .push_steering(SteeringMessage::new(redacted, "user"))
-                .await?;
-            return Ok(true);
+        match route {
+            Route::Native(native) => {
+                native
+                    .session()
+                    .push_steering(SteeringMessage::new(redacted, "user"))
+                    .await?;
+                Ok(SteerDelivery::DeliveredLive)
+            }
+            Route::Acp(steer_tx, cancel_tx) => {
+                let _ = steer_tx.send(redacted);
+                let _ = cancel_tx.send(true);
+                Ok(SteerDelivery::DeliveredLive)
+            }
+            Route::Queued => Ok(SteerDelivery::QueuedForActiveTurn),
+            Route::Idle => Ok(SteerDelivery::MemberIdle),
         }
-        if let Some((steer_tx, cancel_tx)) = acp_opt {
-            let _ = steer_tx.send(redacted);
-            let _ = cancel_tx.send(true);
-            return Ok(true);
-        }
-        Ok(false)
     }
 }
 
@@ -333,226 +450,282 @@ pub(super) async fn run_member_turn(
             task_worktree: None,
         };
     }
-    let spec = slot.spec_snapshot();
-    let member_id = spec.id.clone();
-    let handle = spec.handle.clone();
-    let turn_id = shared.next_turn_id(&handle);
 
-    if let Err(err) = validate_member_executor(&spec) {
-        let msg = shared.redactor.redact_str(&err.to_string());
+    let mut in_flight_guard = TurnInFlightGuard::new(Arc::clone(slot));
+    let mut cur_prompt = prompt;
+    let mut cur_request_id = request_id;
+    let mut cur_isolation = isolation;
+    let mut cur_task_label = task_label;
+    let mut cur_prior_seq = prior_seq;
+    let mut cur_advance_seq_to = advance_seq_to;
+    let mut cur_private = private;
+
+    loop {
+        let spec = slot.spec_snapshot();
+        let member_id = spec.id.clone();
+        let handle = spec.handle.clone();
+        let turn_id = shared.next_turn_id(&handle);
+
+        if let Err(err) = validate_member_executor(&spec) {
+            let msg = shared.redactor.redact_str(&err.to_string());
+            in_flight_guard.clear_and_disarm(true);
+            let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnFinished {
+                member_id: member_id.clone(),
+                handle: handle.clone(),
+                turn_id,
+                final_text: String::new(),
+                tokens_in: 0,
+                tokens_out: 0,
+                error: Some(msg.clone()),
+                task_worktree: None,
+                private: cur_private,
+            });
+            let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+                member_id,
+                handle,
+                state: RoomMemberState::Error,
+                active_tool: None,
+                turn_id: None,
+            });
+            return MemberTurnOutcome {
+                final_text: String::new(),
+                tokens_in: 0,
+                tokens_out: 0,
+                steps: 0,
+                cancelled: false,
+                error: Some(msg),
+                task_worktree: None,
+            };
+        }
+
+        let (effective_workdir, task_worktree) = match cur_isolation {
+            RoomTaskIsolation::Shared => (shared.workdir.clone(), None),
+            RoomTaskIsolation::Worktree => {
+                match provision_task_worktree(
+                    &shared.workdir,
+                    cur_task_label.as_deref(),
+                    &member_id,
+                    &handle,
+                )
+                .await
+                {
+                    Ok(Some(wt)) => (PathBuf::from(&wt.path), Some(wt)),
+                    Ok(None) => {
+                        let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                            message: format!(
+                                "Workspace is not a git repo with commits; running @{handle} on shared workspace."
+                            ),
+                        });
+                        (shared.workdir.clone(), None)
+                    }
+                    Err(err) => {
+                        let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                            message: format!(
+                                "Worktree provisioning failed for @{handle} ({}); falling back to shared workspace.",
+                                shared.redactor.redact_str(&err.to_string())
+                            ),
+                        });
+                        (shared.workdir.clone(), None)
+                    }
+                }
+            }
+        };
+
+        let last_seen = slot.last_seen_seq.load(Ordering::SeqCst);
+        let bb_summary = shared.blackboard_summary_for_delta().await;
+        let delta = {
+            let feed = shared.feed.lock().await;
+            feed.build_room_delta_up_to(
+                last_seen,
+                cur_prior_seq,
+                Some(&member_id),
+                DEFAULT_DELTA_MAX_ENTRIES,
+                DEFAULT_DELTA_MAX_CHARS,
+                bb_summary.as_deref(),
+            )
+        };
+        slot.last_seen_seq.fetch_max(cur_advance_seq_to, Ordering::SeqCst);
+
+        let raw_prompt = cur_prompt.clone();
+        let turn_room_seq = if cur_private {
+            cur_prior_seq
+        } else {
+            cur_advance_seq_to
+        };
+        let room_ctx = shared.room_context_header(&spec, cur_private).await;
+        let composed_prompt = match (room_ctx, delta) {
+            (Some(ctx), Some(delta_block)) => format!("{ctx}\n\n{delta_block}\n\n{cur_prompt}"),
+            (Some(ctx), None) => format!("{ctx}\n\n{cur_prompt}"),
+            (None, Some(delta_block)) => format!("{delta_block}\n\n{cur_prompt}"),
+            (None, None) => cur_prompt,
+        };
+
+        let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: member_id.clone(),
+            handle: handle.clone(),
+            turn_id: turn_id.clone(),
+            request_id: cur_request_id.clone(),
+            task_worktree: task_worktree.clone(),
+            private: cur_private,
+        });
+        let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+            member_id: member_id.clone(),
+            handle: handle.clone(),
+            state: RoomMemberState::Thinking,
+            active_tool: None,
+            turn_id: Some(turn_id.clone()),
+        });
+
+        let exec_result = if spec.executor.trim().eq_ignore_ascii_case("native") {
+            execute_native_member_turn(
+                shared,
+                slot,
+                &spec,
+                &effective_workdir,
+                &turn_id,
+                composed_prompt,
+                turn_room_seq,
+                &cur_request_id,
+            )
+            .await
+        } else {
+            execute_acp_member_turn(
+                shared,
+                slot,
+                &spec,
+                &effective_workdir,
+                &turn_id,
+                composed_prompt,
+                raw_prompt,
+                turn_room_seq,
+                &cur_request_id,
+            )
+            .await
+        };
+
+        let rewound_mid_turn = shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch;
+        let (final_text, tokens_in, tokens_out, steps, cancelled, error) = match exec_result {
+            Ok(res) => (
+                shared.redactor.redact_str(&res.final_text),
+                res.tokens_in,
+                res.tokens_out,
+                res.steps,
+                res.cancelled || rewound_mid_turn,
+                None,
+            ),
+            Err(err) => (
+                String::new(),
+                0,
+                0,
+                0,
+                rewound_mid_turn,
+                if rewound_mid_turn {
+                    None
+                } else {
+                    Some(shared.redactor.redact_str(&err.to_string()))
+                },
+            ),
+        };
+
+        if !cur_private
+            && !cancelled
+            && !rewound_mid_turn
+            && error.is_none()
+            && !final_text.trim().is_empty()
+        {
+            let kind = if spec.is_lead {
+                RoomFeedKind::LeaderUpdate
+            } else {
+                RoomFeedKind::MemberReply
+            };
+            let appended = {
+                let mut feed = shared.feed.lock().await;
+                feed.append(
+                    kind,
+                    Some(member_id.clone()),
+                    Some(handle.clone()),
+                    Vec::new(),
+                    final_text.clone(),
+                    task_worktree.clone(),
+                )
+            };
+            if let Ok(entry) = appended {
+                let _ = shared
+                    .output
+                    .emit(&LocalSessionOutput::RoomFeedAppended { entry });
+            }
+        }
+
         let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnFinished {
             member_id: member_id.clone(),
             handle: handle.clone(),
             turn_id,
-            final_text: String::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            error: Some(msg.clone()),
-            task_worktree: None,
-            private,
+            final_text: final_text.clone(),
+            tokens_in,
+            tokens_out,
+            error: error.clone(),
+            task_worktree: task_worktree.clone(),
+            private: cur_private,
         });
+
+        // If a steer arrived in the tiny window between `ActiveControlGuard::drop` and turn
+        // completion, atomically consume it and run an immediate follow-up turn before going Idle.
+        if !cancelled && !rewound_mid_turn
+            && let Some(late_steers) = slot.finish_turn_or_take_pending()
+        {
+            let merged_prompt: String = late_steers
+                .iter()
+                .map(|s| s.prompt.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let next_req = late_steers
+                .iter()
+                .find_map(|s| s.request_id.clone())
+                .unwrap_or_else(|| format!("{cur_request_id}-steer"));
+            let next_private = late_steers.iter().all(|s| s.private);
+            let latest_seq = shared.feed.lock().await.latest_seq();
+            cur_prompt = if next_private {
+                format!(
+                    "[Private direct message from user — only you see this message; reply privately without assuming other room members can see it]\n\n{merged_prompt}"
+                )
+            } else {
+                merged_prompt
+            };
+            cur_request_id = next_req;
+            cur_isolation = RoomTaskIsolation::Shared;
+            cur_task_label = None;
+            cur_prior_seq = latest_seq;
+            cur_advance_seq_to = latest_seq;
+            cur_private = next_private;
+            continue;
+        }
+
+        if cancelled || rewound_mid_turn {
+            in_flight_guard.clear_and_disarm(true);
+        } else {
+            in_flight_guard.disarm();
+        }
+
         let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
             member_id,
             handle,
-            state: RoomMemberState::Error,
+            state: if error.is_some() {
+                RoomMemberState::Error
+            } else {
+                RoomMemberState::Idle
+            },
             active_tool: None,
             turn_id: None,
         });
+
         return MemberTurnOutcome {
-            final_text: String::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            steps: 0,
-            cancelled: false,
-            error: Some(msg),
-            task_worktree: None,
+            final_text,
+            tokens_in,
+            tokens_out,
+            steps,
+            cancelled,
+            error,
+            task_worktree,
         };
-    }
-
-    let (effective_workdir, task_worktree) = match isolation {
-        RoomTaskIsolation::Shared => (shared.workdir.clone(), None),
-        RoomTaskIsolation::Worktree => {
-            match provision_task_worktree(
-                &shared.workdir,
-                task_label.as_deref(),
-                &member_id,
-                &handle,
-            )
-            .await
-            {
-                Ok(Some(wt)) => (PathBuf::from(&wt.path), Some(wt)),
-                Ok(None) => {
-                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
-                        message: format!(
-                            "Workspace is not a git repo with commits; running @{handle} on shared workspace."
-                        ),
-                    });
-                    (shared.workdir.clone(), None)
-                }
-                Err(err) => {
-                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
-                        message: format!(
-                            "Worktree provisioning failed for @{handle} ({}); falling back to shared workspace.",
-                            shared.redactor.redact_str(&err.to_string())
-                        ),
-                    });
-                    (shared.workdir.clone(), None)
-                }
-            }
-        }
-    };
-
-    let last_seen = slot.last_seen_seq.load(Ordering::SeqCst);
-    let bb_summary = shared.blackboard_summary_for_delta().await;
-    let delta = {
-        let feed = shared.feed.lock().await;
-        feed.build_room_delta_up_to(
-            last_seen,
-            prior_seq,
-            Some(&member_id),
-            DEFAULT_DELTA_MAX_ENTRIES,
-            DEFAULT_DELTA_MAX_CHARS,
-            bb_summary.as_deref(),
-        )
-    };
-    slot.last_seen_seq.fetch_max(advance_seq_to, Ordering::SeqCst);
-
-    let raw_prompt = prompt.clone();
-    let turn_room_seq = if private { prior_seq } else { advance_seq_to };
-    let room_ctx = shared.room_context_header(&spec, private).await;
-    let composed_prompt = match (room_ctx, delta) {
-        (Some(ctx), Some(delta_block)) => format!("{ctx}\n\n{delta_block}\n\n{prompt}"),
-        (Some(ctx), None) => format!("{ctx}\n\n{prompt}"),
-        (None, Some(delta_block)) => format!("{delta_block}\n\n{prompt}"),
-        (None, None) => prompt,
-    };
-
-    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnStarted {
-        member_id: member_id.clone(),
-        handle: handle.clone(),
-        turn_id: turn_id.clone(),
-        request_id: request_id.clone(),
-        task_worktree: task_worktree.clone(),
-        private,
-    });
-    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
-        member_id: member_id.clone(),
-        handle: handle.clone(),
-        state: RoomMemberState::Thinking,
-        active_tool: None,
-        turn_id: Some(turn_id.clone()),
-    });
-
-    let exec_result = if spec.executor.trim().eq_ignore_ascii_case("native") {
-        execute_native_member_turn(
-            shared,
-            slot,
-            &spec,
-            &effective_workdir,
-            &turn_id,
-            composed_prompt,
-            turn_room_seq,
-            &request_id,
-        )
-        .await
-    } else {
-        execute_acp_member_turn(
-            shared,
-            slot,
-            &spec,
-            &effective_workdir,
-            &turn_id,
-            composed_prompt,
-            raw_prompt,
-            turn_room_seq,
-            &request_id,
-        )
-        .await
-    };
-
-    let rewound_mid_turn = shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch;
-    let (final_text, tokens_in, tokens_out, steps, cancelled, error) = match exec_result {
-        Ok(res) => (
-            shared.redactor.redact_str(&res.final_text),
-            res.tokens_in,
-            res.tokens_out,
-            res.steps,
-            res.cancelled || rewound_mid_turn,
-            None,
-        ),
-        Err(err) => (
-            String::new(),
-            0,
-            0,
-            0,
-            rewound_mid_turn,
-            if rewound_mid_turn {
-                None
-            } else {
-                Some(shared.redactor.redact_str(&err.to_string()))
-            },
-        ),
-    };
-
-    if !private
-        && !cancelled
-        && !rewound_mid_turn
-        && error.is_none()
-        && !final_text.trim().is_empty()
-    {
-        let kind = if spec.is_lead {
-            RoomFeedKind::LeaderUpdate
-        } else {
-            RoomFeedKind::MemberReply
-        };
-        let appended = {
-            let mut feed = shared.feed.lock().await;
-            feed.append(
-                kind,
-                Some(member_id.clone()),
-                Some(handle.clone()),
-                Vec::new(),
-                final_text.clone(),
-                task_worktree.clone(),
-            )
-        };
-        if let Ok(entry) = appended {
-            let _ = shared
-                .output
-                .emit(&LocalSessionOutput::RoomFeedAppended { entry });
-        }
-    }
-
-    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnFinished {
-        member_id: member_id.clone(),
-        handle: handle.clone(),
-        turn_id,
-        final_text: final_text.clone(),
-        tokens_in,
-        tokens_out,
-        error: error.clone(),
-        task_worktree: task_worktree.clone(),
-        private,
-    });
-    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
-        member_id,
-        handle,
-        state: if error.is_some() {
-            RoomMemberState::Error
-        } else {
-            RoomMemberState::Idle
-        },
-        active_tool: None,
-        turn_id: None,
-    });
-
-    MemberTurnOutcome {
-        final_text,
-        tokens_in,
-        tokens_out,
-        steps,
-        cancelled,
-        error,
-        task_worktree,
     }
 }

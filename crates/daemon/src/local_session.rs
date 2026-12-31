@@ -170,6 +170,14 @@ pub enum LocalSessionInput {
     RoomSteer {
         member_id: String,
         prompt: String,
+        /// Optional client message ID (`TimelineItem::UserMessage::id`) so public composer
+        /// steers anchor 1:1 in `room_feed.jsonl` for sibling `<room_delta>` and rewind.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        /// When true, the steer originated from the private Member Inspector and MUST NOT be
+        /// posted into the shared public `room_feed.jsonl`.
+        #[serde(default)]
+        private: bool,
     },
     RoomCancelMember {
         member_id: String,
@@ -462,6 +470,31 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&send).expect("encode send"))
                 .expect("decode send");
         assert_eq!(decoded_send, send);
+
+        let steer = LocalSessionInput::RoomSteer {
+            member_id: "m-coder".into(),
+            prompt: "Focus only on cache layer".into(),
+            request_id: Some("u-steer-1".into()),
+            private: false,
+        };
+        let decoded_steer: LocalSessionInput =
+            serde_json::from_str(&serde_json::to_string(&steer).expect("encode steer"))
+                .expect("decode steer");
+        assert_eq!(decoded_steer, steer);
+
+        let legacy_steer: LocalSessionInput = serde_json::from_str(
+            r#"{"action":"room_steer","member_id":"m-coder","prompt":"legacy steer"}"#,
+        )
+        .expect("decode legacy steer");
+        assert_eq!(
+            legacy_steer,
+            LocalSessionInput::RoomSteer {
+                member_id: "m-coder".into(),
+                prompt: "legacy steer".into(),
+                request_id: None,
+                private: false,
+            }
+        );
     }
 
     #[test]

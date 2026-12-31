@@ -604,8 +604,26 @@ pub(super) async fn serve_room(
                     });
                 }
             }
-            LocalSessionInput::RoomSteer { member_id, prompt } => {
-                let _ = handle_room_steer(&shared, member_id, prompt).await;
+            LocalSessionInput::RoomSteer {
+                member_id,
+                prompt,
+                request_id,
+                private,
+            } => {
+                if let Err(err) = handle_room_steer(
+                    &shared,
+                    &mut active_tasks,
+                    member_id,
+                    prompt,
+                    request_id,
+                    private,
+                )
+                .await
+                {
+                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                        message: shared.redactor.redact_str(&err.to_string()),
+                    });
+                }
             }
             LocalSessionInput::RoomCancelMember { member_id } => {
                 let _ = handle_room_cancel(&shared, member_id).await;

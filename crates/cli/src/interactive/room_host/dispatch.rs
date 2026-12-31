@@ -14,7 +14,9 @@ use qioqio_tools::{SubagentIsolation, SubagentOutcome, SubagentRequest};
 use tokio::task::JoinHandle;
 
 use super::RoomShared;
-use super::member::{MemberSlot, reset_slot_state, run_member_turn, shutdown_slot_runtime};
+use super::member::{
+    MemberSlot, SteerDelivery, reset_slot_state, run_member_turn, shutdown_slot_runtime,
+};
 
 fn push_unique(resolved: &mut Vec<RoomMemberSpec>, spec: &RoomMemberSpec) {
     if !resolved.iter().any(|existing| existing.id == spec.id) {
@@ -296,8 +298,9 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
         }
         if let Some(msg) = message {
             return slot
-                .send_steering(msg, &self.shared.redactor)
+                .send_steering(msg, None, false, &self.shared.redactor)
                 .await
+                .map(|delivery| delivery != SteerDelivery::MemberIdle)
                 .map_err(|e| CoreError::InvalidState(e.to_string()));
         }
         Ok(false)
@@ -406,19 +409,96 @@ pub(super) async fn handle_room_send(
 
 pub(super) async fn handle_room_steer(
     shared: &Arc<RoomShared>,
+    active_tasks: &mut Vec<JoinHandle<()>>,
     member_id: String,
     prompt: String,
+    request_id: Option<String>,
+    private: bool,
 ) -> Result<()> {
+    active_tasks.retain(|h| !h.is_finished());
+    let trimmed_prompt = prompt.trim();
+    if trimmed_prompt.is_empty() {
+        return Ok(());
+    }
     let Some(slot) = lookup_slot(shared, &member_id).await else {
         shared.output.emit(&LocalSessionOutput::LocalNotice {
             message: format!("Cannot steer unknown room member '{member_id}'."),
         })?;
         return Ok(());
     };
-    if !slot.send_steering(&prompt, &shared.redactor).await? {
-        shared.output.emit(&LocalSessionOutput::LocalNotice {
-            message: format!("Room member '@{}' is not currently running.", slot.spec_snapshot().handle),
-        })?;
+    let spec = slot.spec_snapshot();
+
+    // Record public composer steers once per `request_id` in `room_feed.jsonl` so sibling
+    // members see them in `<room_delta>` and rewind anchors 1:1 to `UserMessage::id`.
+    let (prior_seq, advance_seq_to) = if private {
+        let seq = shared.feed.lock().await.latest_seq();
+        (seq, seq)
+    } else {
+        let mut feed = shared.feed.lock().await;
+        if let Some(req_id) = request_id.as_deref()
+            && let Some(existing_seq) = feed.seq_for_request_id(req_id)
+        {
+            (existing_seq.saturating_sub(1), existing_seq)
+        } else {
+            let prior = feed.latest_seq();
+            let entry = feed.append_with_request_id(
+                RoomFeedKind::User,
+                None,
+                None,
+                vec![spec.handle.clone()],
+                shared.redactor.redact_str(trimmed_prompt),
+                None,
+                request_id.clone(),
+            )?;
+            let user_seq = entry.seq;
+            drop(feed);
+            shared
+                .output
+                .emit(&LocalSessionOutput::RoomFeedAppended { entry })?;
+            (prior, user_seq)
+        }
+    };
+
+    match slot
+        .send_steering(trimmed_prompt, request_id.clone(), private, &shared.redactor)
+        .await?
+    {
+        SteerDelivery::DeliveredLive | SteerDelivery::QueuedForActiveTurn => {
+            if !private {
+                slot.last_seen_seq
+                    .fetch_max(advance_seq_to, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        SteerDelivery::MemberIdle => {
+            // Never silently drop a steer when the member finished right before `RoomSteer`
+            // arrived: immediately dispatch a real turn so the agent processes and replies to it.
+            let shared_clone = Arc::clone(shared);
+            let prompt_clone = if private {
+                format!(
+                    "[Private direct message from user — only you see this message; reply privately without assuming other room members can see it]\n\n{trimmed_prompt}"
+                )
+            } else {
+                trimmed_prompt.to_owned()
+            };
+            let req_id_clone = request_id
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| format!("steer-{}", shared.next_turn_id(&spec.handle)));
+            let handle = tokio::spawn(async move {
+                let _ = run_member_turn(
+                    &shared_clone,
+                    &slot,
+                    prompt_clone,
+                    req_id_clone,
+                    RoomTaskIsolation::Shared,
+                    None,
+                    prior_seq,
+                    advance_seq_to,
+                    private,
+                )
+                .await;
+            });
+            active_tasks.push(handle);
+        }
     }
     Ok(())
 }

@@ -869,3 +869,181 @@ async fn room_injects_room_context_and_carries_over_prior_single_agent_events() 
         "peer missing seeded prior single-agent history: {peer_log}"
     );
 }
+
+#[tokio::test]
+async fn room_steer_delivers_mid_flight_and_falls_back_when_member_is_idle() {
+    let ws = RoomWorkspace::new("room-steer-delivery");
+    let script = ws.write_script(
+        "mock_steer.json",
+        vec![
+            // Turn 1: cold spawn + early steer delivered before first LLM call (startup race).
+            mock_response("coder", "WARMUP_WITH_EARLY_STEER", Vec::new()),
+            // Turn 2 step 1 & step 2: warm member mid-flight text-only LLM call receives steer
+            // while inside the 350ms LLM wait -> engine drains steer at outer loop and replies.
+            mock_response("coder", "INITIAL_STEP_BEFORE_STEER", Vec::new()),
+            mock_response("coder", "STEER_APPLIED_CACHE_ONLY", Vec::new()),
+            // Turn 3: RoomSteer after member went Idle -> falls back to spawning a real turn.
+            mock_response("coder", "IDLE_FALLBACK_STEER_REPLY", Vec::new()),
+        ],
+    );
+
+    // 350ms mock LLM delay gives a deterministic mid-flight window to send `RoomSteer` while
+    // `@coder` is executing a text-only response step (no tool calls).
+    let mut proc = RoomProcess::spawn(&ws, &script, 350).await;
+    proc.send_json(&LocalSessionStart {
+        work_mode: LocalWorkMode::Act,
+        previous_scenario: None,
+        action: LocalSessionAction::RoomSession {
+            members: vec![
+                member_spec("m-coder", "coder", false),
+                member_spec("m-reviewer", "reviewer", false),
+            ],
+            default_target_member_id: Some("m-coder".to_owned()),
+        },
+    })
+    .await;
+
+    let ready = proc.next_frame().await.expect("RoomReady");
+    assert_eq!(ready["type"], "room_ready");
+
+    // 1. Cold-start spawn race: send `RoomSteer` immediately after `room_member_turn_started`
+    //    (while `spawn_native_member` may still be initializing before `active_control` is set).
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "u-init-0".to_owned(),
+        prompt: "Warm up coder slot".to_owned(),
+        target_member_ids: vec!["m-coder".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+    let _started0 = proc
+        .read_until(|f| f["type"] == "room_member_turn_started" && f["member_id"] == "m-coder")
+        .await;
+    proc.send_json(&LocalSessionInput::RoomSteer {
+        member_id: "m-coder".to_owned(),
+        prompt: "EARLY_SPAWN_STEER_NOTE".to_owned(),
+        request_id: Some("u-steer-0".to_owned()),
+        private: false,
+    })
+    .await;
+    let warmup_frames = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-coder")
+        .await;
+    assert!(
+        !warmup_frames.iter().any(|f| {
+            f["type"] == "local_notice"
+                && f["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not currently running"))
+        }),
+        "early startup steer must never be dropped: {warmup_frames:?}"
+    );
+    let _idle0 = proc
+        .read_until(|f| {
+            f["type"] == "room_member_status"
+                && f["member_id"] == "m-coder"
+                && f["state"] == "idle"
+        })
+        .await;
+
+    // 2. Warm mid-flight text-only steer: runtime is already spawned, so waiting 100ms after
+    //    `room_member_turn_started` guarantees the engine is actively inside the 350ms mock LLM
+    //    call (past the top-of-loop drain). Our outer-loop steer drain must catch it and run step 2.
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "u-init-1".to_owned(),
+        prompt: "Refactor the whole auth layer".to_owned(),
+        target_member_ids: vec!["m-coder".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+    let _started1 = proc
+        .read_until(|f| f["type"] == "room_member_turn_started" && f["member_id"] == "m-coder")
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    proc.send_json(&LocalSessionInput::RoomSteer {
+        member_id: "m-coder".to_owned(),
+        prompt: "Only change the cache layer, do not touch login".to_owned(),
+        request_id: Some("u-steer-1".to_owned()),
+        private: false,
+    })
+    .await;
+
+    let steered_frames = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-coder")
+        .await;
+    assert!(
+        steered_frames.iter().any(|f| {
+            f["type"] == "room_feed_appended"
+                && f["entry"]["kind"] == "user"
+                && f["entry"]["request_id"] == "u-steer-1"
+        }),
+        "expected public RoomSteer to append RoomFeedAppended anchored to u-steer-1: {steered_frames:?}"
+    );
+    let done1 = steered_frames.last().unwrap();
+    assert!(done1["error"].is_null(), "unexpected steer error: {done1}");
+    assert_eq!(
+        done1["final_text"].as_str(),
+        Some("STEER_APPLIED_CACHE_ONLY"),
+        "expected Native engine to drain mid-flight steer before stopping and produce steered reply: {done1}"
+    );
+
+    let _idle1 = proc
+        .read_until(|f| {
+            f["type"] == "room_member_status"
+                && f["member_id"] == "m-coder"
+                && f["state"] == "idle"
+        })
+        .await;
+
+    // 3. Send `RoomSteer` AFTER `@coder` is already Idle -> must fall back to dispatching a real
+    //    turn rather than silently dropping with a "not currently running" notice.
+    proc.send_json(&LocalSessionInput::RoomSteer {
+        member_id: "m-coder".to_owned(),
+        prompt: "Confirm cache eviction TTL is 60s".to_owned(),
+        request_id: Some("u-steer-2".to_owned()),
+        private: false,
+    })
+    .await;
+
+    let fallback_frames = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-coder")
+        .await;
+    assert!(
+        !fallback_frames.iter().any(|f| {
+            f["type"] == "local_notice"
+                && f["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("not currently running"))
+        }),
+        "idle RoomSteer must not emit 'not currently running' drop notice: {fallback_frames:?}"
+    );
+    let done2 = fallback_frames.last().unwrap();
+    assert!(done2["error"].is_null(), "unexpected fallback error: {done2}");
+    assert_eq!(
+        done2["final_text"].as_str(),
+        Some("IDLE_FALLBACK_STEER_REPLY"),
+        "expected idle fallback steer to produce real reply: {done2}"
+    );
+
+    proc.send_json(&LocalSessionInput::RoomClose).await;
+    let _ = proc.read_until(|f| f["type"] == "local_done").await;
+    let _ = proc.finish_and_assert_ok().await;
+
+    let coder_events =
+        std::fs::read_to_string(ws.session().join("members/m-coder/events.jsonl")).unwrap();
+    assert!(
+        coder_events.contains("EARLY_SPAWN_STEER_NOTE"),
+        "member event log must preserve early startup steer: {coder_events}"
+    );
+    assert!(
+        coder_events.contains("Only change the cache layer, do not touch login"),
+        "member event log must record mid-flight steering prompt: {coder_events}"
+    );
+    assert!(
+        coder_events.contains("Confirm cache eviction TTL is 60s"),
+        "member event log must record idle-fallback steer prompt: {coder_events}"
+    );
+}

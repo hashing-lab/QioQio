@@ -1500,6 +1500,27 @@ impl HarnessEngine {
                 }
             }
 
+            // Outer loop: drain any steering messages that arrived while the model was
+            // generating a text-only response so mid-flight user steers are never silently dropped.
+            let late_steerings = ctx.session.drain_steering().await?;
+            if !late_steerings.is_empty() {
+                for steer in late_steerings {
+                    ctx.session
+                        .append_event(EventEnvelope::new(
+                            None,
+                            ctx.agent_id.clone(),
+                            executor_kind.clone(),
+                            EventPayload::SteeringInject {
+                                content: steer.content.clone(),
+                                source: steer.source,
+                            },
+                        ))
+                        .await?;
+                    messages.push(ChatMessage::user(steer.content));
+                }
+                continue;
+            }
+
             // Outer loop: check follow-ups before on_stop verification
             if let Some(followup) = ctx.session.pop_followup().await? {
                 ctx.session

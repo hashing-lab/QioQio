@@ -203,6 +203,16 @@ pub(super) fn emit_observed_event_stream(
                 turn_id: Some(turn_id.to_owned()),
             });
         }
+        EventPayload::SteeringInject { .. } => {
+            *last_state = RoomMemberState::Thinking;
+            let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+                member_id: member_id.to_owned(),
+                handle: handle.to_owned(),
+                state: RoomMemberState::Thinking,
+                active_tool: None,
+                turn_id: Some(turn_id.to_owned()),
+            });
+        }
         _ => {}
     }
 }
