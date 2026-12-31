@@ -85,12 +85,12 @@ impl UiDriver {
 
         let app_state = cx.new(|_| AppState::new(store));
         let app_for_win = app_state.clone();
-        let (handle, shell) = cx.update(|cx| {
+        let open_task = cx.update(|cx| {
             let bounds = Bounds {
                 origin: Point::default(),
                 size: viewport,
             };
-            let (win, view) = gpui_kit::open_window(
+            gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     ..Default::default()
@@ -98,9 +98,11 @@ impl UiDriver {
                 cx,
                 move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
             )
-            .expect("open headless DesktopShell window");
-            (win.downcast::<Root>().expect("Root window"), view)
         });
+        cx.run_until_parked();
+        let (win, shell) = futures::executor::block_on(open_task)
+            .expect("open headless DesktopShell window");
+        let handle = win.downcast::<Root>().expect("Root window");
 
         let driver = Self {
             handle,

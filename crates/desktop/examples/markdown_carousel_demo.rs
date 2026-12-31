@@ -6,8 +6,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, Bounds, Context, FocusHandle, ImageSource, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Styled as _, Window, WindowBounds, WindowOptions, div,
-    img, px, rgb, size,
+    IntoElement, ParentElement as _, Render, Styled as _, TaskExt as _, Window, WindowBounds,
+    WindowOptions, div, img, px, rgb, size,
 };
 use std::{path::PathBuf, sync::Arc};
 const MD: &str = "# The shape of a collection\n\nThree local illustrations in a native Markdown document.\n\n:::carousel\n![01 · Terracotta](slide1.png)\n![02 · Sage](slide2.png)\n![03 · Slate](slide3.png)\n:::\n\n**Back to the document.** This paragraph is ordinary Markdown.\n";
@@ -139,6 +139,6 @@ fn main() {
                     })
                 },
             )
-            .expect("open carousel demo");
+            .detach_and_log_err(cx);
         });
 }

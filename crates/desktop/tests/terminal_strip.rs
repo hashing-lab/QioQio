@@ -67,7 +67,7 @@ fn terminal_drawer_strip_and_prompt(cx: &mut gpui_kit::TestAppContext) {
         apply_desktop_theme(store.config.theme_mode, cx);
     });
     let state = cx.new(|_| AppState::new(store));
-    let (handle, view) = cx.update(|cx| {
+    let open_task = cx.update(|cx| {
         gpui_kit::open_window(WindowOptions::default(), cx, move |_, cx| {
             cx.new(|cx| Drawer {
                 state,
@@ -77,8 +77,9 @@ fn terminal_drawer_strip_and_prompt(cx: &mut gpui_kit::TestAppContext) {
                 theme: ResolvedTheme::Light,
             })
         })
-        .unwrap()
     });
+    cx.run_until_parked();
+    let (handle, view) = futures::executor::block_on(open_task).unwrap();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let grid = view.read(cx).grid.clone();

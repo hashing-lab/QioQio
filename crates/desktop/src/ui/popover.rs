@@ -349,6 +349,7 @@ mod tests {
     fn registry_reports_state_transitions_only_when_open_status_changes(
         cx: &mut gpui_kit::TestAppContext,
     ) {
+        cx.update(gpui_kit::init);
         let id = ElementId::Name("test-popover".into());
         assert!(!cx.read(|cx| FloatingPopoverRegistry::unregister(&id, cx)));
 

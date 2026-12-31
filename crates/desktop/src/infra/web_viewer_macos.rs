@@ -1096,6 +1096,7 @@ mod tests {
     fn floating_popover_registry_prunes_closed_and_dropped_popovers(
         cx: &mut gpui_kit::TestAppContext,
     ) {
+        cx.update(gpui_kit::init);
         let (_tmp, store) = make_test_store();
         assert!(!cx.read(has_open_floating_popover));
 

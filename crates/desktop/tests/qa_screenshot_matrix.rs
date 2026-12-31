@@ -87,23 +87,24 @@ impl ShotHarness {
 
         let app_state = cx.update(|cx| cx.new(|_| AppState::new(store)));
         let app_for_win = app_state.clone();
-        let handle = cx
-            .update(|cx| {
-                let bounds = Bounds {
-                    origin: Point::default(),
-                    size: size(px(viewport.0), px(viewport.1)),
-                };
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        focus: false,
-                        show: false,
-                        ..Default::default()
-                    },
-                    cx,
-                    move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
-                )
-            })
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: size(px(viewport.0), px(viewport.1)),
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
+            )
+        });
+        cx.run_until_parked();
+        let handle = futures::executor::block_on(open_task)
             .expect("open offscreen DesktopShell window")
             .0;
 

@@ -118,4 +118,4 @@ strip = "symbols"
 
 [patch.crates-io]
 boringtun = { git = "https://github.com/cloudflare/boringtun", rev = "2f3c85f5c4a601018c10b464b1ca890d9504bf6e" }
-gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+gpui_platform_linux = { path = "vendor/gpui_platform_linux" }

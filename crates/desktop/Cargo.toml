@@ -13,7 +13,7 @@ name = "qioqio-desktop"
 path = "src/main.rs"
 
 [dependencies]
-gpui-kit = { version = "=0.11.0", features = ["speech"] }
+gpui-kit = { version = "=1.2.0", features = ["speech"] }
 sherpa-onnx = "2.0.4"
 tar = "0.4"
 bzip2 = "0.6"
@@ -63,7 +63,7 @@ wry = { version = "0.57", default-features = false }
 dpi = "0.1"
 
 [dev-dependencies]
-gpui-kit = { version = "=0.11.0", features = ["speech", "test-support"] }
+gpui-kit = { version = "=1.2.0", features = ["speech", "test-support"] }
 qioqio-gateway-daemon = { workspace = true }
 qioqiod = { path = "../qioqiod" }
 tempfile = { workspace = true }

@@ -22,7 +22,7 @@ use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Theme, ThemeMode
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, ElementId, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, Window,
+    ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _, TaskExt as _, Window,
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowOptions, div, img, px, rgb,
     rgba, size,
 };
@@ -1404,9 +1404,9 @@ fn main() {
                 ..TitleBar::window_options()
             };
 
-            gpui_kit::open_window(options, cx, |_window, cx| {
+            gpui_kit::open_window(options, cx, move |_window, cx| {
                 cx.new(|_| M4PreviewApp::new(theme_kind, mode, approvals_open, show_banner))
             })
-            .expect("open QioQio M4 preview window");
+            .detach_and_log_err(cx);
         });
 }
