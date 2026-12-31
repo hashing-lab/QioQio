@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,10 @@ use crate::domain::{
     validate_web_url,
 };
 
+use super::cdp_process::{
+    CHROMIUM_PID_FILE, OwnedTempDir, kill_unix_process_group, reap_orphaned_chromium_for_profile,
+};
+pub use super::cdp_process::{parse_devtools_ws_url, read_devtools_active_port};
 use super::cdp_protocol::{
     CdpCommand, CdpIncoming, CdpParsedEvent, browser_close, decode_image_bytes_to_bgra_and_png,
     emulation_set_device_metrics_override, emulation_set_page_scale_factor, log_enable,
@@ -49,6 +53,7 @@ pub struct CdpWebBackend {
     actor_tx: Option<mpsc::UnboundedSender<CdpActorCmd>>,
     latest_snapshots: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     shutdown_flag: Arc<AtomicBool>,
+    browser_pid: Arc<AtomicU32>,
     fallback_runtime: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -65,6 +70,7 @@ impl CdpWebBackend {
             actor_tx: None,
             latest_snapshots: Arc::new(Mutex::new(HashMap::new())),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            browser_pid: Arc::new(AtomicU32::new(0)),
             fallback_runtime: None,
         }
     }
@@ -84,6 +90,7 @@ impl CdpWebBackend {
             actor_tx: None,
             latest_snapshots: Arc::new(Mutex::new(HashMap::new())),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
+            browser_pid: Arc::new(AtomicU32::new(0)),
             fallback_runtime: None,
         }
     }
@@ -118,6 +125,7 @@ impl CdpWebBackend {
                 self.event_tx.clone(),
                 Arc::clone(&self.latest_snapshots),
                 Arc::clone(&self.shutdown_flag),
+                Arc::clone(&self.browser_pid),
             );
             handle.spawn(actor.run(actor_rx));
             self.actor_tx = Some(actor_tx);
@@ -137,6 +145,12 @@ impl Drop for CdpWebBackend {
         self.shutdown_flag.store(true, Ordering::SeqCst);
         if let Some(tx) = self.actor_tx.take() {
             let _ = tx.send(CdpActorCmd::Shutdown);
+        }
+        // Synchronously reap the Chromium process group in case the Tokio runtime shuts down
+        // before polling `CdpActorCmd::Shutdown`, preventing orphaned headless Chrome (`PPID=1`).
+        let pid = self.browser_pid.swap(0, Ordering::SeqCst);
+        if pid > 1 {
+            kill_unix_process_group(pid);
         }
     }
 }
@@ -301,31 +315,6 @@ impl WebBackend for CdpWebBackend {
     }
 }
 
-/// Extracts `ws://...` from Chromium's stderr line `DevTools listening on ws://...`.
-#[must_use]
-pub fn parse_devtools_ws_url(line: &str) -> Option<String> {
-    let idx = line.find("DevTools listening on ")?;
-    let rest = line[idx + "DevTools listening on ".len()..].trim();
-    rest.starts_with("ws://")
-        .then(|| rest.split_whitespace().next().unwrap_or("").to_owned())
-        .filter(|s| !s.is_empty())
-}
-
-/// Fallback parser for `<user_data_dir>/DevToolsActivePort` (2 lines: port and WebSocket path).
-#[must_use]
-pub fn read_devtools_active_port(user_data_dir: &Path) -> Option<String> {
-    let contents = std::fs::read_to_string(user_data_dir.join("DevToolsActivePort")).ok()?;
-    let mut lines = contents.lines().map(str::trim).filter(|l| !l.is_empty());
-    let port: u16 = lines.next()?.parse().ok()?;
-    let ws_path = lines.next()?;
-    let path = if ws_path.starts_with('/') {
-        ws_path.to_owned()
-    } else {
-        format!("/{ws_path}")
-    };
-    Some(format!("ws://127.0.0.1:{port}{path}"))
-}
-
 enum CdpActorCmd {
     Navigate {
         tab_id: String,
@@ -433,28 +422,9 @@ impl CdpTabSession {
     }
 }
 
-struct OwnedTempDir(PathBuf);
-
-impl OwnedTempDir {
-    fn new(prefix: &str) -> anyhow::Result<Self> {
-        let dir = std::env::temp_dir().join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&dir).context("create temporary incognito profile dir")?;
-        Ok(Self(dir))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for OwnedTempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct ManagedBrowser {
     child: Option<Child>,
+    browser_pid: Arc<AtomicU32>,
     _temp_profile_dir: Option<OwnedTempDir>,
     user_data_dir: Option<PathBuf>,
     user_data_dir_is_temp: bool,
@@ -502,11 +472,21 @@ impl ManagedBrowser {
         if let Some(t) = self.stderr_task.take() {
             t.abort();
         }
+        let pid = self
+            .child
+            .as_ref()
+            .and_then(Child::id)
+            .unwrap_or_else(|| self.browser_pid.load(Ordering::SeqCst));
+        self.browser_pid.store(0, Ordering::SeqCst);
+        if pid > 1 {
+            kill_unix_process_group(pid);
+        }
         if let Some(child) = self.child.as_mut() {
             let _ = child.start_kill();
         }
         if let Some(dir) = self.user_data_dir.as_ref() {
             let _ = std::fs::remove_file(dir.join("DevToolsActivePort"));
+            let _ = std::fs::remove_file(dir.join(CHROMIUM_PID_FILE));
         }
     }
 }
@@ -523,6 +503,7 @@ struct CdpActor {
     event_tx: mpsc::UnboundedSender<WebBackendEvent>,
     latest_snapshots: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     shutdown_flag: Arc<AtomicBool>,
+    browser_pid: Arc<AtomicU32>,
     browser: Option<ManagedBrowser>,
     tabs: HashMap<String, CdpTabSession>,
     session_to_tab: HashMap<String, String>,
@@ -542,6 +523,7 @@ impl CdpActor {
         event_tx: mpsc::UnboundedSender<WebBackendEvent>,
         latest_snapshots: Arc<Mutex<HashMap<String, Vec<u8>>>>,
         shutdown_flag: Arc<AtomicBool>,
+        browser_pid: Arc<AtomicU32>,
     ) -> Self {
         let (ws_in_tx, ws_in_rx) = mpsc::unbounded_channel();
         let (decoded_tx, decoded_rx) = mpsc::unbounded_channel();
@@ -551,6 +533,7 @@ impl CdpActor {
             event_tx,
             latest_snapshots,
             shutdown_flag,
+            browser_pid,
             browser: None,
             tabs: HashMap::new(),
             session_to_tab: HashMap::new(),
@@ -622,7 +605,16 @@ impl CdpActor {
         }
 
         let managed = if let Some(ws_url) = self.ws_endpoint_override.clone() {
-            connect_ws_endpoint(ws_url, None, None, None, false, self.ws_in_tx.clone()).await?
+            connect_ws_endpoint(
+                ws_url,
+                None,
+                Arc::clone(&self.browser_pid),
+                None,
+                None,
+                false,
+                self.ws_in_tx.clone(),
+            )
+            .await?
         } else {
             let custom = self
                 .profile
@@ -635,6 +627,7 @@ impl CdpActor {
                 &binary,
                 &self.profile.profile_dir,
                 incognito,
+                Arc::clone(&self.browser_pid),
                 self.ws_in_tx.clone(),
             )
             .await?
@@ -1549,18 +1542,34 @@ async fn spawn_chromium_and_connect(
     binary: &Path,
     profile_dir: &Path,
     incognito_only: bool,
+    browser_pid: Arc<AtomicU32>,
     ws_in_tx: mpsc::UnboundedSender<String>,
 ) -> anyhow::Result<ManagedBrowser> {
     let prefer_no_sandbox = std::env::var("QIOQIO_CDP_NO_SANDBOX")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true"))
         .unwrap_or(false);
 
-    match spawn_chromium_once(binary, profile_dir, incognito_only, prefer_no_sandbox, ws_in_tx.clone())
-        .await
+    match spawn_chromium_once(
+        binary,
+        profile_dir,
+        incognito_only,
+        prefer_no_sandbox,
+        Arc::clone(&browser_pid),
+        ws_in_tx.clone(),
+    )
+    .await
     {
         Ok(browser) => Ok(browser),
         Err(_first_err) if !prefer_no_sandbox => {
-            spawn_chromium_once(binary, profile_dir, incognito_only, true, ws_in_tx).await
+            spawn_chromium_once(
+                binary,
+                profile_dir,
+                incognito_only,
+                true,
+                browser_pid,
+                ws_in_tx,
+            )
+            .await
         }
         Err(err) => Err(err),
     }
@@ -1571,6 +1580,7 @@ async fn spawn_chromium_once(
     profile_dir: &Path,
     incognito_only: bool,
     no_sandbox: bool,
+    browser_pid: Arc<AtomicU32>,
     ws_in_tx: mpsc::UnboundedSender<String>,
 ) -> anyhow::Result<ManagedBrowser> {
     let (temp_dir, user_data_dir) = if incognito_only {
@@ -1579,6 +1589,7 @@ async fn spawn_chromium_once(
         (Some(tmp), path)
     } else {
         std::fs::create_dir_all(profile_dir).context("create persistent web profile dir")?;
+        reap_orphaned_chromium_for_profile(profile_dir);
         (None, profile_dir.to_path_buf())
     };
 
@@ -1613,6 +1624,8 @@ async fn spawn_chromium_once(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn().with_context(|| {
         format!(
@@ -1620,6 +1633,11 @@ async fn spawn_chromium_once(
             binary.display()
         )
     })?;
+    let spawned_pid = child.id().unwrap_or(0);
+    if spawned_pid > 1 {
+        browser_pid.store(spawned_pid, Ordering::SeqCst);
+        let _ = std::fs::write(user_data_dir.join(CHROMIUM_PID_FILE), spawned_pid.to_string());
+    }
     let stderr = child
         .stderr
         .take()
@@ -1663,6 +1681,11 @@ async fn spawn_chromium_once(
     }
 
     let Some(ws_url) = ws_url else {
+        if spawned_pid > 1 {
+            browser_pid.store(0, Ordering::SeqCst);
+            kill_unix_process_group(spawned_pid);
+            let _ = std::fs::remove_file(user_data_dir.join(CHROMIUM_PID_FILE));
+        }
         let _ = child.start_kill();
         let detail = stderr_tail.join(" | ");
         anyhow::bail!("Chromium did not expose DevTools WebSocket ({detail})");
@@ -1675,6 +1698,7 @@ async fn spawn_chromium_once(
     connect_ws_endpoint(
         ws_url,
         Some(child),
+        browser_pid,
         temp_dir,
         Some(user_data_dir),
         incognito_only,
@@ -1690,6 +1714,7 @@ async fn spawn_chromium_once(
 async fn connect_ws_endpoint(
     ws_url: String,
     mut child: Option<Child>,
+    browser_pid: Arc<AtomicU32>,
     temp_profile_dir: Option<OwnedTempDir>,
     user_data_dir: Option<PathBuf>,
     user_data_dir_is_temp: bool,
@@ -1698,6 +1723,14 @@ async fn connect_ws_endpoint(
     let (stream, _) = match tokio_tungstenite::connect_async(&ws_url).await {
         Ok(pair) => pair,
         Err(err) => {
+            let pid = child
+                .as_ref()
+                .and_then(Child::id)
+                .unwrap_or_else(|| browser_pid.load(Ordering::SeqCst));
+            browser_pid.store(0, Ordering::SeqCst);
+            if pid > 1 {
+                kill_unix_process_group(pid);
+            }
             if let Some(c) = child.as_mut() {
                 let _ = c.start_kill();
             }
@@ -1731,6 +1764,7 @@ async fn connect_ws_endpoint(
 
     Ok(ManagedBrowser {
         child,
+        browser_pid,
         _temp_profile_dir: temp_profile_dir,
         user_data_dir,
         user_data_dir_is_temp,

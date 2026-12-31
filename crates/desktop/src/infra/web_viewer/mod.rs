@@ -1,6 +1,7 @@
 //! Embedded Web Viewer backends (Linux/cross-platform CDP streaming & Static Reader fallback).
 
 pub mod cdp_backend;
+mod cdp_process;
 pub mod cdp_protocol;
 pub mod runtime;
 pub mod static_reader;
