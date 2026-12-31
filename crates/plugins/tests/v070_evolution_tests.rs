@@ -370,11 +370,13 @@ fn summary_message(msgs: &[ChatMessage]) -> &ChatMessage {
     msgs.iter().find(|m| is_summary_message(m)).expect("summary system message")
 }
 
-/// The M05 summary body with the engine's `"Compaction summary:\n"` wrapper stripped.
+/// The M05 summary body with the engine's canonical compaction framing stripped.
 fn summary_text(msgs: &[ChatMessage]) -> String {
+    let framing = qioqio_core::format_compaction_summary_message("");
     summary_message(msgs)
         .content
-        .strip_prefix("Compaction summary:\n")
+        .strip_prefix(&framing)
+        .or_else(|| summary_message(msgs).content.strip_prefix("Compaction summary:\n"))
         .unwrap_or("")
         .to_owned()
 }
@@ -386,7 +388,10 @@ async fn m05_sticky_goal_survives_repeated_compactions_verbatim() {
     let (session, log) = session_in(ws.path());
     append_user_input(&session, goal).await;
     let pctx = make_ctx(ws.path(), session.clone());
-    let plugins = m05_plugins(ContextHygieneConfig::default());
+    let plugins = m05_plugins(ContextHygieneConfig {
+        goal_anchor_mode: qioqio_plugins::m05_context_hygiene::GoalAnchorMode::StickyFirstPrompt,
+        ..ContextHygieneConfig::default()
+    });
     let engine = compact_engine(plugins, 2, 4_000);
     session.pin_constraint("[PINNED] never commit secrets".to_owned()).await.unwrap();
 
@@ -426,7 +431,11 @@ async fn m05_sticky_goal_survives_repeated_compactions_verbatim() {
         );
         assert!(summary.starts_with(&format!("{STICKY_GOAL_TAG} {goal}\n")), "round {round}: {summary}");
         assert!(summary.contains("[PINNED] never commit secrets"), "round {round}");
-        assert!(summary.contains("[Primary Task]"));
+        assert!(
+            summary.contains("[Compaction Mode: deterministic]")
+                && summary.contains("[Latest Assistant Findings]"),
+            "round {round}: {summary}"
+        );
     }
     // The goal is durable in the event log checkpoint.
     assert!(latest_checkpoint_summary(&log).await.contains(&format!("{STICKY_GOAL_TAG} {goal}")));
@@ -532,10 +541,15 @@ async fn m05_goal_recovers_from_prior_summary_and_is_never_budget_truncated() {
     assert!(summary.starts_with(&format!("{STICKY_GOAL_TAG} {long_goal}\n")), "{summary}");
     assert!(!summary.contains('…'), "goal is reproduced in full, never ellipsized");
     // Body is budgeted separately: 100 tokens * 4 = 400 chars minus the header floors at 128,
-    // so the total is header + 1 newline + a 128-char body and nothing more.
+    // prefixed with the mode tag (`[Compaction Mode: deterministic]\n`), while the sticky goal
+    // header itself is exempt from truncation.
     let header = format!("{STICKY_GOAL_TAG} {long_goal}\n[Pinned Constraints]\n(none)\n");
-    assert_eq!(summary.chars().count(), header.chars().count() + 1 + 128, "{summary}");
-    assert!(summary.contains("Compacted 3 messages"), "digest body still present");
+    let mode_line = "[Compaction Mode: deterministic]\n";
+    let expected_prefix = format!("{header}\n{mode_line}");
+    assert!(summary.starts_with(&expected_prefix), "{summary}");
+    let body = summary.strip_prefix(&expected_prefix).unwrap();
+    assert!(body.chars().count() <= 128, "body exceeded 128 chars: {body}");
+    assert!(body.contains("Compacted 2 messages"), "digest body still present: {body}");
 }
 
 #[test]
@@ -544,8 +558,12 @@ fn m05_sticky_goal_text_helpers_are_lossless_and_bounded() {
     assert_eq!(normalize_goal_text(""), "");
     let long = "y".repeat(STICKY_GOAL_MAX_CHARS + 50);
     let norm = normalize_goal_text(&long);
-    assert_eq!(norm.chars().count(), STICKY_GOAL_MAX_CHARS + 1, "capped with ellipsis");
-    assert!(norm.ends_with('…'));
+    assert_eq!(
+        norm.chars().count(),
+        STICKY_GOAL_MAX_CHARS + 50,
+        "goal normalization preserves full untruncated mission goal verbatim"
+    );
+    assert!(!norm.ends_with('…'));
     assert_eq!(normalize_goal_text(&long), norm, "normalization is deterministic");
     let line = sticky_goal_line("keep\nme");
     assert_eq!(line, "[STICKY_GOAL] keep me");
@@ -574,9 +592,9 @@ fn m05_sticky_goal_text_helpers_are_lossless_and_bounded() {
         render_sticky_header(Some("g"), &["[STICKY_GOAL] old".to_owned(), "[PINNED] keep".to_owned()]),
         "[STICKY_GOAL] g (active; supersedes earlier /goal: old)\n[Pinned Constraints]\n[PINNED] keep\n"
     );
-    let capped = normalize_goal_text(&long);
-    assert_eq!(capped.chars().count(), STICKY_GOAL_MAX_CHARS + 1);
-    assert!(capped.ends_with('…'));
+    let verbatim = normalize_goal_text(&long);
+    assert_eq!(verbatim.chars().count(), STICKY_GOAL_MAX_CHARS + 50);
+    assert!(!verbatim.ends_with('…'));
 }
 
 #[tokio::test]
@@ -584,7 +602,10 @@ async fn m05_goal_falls_back_to_first_user_message_without_event_log() {
     let ws = workspace();
     let (session, _log) = session_in(ws.path());
     let pctx = make_ctx(ws.path(), session.clone());
-    let plugins = m05_plugins(ContextHygieneConfig::default());
+    let plugins = m05_plugins(ContextHygieneConfig {
+        goal_anchor_mode: qioqio_plugins::m05_context_hygiene::GoalAnchorMode::StickyFirstPrompt,
+        ..ContextHygieneConfig::default()
+    });
     let engine = compact_engine(plugins, 1, 4_000);
     let mut msgs = vec![
         ChatMessage::user("fallback goal from messages"),

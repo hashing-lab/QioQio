@@ -554,3 +554,103 @@ async fn m04_jsonl_tolerant_read_skips_corrupt_lines_and_validate_reports_exact_
     }
     assert_eq!(reopened.read("k3").await.unwrap().unwrap().value, json!("third"));
 }
+
+#[tokio::test]
+async fn m04_jsonl_git_commit_only_commits_blackboard_and_sync_handles_truncation() {
+    let git_dir = TempDir::new().unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(git_dir.path())
+            .arg("init")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    // Stage an unrelated file in the user's git index before blackboard writes.
+    let unrelated = git_dir.path().join("staged_user_file.txt");
+    std::fs::write(&unrelated, "do not hijack into blackboard commit\n").unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(git_dir.path())
+            .args(["add", "--", "staged_user_file.txt"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let bb_path = git_dir.path().join("blackboard.jsonl");
+    let mut cfg = JsonlGitConfig::new(&bb_path);
+    cfg.auto_git_commit = true;
+    let store = JsonlGitStore::open(cfg).unwrap();
+    let agent = AgentId::from_string("planner");
+    store
+        .write(BlackboardEntry::new(
+            "core/a",
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            json!("v1"),
+            agent.clone(),
+        ))
+        .await
+        .unwrap();
+    store
+        .write(BlackboardEntry::new(
+            "core/b",
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            json!("v2"),
+            agent.clone(),
+        ))
+        .await
+        .unwrap();
+
+    // The blackboard auto-commit must contain ONLY blackboard.jsonl; unrelated file stays staged.
+    let committed = Command::new("git")
+        .arg("-C")
+        .arg(git_dir.path())
+        .args(["show", "--name-only", "--pretty=format:", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(committed.status.success());
+    let committed_files = String::from_utf8_lossy(&committed.stdout);
+    assert!(committed_files.contains("blackboard.jsonl"), "{committed_files}");
+    assert!(
+        !committed_files.contains("staged_user_file.txt"),
+        "blackboard auto-commit must not sweep unrelated staged files: {committed_files}"
+    );
+    let cached = Command::new("git")
+        .arg("-C")
+        .arg(git_dir.path())
+        .args(["diff", "--cached", "--name-only"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&cached.stdout).contains("staged_user_file.txt"),
+        "unrelated staged file must remain staged in index"
+    );
+
+    // External truncation/replacement to a shorter file must invalidate stale in-memory state.
+    let fresh_tmp = git_dir.path().join("replacement.jsonl");
+    let replacement = JsonlGitStore::open(JsonlGitConfig::new(&fresh_tmp)).unwrap();
+    replacement
+        .write(BlackboardEntry::new(
+            "core/c",
+            BlackboardLayer::Core,
+            BlackboardEntryKind::Fact,
+            json!("fresh"),
+            agent,
+        ))
+        .await
+        .unwrap();
+    let short_bytes = std::fs::read(&fresh_tmp).unwrap();
+    assert!(short_bytes.len() < std::fs::metadata(&bb_path).unwrap().len() as usize);
+    std::fs::write(&bb_path, &short_bytes).unwrap();
+
+    assert!(store.read("core/a").await.unwrap().is_none());
+    assert!(store.read("core/b").await.unwrap().is_none());
+    assert_eq!(store.read("core/c").await.unwrap().unwrap().value, json!("fresh"));
+}

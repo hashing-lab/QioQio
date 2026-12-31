@@ -294,11 +294,16 @@ impl Drop for AdvisoryFileLock {
 
 fn sync_jsonl_state(path: &Path, state: &mut JsonlState) -> CoreResult<()> {
     if !path.exists() {
+        if state.last_byte_len > 0 {
+            *state = JsonlState::default();
+        }
         return Ok(());
     }
     let meta = std::fs::metadata(path)?;
     let len = meta.len();
-    if len <= state.last_byte_len {
+    if len < state.last_byte_len {
+        *state = JsonlState::default();
+    } else if len == state.last_byte_len {
         return Ok(());
     }
 
@@ -393,7 +398,7 @@ fn maybe_git_commit(config: &JsonlGitConfig, op_label: &str, key: &str) -> CoreR
     let add_out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .arg("add")
+        .args(["add", "--"])
         .arg(file_name)
         .output()
         .map_err(|e| CoreError::Blackboard(format!("git add failed: {e}")))?;
@@ -421,7 +426,9 @@ fn maybe_git_commit(config: &JsonlGitConfig, op_label: &str, key: &str) -> CoreR
     }
     commit_cmd
         .args(["commit", "--no-gpg-sign", "-m"])
-        .arg(&msg);
+        .arg(&msg)
+        .arg("--")
+        .arg(file_name);
 
     let commit_out = commit_cmd
         .output()

@@ -334,7 +334,13 @@ async fn t1_f10_03_m13_spills_raw_log_over_50pct_with_line_pointer() {
     let m13 = OutputCompressorPlugin::new(OutputCompressorConfig::default().with_min_compress_bytes(64).with_min_spill_bytes(128));
     let raw = format!("{}test result: ok. 12 passed; 0 failed\n", "   Compiling pkg v0.1.0\n".repeat(25));
     let out = m13_wrap(&m13, &pctx, &tctx, "spill-1", "cargo test", ToolOutput::ok(raw).with_metadata("exit_code", json!(0))).await.unwrap();
-    assert!(out.content.contains(".qioqio/spills/spill-1.raw.log") && out.content.contains("lines 1..="));
+    assert!(
+        out.content.contains(".qioqio/spills/spill-1.raw.log")
+            && out.content.contains("[Spill:")
+            && out.content.contains("26L"),
+        "unexpected spill pointer: {}",
+        out.content
+    );
     assert!(ws.path().join(".qioqio/spills/spill-1.raw.log").is_file());
 }
 

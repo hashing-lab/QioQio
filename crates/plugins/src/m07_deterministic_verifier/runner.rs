@@ -67,20 +67,52 @@ pub async fn run_verifier_command_unsandboxed(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    proc.process_group(0);
     for (k, v) in &cmd.env {
         proc.env(k, v);
     }
 
+    let child = match proc.spawn() {
+        Ok(c) => c,
+        Err(err) => {
+            return CommandCheckOutcome {
+                name: cmd.name.clone(),
+                passed: false,
+                exit_code: None,
+                timed_out: false,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                diagnostic: truncate_diagnostic(
+                    &format!("failed to execute '{}' on host: {err}", cmd.program),
+                    cmd.max_diagnostic_chars,
+                ),
+            };
+        }
+    };
+    #[cfg(unix)]
+    let child_pid = child.id();
+
     let timeout = Duration::from_millis(cmd.timeout_ms.max(1));
-    match tokio::time::timeout(timeout, proc.output()).await {
-        Err(_) => CommandCheckOutcome {
-            name: cmd.name.clone(),
-            passed: false,
-            exit_code: None,
-            timed_out: true,
-            duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-            diagnostic: format!("command '{}' timed out after {}ms", cmd.name, cmd.timeout_ms),
-        },
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(pid) = child_pid {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", &format!("-{pid}")])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            CommandCheckOutcome {
+                name: cmd.name.clone(),
+                passed: false,
+                exit_code: None,
+                timed_out: true,
+                duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                diagnostic: format!("command '{}' timed out after {}ms", cmd.name, cmd.timeout_ms),
+            }
+        }
         Ok(Err(err)) => CommandCheckOutcome {
             name: cmd.name.clone(),
             passed: false,
@@ -727,5 +759,33 @@ mod tests {
         assert_eq!(deny.calls.load(Ordering::Relaxed), 1);
         assert!(!out_err.passed);
         assert!(out_err.diagnostic.contains("Operation not permitted"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsandboxed_verifier_timeout_reaps_child_process_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut cmd = VerifierCommand::new(
+            "timeout_pgid",
+            "sh",
+            vec![
+                "-c".to_owned(),
+                format!("sleep 30 & echo $! > {}; wait", pid_file.display()),
+            ],
+        );
+        cmd.timeout_ms = 200;
+        let out = run_verifier_command_unsandboxed(&cmd, dir.path()).await;
+        assert!(out.timed_out && !out.passed, "{out:?}");
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(!alive, "grandchild pid {pid} survived verifier timeout");
+        }
     }
 }

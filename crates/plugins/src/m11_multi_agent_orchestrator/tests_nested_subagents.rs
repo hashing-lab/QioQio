@@ -43,6 +43,7 @@ fn make_resp(
 /// through a shared `PrefixStabilityGuard`.
 struct NestedTestLlm {
     recorded_masks: StdMutex<Vec<(String, Option<BTreeSet<String>>)>>,
+    recorded_tool_results: StdMutex<Vec<(String, String)>>,
     depth2_block: bool,
     depth2_attempt_recurse: bool,
     depth2_escape_work_dir: Option<String>,
@@ -52,6 +53,7 @@ impl NestedTestLlm {
     fn new(depth2_block: bool, depth2_attempt_recurse: bool) -> Self {
         Self {
             recorded_masks: StdMutex::new(Vec::new()),
+            recorded_tool_results: StdMutex::new(Vec::new()),
             depth2_block,
             depth2_attempt_recurse,
             depth2_escape_work_dir: None,
@@ -65,6 +67,10 @@ impl NestedTestLlm {
 
     fn masks(&self) -> Vec<(String, Option<BTreeSet<String>>)> {
         self.recorded_masks.lock().unwrap().clone()
+    }
+
+    fn tool_results(&self) -> Vec<(String, String)> {
+        self.recorded_tool_results.lock().unwrap().clone()
     }
 }
 
@@ -101,6 +107,17 @@ impl LlmProvider for NestedTestLlm {
             .lock()
             .unwrap()
             .push((tag.to_owned(), request.visible_tool_mask.clone()));
+        if let Some(last_tool) = request
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Tool)
+        {
+            self.recorded_tool_results
+                .lock()
+                .unwrap()
+                .push((tag.to_owned(), last_tool.content.clone()));
+        }
 
         let resp = match tag {
             "parent_one" if tool_results == 0 => make_resp(
@@ -402,12 +419,26 @@ async fn depth2_leaf_attempting_depth3_recursion_fails_closed() {
     let outcome = delegate
         .spawn(&ctx, compile_exec_req("PARENT_WORKER_SPAWN_ONE", "tch-02"))
         .await
-        .expect("parent handles leaf failure cleanly");
+        .expect("parent handles leaf soft-blocked recursion cleanly");
 
     assert_eq!(guarded.epoch(), 0);
     assert!(
-        outcome.summary.contains("subagent recursion blocked"),
-        "expected depth-3 recursion SafetyViolation in leaf failure summary, got: {}",
+        llm.tool_results().iter().any(|(tag, content)| {
+            tag == "leaf"
+                && content
+                    .contains("subagent recursion blocked: tool 'spawn_subagent' is forbidden")
+        }),
+        "expected soft depth-3 recursion block fed back to leaf, got tool results: {:?}",
+        llm.tool_results()
+    );
+    assert!(
+        llm.masks().iter().all(|(tag, _)| tag != "other"),
+        "depth-3 child must never be spawned, got masks: {:?}",
+        llm.masks()
+    );
+    assert!(
+        outcome.summary.contains("PARENT_DONE"),
+        "parent should complete cleanly after leaf recovery, got: {}",
         outcome.summary
     );
 }
@@ -475,17 +506,32 @@ async fn depth2_work_dir_escape_outside_parent_workspace_is_rejected_and_depth1_
         outcome.summary
     );
 
-    // 2. Default max_subagent_depth=1 still blocks depth-1 nesting fail-closed.
+    // 2. Default max_subagent_depth=1 still blocks depth-1 nesting via soft policy error
+    //    without spawning any depth-2 child.
     let llm_d1 = Arc::new(NestedTestLlm::new(false, false));
     let (plugin_d1, _) = build_nested_plugin(Arc::clone(&llm_d1), 1, 3);
-    let err = plugin_d1
+    let outcome_d1 = plugin_d1
         .subagent_delegate()
         .spawn(&ctx, compile_exec_req("PARENT_WORKER_SPAWN_ONE", "tch-05"))
         .await
-        .expect_err("max_depth=1 must fail closed when depth-1 calls spawn_subagent");
+        .expect("max_depth=1 soft-blocks depth-1 spawn_subagent and allows recovery");
     assert!(
-        err.to_string().contains("subagent recursion blocked"),
-        "unexpected error: {err}"
+        outcome_d1.summary.contains("subagent recursion blocked"),
+        "expected recursion block in outcome summary, got: {outcome_d1:?}"
+    );
+    assert!(
+        llm_d1.tool_results().iter().any(|(tag, content)| {
+            tag == "parent_one"
+                && content
+                    .contains("subagent recursion blocked: tool 'spawn_subagent' is forbidden")
+        }),
+        "expected soft recursion block for spawn_subagent: {:?}",
+        llm_d1.tool_results()
+    );
+    assert!(
+        llm_d1.masks().iter().all(|(tag, _)| tag != "leaf"),
+        "max_depth=1 must never spawn a depth-2 leaf, got masks: {:?}",
+        llm_d1.masks()
     );
 }
 

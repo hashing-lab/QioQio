@@ -1390,6 +1390,26 @@ Leader action: Summarize the verified stage progress above for the user, and use
         }
     }
 
+    fn aborted_outcome(
+        subagent_id: &str,
+        req: &SubagentRequest,
+        summary: impl Into<String>,
+    ) -> SubagentOutcome {
+        SubagentOutcome {
+            summary: summary.into(),
+            evidence_event_ids: Vec::new(),
+            file_line_refs: Vec::new(),
+            used_steps: 0,
+            used_tokens: 0,
+            serialized_due_to_429: false,
+            aborted: true,
+            subagent_id: Some(subagent_id.to_owned()),
+            effective_model_tier: Some(req.model_tier.unwrap_or_default()),
+            frontier_slot_busy: false,
+            branch_group_id: req.branch_group_id.clone(),
+        }
+    }
+
     async fn run_spawn_with_id(
         &self,
         subagent_id: String,
@@ -1399,19 +1419,7 @@ Leader action: Summarize the verified stage progress above for the user, and use
         let mut finish_guard = SubagentFinishGuard::new(Arc::clone(&self.comm_hub), subagent_id.clone());
 
         if ctx.is_cancelled() {
-            let outcome = SubagentOutcome {
-                summary: "Subagent cancelled before start.".to_owned(),
-                evidence_event_ids: Vec::new(),
-                file_line_refs: Vec::new(),
-                used_steps: 0,
-                used_tokens: 0,
-                serialized_due_to_429: false,
-                aborted: true,
-                subagent_id: Some(subagent_id.clone()),
-                effective_model_tier: Some(req.model_tier.unwrap_or_default()),
-                frontier_slot_busy: false,
-                branch_group_id: req.branch_group_id.clone(),
-            };
+            let outcome = Self::aborted_outcome(&subagent_id, &req, "Subagent cancelled before start.");
             finish_guard.settle(SubagentStatus::Aborted, Some(outcome.clone()));
             return Ok(outcome);
         }
@@ -1419,19 +1427,11 @@ Leader action: Summarize the verified stage progress above for the user, and use
             let err_msg = "read-only context forbids compile_exec subagent";
             finish_guard.settle(
                 SubagentStatus::Failed,
-                Some(SubagentOutcome {
-                    summary: format!("Subagent failed with error: {err_msg}"),
-                    evidence_event_ids: Vec::new(),
-                    file_line_refs: Vec::new(),
-                    used_steps: 0,
-                    used_tokens: 0,
-                    serialized_due_to_429: false,
-                    aborted: true,
-                    subagent_id: Some(subagent_id.clone()),
-                    effective_model_tier: Some(req.model_tier.unwrap_or_default()),
-                    frontier_slot_busy: false,
-                    branch_group_id: req.branch_group_id.clone(),
-                }),
+                Some(Self::aborted_outcome(
+                    &subagent_id,
+                    &req,
+                    format!("Subagent failed with error: {err_msg}"),
+                )),
             );
             return Err(CoreError::SafetyViolation(err_msg.to_owned()));
         }
@@ -1520,23 +1520,28 @@ Leader action: Summarize the verified stage progress above for the user, and use
                 finish_guard.settle(status, Some(outcome.clone()));
                 Ok(outcome)
             }
+            Err(CoreError::Cancelled) => {
+                let outcome = failure_outcome_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take())
+                    .unwrap_or_else(|| {
+                        Self::aborted_outcome(&subagent_id, &req, "Subagent cancelled while queued.")
+                    });
+                finish_guard.settle(SubagentStatus::Aborted, Some(outcome.clone()));
+                Ok(outcome)
+            }
             Err(err) => {
                 let salvaged = failure_outcome_slot
                     .lock()
                     .ok()
                     .and_then(|mut g| g.take())
-                    .unwrap_or_else(|| SubagentOutcome {
-                        summary: format!("Subagent failed with error: {err}"),
-                        evidence_event_ids: Vec::new(),
-                        file_line_refs: Vec::new(),
-                        used_steps: 0,
-                        used_tokens: 0,
-                        serialized_due_to_429: false,
-                        aborted: true,
-                        subagent_id: Some(subagent_id.clone()),
-                        effective_model_tier: Some(req.model_tier.unwrap_or_default()),
-                        frontier_slot_busy: false,
-                        branch_group_id: req.branch_group_id.clone(),
+                    .unwrap_or_else(|| {
+                        Self::aborted_outcome(
+                            &subagent_id,
+                            &req,
+                            format!("Subagent failed with error: {err}"),
+                        )
                     });
                 finish_guard.settle(SubagentStatus::Failed, Some(salvaged));
                 Err(err)

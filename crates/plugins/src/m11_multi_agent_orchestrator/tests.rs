@@ -381,10 +381,32 @@ async fn m11_blackboard_projection_merges_into_ephemeral_user_tail_without_syste
     };
     plugin.before_model(&pctx, &mut mctx).await.unwrap();
 
-    assert_eq!(msgs.len(), 2, "must merge into trailing Role::User without adding messages");
+    assert_eq!(
+        msgs.len(),
+        3,
+        "must append dedicated plugin_context message without mutating system or user messages"
+    );
     assert_eq!(msgs[0].role, Role::System);
     assert_eq!(msgs[0].content, "FROZEN_SYS");
     assert_eq!(msgs[1].role, Role::User);
-    assert!(msgs[1].content.contains("[Multi-Agent Blackboard Context]"));
-    assert!(msgs[1].content.contains("fact/k1"));
+    assert_eq!(msgs[1].content, "hello");
+    assert_eq!(
+        msgs[2].plugin_context_source(),
+        Some("plugin_context:m11_blackboard_projection")
+    );
+    assert!(msgs[2].content.contains("[Multi-Agent Blackboard Context]"));
+    assert!(msgs[2].content.contains("fact/k1"));
+
+    // Calling before_model again with unchanged blackboard state must not duplicate the context.
+    let mut mctx2 = ModelHookContext {
+        step: 2,
+        static_system_prefix: "STATIC",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "worker",
+    };
+    plugin.before_model(&pctx, &mut mctx2).await.unwrap();
+    assert_eq!(msgs.len(), 3, "unchanged blackboard projection must be deduplicated");
 }
