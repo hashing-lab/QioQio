@@ -181,6 +181,13 @@ impl SandboxProvider for GitWorktreeProvider {
         let work_dir_raw = canon_worktree_base.join(&id);
         let work_dir_str = work_dir_raw.to_string_lossy().into_owned();
 
+        // Prepare temp dir and validate/start any scoped network proxy BEFORE creating the git
+        // worktree & branch so failed policy validation never leaks an orphaned worktree on disk.
+        let tmp_dir = Arc::new(ScopedSandboxTempDir::create()?);
+        let proxy = maybe_start_scoped_proxy(spec.network_allowed, &self.sandbox_config)
+            .await?
+            .map(Arc::new);
+
         run_git_ok(
             &repo_root,
             &["worktree", "add", "-b", &branch, &work_dir_str, "HEAD"],
@@ -188,10 +195,6 @@ impl SandboxProvider for GitWorktreeProvider {
         .await?;
 
         let work_dir = std::fs::canonicalize(&work_dir_raw)?;
-        let tmp_dir = Arc::new(ScopedSandboxTempDir::create()?);
-        let proxy = maybe_start_scoped_proxy(spec.network_allowed, &self.sandbox_config)
-            .await?
-            .map(Arc::new);
         let state = ProvisionedWorktreeState {
             env: spec.env.clone(),
             env_allowlist: spec.env_allowlist.clone(),
@@ -667,5 +670,81 @@ fn resolve_default_worktree_base(repo_root: &Path) -> PathBuf {
             candidate
         }
         Err(_) => fallback,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn worktree_provision_policy_failure_does_not_leak_worktree_or_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .arg("init")
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["add", "README.md"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert!(
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["-c", "user.name=test", "-c", "user.email=test@localhost", "commit", "--no-gpg-sign", "-m", "init"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let wt_base = dir.path().join("worktrees");
+        let provider = GitWorktreeProvider::new()
+            .with_worktree_base_dir(&wt_base)
+            .with_fail_closed(true)
+            .with_network_mode(OsNetworkMode::Unrestricted);
+
+        let mut spec = SandboxSpec::local(&repo);
+        spec.kind = SandboxKind::GitWorktree;
+        spec.network_allowed = true;
+        let err = provider.provision(&spec).await.unwrap_err();
+        assert!(
+            matches!(err, CoreError::SafetyViolation(_)),
+            "expected SafetyViolation, got {err:?}"
+        );
+
+        // Zero worktrees or qioqio/* branches should have been created on disk.
+        let branches = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "--list", "qioqio/*"])
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "leaked qioqio/* branch: {}",
+            String::from_utf8_lossy(&branches.stdout)
+        );
+        let entries: Vec<_> = std::fs::read_dir(&wt_base)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(entries.is_empty(), "leaked worktree dir entries: {entries:?}");
     }
 }

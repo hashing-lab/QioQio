@@ -321,6 +321,34 @@ enum TargetResolutionError {
     DnsFailed(String),
 }
 
+async fn lookup_host_bounded(
+    clean: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<Vec<SocketAddr>, String> {
+    let lookup_fut = tokio::net::lookup_host((clean, port));
+    let iter = if timeout.is_zero() {
+        lookup_fut
+            .await
+            .map_err(|e| format!("DNS resolution failed for '{clean}': {e}"))?
+    } else {
+        tokio::time::timeout(timeout, lookup_fut)
+            .await
+            .map_err(|_| {
+                format!(
+                    "DNS resolution timed out for '{clean}' after {}ms",
+                    timeout.as_millis()
+                )
+            })?
+            .map_err(|e| format!("DNS resolution failed for '{clean}': {e}"))?
+    };
+    let addrs: Vec<SocketAddr> = iter.collect();
+    if addrs.is_empty() {
+        return Err(format!("DNS returned no addresses for '{clean}'"));
+    }
+    Ok(addrs)
+}
+
 async fn resolve_and_validate_target(
     host: &str,
     port: u16,
@@ -328,6 +356,7 @@ async fn resolve_and_validate_target(
     once_domains: &RwLock<Vec<String>>,
     metadata_once: &std::sync::Mutex<std::collections::BTreeSet<String>>,
     metadata_bypass: &RwLock<std::collections::BTreeSet<String>>,
+    resolve_timeout: Duration,
 ) -> Result<SocketAddr, TargetResolutionError> {
     let clean = host.trim().trim_matches(['[', ']']).trim_end_matches('.');
     if clean.is_empty() || port == 0 {
@@ -381,19 +410,9 @@ async fn resolve_and_validate_target(
     }
 
     if allow_all {
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
+        let addrs = lookup_host_bounded(clean, port, resolve_timeout)
             .await
-            .map_err(|e| {
-                TargetResolutionError::DnsFailed(format!(
-                    "DNS resolution failed for '{clean}': {e}"
-                ))
-            })?
-            .collect();
-        if addrs.is_empty() {
-            return Err(TargetResolutionError::DnsFailed(format!(
-                "DNS returned no addresses for '{clean}'"
-            )));
-        }
+            .map_err(TargetResolutionError::DnsFailed)?;
         for addr in &addrs {
             if is_cloud_metadata_ip(addr.ip()) && !metadata_approved {
                 return Err(TargetResolutionError::PolicyDenied(format!(
@@ -438,13 +457,9 @@ async fn resolve_and_validate_target(
             TargetResolutionError::PolicyDenied(msg)
         }
     };
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, port))
+    let addrs = lookup_host_bounded(clean, port, resolve_timeout)
         .await
-        .map_err(|e| dns_err(format!("DNS resolution failed for '{clean}': {e}")))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(dns_err(format!("DNS returned no addresses for '{clean}'")));
-    }
+        .map_err(dns_err)?;
     for addr in &addrs {
         if is_cloud_metadata_ip(addr.ip()) && !metadata_approved {
             return Err(TargetResolutionError::PolicyDenied(format!(
@@ -499,7 +514,7 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
     }
     if method.eq_ignore_ascii_case("CONNECT") {
         let Some((host, port)) = split_host_port(target, 443) else { return send_http_err(&mut client, "400 Bad Request", "invalid CONNECT target").await; };
-        let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass).await {
+        let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass, cfg.connect_timeout).await {
             Ok(a) => a,
             Err(TargetResolutionError::PolicyDenied(m)) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
             Err(TargetResolutionError::DnsFailed(m)) => return send_http_err(&mut client, "502 Bad Gateway", &m).await,
@@ -514,7 +529,7 @@ async fn handle_client(mut client: TcpStream, cfg: &ProxySharedState) -> std::io
         return Ok(());
     }
     let Some((host, port, origin_path)) = parse_http_proxy_url(target) else { return send_http_err(&mut client, "400 Bad Request", "unsupported proxy URL").await; };
-    let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass).await {
+    let addr = match resolve_and_validate_target(&host, port, &cfg.policy, &cfg.once_domains, cfg.metadata_once.as_ref(), &cfg.metadata_bypass, cfg.connect_timeout).await {
         Ok(a) => a,
         Err(TargetResolutionError::PolicyDenied(m)) => return deny_with_policy_block(&mut client, cfg, &host, port, &m).await,
         Err(TargetResolutionError::DnsFailed(m)) => return send_http_err(&mut client, "502 Bad Gateway", &m).await,

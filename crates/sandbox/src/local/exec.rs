@@ -128,6 +128,34 @@ async fn collect_reader_task(
     }
 }
 
+#[cfg(unix)]
+struct LocalPgidGuard(Option<u32>);
+
+#[cfg(unix)]
+impl LocalPgidGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for LocalPgidGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
 pub(crate) async fn run_command_with_limits(
     program: &str,
     args: &[String],
@@ -151,6 +179,8 @@ pub(crate) async fn run_command_with_limits(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -159,6 +189,8 @@ pub(crate) async fn run_command_with_limits(
             CoreError::Io(err)
         }
     })?;
+    #[cfg(unix)]
+    let mut pgid_guard = LocalPgidGuard(child.id());
 
     if let Some(input) = stdin_data
         && let Some(mut child_stdin) = child.stdin.take()
@@ -183,10 +215,14 @@ pub(crate) async fn run_command_with_limits(
     let (exit_code, timed_out) = match timeout_ms {
         Some(ms) => match tokio::time::timeout(Duration::from_millis(ms), child.wait()).await {
             Ok(wait_res) => {
+                #[cfg(unix)]
+                pgid_guard.disarm();
                 let status = wait_res?;
                 (status.code().unwrap_or(-1), false)
             }
             Err(_) => {
+                #[cfg(unix)]
+                pgid_guard.kill_now();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 (-1, true)
@@ -194,6 +230,8 @@ pub(crate) async fn run_command_with_limits(
         },
         None => {
             let status = child.wait().await?;
+            #[cfg(unix)]
+            pgid_guard.disarm();
             (status.code().unwrap_or(-1), false)
         }
     };
@@ -223,4 +261,41 @@ pub(crate) async fn run_command_with_limits(
         timed_out,
         truncated,
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn run_command_with_limits_reaps_grandchild_process_group_on_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let env = BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]);
+        let out = run_command_with_limits(
+            "sh",
+            &[
+                "-c".to_owned(),
+                format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            ],
+            dir.path(),
+            &env,
+            None,
+            Some(200),
+            Some(4096),
+        )
+        .await
+        .unwrap();
+        assert!(out.timed_out);
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let alive = std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(!alive, "grandchild pid {pid} survived local exec timeout");
+        }
+    }
 }

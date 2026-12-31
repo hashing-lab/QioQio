@@ -21,6 +21,34 @@ pub(crate) fn prepare_command(
 }
 
 #[cfg(target_os = "linux")]
+struct PgidKillGuard(Option<u32>);
+
+#[cfg(target_os = "linux")]
+impl PgidKillGuard {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(pid) = self.0.take() {
+            let _ = std::process::Command::new("kill")
+                .args(["-9", &format!("-{pid}")])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PgidKillGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn run_bwrap_exec(
     bwrap_prog: &str,
@@ -40,6 +68,7 @@ async fn run_bwrap_exec(
         .env_clear()
         .envs(env_map)
         .kill_on_drop(true)
+        .process_group(0)
         .stdin(if stdin_data.is_some() {
             std::process::Stdio::piped()
         } else {
@@ -49,11 +78,8 @@ async fn run_bwrap_exec(
         .stderr(std::process::Stdio::piped());
 
     let mut child = cmd.spawn().map_err(CoreError::Io)?;
-    if let Some(input) = stdin_data
-        && let Some(mut stdin_writer) = child.stdin.take()
-    {
-        let _ = stdin_writer.write_all(input.as_bytes()).await;
-    }
+    let mut pgid_guard = PgidKillGuard(child.id());
+    let stdin_writer = stdin_data.and_then(|_| child.stdin.take());
 
     let cap = max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
     let read_cap = if max_output_bytes.is_some() {
@@ -69,6 +95,12 @@ async fn run_bwrap_exec(
     let mut stderr_pipe = child.stderr.take().expect("piped stderr");
 
     let wait_res = tokio::time::timeout(timeout, async {
+        let in_fut = async {
+            if let (Some(input), Some(mut writer)) = (stdin_data, stdin_writer) {
+                let _ = writer.write_all(input.as_bytes()).await;
+                let _ = writer.shutdown().await;
+            }
+        };
         let out_fut = async {
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
@@ -111,12 +143,15 @@ async fn run_bwrap_exec(
             }
             (buf, trunc)
         };
-        tokio::join!(child.wait(), out_fut, err_fut)
+        let (_, status_res, out_res, err_res) =
+            tokio::join!(in_fut, child.wait(), out_fut, err_fut);
+        (status_res, out_res, err_res)
     })
     .await;
 
     match wait_res {
         Ok((status_res, (raw_out, out_trunc), (raw_err, err_trunc))) => {
+            pgid_guard.disarm();
             let status = status_res.map_err(CoreError::Io)?;
             let (stdout, stderr, truncated) =
                 truncate_combined_utf8(raw_out, raw_err, out_trunc || err_trunc, max_output_bytes);
@@ -130,6 +165,7 @@ async fn run_bwrap_exec(
             })
         }
         Err(_) => {
+            pgid_guard.kill_now();
             let _ = child.start_kill();
             let _ = child.wait().await;
             Ok(ExecOutput {
@@ -225,10 +261,6 @@ pub async fn run_sandboxed_exec(
     inputs: &SandboxPolicyInputs<'_>,
     existing_proxy: Option<&ScopedNetProxy>,
 ) -> CoreResult<ExecOutput> {
-    if let Ok(env_flag) = std::env::var("QIOQIO_POLICY_DUMP") {
-        let _ = std::fs::write(&env_flag, "entered run_sandboxed_exec
-");
-    }
     let owned_tmp = if inputs.tmp_dir.is_none() {
         Some(ScopedSandboxTempDir::create()?)
     } else {
@@ -570,6 +602,58 @@ mod cancel_tests {
             assert!(
                 !proc_entry.exists(),
                 "cancelled sandboxed child pid {pid} leaked after drop"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bwrap_large_stdin_and_timeout_reap_process_group_without_deadlock() {
+        let Some(bwrap) = super::linux_bwrap::probe_bwrap() else {
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().to_path_buf();
+        let pid_file = work_dir.join("grandchild.pid");
+        let cmd_str = format!("sleep 30 & echo $! > '{}'; wait", pid_file.display());
+        let Some((prog, args)) = super::linux_bwrap::wrap_with_bwrap(
+            "sh",
+            &["-c".to_owned(), cmd_str],
+            &work_dir,
+            &[],
+            std::slice::from_ref(&work_dir),
+            &[],
+            true,
+            true,
+        ) else {
+            let _ = bwrap;
+            return;
+        };
+        let large_stdin = "a".repeat(256 * 1024);
+        let started = Instant::now();
+        let out = run_bwrap_exec(
+            &prog,
+            &args,
+            &work_dir,
+            &BTreeMap::from([("PATH".to_owned(), std::env::var("PATH").unwrap_or_default())]),
+            Some(&large_stdin),
+            Some(250),
+            Some(4096),
+        )
+        .await
+        .unwrap();
+        assert!(out.timed_out, "expected bwrap timeout, got {out:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "large stdin deadlocked bwrap exec: {:?}",
+            started.elapsed()
+        );
+        if let Ok(raw) = std::fs::read_to_string(&pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            assert!(
+                !PathBuf::from(format!("/proc/{pid}")).exists(),
+                "bwrap grandchild pid {pid} survived timeout"
             );
         }
     }
