@@ -44,6 +44,8 @@ pub struct HarnessCompactRouting<'a> {
     pub model: Option<&'a str>,
 }
 
+const HARNESS_COMPACT_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// Runs authoritative `qioqio-harness compact --session-dir <dir> --json` against the active
 /// session event log without mutating historical records.
 pub fn run_harness_compact_blocking(
@@ -54,6 +56,29 @@ pub fn run_harness_compact_blocking(
     request_id: Option<&str>,
     routing: HarnessCompactRouting<'_>,
     extra_env: &[(String, String)],
+) -> Result<HarnessCompactOutcome, CompactionInvokeError> {
+    run_harness_compact_blocking_with_timeout(
+        harness_bin,
+        session_dir,
+        workdir,
+        target_tokens,
+        request_id,
+        routing,
+        extra_env,
+        HARNESS_COMPACT_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_harness_compact_blocking_with_timeout(
+    harness_bin: &Path,
+    session_dir: &Path,
+    workdir: &Path,
+    target_tokens: Option<usize>,
+    request_id: Option<&str>,
+    routing: HarnessCompactRouting<'_>,
+    extra_env: &[(String, String)],
+    timeout: Duration,
 ) -> Result<HarnessCompactOutcome, CompactionInvokeError> {
     let mut cmd = std::process::Command::new(harness_bin);
     cmd.env("PATH", enriched_gui_path());
@@ -81,11 +106,19 @@ pub fn run_harness_compact_blocking(
     if let Some(req_id) = request_id {
         cmd.arg("--request-id").arg(req_id);
     }
-    let out = cmd.output().map_err(|e| {
-        CompactionInvokeError::DefinitiveRejection(format!(
-            "failed launching {}: {e}",
-            harness_bin.display()
-        ))
+    let out = process::run_command_output_bounded(&mut cmd, timeout).map_err(|err| match err {
+        process::BoundedCommandError::Spawn(e) => CompactionInvokeError::DefinitiveRejection(
+            format!("failed launching {}: {e}", harness_bin.display()),
+        ),
+        process::BoundedCommandError::TimedOut(limit) => CompactionInvokeError::UnknownOutcome(
+            format!(
+                "qioqio-harness compact timed out after {}s (outcome unconfirmed)",
+                limit.as_secs().max(1)
+            ),
+        ),
+        process::BoundedCommandError::Io(e) => CompactionInvokeError::UnknownOutcome(format!(
+            "qioqio-harness compact wait error (outcome unconfirmed): {e}"
+        )),
     })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -677,5 +710,42 @@ fn push_active_msg_from_event(
             out.push(qioqio_core::ChatMessage::assistant(content.clone()));
         }
         _ => {}
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn compact_invocation_timeout_returns_unknown_outcome_and_unblocks_caller() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake_bin = dir.path().join("fake-harness");
+        std::fs::write(&fake_bin, "#!/bin/sh\nsleep 30\n").expect("write fake harness");
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake harness");
+
+        let started = std::time::Instant::now();
+        let err = run_harness_compact_blocking_with_timeout(
+            &fake_bin,
+            dir.path(),
+            dir.path(),
+            None,
+            Some("req-timeout-1"),
+            HarnessCompactRouting::default(),
+            &[],
+            Duration::from_millis(250),
+        )
+        .expect_err("hung compact process must time out");
+
+        assert!(
+            matches!(err, CompactionInvokeError::UnknownOutcome(ref msg) if msg.contains("timed out")),
+            "expected UnknownOutcome timeout so request_id is retained for retry, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "timeout must return promptly without waiting for child sleep"
+        );
     }
 }

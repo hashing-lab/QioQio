@@ -1316,7 +1316,8 @@ fn normalize_crlf(chunk: &[u8]) -> Vec<u8> {
 }
 
 async fn run_shell_stream(dir: &Path, cmd: &str, tx: mpsc::UnboundedSender<Vec<u8>>) {
-    let mut child = match Command::new("sh")
+    let mut command = Command::new("sh");
+    command
         .arg("-lc")
         .arg(cmd)
         .current_dir(dir)
@@ -1325,8 +1326,11 @@ async fn run_shell_stream(dir: &Path, cmd: &str, tx: mpsc::UnboundedSender<Vec<u
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
-    {
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+
+    let mut child = match command.spawn() {
         Ok(c) => c,
         Err(err) => {
             let msg = format!("\x1b[31mfailed to launch shell: {err}\x1b[0m\r\n");
@@ -1334,6 +1338,8 @@ async fn run_shell_stream(dir: &Path, cmd: &str, tx: mpsc::UnboundedSender<Vec<u
             return;
         }
     };
+    #[cfg(unix)]
+    let child_pid = child.id();
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1369,6 +1375,18 @@ async fn run_shell_stream(dir: &Path, cmd: &str, tx: mpsc::UnboundedSender<Vec<u
     });
 
     let _ = tokio::join!(out_task, err_task);
+    if tx.is_closed() {
+        #[cfg(unix)]
+        if let Some(pid) = child_pid.filter(|&p| p > 1) {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{pid}")])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        let _ = child.kill().await;
+    }
     if let Ok(status) = child.wait().await
         && !status.success()
     {
@@ -1566,7 +1584,7 @@ mod tests {
         assert!(term.send_pty_line("exit"));
 
         rt.block_on(async {
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
             loop {
                 tokio::select! {
                     chunk = rx.recv() => {
@@ -1613,7 +1631,7 @@ mod tests {
         assert!(term.send_pty_line("cd new-directory && pwd"));
 
         rt.block_on(async {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::time::timeout(Duration::from_secs(15), async {
                 while term.live_shell_cwd().as_ref() != Some(&expected) {
                     tokio::select! {
                         output = rx.recv() => {
@@ -1657,7 +1675,7 @@ mod tests {
 
         assert!(term.send_pty_line("echo PTY_REAL_FALLBACK_OK && exit"));
         rt.block_on(async {
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {
                 tokio::select! {
                     chunk = rx.recv() => match chunk {

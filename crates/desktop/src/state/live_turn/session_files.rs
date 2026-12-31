@@ -395,10 +395,22 @@ pub struct HarnessDoctorSnapshot {
 pub fn run_harness_doctor_blocking() -> Result<HarnessDoctorSnapshot, String> {
     let bin = find_qioqio_harness_bin()
         .ok_or_else(|| "qioqio-harness binary not found on PATH or next to desktop".to_owned())?;
-    let out = std::process::Command::new(&bin)
-        .args(["doctor", "--json"])
-        .output()
-        .map_err(|e| format!("failed launching {}: {e}", bin.display()))?;
+    let mut cmd = std::process::Command::new(&bin);
+    cmd.env("PATH", enriched_gui_path())
+        .args(["doctor", "--json"]);
+    let out = process::run_command_output_bounded(&mut cmd, Duration::from_secs(15)).map_err(
+        |err| match err {
+            process::BoundedCommandError::Spawn(e) => {
+                format!("failed launching {}: {e}", bin.display())
+            }
+            process::BoundedCommandError::TimedOut(t) => {
+                format!("qioqio-harness doctor timed out after {}s", t.as_secs())
+            }
+            process::BoundedCommandError::Io(e) => {
+                format!("failed waiting on {}: {e}", bin.display())
+            }
+        },
+    )?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         return Err(if stderr.is_empty() {

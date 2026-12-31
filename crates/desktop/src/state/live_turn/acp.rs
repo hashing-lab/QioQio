@@ -329,9 +329,11 @@ pub async fn probe_acp_backend_config_options(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    process::configure_process_group_tokio(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed spawning {} for ACP model probe: {e}", bin.display()))?;
+    let mut pgid_guard = process::ProcessGroupGuard::new(child.id());
 
     let mut stdin = child
         .stdin
@@ -433,7 +435,9 @@ pub async fn probe_acp_backend_config_options(
             backend.display_name()
         )),
     };
+    pgid_guard.kill_now();
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+    pgid_guard.disarm();
     res
 }

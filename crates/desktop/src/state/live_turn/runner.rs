@@ -296,14 +296,16 @@ async fn run_local_host(
         cmd.env("QIOQIO_ADAPTIVE_PLUGINS", "1");
     }
     cmd.envs(req.extra_env);
+    process::configure_process_group_tokio(&mut cmd);
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("Failed launching {}: {err}", req.harness_bin.display()))?;
     let child_pid = child.id();
+    let mut pgid_guard = process::ProcessGroupGuard::new(child_pid);
     let stdin = child.stdin.take().ok_or("Harness stdin is unavailable")?;
     let stdout = child.stdout.take().ok_or("Harness stdout is unavailable")?;
     let stderr = child.stderr.take().ok_or("Harness stderr is unavailable")?;
-    let stderr_task = tokio::spawn(async move {
+    let stderr_guard = process::AbortOnDrop::new(tokio::spawn(async move {
         let mut out = String::new();
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
@@ -314,7 +316,7 @@ async fn run_local_host(
             }
         }
         out
-    });
+    }));
     let is_turn = matches!(action, LocalSessionAction::Turn { .. });
     let is_room = matches!(action, LocalSessionAction::RoomSession { .. });
     let start = LocalSessionStart {
@@ -346,10 +348,15 @@ async fn run_local_host(
     )
     .await?;
     if force_kill {
+        pgid_guard.kill_now();
         let _ = child.kill().await;
     }
     let status = child.wait().await.map_err(|err| err.to_string())?;
-    let stderr = stderr_task.await.unwrap_or_default();
+    if force_kill || loop_res.cancelled {
+        pgid_guard.kill_now();
+    }
+    pgid_guard.disarm();
+    let stderr = stderr_guard.into_inner().await.unwrap_or_default();
     if loop_res.cancelled {
         return Ok(HostFinish::Cancelled);
     }

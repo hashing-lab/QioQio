@@ -597,8 +597,9 @@ pub fn is_live_project_dir(dir: &Path) -> bool {
 mod acp;
 mod compaction;
 mod decode;
-mod session_files;
+mod process;
 mod runner;
+mod session_files;
 
 pub use acp::*;
 pub use compaction::*;

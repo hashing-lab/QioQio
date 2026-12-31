@@ -11,6 +11,8 @@ pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_i
 impl DesktopDb {
     pub(super) fn configure_and_migrate(&self, enable_wal: bool) -> Result<()> {
         let conn = self.lock_conn()?;
+        conn.busy_timeout(std::time::Duration::from_millis(5_000))
+            .context("failed configuring sqlite busy_timeout")?;
         conn.execute_batch("PRAGMA foreign_keys = ON;")?;
         if enable_wal {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |row| row.get(0))?;

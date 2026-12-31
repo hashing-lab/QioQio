@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui_kit::Context;
+use gpui_kit::{AsyncApp, Context, WeakEntity};
 use qioqio_daemon::{
     DeviceRole, MultiSessionManager, PairChallengeStatus, RelayConnectionStatus, RelayHostConfig,
     RemoteControlRequest, RemoteControlResponse, RemoteHostClient, RemoteHubConfig,
@@ -452,7 +452,7 @@ impl AppState {
         let registry_path = self.store.config.resolve_session_registry_path();
         let use_in_memory = self.store.config.use_in_memory_db;
         let effective_relay_url = self.store.config.remote_hub.effective_relay_url();
-        let (bridge, mut cmd_rx) = DesktopRemoteBridge::new();
+        let (bridge, cmd_rx) = DesktopRemoteBridge::new();
         bridge.sync_from_store(&self.store);
         let bridge_for_server = Arc::clone(&bridge);
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -542,116 +542,7 @@ impl AppState {
             let Some(hub_state) = maybe_state else {
                 return;
             };
-            let mut pairing_rx = hub_state.pairing.subscribe_changes();
-            let mut shutdown_rx = hub_state.subscribe_shutdown();
-            let mut last_pending_ids: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-
-            // Drive inbound mobile commands, pairing-approval notifications, and live thread sync
-            // on the GPUI foreground actor so Desktop remains the single authoritative owner.
-            loop {
-                let tick = cx.background_executor().timer(std::time::Duration::from_millis(350));
-                enum HubWake {
-                    Cmd(Option<Box<DesktopRemoteCommand>>),
-                    PairingChanged,
-                    Shutdown,
-                    Tick,
-                }
-                let wake = futures::select_biased! {
-                    _ = futures::FutureExt::fuse(shutdown_rx.changed()) => HubWake::Shutdown,
-                    cmd = futures::FutureExt::fuse(cmd_rx.recv()) => HubWake::Cmd(cmd.map(Box::new)),
-                    _ = futures::FutureExt::fuse(pairing_rx.changed()) => HubWake::PairingChanged,
-                    _ = futures::FutureExt::fuse(tick) => HubWake::Tick,
-                };
-                match wake {
-                    HubWake::Shutdown => {
-                        if *shutdown_rx.borrow() {
-                            break;
-                        }
-                    }
-                    HubWake::Cmd(None) => break,
-                    HubWake::Cmd(Some(cmd)) => {
-                        let alive = weak
-                            .update(cx, |this, cx| {
-                                this.handle_remote_bridge_command(*cmd, cx);
-                                if let Some(ref hub) = this.store.desktop_remote_hub {
-                                    hub.bridge.sync_from_store(&this.store);
-                                }
-                                cx.notify();
-                            })
-                            .is_ok();
-                        if !alive {
-                            break;
-                        }
-                    }
-                    HubWake::PairingChanged => {
-                        let pending_now = hub_state.pairing.list_pending_pairings();
-                        let mut newly_claimed = Vec::new();
-                        for ch in &pending_now {
-                            if ch.status == PairChallengeStatus::PendingApproval
-                                && last_pending_ids.insert(ch.pair_id.clone())
-                            {
-                                newly_claimed.push(ch.clone());
-                            }
-                        }
-                        last_pending_ids.retain(|id| {
-                            pending_now
-                                .iter()
-                                .any(|c| &c.pair_id == id && c.status == PairChallengeStatus::PendingApproval)
-                        });
-                        let alive = weak
-                            .update(cx, |this, cx| {
-                                for ch in newly_claimed {
-                                    let locale = this.store.active_locale();
-                                    let name = ch.device_name.as_deref().unwrap_or(
-                                        crate::i18n::tr(locale, "New Device", "新设备"),
-                                    );
-                                    this.store.push_toast(
-                                        ToastLevel::Info,
-                                        match locale {
-                                            crate::i18n::Locale::ZhCn => {
-                                                format!("「{name}」请求连接")
-                                            }
-                                            crate::i18n::Locale::EnUs => {
-                                                format!("“{name}” wants to connect")
-                                            }
-                                        },
-                                        Some(match locale {
-                                            crate::i18n::Locale::ZhCn => format!(
-                                                "核对数字 {} · 点击右上角浮层即可允许",
-                                                ch.confirm_code
-                                            ),
-                                            crate::i18n::Locale::EnUs => format!(
-                                                "Code {} · Click Allow at top-right",
-                                                ch.confirm_code
-                                            ),
-                                        }),
-                                    );
-                                }
-                                cx.notify();
-                            })
-                            .is_ok();
-                        if !alive {
-                            break;
-                        }
-                    }
-                    HubWake::Tick => {
-                        let alive = weak
-                            .update(cx, |this, _cx| {
-                                if let Some(ref hub) = this.store.desktop_remote_hub {
-                                    hub.bridge.sync_from_store(&this.store);
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if !alive {
-                            break;
-                        }
-                    }
-                }
-            }
+            drive_desktop_remote_hub_actor(weak, hub_state, cmd_rx, cx).await;
         })
         .detach();
     }
@@ -854,6 +745,133 @@ impl AppState {
                 }),
             );
             cx.notify();
+        }
+    }
+}
+
+/// Drives inbound mobile commands, pairing-approval notifications, and live thread sync
+/// on the GPUI foreground actor so Desktop remains the single authoritative owner.
+async fn drive_desktop_remote_hub_actor(
+    weak: WeakEntity<AppState>,
+    hub_state: Arc<RemoteHubState>,
+    mut cmd_rx: tokio::sync::mpsc::UnboundedReceiver<DesktopRemoteCommand>,
+    cx: &mut AsyncApp,
+) {
+    let mut pairing_rx = hub_state.pairing.subscribe_changes();
+    let mut shutdown_rx = hub_state.subscribe_shutdown();
+    let mut pairing_open = true;
+    let mut last_pending_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    loop {
+        let tick = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(350));
+        enum HubWake {
+            Cmd(Option<Box<DesktopRemoteCommand>>),
+            PairingChanged(bool),
+            Shutdown(bool),
+            Tick,
+        }
+        let wake = futures::select_biased! {
+            res = futures::FutureExt::fuse(shutdown_rx.changed()) => HubWake::Shutdown(res.is_err()),
+            cmd = futures::FutureExt::fuse(cmd_rx.recv()) => HubWake::Cmd(cmd.map(Box::new)),
+            res = futures::FutureExt::fuse(async {
+                if pairing_open {
+                    pairing_rx.changed().await
+                } else {
+                    std::future::pending().await
+                }
+            }) => HubWake::PairingChanged(res.is_ok()),
+            _ = futures::FutureExt::fuse(tick) => HubWake::Tick,
+        };
+        match wake {
+            HubWake::Shutdown(closed) => {
+                if closed || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            HubWake::Cmd(None) => break,
+            HubWake::Cmd(Some(cmd)) => {
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        this.handle_remote_bridge_command(*cmd, cx);
+                        if let Some(ref hub) = this.store.desktop_remote_hub {
+                            hub.bridge.sync_from_store(&this.store);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+            HubWake::PairingChanged(false) => {
+                pairing_open = false;
+            }
+            HubWake::PairingChanged(true) => {
+                let pending_now = hub_state.pairing.list_pending_pairings();
+                let mut newly_claimed = Vec::new();
+                for ch in &pending_now {
+                    if ch.status == PairChallengeStatus::PendingApproval
+                        && last_pending_ids.insert(ch.pair_id.clone())
+                    {
+                        newly_claimed.push(ch.clone());
+                    }
+                }
+                last_pending_ids.retain(|id| {
+                    pending_now
+                        .iter()
+                        .any(|c| &c.pair_id == id && c.status == PairChallengeStatus::PendingApproval)
+                });
+                let alive = weak
+                    .update(cx, |this, cx| {
+                        for ch in newly_claimed {
+                            let locale = this.store.active_locale();
+                            let name = ch.device_name.as_deref().unwrap_or(
+                                crate::i18n::tr(locale, "New Device", "新设备"),
+                            );
+                            this.store.push_toast(
+                                ToastLevel::Info,
+                                match locale {
+                                    crate::i18n::Locale::ZhCn => format!("「{name}」请求连接"),
+                                    crate::i18n::Locale::EnUs => {
+                                        format!("“{name}” wants to connect")
+                                    }
+                                },
+                                Some(match locale {
+                                    crate::i18n::Locale::ZhCn => format!(
+                                        "核对数字 {} · 点击右上角浮层即可允许",
+                                        ch.confirm_code
+                                    ),
+                                    crate::i18n::Locale::EnUs => format!(
+                                        "Code {} · Click Allow at top-right",
+                                        ch.confirm_code
+                                    ),
+                                }),
+                            );
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    break;
+                }
+            }
+            HubWake::Tick => {
+                let alive = weak
+                    .update(cx, |this, _cx| {
+                        if let Some(ref hub) = this.store.desktop_remote_hub {
+                            hub.bridge.sync_from_store(&this.store);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+            }
         }
     }
 }
