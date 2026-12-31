@@ -264,10 +264,18 @@ fn digest_body(summary: &str) -> String {
     let (_, after_pinned) = rest
         .split_once("[Pinned Constraints]\n")
         .expect("pinned-constraints header");
-    after_pinned
+    let body = after_pinned
         .split_once("\n\n")
-        .map(|(_, body)| body.to_owned())
-        .expect("header is followed by the digest body")
+        .map(|(_, body)| body)
+        .expect("header is followed by the digest body");
+    if let Some(after_mode) = body
+        .strip_prefix("[Compaction Mode: ")
+        .and_then(|s| s.split_once('\n').map(|(_, tail)| tail))
+    {
+        after_mode.to_owned()
+    } else {
+        body.to_owned()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -173,8 +173,22 @@ pub(super) async fn execute_native_member_turn(
         })
         .map_err(|_| anyhow!("member controller actor stopped"))?;
 
+    pump_native_member_turn(shared, slot, spec, native, &redactor, turn_id, &mut cancel_rx).await
+}
+
+async fn pump_native_member_turn(
+    shared: &Arc<RoomShared>,
+    slot: &Arc<MemberSlot>,
+    spec: &RoomMemberSpec,
+    native: &mut NativeMemberRuntime,
+    redactor: &crate::policy::SecretRedactor,
+    turn_id: &str,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<RawTurnResult> {
     let mut attempts: HashMap<EventId, u64> = HashMap::new();
     let mut cancelled = false;
+    let mut cancel_closed = false;
+    let mut hitl_closed = false;
     let mut last_state = RoomMemberState::Thinking;
     let mut total_tokens_in = 0u64;
     let mut total_tokens_out = 0u64;
@@ -182,28 +196,33 @@ pub(super) async fn execute_native_member_turn(
 
     loop {
         tokio::select! {
-            _ = cancel_rx.changed(), if !cancelled => {
-                if *cancel_rx.borrow() {
-                    cancelled = true;
-                    let _ = native.controller.cancel_turn().await;
+            changed = cancel_rx.changed(), if !cancelled && !cancel_closed => {
+                match changed {
+                    Ok(()) if *cancel_rx.borrow() => {
+                        cancelled = true;
+                        let _ = native.controller.cancel_turn().await;
+                    }
+                    Ok(()) => {}
+                    Err(_) => cancel_closed = true,
                 }
             }
-            req = native.hitl.recv() => {
-                if let Some(req) = req
-                    && !cancelled
-                {
-                    let live_mode = if spec.read_only {
-                        LocalWorkMode::Plan
-                    } else {
-                        shared.current_work_mode()
-                    };
-                    shared.handle_member_hitl(
-                        req,
-                        &spec.id,
-                        &spec.handle,
-                        turn_id,
-                        live_mode,
-                    )?;
+            req = native.hitl.recv(), if !cancelled && !hitl_closed => {
+                match req {
+                    Some(req) => {
+                        let live_mode = if spec.read_only {
+                            LocalWorkMode::Plan
+                        } else {
+                            shared.current_work_mode()
+                        };
+                        shared.handle_member_hitl(
+                            req,
+                            &spec.id,
+                            &spec.handle,
+                            turn_id,
+                            live_mode,
+                        )?;
+                    }
+                    None => hitl_closed = true,
                 }
             }
             ev = native.events.recv() => {
@@ -237,7 +256,7 @@ pub(super) async fn execute_native_member_turn(
                             &spec.handle,
                             turn_id,
                             env.payload,
-                            &redactor,
+                            redactor,
                             &mut last_state,
                         );
                     }

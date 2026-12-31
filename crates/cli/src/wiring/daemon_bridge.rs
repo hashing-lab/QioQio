@@ -502,17 +502,9 @@ fn expand_daemon_workdir(raw: &std::path::Path) -> PathBuf {
     raw.to_path_buf()
 }
 
-/// Runs `qioqio-harness daemon`, hosting a real [`InteractiveSessionController`] over local IPC,
-/// `--stdio` (`ssh://`), and/or authenticated WebSocket (`--ws`).
-pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
-    args.workdir = expand_daemon_workdir(&args.workdir);
-    if !args.workdir.exists() || !args.workdir.is_dir() {
-        anyhow::bail!(
-            "daemon workdir '{}' does not exist or is not a directory",
-            args.workdir.display()
-        );
-    }
-
+fn load_daemon_profile(
+    args: &DaemonArgs,
+) -> anyhow::Result<(qioqio_profiles::ProfileConfig, qioqio_profiles::UserAuxConfig)> {
     let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
     let overrides = CliOverrides {
         model: args.model.clone(),
@@ -539,8 +531,8 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         &mut profile,
         args.model_profile.is_some(),
         has_overlays,
-        args.model.is_some(),
         args.provider.is_some(),
+        args.model.is_some(),
         false,
         args.mock_script.is_some() || is_offline_env(),
     )?;
@@ -559,9 +551,23 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
     if let Some(secs) = args.max_wall_secs {
         profile.safety.budget.max_wall_secs = secs;
     }
+    Ok((profile, loaded.user_aux))
+}
 
+/// Runs `qioqio-harness daemon`, hosting a real [`InteractiveSessionController`] over local IPC,
+/// `--stdio` (`ssh://`), and/or authenticated WebSocket (`--ws`).
+pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
+    args.workdir = expand_daemon_workdir(&args.workdir);
+    if !args.workdir.exists() || !args.workdir.is_dir() {
+        anyhow::bail!(
+            "daemon workdir '{}' does not exist or is not a directory",
+            args.workdir.display()
+        );
+    }
+
+    let (profile, user_aux) = load_daemon_profile(&args)?;
     let qioqio_home = QioqioHome::resolve(None);
-    let locale = detect_locale(loaded.user_aux.language.as_deref());
+    let locale = detect_locale(user_aux.language.as_deref());
     let session_dir = args.session_dir.clone().or_else(|| {
         args.session_id
             .as_deref()
@@ -584,7 +590,7 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         profile,
         workdir: args.workdir.clone(),
         session_dir,
-        resume: args.resume,
+        resume: args.resume.clone(),
         initial_prompt: None,
         mock_script: args.mock_script.clone(),
         run_stop_without_writes: true,
@@ -592,7 +598,7 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         qioqio_home: Some(qioqio_home),
     };
     let spawn_opts = ControllerSpawnOptions {
-        user_aux: Some(loaded.user_aux),
+        user_aux: Some(user_aux),
         backend_hook: hook,
         untrusted_repo: args.untrusted_repo,
         explicit_profile: args.profile != "software-dev" || !args.profile_overlays.is_empty(),
@@ -626,44 +632,10 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         exit_notify.clone(),
     );
 
-    let ws_config = if let Some(raw_ws) = &args.ws {
-        let addr: SocketAddr = raw_ws.parse()?;
-        Some(if addr.ip().is_loopback() {
-            WsServerConfig::loopback(addr.port(), args.token.clone())
-        } else {
-            WsServerConfig::remote(addr, args.token.clone().unwrap_or_default())
-        })
-    } else {
-        None
-    };
-
-    let ipc_endpoint = if args.ipc_path.is_some() || !args.stdio {
-        Some(resolve_ipc_endpoint(args.ipc_path.clone(), &session_key)?)
-    } else {
-        None
-    };
-
-    let webhook = args.webhook.as_ref().map(|url| {
-        let mut w = WebhookConfig::new(url.clone());
-        if let Some(tok) = &args.token {
-            w = w.with_bearer_token(tok.clone());
-        }
-        w
-    });
-
     let has_auth_token = args.token.is_some();
-    let options = DaemonRunOptions {
-        ipc_endpoint,
-        ws_config,
-        stdio: args.stdio,
-        host_config: DaemonHostConfig {
-            auth_token: args.token,
-            redactor: outbound_redactor,
-            webhook,
-            ..DaemonHostConfig::default()
-        },
-    };
+    let options = build_daemon_run_options(&args, &session_key, outbound_redactor)?;
 
+    let backend_shutdown = Arc::clone(&backend);
     let running = start_daemon(backend, notify_rx, options).await?;
     if let Some(lock) = ctrl.write_lock() {
         let mut owner_info =
@@ -686,10 +658,8 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
 
     let shutdown_host = Arc::clone(&running.host);
     let mut exit_triggered = false;
-    tokio::select! {
-        res = running.wait() => {
-            res?;
-        }
+    let wait_outcome = tokio::select! {
+        res = running.wait() => res.map(|_| ()),
         _ = async {
             if let Some(notify) = &exit_notify {
                 notify.notified().await;
@@ -700,16 +670,58 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
             exit_triggered = true;
             tokio::time::sleep(std::time::Duration::from_millis(80)).await;
             shutdown_host.trigger_shutdown();
-            let _ = ctrl.shutdown().await;
             let _ = std::io::Write::flush(&mut std::io::stdout());
+            Ok(())
         }
         _ = tokio::signal::ctrl_c() => {
             shutdown_host.trigger_shutdown();
-            let _ = ctrl.shutdown().await;
+            Ok(())
         }
-    }
+    };
+    let _ = backend_shutdown.shutdown().await;
+    wait_outcome?;
     if exit_triggered && args.stdio {
         std::process::exit(0);
     }
     Ok(())
+}
+
+fn build_daemon_run_options(
+    args: &DaemonArgs,
+    session_key: &str,
+    outbound_redactor: Arc<M10OutboundRedactor>,
+) -> anyhow::Result<DaemonRunOptions> {
+    let ws_config = if let Some(raw_ws) = &args.ws {
+        let addr: SocketAddr = raw_ws.parse()?;
+        Some(if addr.ip().is_loopback() {
+            WsServerConfig::loopback(addr.port(), args.token.clone())
+        } else {
+            WsServerConfig::remote(addr, args.token.clone().unwrap_or_default())
+        })
+    } else {
+        None
+    };
+    let ipc_endpoint = if args.ipc_path.is_some() || !args.stdio {
+        Some(resolve_ipc_endpoint(args.ipc_path.clone(), session_key)?)
+    } else {
+        None
+    };
+    let webhook = args.webhook.as_ref().map(|url| {
+        let mut w = WebhookConfig::new(url.clone());
+        if let Some(tok) = &args.token {
+            w = w.with_bearer_token(tok.clone());
+        }
+        w
+    });
+    Ok(DaemonRunOptions {
+        ipc_endpoint,
+        ws_config,
+        stdio: args.stdio,
+        host_config: DaemonHostConfig {
+            auth_token: args.token.clone(),
+            redactor: outbound_redactor,
+            webhook,
+            ..DaemonHostConfig::default()
+        },
+    })
 }

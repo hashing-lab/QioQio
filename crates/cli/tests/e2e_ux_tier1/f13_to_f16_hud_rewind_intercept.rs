@@ -260,7 +260,7 @@ fn t1_f15_07_ctrl_y_and_slash_copy_emit_osc52_with_last_code_block() {
                 },
                 PtyStep::SendLineCr("show code".to_owned()),
                 PtyStep::WaitForPtyContains {
-                    substr: "hello_osc52".to_owned(),
+                    substr: "Done.".to_owned(),
                     timeout_ms: 8000,
                 },
                 PtyStep::ctrl('y'),

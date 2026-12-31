@@ -159,12 +159,7 @@ impl LocalHost {
         }
     }
 
-    async fn run_turn(&mut self, prompt: String, client_msg_id: Option<String>) -> Result<()> {
-        if prompt.trim().is_empty() {
-            bail!("Desktop turn prompt is empty");
-        }
-        self.switch.route_hosted_plugins(&prompt);
-        self.write_status().await?;
+    fn prepare_turn_prompt(&self, prompt: &str) -> Result<String> {
         let profile = self.switch.current_profile();
         if (self.controller.is_plan_mode() || profile.sandbox.read_only_rootfs)
             && profile.roles.values().any(|role| match role.executor {
@@ -185,7 +180,7 @@ impl LocalHost {
             bail!("Select the native backend to run a read-only Desktop session");
         }
         let session_id = self.controller.session_id();
-        let expanded = extract_and_expand_at_references(self.controller.workdir(), &prompt);
+        let expanded = extract_and_expand_at_references(self.controller.workdir(), prompt);
         if !expanded.references.is_empty() {
             let paths: Vec<_> = expanded
                 .references
@@ -198,6 +193,16 @@ impl LocalHost {
                 .save_read_grants(paths.iter().cloned())?;
             qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, paths);
         }
+        Ok(expanded.expanded_prompt)
+    }
+
+    async fn run_turn(&mut self, prompt: String, client_msg_id: Option<String>) -> Result<()> {
+        if prompt.trim().is_empty() {
+            bail!("Desktop turn prompt is empty");
+        }
+        self.switch.route_hosted_plugins(&prompt);
+        self.write_status().await?;
+        let expanded_prompt = self.prepare_turn_prompt(&prompt)?;
         self.write_blackboard().await?;
         // Drain any leftover controller events before starting the new hosted turn so stale
         // `HostedTurnFinished` notifications cannot bleed across turns.
@@ -212,7 +217,7 @@ impl LocalHost {
         self.controller
             .actor_tx
             .send(ActorMessage::HostedPrompt {
-                prompt: self.redactor.redact_str(&expanded.expanded_prompt),
+                prompt: self.redactor.redact_str(&expanded_prompt),
                 metadata: turn_metadata,
             })
             .map_err(|_| anyhow!("Desktop session controller stopped"))?;
@@ -221,6 +226,7 @@ impl LocalHost {
         let children = &self.switch.hosted_state().context("Missing Desktop session")?.children;
         let mut attempts = HashMap::new();
         let mut cancelled = false;
+        let mut hitl_closed = false;
         let mut last_bg_jobs: Vec<LocalBackgroundJob> = Vec::new();
         let mut bg_poll = tokio::time::interval(std::time::Duration::from_secs(2));
         bg_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -294,9 +300,10 @@ impl LocalHost {
                     }
                     _ => (),
                 },
-                request = self.hitl.recv() => {
-                    if !cancelled {
-                        self.show_approval(request.context("Desktop approval channel closed")?, &mut approvals)?;
+                request = self.hitl.recv(), if !cancelled && !hitl_closed => {
+                    match request {
+                        Some(req) => self.show_approval(req, &mut approvals)?,
+                        None => hitl_closed = true,
                     }
                 }
                 control = next_message(&mut self.input), if !cancelled => {
@@ -321,6 +328,9 @@ impl LocalHost {
                         self.apply_live_work_mode(work_mode, &mut approvals).await?;
                     } else if resolve_control(control, &mut approvals) {
                         cancelled = true;
+                        // Release any pending HITL/AskUser reply channels so blocked tool calls
+                        // fail-closed immediately instead of deadlocking while waiting to cancel.
+                        approvals.clear();
                         self.controller.cancel_turn().await?;
                     }
                 }

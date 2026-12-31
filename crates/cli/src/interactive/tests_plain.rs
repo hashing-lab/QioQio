@@ -566,10 +566,12 @@ async fn plain_repl_ask_user_eof_fails_closed_ignoring_default() {
     assert!(
         events.iter().any(|e| matches!(
             &e.payload,
-            EventPayload::HookDecision { plugin_id, decision, reason: Some(r), .. }
-                if plugin_id == "m10_safety_guard"
-                    && decision == "block"
-                    && r.contains("fail-closed: EOF waiting for ask_user response")
+            EventPayload::ToolResult { tool_name, output, .. }
+                if tool_name == "ask_user"
+                    && output.is_error
+                    && output.metadata.get("policy_blocked") == Some(&json!(true))
+                    && output.content.contains("fail-closed: EOF waiting for ask_user response")
+                    && !output.content.contains("staging")
         )),
         "EOF during ask_user must fail-closed ignoring default_option: {events:?}"
     );

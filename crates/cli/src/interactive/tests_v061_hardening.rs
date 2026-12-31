@@ -92,7 +92,7 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
         .stop_verify_commands
         .clear();
 
-    let (ctrl, mut ev_rx, _hitl) = InteractiveSessionController::spawn_with_options(
+    let (ctrl, mut ev_rx, mut hitl) = InteractiveSessionController::spawn_with_options(
         ControllerConfig {
             profile: profile.clone(),
             workdir: ws.path().to_path_buf(),
@@ -108,6 +108,18 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
     )
     .await
     .expect("spawn");
+
+    // Approve explicit operator scenario-downgrade confirmations (`code-audit -> software-dev`).
+    let hitl_approver = tokio::spawn(async move {
+        while let Some(req) = hitl.recv().await {
+            if let crate::interactive::hitl::HitlUiRequest::Approve { reply, .. } = req {
+                let _ = reply.send(qioqio_plugins::m10_safety_guard::ApprovalResponse {
+                    approved: true,
+                    note: Some("test approved downgrade".to_owned()),
+                });
+            }
+        }
+    });
 
     while ev_rx.try_recv().is_ok() {}
     assert!(!ctrl.is_untrusted_repo());
@@ -167,6 +179,7 @@ async fn untrusted_repo_roundtrip_resets_when_not_explicit_and_locks_when_forced
         "expected restored CLAUDE.md + MEMORY.md in dev turn: {counts_after_dev:?}"
     );
     ctrl.shutdown().await.expect("shutdown");
+    hitl_approver.abort();
 
     // Explicit --untrusted-repo remains forced across code-audit -> software-dev
     let (forced_ctrl, mut forced_rx, _hitl2) = InteractiveSessionController::spawn_with_options(

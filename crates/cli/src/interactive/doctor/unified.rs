@@ -659,7 +659,7 @@ mod tests {
         let bins: Vec<&str> = section.adapters.iter().map(|a| a.binary).collect();
         assert_eq!(
             bins,
-            vec!["claude-agent-acp", "pi-acp", "codex-acp", "agy", "zcode-acp-server"]
+            vec!["claude-agent-acp", "pi-acp", "codex-acp", "agy", "zcode-acp-server", "codebuddy"]
         );
         for adapter in &section.adapters {
             assert_eq!(adapter.on_path, adapter.path.is_some());

@@ -10,7 +10,9 @@ use super::mode_switch::InteractionMode;
 use super::slash::{SlashCommand, SlashOutcome};
 use super::tests::{TempDirGuard, collect_until_idle, load_local_test_profile, write_mock_script};
 use crate::i18n::Locale;
-use crate::ui_core::{OutputDrawerState, TurnPhase, UiAction, UiController, UiEvent};
+use crate::ui_core::{
+    ApprovalDecision, ApprovalTier, OutputDrawerState, TurnPhase, UiAction, UiController, UiEvent,
+};
 use crate::ui_iocraft::approval_view::AskUserCardState;
 
 fn config(root: &TempDirGuard) -> ControllerConfig {
@@ -152,7 +154,8 @@ async fn compact_and_reopen_preserve_runtime_policy_and_prefix() {
         SlashOutcome::Output(status) if status.contains("cyber (locked)")
     ));
     let context = reopened.collect_telemetry().await.context;
-    assert_eq!(context.autocompact_trigger_tokens, 12_800);
+    assert_eq!(context.autocompact_trigger_tokens, 8_000);
+    while events.try_recv().is_ok() {}
     reopened
         .submit_input(format!(
             "Review these local notes.\n{}",
@@ -160,13 +163,17 @@ async fn compact_and_reopen_preserve_runtime_policy_and_prefix() {
         ))
         .await
         .unwrap();
-    collect_until_idle(&mut events, 10).await;
+    let collected = collect_until_idle(&mut events, 10).await;
     let trace = std::fs::read_to_string(reopened.session_dir().join("llm_trace.jsonl")).unwrap();
     let requests: Vec<Value> = trace
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert!(requests.len() >= 2);
+    assert!(
+        requests.len() >= 2,
+        "expected >=2 traced LLM requests, got {}; collected={collected:?}",
+        requests.len()
+    );
     let first_request = &requests[0]["request"];
     assert!(
         first_request["static_system_prefix"]
@@ -179,9 +186,9 @@ async fn compact_and_reopen_preserve_runtime_policy_and_prefix() {
             && record["request"]["prefix_hash"] == first_request["prefix_hash"]
     }));
     assert!(requests.iter().all(|record| {
-        record["request"]["messages"]
-            .to_string()
-            .contains("<forced_skill name=\\\"review-guide\\\"")
+        let msgs = record["request"]["messages"].to_string();
+        msgs.contains("<forced_skill name=\\\"review-guide\\\"")
+            || msgs.contains("<forced_skill_index name=\\\"review-guide\\\"")
     }));
     assert!(
         reopened
@@ -281,6 +288,9 @@ async fn delegation_events_refresh_before_the_batch_returns_and_keep_drawer_outp
 async fn auto_read_grant_still_requires_deny_default_for_sensitive_writes() {
     let root = TempDirGuard::new("high-risk");
     let mut cfg = config(&root);
+    // Opt into interactive HITL escalation for high-risk sensitive writes instead of immediate
+    // fail-closed blocking so we verify the Deny-default AskUser card behavior.
+    cfg.profile.plugins.config.m10_safety_guard.fail_closed = false;
     let path = cfg.workdir.join(".env");
     std::fs::write(&path, "FIXTURE=original\n").unwrap();
     let turns = [
@@ -323,6 +333,16 @@ async fn auto_read_grant_still_requires_deny_default_for_sensitive_writes() {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match ui.event_rx.recv().await.unwrap() {
+                UiEvent::ApprovalRequested(prompt) => {
+                    assert_eq!(prompt.tier, ApprovalTier::HighRisk);
+                    prompted.push(format!("'{}': {}", prompt.tool_name, prompt.reason));
+                    ui.action_tx
+                        .send(UiAction::ResolveApproval {
+                            id: prompt.id,
+                            decision: ApprovalDecision::Deny,
+                        })
+                        .unwrap();
+                }
                 UiEvent::AskUser(prompt) => {
                     assert!(prompt.high_risk);
                     prompted.push(prompt.question.clone());

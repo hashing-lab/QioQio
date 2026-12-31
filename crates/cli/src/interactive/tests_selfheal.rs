@@ -106,20 +106,22 @@ fn selfheal_heal_state_rearm_counts_attempts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn selfheal_rate_limit_failure_re_drives_pending_prompt() {
     let ws = TempDirGuard::new("selfheal_quota");
-    // One 429 turn followed by a success turn: the self-heal retry must consume the second.
+    // Exhaust the in-flight transient retry budget (`DEFAULT_TRANSIENT_MAX_RETRIES + 1` = 6
+    // attempts) so turn 1 fails with `[transient:exhausted]` and arms session-level self-heal,
+    // which then re-drives the prompt and consumes the final success turn.
+    let quota_err = json!({
+        "role": "worker",
+        "action": "error",
+        "error": { "kind": "transient_rate_limit", "message": "quota exhausted (test)" }
+    });
+    let mut turns = vec![quota_err; 6];
+    turns.push(mock_text_turn("healed response"));
     let mock = write_mock_script(
         ws.path(),
         "quota.json",
         json!({
             "schema_version": 1,
-            "turns": [
-                {
-                    "role": "worker",
-                    "action": "error",
-                    "error": { "kind": "transient_rate_limit", "message": "quota exhausted (test)" }
-                },
-                mock_text_turn("healed response")
-            ]
+            "turns": turns
         }),
     );
     let aux = UserAuxConfig {
@@ -301,7 +303,11 @@ async fn spawn_with_aux(
     mock: std::path::PathBuf,
     aux: UserAuxConfig,
 ) -> (InteractiveSessionController, tokio::sync::mpsc::UnboundedReceiver<ControllerEvent>, tokio::sync::mpsc::Receiver<crate::interactive::hitl::HitlUiRequest>) {
-    let profile = load_local_test_profile(&[]);
+    let mut profile = load_local_test_profile(&[]);
+    // Disable in-flight failover retries so the scripted 429 actually fails the turn and
+    // exercises the session-level self-heal retry actor.
+    profile.model.failover.max_retries = 0;
+    profile.model.fallback_models.clear();
     let cfg = ControllerConfig {
         profile,
         workdir: workdir.to_path_buf(),
