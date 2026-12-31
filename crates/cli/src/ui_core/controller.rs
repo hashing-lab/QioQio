@@ -446,6 +446,20 @@ impl BridgeState {
                     );
                     return;
                 }
+                if self.snapshot.work_mode == WorkMode::FullAccess {
+                    let _ = reply.send(ApprovalResponse {
+                        approved: true,
+                        note: Some("full-access-mode".to_owned()),
+                    });
+                    self.emit_notice(
+                        NoticeLevel::Info,
+                        format!(
+                            "Auto-approved (Full Access): {}",
+                            summarize_tool_target(&request.tool_name, &request.arguments)
+                        ),
+                    );
+                    return;
+                }
                 if self.snapshot.work_mode == WorkMode::Auto
                     && tier == ApprovalTier::Standard
                     && request.tool_name != "switch_scenario"
@@ -499,9 +513,16 @@ impl BridgeState {
                         .first()
                         .is_some_and(|option| option == "1) Allow once")
                 });
-                if self.snapshot.work_mode == WorkMode::Auto
-                    && !request.high_risk
-                    && (sandbox || read_scope.is_some())
+                let high_risk_confirmation = request.high_risk
+                    && request
+                        .options
+                        .first()
+                        .is_some_and(|option| option == "y) Confirm Allow");
+                let is_approval = sandbox || read_scope.is_some() || high_risk_confirmation;
+                if (self.snapshot.work_mode == WorkMode::FullAccess && is_approval)
+                    || (self.snapshot.work_mode == WorkMode::Auto
+                        && !request.high_risk
+                        && (sandbox || read_scope.is_some()))
                 {
                     let _ = reply.send(AskUserResponse {
                         answered: true,

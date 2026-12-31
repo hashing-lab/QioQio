@@ -188,7 +188,7 @@ pub(super) async fn execute_acp_member_turn(
                                 &spec.id,
                                 &spec.handle,
                                 turn_id,
-                                shared.work_mode,
+                                shared.current_work_mode(),
                             )?;
                         }
                     }

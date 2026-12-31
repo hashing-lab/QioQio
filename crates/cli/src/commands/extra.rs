@@ -419,6 +419,8 @@ pub enum WorkModeArg {
     Act,
     Plan,
     Auto,
+    #[value(name = "full-access", alias = "full_access")]
+    FullAccess,
 }
 
 impl WorkModeArg {
@@ -428,6 +430,7 @@ impl WorkModeArg {
             Self::Act => "act",
             Self::Plan => "plan",
             Self::Auto => "auto",
+            Self::FullAccess => "full_access",
         }
     }
 }

@@ -351,6 +351,26 @@ impl InteractiveSessionController {
     pub fn interaction_mode(&self) -> InteractionMode {
         self.shared_mode.read().map(|g| g.clone()).unwrap_or_default()
     }
+    /// Synchronously updates the shared work mode for hosted Desktop sessions so mid-turn
+    /// switches (e.g. clicking "No Approvals / Full Access" while a tool is paused on HITL)
+    /// take effect immediately without blocking on the active turn actor.
+    pub fn set_shared_work_mode(&self, mode: qioqio_daemon::local_session::LocalWorkMode) {
+        let next = match mode {
+            qioqio_daemon::local_session::LocalWorkMode::Act => InteractionMode::Normal,
+            qioqio_daemon::local_session::LocalWorkMode::Plan => InteractionMode::PlanMode,
+            qioqio_daemon::local_session::LocalWorkMode::Auto => InteractionMode::Auto,
+            qioqio_daemon::local_session::LocalWorkMode::FullAccess => InteractionMode::FullAccess,
+        };
+        let is_plan = matches!(mode, qioqio_daemon::local_session::LocalWorkMode::Plan);
+        self.plan_plugin.set_active(is_plan);
+        if let Ok(mut guard) = self.shared_mode.write() {
+            *guard = next.clone();
+        }
+        if let Ok(telemetry) = self.shared_telemetry.read() {
+            telemetry.set_plan_mode(is_plan);
+            telemetry.set_work_mode(next.to_work_mode().as_str());
+        }
+    }
     pub fn persistent_sandbox(&self) -> &Arc<PersistentSandboxPlugin> { &self.persistent_sandbox }
     pub fn metrics_snapshot(&self) -> SessionMetrics {
         self.metrics_snapshot.read().map(|g| g.clone()).unwrap_or_default()

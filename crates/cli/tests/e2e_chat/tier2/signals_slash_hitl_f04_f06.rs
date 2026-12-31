@@ -328,7 +328,7 @@ fn t2_f06_02_hitl_arbitrary_text_response_denies_approval() {
     driver.send_line("run rm");
     driver.wait_for_stdout_contains("rm -rf", Duration::from_secs(10));
     driver.send_line("maybe");
-    driver.wait_for_stdout_contains("[error]", Duration::from_secs(10));
+    driver.wait_for_stdout_contains("Single rm_rf turn completed.", Duration::from_secs(10));
     driver.send_line("/quit");
 
     let out = driver.wait_with_timeout(Duration::from_secs(15));

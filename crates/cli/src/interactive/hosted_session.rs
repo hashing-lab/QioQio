@@ -145,7 +145,10 @@ impl LocalHost {
                 }
                 Some(req) = self.hitl.recv() => self.show_approval(req, &mut approvals)?,
                 control = next_message(&mut self.input) => {
-                    if resolve_control(control?, &mut approvals) {
+                    let control = control?;
+                    if let Some(LocalSessionInput::SetWorkMode { work_mode }) = control {
+                        self.apply_live_work_mode(work_mode, &mut approvals).await?;
+                    } else if resolve_control(control, &mut approvals) {
                         return Ok(());
                     }
                 }
@@ -287,6 +290,8 @@ impl LocalHost {
                                 .push_steering(SteeringMessage::new(redacted, "user"))
                                 .await?;
                         }
+                    } else if let Some(LocalSessionInput::SetWorkMode { work_mode }) = control {
+                        self.apply_live_work_mode(work_mode, &mut approvals).await?;
                     } else if resolve_control(control, &mut approvals) {
                         cancelled = true;
                         self.controller.cancel_turn().await?;
@@ -425,8 +430,46 @@ impl LocalHost {
         }
         match self.controller.interaction_mode() {
             super::mode_switch::InteractionMode::Auto => LocalWorkMode::Auto,
+            super::mode_switch::InteractionMode::FullAccess => LocalWorkMode::FullAccess,
             _ => LocalWorkMode::Act,
         }
+    }
+
+    async fn apply_live_work_mode(
+        &self,
+        work_mode: LocalWorkMode,
+        pending: &mut HashMap<String, PendingReply>,
+    ) -> Result<()> {
+        self.controller.set_shared_work_mode(work_mode);
+        if work_mode == LocalWorkMode::FullAccess {
+            let approval_ids: Vec<String> = pending
+                .iter()
+                .filter_map(|(id, reply)| match reply {
+                    PendingReply::Approval(_) => Some(id.clone()),
+                    PendingReply::Question { is_approval: true, .. } => Some(id.clone()),
+                    PendingReply::Question { is_approval: false, .. } => None,
+                })
+                .collect();
+            for id in approval_ids {
+                if let Some(reply) = pending.remove(&id) {
+                    match reply {
+                        PendingReply::Approval(reply) => {
+                            let _ = reply.send(ApprovalResponse {
+                                approved: true,
+                                note: Some("full-access-mode".to_owned()),
+                            });
+                        }
+                        PendingReply::Question { reply, options, .. } => {
+                            let _ = reply.send(AskUserResponse {
+                                answered: !options.is_empty(),
+                                answer: options.into_iter().next().unwrap_or_default(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        self.write_status().await
     }
 
     async fn write_blackboard(&self) -> Result<()> {
@@ -517,11 +560,20 @@ impl LocalHost {
         request: HitlUiRequest,
         pending: &mut HashMap<String, PendingReply>,
     ) -> Result<()> {
-        let auto = self.work_mode() == LocalWorkMode::Auto;
+        let mode = self.work_mode();
+        let auto = mode == LocalWorkMode::Auto;
+        let full_access = mode == LocalWorkMode::FullAccess;
         let id = format!("local-hitl-{}", SessionId::new());
         let (approval, reply) = match request {
             HitlUiRequest::Approve { request, reply } => {
                 let high_risk = classify_hitl_approval(&request) == ApprovalTier::HighRisk;
+                if full_access {
+                    let _ = reply.send(ApprovalResponse {
+                        approved: true,
+                        note: Some("full-access-mode".to_owned()),
+                    });
+                    return Ok(());
+                }
                 if auto && !high_risk && request.tool_name != "switch_scenario" {
                     let _ = reply.send(ApprovalResponse {
                         approved: true,
@@ -569,11 +621,14 @@ impl LocalHost {
                         .options
                         .first()
                         .is_some_and(|option| option == "y) Confirm Allow");
+                let is_approval = sandbox || read_scope.is_some() || high_risk_confirmation;
                 // Limit-override prompts (`BUDGET_OVERRIDE_APPROVAL_PREFIX`) intentionally stay as
                 // fused Composer `AskUserCard`s (`allow_once_choice: None`) so all 3 choices
                 // (Extend / Remove for session / Stop) plus free-text guidance render inline in
                 // the chat composer, while `high_risk: true` prevents Auto mode from auto-skipping.
-                if auto && !request.high_risk && (sandbox || read_scope.is_some()) {
+                if (full_access && is_approval)
+                    || (auto && !request.high_risk && (sandbox || read_scope.is_some()))
+                {
                     let _ = reply.send(AskUserResponse {
                         answered: true,
                         answer: request.options[0].clone(),
@@ -583,7 +638,6 @@ impl LocalHost {
                 let default_choice = request.default_option.as_ref().and_then(|default| {
                     request.options.iter().position(|option| option == default)
                 });
-                let is_approval = sandbox || read_scope.is_some() || high_risk_confirmation;
                 let (tool, target) = if let Some((read_tool, read_target)) = read_scope {
                     (Some(read_tool), Some(self.redactor.redact_str(&read_target)))
                 } else {
@@ -610,6 +664,7 @@ impl LocalHost {
                     PendingReply::Question {
                         reply,
                         options: request.options,
+                        is_approval,
                     },
                 )
             }
@@ -638,6 +693,7 @@ enum PendingReply {
     Question {
         reply: oneshot::Sender<AskUserResponse>,
         options: Vec<String>,
+        is_approval: bool,
     },
 }
 
@@ -659,7 +715,7 @@ fn resolve_control(
                             note: (choice != Some(0)).then(|| "denied by operator".to_owned()),
                         });
                     }
-                    PendingReply::Question { reply, options } => {
+                    PendingReply::Question { reply, options, .. } => {
                         let resolved = answer
                             .map(|s| s.trim().to_owned())
                             .filter(|s| !s.is_empty())
@@ -678,6 +734,7 @@ fn resolve_control(
             | LocalSessionInput::InspectBackgroundJob { .. }
             | LocalSessionInput::KillBackgroundJob { .. }
             | LocalSessionInput::Steer { .. }
+            | LocalSessionInput::SetWorkMode { .. }
             | LocalSessionInput::RoomSend { .. }
             | LocalSessionInput::RoomSteer { .. }
             | LocalSessionInput::RoomCancelMember { .. }

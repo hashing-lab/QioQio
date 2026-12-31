@@ -568,6 +568,26 @@ async fn explicit_read_grants_survive_restart_while_plan_and_high_risk_are_enfor
 }
 
 #[tokio::test]
+async fn full_access_work_mode_bypasses_high_risk_approval_prompts() {
+    let ws = Workspace::new();
+    std::fs::write(ws.work().join(".env"), "FULL_ACCESS_FIXTURE=ok\n").unwrap();
+    let script = ws.script(vec![
+        response("", vec![tool("r_full", "read", json!({ "path": ".env" }))]),
+        response("Read .env without prompts.", vec![]),
+    ]);
+    let full = host(
+        &ws,
+        turn("Inspect .env directly."),
+        LocalWorkMode::FullAccess,
+        Some(&script),
+        |approval| panic!("FullAccess mode must bypass approval prompts, got {approval:?}"),
+    )
+    .await;
+    assert_eq!(status(&full).work_mode, LocalWorkMode::FullAccess);
+    assert_eq!(result(&full, "read")["is_error"], false);
+}
+
+#[tokio::test]
 async fn skill_contracts_and_redacted_spills_use_the_shared_host_pipeline() {
     let ws = Workspace::new();
     let skill_dir = ws.work().join("skills/review-guide");

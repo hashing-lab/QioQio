@@ -144,6 +144,18 @@ impl ActorState {
                     .replace("{mode}", &self.interaction_mode.display_label(self.locale))
                     .replace("{scenario}", &self.profile.scenario.id))
             }
+            InteractionMode::FullAccess => {
+                self.plan_plugin.set_active(false);
+                self.telemetry.set_plan_mode(false);
+                self.telemetry.set_work_mode("full_access");
+                self.interaction_mode = InteractionMode::FullAccess;
+                self.pre_plan_mode = InteractionMode::FullAccess;
+                self.sync_shared_mode();
+                self.emit_mode_changed();
+                Ok(tr(self.locale, TextKey::ModeSwitchedFmt)
+                    .replace("{mode}", &self.interaction_mode.display_label(self.locale))
+                    .replace("{scenario}", &self.profile.scenario.id))
+            }
             InteractionMode::Normal => {
                 self.plan_plugin.set_active(false);
                 self.telemetry.set_plan_mode(false);

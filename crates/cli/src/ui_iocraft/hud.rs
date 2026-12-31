@@ -40,6 +40,7 @@ fn mode_badge_and_color(mode: WorkMode) -> (&'static str, Color) {
         WorkMode::Act => (mode.badge(), ACCENT_PRIMARY),
         WorkMode::Plan => (mode.badge(), ACCENT_CODE),
         WorkMode::Auto => (mode.badge(), COLOR_SUCCESS),
+        WorkMode::FullAccess => (mode.badge(), COLOR_ERROR),
     }
 }
 

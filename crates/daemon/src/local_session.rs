@@ -9,6 +9,7 @@ pub enum LocalWorkMode {
     Act,
     Plan,
     Auto,
+    FullAccess,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +136,9 @@ pub enum LocalSessionInput {
     #[serde(rename = "steer")]
     Steer {
         prompt: String,
+    },
+    SetWorkMode {
+        work_mode: LocalWorkMode,
     },
     Resolve {
         request_id: String,

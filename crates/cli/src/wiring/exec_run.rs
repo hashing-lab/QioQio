@@ -1622,7 +1622,7 @@ pub(crate) fn select_run_hitl_approver(
     wall_deadline: Option<Instant>,
 ) -> Arc<dyn HitlApprover> {
     match work_mode {
-        WorkModeArg::Auto => Arc::new(AutoApproveHitlApprover),
+        WorkModeArg::Auto | WorkModeArg::FullAccess => Arc::new(AutoApproveHitlApprover),
         WorkModeArg::Act | WorkModeArg::Plan => {
             if headless_json {
                 if stdin_is_terminal {

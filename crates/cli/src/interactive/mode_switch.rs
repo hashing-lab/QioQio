@@ -19,6 +19,7 @@ pub enum InteractionMode {
     Normal,
     PlanMode,
     Auto,
+    FullAccess,
     Scenario(String),
 }
 
@@ -27,7 +28,8 @@ impl InteractionMode {
         match self {
             Self::Normal => Self::PlanMode,
             Self::PlanMode => Self::Auto,
-            Self::Auto => Self::Normal,
+            Self::Auto => Self::FullAccess,
+            Self::FullAccess => Self::Normal,
             Self::Scenario(id) if id == "software-dev" => Self::Scenario("code-audit".to_owned()),
             Self::Scenario(id) if id == "code-audit" => Self::Scenario("cyber".to_owned()),
             Self::Scenario(id) if id == "cyber" || id == "pentest-ctf" => {
@@ -42,6 +44,7 @@ impl InteractionMode {
             Self::Normal => "normal".to_owned(),
             Self::PlanMode => "plan".to_owned(),
             Self::Auto => "auto".to_owned(),
+            Self::FullAccess => "full_access".to_owned(),
             Self::Scenario(id) => id.clone(),
         }
     }
@@ -50,6 +53,7 @@ impl InteractionMode {
         match self {
             Self::PlanMode => crate::ui_core::WorkMode::Plan,
             Self::Auto => crate::ui_core::WorkMode::Auto,
+            Self::FullAccess => crate::ui_core::WorkMode::FullAccess,
             Self::Normal | Self::Scenario(_) => crate::ui_core::WorkMode::Act,
         }
     }
@@ -60,6 +64,7 @@ impl InteractionMode {
             "act" | "normal" | "default" => Some(Self::Normal),
             "plan" | "plan-mode" | "plan_mode" => Some(Self::PlanMode),
             "auto" => Some(Self::Auto),
+            "full_access" | "full-access" | "fullaccess" | "yolo" => Some(Self::FullAccess),
             s => {
                 let norm = normalize_scenario_name(s);
                 CANONICAL_SCENARIOS
@@ -83,7 +88,7 @@ impl InteractionMode {
 
     pub fn scenario_id(&self) -> Option<&str> {
         match self {
-            Self::Normal | Self::Auto => None,
+            Self::Normal | Self::Auto | Self::FullAccess => None,
             Self::PlanMode => None,
             Self::Scenario(id) => Some(id.as_str()),
         }
@@ -94,6 +99,7 @@ impl InteractionMode {
             Self::Normal => tr(locale, TextKey::ModeCapsuleNormal).to_owned(),
             Self::PlanMode => tr(locale, TextKey::ModeCapsulePlan).to_owned(),
             Self::Auto => "Auto".to_owned(),
+            Self::FullAccess => "Full Access".to_owned(),
             Self::Scenario(id) if id == "zero-day-audit" => {
                 tr(locale, TextKey::ScenarioZeroDayAudit).to_owned()
             }

@@ -468,7 +468,7 @@ fn t1_f06_03_hitl_reject_destructive_command_blocks_and_continues() {
     driver.send_line("try rm");
     driver.wait_for_stdout_contains("rm -rf", Duration::from_secs(10));
     driver.send_line("n");
-    driver.wait_for_stdout_contains("[error]", Duration::from_secs(10));
+    driver.wait_for_stdout_contains("Single rm_rf turn completed.", Duration::from_secs(10));
     driver.send_line("/quit");
 
     let out = driver.wait_with_timeout(Duration::from_secs(15));
@@ -565,7 +565,7 @@ fn t1_f06_05_code_audit_file_write_hitl_approve_and_reject() {
     driver.send_line("write b");
     driver.wait_for_stdout_contains_from(off, "Approve tool execution?", Duration::from_secs(10));
     driver.send_line("n");
-    driver.wait_for_stdout_contains_from(off, "[error]", Duration::from_secs(10));
+    driver.wait_for_stdout_contains_from(off, "Audit B skipped.", Duration::from_secs(10));
     driver.send_line("/quit");
 
     let out = driver.wait_with_timeout(Duration::from_secs(15));

@@ -425,6 +425,7 @@ pub(crate) fn hosted_interaction_mode(
         LocalWorkMode::Act => InteractionMode::Normal,
         LocalWorkMode::Plan => InteractionMode::PlanMode,
         LocalWorkMode::Auto => InteractionMode::Auto,
+        LocalWorkMode::FullAccess => InteractionMode::FullAccess,
     }
 }
 

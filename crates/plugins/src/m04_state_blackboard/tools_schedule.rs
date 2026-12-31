@@ -308,7 +308,11 @@ fn safe_work_mode_from_args(args: &Value) -> ScheduleWorkMode {
     let allow_auto = std::env::var("QIOQIO_SCHEDULE_WORK_MODE")
         .ok()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
-    if requested == ScheduleWorkMode::Auto && !allow_auto {
+    if matches!(
+        requested,
+        ScheduleWorkMode::Auto | ScheduleWorkMode::FullAccess
+    ) && !allow_auto
+    {
         ScheduleWorkMode::Act
     } else {
         requested

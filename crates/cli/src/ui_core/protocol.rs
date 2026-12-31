@@ -9,7 +9,7 @@
 use crate::ui_core::output_drawer::ExpandableOutputEntry;
 use crate::ui_core::semantic_blocks::SemanticBlock;
 
-/// 3-tier execution mode cycled via `Shift+Tab` or `/mode [act|plan|auto]`.
+/// 4-tier execution mode cycled via `Shift+Tab` or `/mode [act|plan|auto|full_access]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum WorkMode {
     /// Standard read/write execution with tiered HITL approvals.
@@ -20,6 +20,8 @@ pub enum WorkMode {
     /// Auto-approves `Standard` tier requests while strictly preserving
     /// `HighRisk` red banner + default-Deny + 2-stage confirmation.
     Auto,
+    /// Bypasses all approval prompts (including `HighRisk` commands and external reads).
+    FullAccess,
 }
 
 impl WorkMode {
@@ -27,7 +29,8 @@ impl WorkMode {
         match self {
             Self::Act => Self::Plan,
             Self::Plan => Self::Auto,
-            Self::Auto => Self::Act,
+            Self::Auto => Self::FullAccess,
+            Self::FullAccess => Self::Act,
         }
     }
 
@@ -36,6 +39,7 @@ impl WorkMode {
             Self::Act => "act",
             Self::Plan => "plan",
             Self::Auto => "auto",
+            Self::FullAccess => "full_access",
         }
     }
 
@@ -44,6 +48,7 @@ impl WorkMode {
             Self::Act => "⏵ act",
             Self::Plan => "⏸ plan",
             Self::Auto => "⏵⏵ auto",
+            Self::FullAccess => "⚡ full",
         }
     }
 
@@ -52,6 +57,7 @@ impl WorkMode {
             "act" | "normal" | "default" => Some(Self::Act),
             "plan" | "plan-mode" | "plan_mode" => Some(Self::Plan),
             "auto" => Some(Self::Auto),
+            "full_access" | "full-access" | "fullaccess" | "yolo" => Some(Self::FullAccess),
             _ => None,
         }
     }

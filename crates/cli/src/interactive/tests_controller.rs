@@ -242,12 +242,34 @@ async fn controller_channel_hitl_approver_wired_and_emits_awaiting_approval() {
                     "action": "response",
                     "response": {
                         "model": "mock-model",
+                        "content": "Keeping protected_dir after operator denial.",
+                        "tool_calls": [],
+                        "usage": { "input_tokens": 175, "output_tokens": 15, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0 },
+                        "finish_reason": "stop"
+                    }
+                },
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
                         "content": "",
                         "tool_calls": [
                             { "call_id": "rm_disconnected", "name": "bash_pty", "arguments": { "command": "rm -rf ./protected_dir" } }
                         ],
                         "usage": { "input_tokens": 190, "output_tokens": 20, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0 },
                         "finish_reason": "tool_calls"
+                    }
+                },
+                {
+                    "role": "worker",
+                    "action": "response",
+                    "response": {
+                        "model": "mock-model",
+                        "content": "Stopped without deleting protected_dir.",
+                        "tool_calls": [],
+                        "usage": { "input_tokens": 205, "output_tokens": 15, "cached_tokens": 0, "cache_creation_tokens": 0, "reasoning_tokens": 0 },
+                        "finish_reason": "stop"
                     }
                 }
             ]
@@ -313,10 +335,12 @@ async fn controller_channel_hitl_approver_wired_and_emits_awaiting_approval() {
     )));
     assert!(ev2.iter().any(|e| matches!(
         e,
-        ControllerEvent::ErrorNotice(msg) if msg.contains("denied in test") || msg.contains("blocked")
+        ControllerEvent::TranscriptAdded(t)
+            if matches!(t.kind, TranscriptKind::ToolResult { is_error: true, .. })
+                && t.content.contains("denied in test")
     )));
 
-    // 3. Disconnect fail-closed on Turn 3
+    // 3. Disconnect fail-closed on Turn 3 (soft block, protected_dir stays intact)
     drop(hitl_rx);
     ctrl.submit_input("Try removing protected_dir while disconnected")
         .await
@@ -325,7 +349,14 @@ async fn controller_channel_hitl_approver_wired_and_emits_awaiting_approval() {
     assert!(ws.path().join("protected_dir").exists());
     assert!(ev3.iter().any(|e| matches!(
         e,
-        ControllerEvent::ErrorNotice(msg) if msg.contains("fail-closed") || msg.contains("blocked")
+        ControllerEvent::TranscriptAdded(t)
+            if matches!(t.kind, TranscriptKind::HookDecision { ref decision, .. } if decision == "block")
+    )));
+    assert!(ev3.iter().any(|e| matches!(
+        e,
+        ControllerEvent::TranscriptAdded(t)
+            if matches!(t.kind, TranscriptKind::ToolResult { is_error: true, .. })
+                && (t.content.contains("fail-closed") || t.content.contains("HARNESS_POLICY_BLOCK"))
     )));
 
     ctrl.shutdown().await.expect("shutdown");

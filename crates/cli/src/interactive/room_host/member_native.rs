@@ -79,10 +79,11 @@ pub(super) async fn execute_native_member_turn(
     turn_id: &str,
     composed_prompt: String,
 ) -> Result<RawTurnResult> {
-    let effective_work_mode = if spec.read_only || shared.work_mode == LocalWorkMode::Plan {
+    let shared_work_mode = shared.current_work_mode();
+    let effective_work_mode = if spec.read_only || shared_work_mode == LocalWorkMode::Plan {
         LocalWorkMode::Plan
     } else {
-        shared.work_mode
+        shared_work_mode
     };
     let generation = slot.runtime_generation.load(Ordering::SeqCst);
     let mut rt_guard = slot.runtime.lock().await;
@@ -164,12 +165,17 @@ pub(super) async fn execute_native_member_turn(
                 if let Some(req) = req
                     && !cancelled
                 {
+                    let live_mode = if spec.read_only {
+                        LocalWorkMode::Plan
+                    } else {
+                        shared.current_work_mode()
+                    };
                     shared.handle_member_hitl(
                         req,
                         &spec.id,
                         &spec.handle,
                         turn_id,
-                        effective_work_mode,
+                        live_mode,
                     )?;
                 }
             }
@@ -273,7 +279,7 @@ async fn spawn_native_member(
         work_mode: effective_work_mode,
         previous_scenario: shared.previous_scenario.clone(),
         profiles: member_profiles,
-        read_only_only: spec.read_only && shared.work_mode != LocalWorkMode::Plan,
+        read_only_only: spec.read_only && shared.current_work_mode() != LocalWorkMode::Plan,
         shared_blackboard: Some((
             shared.bb_path.clone(),
             BlackboardBackend::SqliteWal,

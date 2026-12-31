@@ -297,7 +297,7 @@ mod tests {
     use std::sync::Arc;
 
     use qioqio_core::{
-        AgentId, CoreError, DefaultSessionState, EventLog, ExecutorKind, HarnessPlugin,
+        AgentId, DefaultSessionState, EventLog, ExecutorKind, HarnessPlugin,
         InMemoryBlackboardStore, InMemoryEventLog, PluginContext, SessionId, SessionState,
         ToolCallId, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
     };
@@ -556,7 +556,7 @@ mod tests {
             "bash_pty",
             json!({"command": "echo blocked"}),
         );
-        let err2 = plugin
+        let out2 = plugin
             .wrap_tool_call(
                 &pctx,
                 &tctx,
@@ -564,11 +564,12 @@ mod tests {
                 ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("should not run")) })),
             )
             .await
-            .unwrap_err();
+            .expect("rejected call must return soft ToolOutput::err");
         assert!(
-            matches!(err2, CoreError::HookBlocked { .. }),
-            "rejected call must return HookBlocked, got: {err2:?}"
+            out2.is_error && out2.metadata.get("policy_blocked") == Some(&json!(true)),
+            "rejected call must return soft policy_blocked ToolOutput::err, got: {out2:?}"
         );
+        assert!(!out2.content.contains("should not run"));
 
         responder.await.expect("responder finished");
 
@@ -577,7 +578,7 @@ mod tests {
             "bash_pty",
             json!({"command": "echo disconnected"}),
         );
-        let err3 = plugin
+        let out3 = plugin
             .wrap_tool_call(
                 &pctx,
                 &tctx,
@@ -585,10 +586,11 @@ mod tests {
                 ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("should not run")) })),
             )
             .await
-            .unwrap_err();
+            .expect("disconnected UI must fail closed via soft ToolOutput::err");
         assert!(
-            matches!(err3, CoreError::HookBlocked { .. }),
-            "disconnected UI must fail closed with HookBlocked, got: {err3:?}"
+            out3.is_error && out3.metadata.get("policy_blocked") == Some(&json!(true)),
+            "disconnected UI must return soft policy_blocked ToolOutput::err, got: {out3:?}"
         );
+        assert!(!out3.content.contains("should not run"));
     }
 }

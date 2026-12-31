@@ -139,6 +139,7 @@ pub enum ScheduleWorkMode {
     #[default]
     Act,
     Auto,
+    FullAccess,
 }
 
 impl ScheduleWorkMode {
@@ -148,6 +149,7 @@ impl ScheduleWorkMode {
             Self::Plan => "plan",
             Self::Act => "act",
             Self::Auto => "auto",
+            Self::FullAccess => "full_access",
         }
     }
 
@@ -157,6 +159,7 @@ impl ScheduleWorkMode {
             "plan" => Some(Self::Plan),
             "act" => Some(Self::Act),
             "auto" => Some(Self::Auto),
+            "full_access" | "full-access" | "fullaccess" | "yolo" => Some(Self::FullAccess),
             _ => None,
         }
     }

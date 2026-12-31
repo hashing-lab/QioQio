@@ -310,7 +310,7 @@ fn t3_pair_06_f5_f6_hitl_rejection_then_stats_and_rollback() {
     driver.send_line("try rm");
     driver.wait_for_stdout_contains("rm -rf", Duration::from_secs(10));
     driver.send_line("n");
-    driver.wait_for_stdout_contains("[error]", Duration::from_secs(10));
+    driver.wait_for_stdout_contains("Single rm_rf turn completed.", Duration::from_secs(10));
 
     let off = driver.stdout_len();
     driver.send_line("/stats");
