@@ -55,7 +55,7 @@ use crate::requests::{FlowBridge, RequestStore};
 use crate::settings::SettingsDocument;
 use crate::token;
 use crate::upstream_auto::{
-    AutoUpstreamReject, NoScutilReader, RealScutilProxyReader, ScutilProxyReader,
+    AutoUpstreamReject, NoScutilReader, ScutilProxyReader, platform_auto_upstream_reader,
 };
 
 /// serve 选项。
@@ -210,9 +210,15 @@ impl RestartBudget {
     }
 
     /// 检测到故障 → 下一步动作（冷却按 2^n 退避，封顶 `backoff_max`）。
+    /// 连续未恢复故障达到 `budget_max` 或滑动窗口内重启次数达到 `budget_max` 均触发 `GiveUp`，
+    /// 防止指数退避总耗时超过 `budget_window` 时重置计数器造成无限重启循环。
     #[must_use]
     pub fn on_failure_detected(&mut self) -> RestartDecision {
         if self.gave_up {
+            return RestartDecision::GiveUp;
+        }
+        if self.consecutive_failures >= self.config.budget_max {
+            self.gave_up = true;
             return RestartDecision::GiveUp;
         }
         if self.window_start.elapsed() > self.config.budget_window {
@@ -1782,7 +1788,7 @@ pub async fn start_runtime(options: ServeOptions) -> Result<StartedRuntime> {
     let scutil_reader: Arc<dyn ScutilProxyReader> = match options.scutil_proxy.clone() {
         Some(reader) => reader,
         None if options.ephemeral_ports => Arc::new(NoScutilReader),
-        None => Arc::new(RealScutilProxyReader::new()),
+        None => platform_auto_upstream_reader(),
     };
     let upstream_route = match config.ports.parse_upstream() {
         Ok(spec) => {
@@ -2545,6 +2551,7 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
     let mut last_maintenance = Instant::now();
     let mut last_cap_watch = Instant::now();
     let mut cap_watch_fp: Option<u64> = Some(runtime.compute_capability_sources_fingerprint());
+    let mut gateway_gave_up = false;
     loop {
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
@@ -2564,12 +2571,29 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
             let _ = runtime.poll_capability_watch_once(&mut cap_watch_fp).await;
         }
         renew_takeover_heartbeat(&runtime).await;
+        if gateway_gave_up {
+            continue;
+        }
         let ports = runtime.resolved_ports_snapshot();
         let frontend_alive = probe_port(ports.frontend).await;
         let mitm_alive = probe_port(ports.mitm).await;
         let _ = evaluate_watchdog_tick(&runtime, frontend_alive && mitm_alive, true).await;
         if frontend_alive && mitm_alive {
             budget.on_healthy();
+            continue;
+        }
+        let has_restart_material = {
+            let listeners = runtime
+                .listeners
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            listeners.config_template.is_some()
+                && listeners.mitm_deps.is_some()
+                && listeners.frontend_deps.is_some()
+        };
+        if !has_restart_material {
+            mark_gateway_down(&runtime);
+            gateway_gave_up = true;
             continue;
         }
         runtime.logger.warn(
@@ -2584,14 +2608,22 @@ pub async fn run_supervision(runtime: Arc<DaemonRuntime>) {
         match budget.on_failure_detected() {
             RestartDecision::GiveUp => {
                 mark_gateway_down(&runtime);
-                return;
+                gateway_gave_up = true;
             }
             RestartDecision::RestartAfter(delay) => {
                 runtime.logger.info(
                     "listener_restart_scheduled",
                     serde_json::json!({"delay_ms": delay.as_millis() as u64}),
                 );
-                tokio::time::sleep(delay).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() { return; }
+                    }
+                }
+                if runtime.shutting_down.load(Ordering::SeqCst) {
+                    return;
+                }
                 restart_gateway(&runtime).await;
             }
         }
@@ -2782,6 +2814,14 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
     else {
         return;
     };
+    // Release old listener sockets BEFORE re-binding the same configured ports, otherwise
+    // an alive sibling listener (e.g. MITM still bound while Frontend died) causes EADDRINUSE.
+    if let Some(old) = old_frontend {
+        old.shutdown();
+    }
+    if let Some(old) = old_mitm {
+        old.shutdown();
+    }
     let shared_upstream = Arc::clone(&mitm_deps.upstream);
     match MitmServer::bind(Arc::new(template.clone()), mitm_deps).await {
         Ok(mitm) => {
@@ -2809,12 +2849,6 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
                         .listeners
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if let Some(old) = old_mitm {
-                        old.shutdown();
-                    }
-                    if let Some(old) = old_frontend {
-                        old.shutdown();
-                    }
                     listeners.mitm = Some(mitm);
                     listeners.frontend = Some(frontend);
                     listeners.config_template = Some(template);
@@ -2829,7 +2863,10 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
                     if health.phase == RuntimePhase::Failed {
                         health.phase = RuntimePhase::ServicesOnly;
                     }
+                    let phase = health.phase;
                     drop(health);
+                    let _ = runtime.write_runtime_ports_file();
+                    write_daemon_state(runtime, phase);
                     runtime.diagnostics.push(
                         qioqio_contract::DiagnosticLevel::Ok,
                         qioqio_contract::DiagnosticKind::Repair,
@@ -2839,6 +2876,7 @@ async fn restart_gateway(runtime: &Arc<DaemonRuntime>) {
                     );
                 }
                 Err(err) => {
+                    mitm.shutdown();
                     runtime.logger.warn(
                         "listener_restart_failed",
                         serde_json::json!({"component": "frontend", "error": err.to_string()}),
@@ -3075,6 +3113,27 @@ mod tests {
         assert_eq!(
             budget.on_failure_detected(),
             RestartDecision::RestartAfter(Duration::from_millis(100))
+        );
+    }
+
+    #[test]
+    fn budget_gives_up_on_consecutive_failures_even_when_window_expires() {
+        let mut cfg = config();
+        cfg.budget_window = Duration::from_millis(1);
+        cfg.budget_max = 3;
+        let mut budget = RestartBudget::new(cfg);
+        for _ in 0..3 {
+            std::thread::sleep(Duration::from_millis(3));
+            assert!(matches!(
+                budget.on_failure_detected(),
+                RestartDecision::RestartAfter(_)
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(3));
+        assert_eq!(
+            budget.on_failure_detected(),
+            RestartDecision::GiveUp,
+            "consecutive failures must exhaust budget even when backoff exceeds budget_window"
         );
     }
 
