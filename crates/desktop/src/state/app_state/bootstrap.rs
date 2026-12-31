@@ -144,21 +144,25 @@ impl DesktopStore {
             Some(mut loaded) => {
                 // On cold startup against a persisted on-disk DB, no local streaming subprocesses
                 // are running yet; settle any stale `is_streaming: true` turns left by a previous
-                // interrupted run and drop empty dangling placeholders.
+                // interrupted run, mark those threads `resume_pending = true` so the user (or
+                // auto-resume) can continue seamlessly, and keep placeholders until `events.jsonl`
+                // reconciliation hydrates any unpersisted steps.
                 if !wanted_memory && explicit_preset_env.is_none() {
+                    let mut interrupted_tids = std::collections::HashSet::<String>::new();
                     for (tid, items) in &mut loaded.timelines {
                         let mut changed = false;
-                        items.retain_mut(|item| {
+                        for item in items.iter_mut() {
                             if let TimelineItem::AssistantTurn {
                                 is_streaming,
                                 thinking,
                                 work_log,
-                                markdown,
+                                work_log_collapsed,
                                 segments,
                                 ..
                             } = item
                                 && *is_streaming
                             {
+                                interrupted_tids.insert(tid.clone());
                                 *is_streaming = false;
                                 if let Some(tb) = thinking.as_mut() {
                                     tb.is_active = false;
@@ -168,39 +172,40 @@ impl DesktopStore {
                                         tb.is_active = false;
                                     }
                                 }
+                                for entry in work_log.iter_mut() {
+                                    if entry.status == ToolStatus::Running {
+                                        entry.status = ToolStatus::Failed;
+                                        if entry.summary.trim().is_empty() {
+                                            entry.summary = "Interrupted by restart".to_owned();
+                                        }
+                                    }
+                                }
+                                collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
                                 changed = true;
-                                let has_visible = !markdown.trim().is_empty()
-                                    || !work_log.is_empty()
-                                    || thinking
-                                        .as_ref()
-                                        .is_some_and(|tb| !tb.text.trim().is_empty());
-                                return has_visible;
-                            }
-                            if let TimelineItem::ApprovalCard { id, resolution, .. } = item
+                            } else if let TimelineItem::ApprovalCard { id, resolution, .. } = item
                                 && resolution.is_none()
                                 && (id.starts_with("local-hitl-") || id.starts_with("room-hitl-"))
                             {
+                                interrupted_tids.insert(tid.clone());
                                 *resolution = Some(ApprovalDecision::Deny);
                                 changed = true;
-                                return true;
-                            }
-                            if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                            } else if let TimelineItem::AskUserCard { id, submitted, .. } = item
                                 && !*submitted
                                 && (id.starts_with("local-hitl-") || id.starts_with("room-hitl-"))
                             {
+                                interrupted_tids.insert(tid.clone());
                                 *submitted = true;
                                 changed = true;
-                                return true;
                             }
-                            true
-                        });
+                        }
                         if changed {
                             let _ = db.replace_thread_timeline(tid, items);
                         }
                     }
                     for thread in &mut loaded.threads {
-                        if thread.status.is_active_work() {
+                        if thread.status.is_active_work() || interrupted_tids.contains(&thread.id) {
                             thread.status = SessionStatus::Idle;
+                            thread.resume_pending = true;
                             let _ = db.upsert_thread(thread);
                         }
                     }
@@ -492,6 +497,8 @@ impl DesktopStore {
             provider_search_query: String::new(),
             workspace_files: Vec::new(),
             workspace_files_source: None,
+            session_touched_files: Vec::new(),
+            session_touched_files_source: None,
             file_tree_search: String::new(),
             file_tree_search_mode: FileTreeSearchMode::Name,
             file_tree_expanded_dirs: std::collections::HashSet::new(),
@@ -556,6 +563,7 @@ impl DesktopStore {
             mission_steer_input: None,
             children: Default::default(),
             local_sessions: HashMap::new(),
+            last_streaming_persist_at: HashMap::new(),
             local_approvals: HashMap::new(),
             local_session_status: HashMap::new(),
             thread_context_breakdown: HashMap::new(),
@@ -593,6 +601,8 @@ impl DesktopStore {
             editing_provider_id: None,
             provider_modal_test_result: None,
             provider_modal_testing: false,
+            provider_probe_revision: 0,
+            provider_key_origin: None,
             credential_scan_modal_open: false,
             delete_confirm_modal: None,
             add_provider_template: 0,
@@ -658,6 +668,7 @@ impl DesktopStore {
             store.reconcile_phantom_legacy_worktrees();
             store.refresh_persisted_thread_context_limits();
             store.reconcile_all_persisted_threads_from_runtime();
+            store.prune_empty_settled_assistant_placeholders();
         }
         store.restore_lazy_web_tabs_from_db();
         store.restore_live_views_from_db();

@@ -46,6 +46,7 @@ fn project_schedule_item(task: &ScheduledTask) -> RemoteScheduleItem {
         ScheduleWorkMode::Act => "act",
         ScheduleWorkMode::Plan => "plan",
         ScheduleWorkMode::Auto => "auto",
+        ScheduleWorkMode::FullAccess => "full_access",
     };
     RemoteScheduleItem {
         id: task.id.clone(),
@@ -197,6 +198,7 @@ fn parse_schedule_work_mode(raw: Option<&str>) -> ScheduleWorkMode {
     match raw.unwrap_or("act").trim().to_ascii_lowercase().as_str() {
         "plan" => ScheduleWorkMode::Plan,
         "auto" => ScheduleWorkMode::Auto,
+        "full_access" | "full-access" | "fullaccess" | "yolo" => ScheduleWorkMode::FullAccess,
         _ => ScheduleWorkMode::Act,
     }
 }

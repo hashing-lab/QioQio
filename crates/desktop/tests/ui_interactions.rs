@@ -3210,23 +3210,24 @@ fn launch_real_font_shell(
     });
     let app_state = cx.update(|cx| cx.new(|_| AppState::new(store)));
     let app_for_win = app_state.clone();
-    let (handle, shell) = cx
-        .update(|cx| {
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: viewport,
-            };
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: false,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
-            )
-        })
+    let open_task = cx.update(|cx| {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: viewport,
+        };
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: false,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
+        )
+    });
+    cx.run_until_parked();
+    let (handle, shell) = futures::executor::block_on(open_task)
         .expect("open real-font headless DesktopShell window");
     cx.update_window(handle, |_, window, cx| {
         use gpui_kit::test::TestWindowExt as _;
@@ -6462,7 +6463,9 @@ fn ui_quick_search_wheel_isolates_background_timeline(cx: &mut TestAppContext) {
         ui.click(cx, "tl-scroll-bottom");
     }
     let bottom_y = ui.bounds(cx, marker.clone()).top();
-    ui.scroll(cx, marker.clone(), 55.0);
+    let wheel_x = f32::from(ui.bounds(cx, marker.clone()).center().x);
+    let wheel_y = f32::from(ui.bounds(cx, marker.clone()).bottom()).max(180.0);
+    ui.scroll_at(cx, wheel_x, wheel_y, 55.0);
     let unchanged_y = ui.bounds(cx, marker.clone()).top();
     assert!(unchanged_y > bottom_y, "fixture must leave timeline bottom");
     ui.click(cx, "sb-search-toggle");
@@ -6868,6 +6871,15 @@ fn ui_thread_batch_archive_and_delete_from_sidebar_shift_selection(cx: &mut Test
     ui.assert_visible(cx, "thread-action-dialog");
     ui.press(cx, "enter");
     assert_eq!(is_archived(cx, primary), Some(true));
+    assert_eq!(is_archived(cx, secondary), Some(true));
+    if !ui.exists(cx, "thread-action-dialog") {
+        // gpui-component 1.2+ auto-focuses the safe Close/Cancel control on open so Enter
+        // safely dismisses without deleting; re-open to verify Escape also preserves selection.
+        ui.assert_visible(cx, "wb-multi-selected-archived-th-daemon-ws");
+        mouse(cx, archived_first, MouseButton::Right, false);
+        ui.click(cx, bulk_delete);
+        ui.assert_visible(cx, "thread-action-dialog");
+    }
     ui.press(cx, "escape");
     ui.assert_absent(cx, "thread-action-dialog");
     assert_eq!(is_archived(cx, secondary), Some(true));
@@ -8753,7 +8765,9 @@ fn ui_composer_suggestion_wheel_does_not_scroll_the_conversation(cx: &mut TestAp
         ui.click(cx, "tl-scroll-bottom");
     }
     let bottom = ui.bounds(cx, marker.clone()).top();
-    ui.scroll(cx, marker.clone(), 80.);
+    let wheel_x = f32::from(ui.bounds(cx, marker.clone()).center().x);
+    let wheel_y = f32::from(ui.bounds(cx, marker.clone()).bottom()).max(180.0);
+    ui.scroll_at(cx, wheel_x, wheel_y, 80.);
     assert!(ui.bounds(cx, marker.clone()).top() > bottom);
     ui.store_update(cx, |s| {
         s.workspace_files = (0..24).map(|n| format!("fixture-notes-{n:02}.md")).collect();
@@ -9321,7 +9335,9 @@ fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestA
     let ui = UiDriver::launch_empty_thread(cx);
     let tid = ui.store_read(cx, |s| s.active_thread_id.clone().unwrap());
 
-    // 1. Native running turn + non-empty draft: shows `打断发送` + `纠偏` + `排队`
+    // 1. Native running turn + non-empty draft: composer keeps its stable circular send button
+    //    (no toolbar button swap); submitting queues the follow-up into `cmp-queue-tray`, where
+    //    both `纠偏` (`q-steer-*`) and `打断发送` (`q-send-*`) live cleanly.
     ui.store_update(cx, |s| {
         s.set_language(LanguagePreference::ZhCn);
         s.disable_auto_acp_probe = true;
@@ -9334,11 +9350,46 @@ fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestA
     ui.render(cx);
     ui.click(cx, "cmp-textarea-wrap");
     ui.input(cx, "直接改用新方案");
-    ui.assert_visible(cx, "cmp-interrupt-send-btn");
-    ui.assert_visible(cx, "cmp-steer-btn");
-    ui.assert_visible(cx, "cmp-queue-btn");
+    ui.assert_visible(cx, "cmp-stop-circle");
+    ui.assert_visible(cx, "cmp-send-circle");
+    ui.assert_absent(cx, "cmp-interrupt-send-btn");
+    ui.assert_absent(cx, "cmp-steer-btn");
+    ui.assert_absent(cx, "cmp-queue-btn");
 
-    // 2. CodeBuddy ACP running turn + non-empty draft: shows `打断发送` + `排队`, hides Native-only `纠偏`
+    ui.click(cx, "cmp-send-circle");
+    ui.assert_visible(cx, "cmp-queue-tray");
+    let qid = ui.store_read(cx, |s| s.active_queued().first().expect("queued item").id.clone());
+    let steer_id = ElementId::Name(format!("q-steer-{qid}").into());
+    let send_id = ElementId::Name(format!("q-send-{qid}").into());
+    let rm_id = ElementId::Name(format!("q-rm-{qid}").into());
+    ui.assert_visible(cx, steer_id.clone());
+    ui.assert_visible(cx, send_id.clone());
+    ui.assert_visible(cx, rm_id.clone());
+
+    // Queue a second item and exercise `q-steer-*` on Native runtime:
+    // 1) Without an active backing subprocess (`use_in_memory_db = false`), failed delivery safely restores the item;
+    // 2) With an active deliverable session (`use_in_memory_db = true`), Steer consumes only the steered item.
+    ui.click(cx, "cmp-textarea-wrap");
+    ui.input(cx, "顺便跳过旧分支");
+    ui.click(cx, "cmp-send-circle");
+    let steer_qid = ui.store_read(cx, |s| s.active_queued().last().expect("second queued").id.clone());
+    let steer_second_id = ElementId::Name(format!("q-steer-{steer_qid}").into());
+    ui.assert_visible(cx, steer_second_id.clone());
+    ui.click(cx, steer_second_id.clone());
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_queued().len()),
+        2,
+        "Undeliverable steer must restore the queued item intact"
+    );
+    ui.store_update(cx, |s| s.config.use_in_memory_db = true);
+    ui.click(cx, steer_second_id);
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_queued().len()),
+        1,
+        "Steer must consume only the steered item from the queue"
+    );
+
+    // 2. CodeBuddy ACP running turn: queue row keeps `打断发送` (`q-send-*`), hides Native-only `纠偏` (`q-steer-*`)
     ui.store_update(cx, |s| {
         s.active_agent_backend = AgentBackend::AcpCodeBuddy;
         if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
@@ -9377,12 +9428,12 @@ fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestA
         );
     });
     ui.render(cx);
-    ui.assert_visible(cx, "cmp-interrupt-send-btn");
-    ui.assert_absent(cx, "cmp-steer-btn");
-    ui.assert_visible(cx, "cmp-queue-btn");
+    ui.assert_visible(cx, send_id.clone());
+    ui.assert_absent(cx, steer_id);
 
-    // 3. Clicking `打断发送` immediately interrupts active turn and dispatches the new message
-    ui.click(cx, "cmp-interrupt-send-btn");
+    // 3. Clicking `打断发送` in the queue tray immediately interrupts active turn and dispatches the message
+    ui.click(cx, send_id);
+    ui.assert_absent(cx, "cmp-queue-tray");
     let has_new_user_msg = ui.store_read(cx, |s| {
         s.timelines.get(&tid).is_some_and(|items| {
             items.iter().any(|item| {
@@ -9392,7 +9443,7 @@ fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestA
     });
     assert!(
         has_new_user_msg,
-        "Interrupt & Send must dispatch the new user message immediately"
+        "Queue tray Interrupt & Send must dispatch the queued user message immediately"
     );
 
     // 4. Context Ring reflects CodeBuddy's live `ContextUsage` + exposes `300K / 600K / 960K` tier switch
@@ -9653,4 +9704,259 @@ fn settings_skills_and_mcp_add_import_and_inspector_flows(cx: &mut TestAppContex
     // Clean up trust ledger entry for temp workspace so no residue remains in user home.
     let qhome = qioqio_profiles::capabilities::resolve_qioqio_home();
     let _ = qioqio_profiles::capabilities::revoke_project_mcp_trust(&qhome, &ws_path);
+}
+
+#[gpui_kit::test]
+fn ui_markdown_katakana_inline_code_wrap_does_not_panic_across_widths(cx: &mut TestAppContext) {
+    // Regression for gpui-base 0.11.0 inline_flow.rs hanging_len UTF-8 char-boundary panic (#4306)
+    // triggered by th-0bf19584 CVE-2026-136270 output mixing inline code spans and Japanese katakana `ン`.
+    let reply = "\
+`OUTPUT_CHARSET` 未在 `AT_SECURE` 启动时剥除：非 ASCII 兼容字符集（`ISO-2022-JP`）的 `iconv` 转换会把片假名 `ン`（U+30F3）转成字节 `0x25 0x73`（即 `%s`），注入到 gettext 翻译（如 `無効なオプション`）后被当 `fprintf` 格式串解析。\n\n\
+`%n` (`ヮ` in Japanese) determines write access. `ン` (`%s`) is common in Japanese text (`無効なオプション -- '%c'`).\n\n\
+| Char | Byte | ASCII | Format |\n\
+| --- | --- | --- | --- |\n\
+| U+30EE ヮ | `0x6e` | `n` | `%n` |\n\
+| U+30F3 ン | `0x73` | `s` | `%s` |\n";
+
+    for width in [840.0_f32, 920.0, 1000.0, 1080.0, 1180.0, 1280.0] {
+        let ui = UiDriver::launch_with_size(cx, size(px(width), px(720.0)));
+        let (_u, _turn) = ui.seed_completed_turn(cx, "复现 CVE-2026-136270 无効なオプション", reply);
+        ui.render(cx);
+    }
+}
+
+#[gpui_kit::test]
+fn ui_full_access_mode_picker_and_approval_bypass_button(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{ApprovalDecision, ApprovalTier, TimelineItem, WorkMode};
+
+    let ui = UiDriver::launch_empty_thread(cx);
+    ui.store_update(cx, |s| {
+        s.set_language(LanguagePreference::ZhCn);
+        s.set_active_work_mode(WorkMode::Auto);
+    });
+    assert_eq!(ui.store_read(cx, |s| s.active_thread().unwrap().work_mode), WorkMode::Auto);
+    assert_eq!(
+        WorkMode::Auto.label_for(qioqio_desktop::i18n::Locale::ZhCn),
+        "自动"
+    );
+    assert_eq!(
+        WorkMode::FullAccess.label_for(qioqio_desktop::i18n::Locale::ZhCn),
+        "完全访问"
+    );
+
+    // 1. Composer mode picker exposes both Auto ("自动") and FullAccess ("完全访问").
+    ui.click(cx, "cmp-mode-btn");
+    ui.assert_visible(cx, "pop-mode-Auto");
+    ui.assert_visible(cx, "pop-mode-FullAccess");
+    ui.click(cx, "pop-mode-FullAccess");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().work_mode),
+        WorkMode::FullAccess
+    );
+
+    // 2. Switch back to Auto, inject a pending HighRisk approval card, and click "完全免审批".
+    ui.store_update(cx, |s| {
+        s.set_active_work_mode(WorkMode::Auto);
+        let tid = s.active_thread_id.clone().expect("active thread");
+        s.timelines.entry(tid).or_default().push(TimelineItem::ApprovalCard {
+            id: "appr-hr-full-access".to_owned(),
+            tier: ApprovalTier::HighRisk,
+            tool_name: "bash_pty".to_owned(),
+            target: "docker exec debian-vuln sh -c 'rm -rf /tmp/s5poc'".to_owned(),
+            preview: String::new(),
+            reason: "High-risk action: command in tool 'bash_pty' matched denied_commands policy — confirm before running".to_owned(),
+            resolution: None,
+            participant: None,
+        });
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "appr-deny-appr-hr-full-access");
+    ui.assert_visible(cx, "appr-full-access-appr-hr-full-access");
+    ui.assert_visible(cx, "appr-once-appr-hr-full-access");
+
+    ui.click(cx, "appr-full-access-appr-hr-full-access");
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().work_mode),
+        WorkMode::FullAccess,
+        "clicking 完全免审批 must switch the active thread to FullAccess"
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.config.default_work_mode),
+        WorkMode::Auto,
+        "per-card 完全免审批 must keep global default_work_mode unchanged"
+    );
+    let resolved = ui.store_read(cx, |s| {
+        s.active_timeline().iter().find_map(|item| match item {
+            TimelineItem::ApprovalCard { id, resolution, .. } if id == "appr-hr-full-access" => {
+                *resolution
+            }
+            _ => None,
+        })
+    });
+    assert_eq!(resolved, Some(ApprovalDecision::AllowFullAccess));
+}
+
+#[gpui_kit::test]
+fn ui_wide_markdown_table_scrollbar_and_interrupted_task_resume_flow(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{SessionStatus, WorkMode};
+
+    let wide_table_reply = "\
+## 一、进 payload 的最终参数\n\n\
+| # | 参数 | 严格说是\"地址\"吗 | 归属 | 求解方法 | 本机状态 |\n\
+|---|---|---|---|---|---|\n\
+| 1 | `INNER_GADGET` 低16位 | ✅ libc 内 gadget 地址 | libc | ROPgadget 过滤 `add [rdi+0x1a],edi; pop rbx; pop r12; pop rbp; ret` 同型指令，**限定在 getopt 返回地址所在同一 64KiB 页** | 待扫 |\n\
+| 2 | `SU_EXECVP_PATH` 低16位 | ✅ su 内代码地址 | su(PIE) | 反汇编找 getopt 调用点之后“组装 argv+optind→execvp”的路径入口；**本机 call 站点已定位：`0x3b25 call execvp@plt`** | ✅ 半解 |\n";
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1100.0), px(720.0)));
+    ui.store_update(cx, |s| {
+        s.create_thread(None, Some("Wide table test".to_owned()));
+    });
+    let (_u, _turn) = ui.seed_completed_turn(cx, "列出 payload 最终参数", wide_table_reply);
+    ui.render(cx);
+
+    // 1. Wide table renders horizontal scrollbar bar alongside Copy table button.
+    ui.assert_visible(cx, "table-hscroll-bar");
+    let hbar = ui.bounds(cx, "table-hscroll-bar");
+    assert!(
+        f32::from(hbar.size.width) > 200.0 && f32::from(hbar.size.height) >= 16.0,
+        "table horizontal scrollbar track must have clickable width & height: {hbar:?}"
+    );
+
+    // 2. Settings -> General exposes the auto-resume toggle and persists updates.
+    ui.navigate_rail(cx, PrimaryMode::Settings);
+    ui.scroll_settings_into_view(cx, "set-view-auto-resume", 100.0, 640.0);
+    ui.assert_visible(cx, "set-view-auto-resume");
+    assert!(!ui.store_read(cx, |s| s.config.auto_resume_interrupted_tasks));
+    ui.click(cx, "set-view-auto-resume");
+    assert!(ui.store_read(cx, |s| s.config.auto_resume_interrupted_tasks));
+    ui.navigate_rail(cx, PrimaryMode::Workspace);
+
+    // 3. Interrupted thread shows both sidebar resume dot and inline recovery card with FullAccess resume.
+    let tid = ui.store_read(cx, |s| s.active_thread_id.clone().expect("active thread"));
+    ui.store_update(cx, |s| {
+        if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+            t.resume_pending = true;
+            t.status = SessionStatus::Idle;
+            t.work_mode = WorkMode::Auto;
+        }
+    });
+    ui.render(cx);
+    ui.assert_visible(
+        cx,
+        ElementId::Name(format!("interrupted-resume-card-{tid}").into()),
+    );
+    ui.assert_visible(cx, ElementId::Name(format!("resume-task-btn-{tid}").into()));
+    ui.assert_visible(
+        cx,
+        ElementId::Name(format!("resume-task-full-access-btn-{tid}").into()),
+    );
+    ui.assert_visible(
+        cx,
+        ElementId::Name(format!("dismiss-resume-btn-{tid}").into()),
+    );
+
+    // Click "免审批续跑" -> clears resume_pending and upgrades thread to FullAccess.
+    ui.click(
+        cx,
+        ElementId::Name(format!("resume-task-full-access-btn-{tid}").into()),
+    );
+    assert!(
+        !ui.store_read(cx, |s| s.active_thread().unwrap().resume_pending),
+        "clicking resume must clear resume_pending"
+    );
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread().unwrap().work_mode),
+        WorkMode::FullAccess,
+        "clicking 免审批续跑 must switch thread to FullAccess"
+    );
+}
+
+#[gpui_kit::test]
+fn ui_file_tree_session_touched_fallback_and_move_thread_to_project(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::{NO_PROJECT_ID, Project, RightDockTab};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("cve-reproduce");
+    std::fs::create_dir_all(proj_dir.join("autopwn")).unwrap();
+    let py_file = proj_dir.join("autopwn").join("autopwn.py");
+    std::fs::write(&py_file, "print('exploit ok')\n").unwrap();
+    let canon_py = py_file.canonicalize().unwrap().to_string_lossy().into_owned();
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1200.0), px(760.0)));
+    let tid = ui.store_update(cx, |s| {
+        s.ensure_no_project_sentinel();
+        s.projects.push(Project {
+            id: "proj-cve".into(),
+            name: "cve-reproduce".into(),
+            root_path: proj_dir.to_string_lossy().into_owned(),
+            default_branch: "main".into(),
+            git_remote: String::new(),
+            collapsed: false,
+            module_overrides: Default::default(),
+            module_option_overrides: Default::default(),
+            remote_host_id: None,
+        });
+        let tid = s.create_thread(Some(NO_PROJECT_ID.to_owned()), Some("CVE".to_owned()));
+        s.workspace_files.clear();
+        s.workspace_files_source = Some((tid.clone(), tmp.path().join("empty-scratch")));
+        s.session_touched_files = vec![canon_py.clone()];
+        s.session_touched_files_source = Some(tid.clone());
+        s.file_tree_expanded_dirs.insert("session-root::proj::proj-cve".into());
+        s.file_tree_expanded_dirs.insert("session-root::proj::proj-cve/autopwn".into());
+        s.right_dock_open = true;
+        s.right_dock_tab = RightDockTab::Files;
+        s.file_tree_preview_path = None;
+        tid
+    });
+    ui.render(cx);
+
+    // 1. No-project empty workspace falls back cleanly to session-touched external files + 1-click bind
+    ui.assert_visible(cx, "ft-session-files-bar");
+    ui.assert_visible(cx, "ft-bind-suggested-project");
+    ui.assert_visible(cx, "ft-file-0");
+
+    // 2. Clicking the touched external file previews its real contents on disk
+    ui.click(cx, "ft-file-0");
+    assert_eq!(
+        ui.store_read(cx, |s| s.file_tree_preview_path.clone()).as_deref(),
+        Some(canon_py.as_str())
+    );
+    assert!(
+        ui.store_read(cx, |s| s.file_tree_preview_content.clone())
+            .as_deref()
+            .is_some_and(|c| c.contains("exploit ok")),
+        "clicking a session-touched external file must load its real file content"
+    );
+
+    // Return to Files tree and click 1-click "Move to cve-reproduce"
+    ui.store_update(cx, |s| {
+        s.right_dock_tab = RightDockTab::Files;
+        s.file_tree_preview_path = None;
+    });
+    ui.render(cx);
+    ui.click(cx, "ft-bind-suggested-project");
+    assert_eq!(
+        ui.store_read(cx, |s| {
+            s.threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.project_id.clone())
+        })
+        .as_deref(),
+        Some("proj-cve"),
+        "1-click bind must reassign the thread to the matched project"
+    );
+
+    // 3. Reassigning back to No Project via state API succeeds and persists cleanly
+    assert!(ui.store_update(cx, |s| s.move_thread_to_project(&tid, NO_PROJECT_ID)));
+    assert_eq!(
+        ui.store_read(cx, |s| {
+            s.threads
+                .iter()
+                .find(|t| t.id == tid)
+                .map(|t| t.project_id.clone())
+        })
+        .as_deref(),
+        Some(NO_PROJECT_ID)
+    );
 }

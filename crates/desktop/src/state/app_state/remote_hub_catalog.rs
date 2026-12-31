@@ -57,6 +57,7 @@ pub(super) fn parse_work_mode_input(raw: &str) -> DaemonResult<WorkMode> {
         "act" => Ok(WorkMode::Act),
         "plan" => Ok(WorkMode::Plan),
         "auto" => Ok(WorkMode::Auto),
+        "full_access" | "full-access" | "fullaccess" | "yolo" => Ok(WorkMode::FullAccess),
         other => Err(DaemonError::InvalidTarget(format!(
             "unsupported work_mode '{other}'"
         ))),

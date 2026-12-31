@@ -89,23 +89,24 @@ impl HeadlessHarness {
 
         let app_state = cx.update(|cx| cx.new(|_| AppState::new(store)));
         let app_for_win = app_state.clone();
-        let (handle, shell) = cx
-            .update(|cx| {
-                let bounds = Bounds {
-                    origin: Point::default(),
-                    size: viewport,
-                };
-                gpui_kit::open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        focus: false,
-                        show: false,
-                        ..Default::default()
-                    },
-                    cx,
-                    move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
-                )
-            })
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds {
+                origin: Point::default(),
+                size: viewport,
+            };
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| DesktopShell::new(app_for_win, window, cx)),
+            )
+        });
+        cx.run_until_parked();
+        let (handle, shell) = futures::executor::block_on(open_task)
             .expect("open offscreen DesktopShell window");
 
         let mut harness = Self {
@@ -973,7 +974,7 @@ fn capture_headless_showcase_screenshots() {
         let follow_up = "补充一个回归测试，等当前任务完成后执行。";
         h.type_composer_text(follow_up);
         h.capture_png(&out_dir.join("midnight_follow_up.png"));
-        h.click("cmp-queue-btn");
+        h.click("cmp-send-circle");
         h.update_store(|store| {
             assert!(store.active_thread().unwrap().status.is_active_work());
             assert_eq!(store.active_queued().len(), queued_before + 1);
@@ -4256,23 +4257,24 @@ fn capture_control_matrix(theme: ThemePreference, _theme_title: &'static str, ou
         apply_desktop_theme(theme, cx);
     });
     let viewport = size(px(1180.0), px(760.0));
-    let handle: AnyWindowHandle = cx
-        .update(|cx| {
-            let bounds = Bounds {
-                origin: Point::default(),
-                size: viewport,
-            };
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    focus: true,
-                    show: false,
-                    ..Default::default()
-                },
-                cx,
-                move |_, cx| cx.new(|_| ControlMatrixView { palette: DesktopPalette::for_mode(theme) }),
-            )
-        })
+    let open_task = cx.update(|cx| {
+        let bounds = Bounds {
+            origin: Point::default(),
+            size: viewport,
+        };
+        gpui_kit::open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                focus: true,
+                show: false,
+                ..Default::default()
+            },
+            cx,
+            move |_, cx| cx.new(|_| ControlMatrixView { palette: DesktopPalette::for_mode(theme) }),
+        )
+    });
+    cx.run_until_parked();
+    let handle: AnyWindowHandle = futures::executor::block_on(open_task)
         .expect("open offscreen ControlMatrixView window")
         .0;
 
@@ -4997,7 +4999,7 @@ fn capture_all_settings_audit_shots() {
         EnvCheckReport, EnvCheckSeverity, EnvFixAction,
     };
     use qioqio_desktop::state::{
-        DeleteConfirmTarget, IntegrationsTab, McpAddTab, ProviderModalTab, ResourcesTab,
+        DeleteConfirmTarget, IntegrationsTab, McpAddTab, ResourcesTab,
         SkillAddTab,
     };
     use qioqio_profiles::capabilities::{
@@ -5652,10 +5654,8 @@ fn capture_all_settings_audit_shots() {
 
     h.update_store(|s| {
         s.credential_scan_modal_open = false;
-        s.add_provider_open = true;
-        s.editing_provider_id = None;
-        s.provider_modal_tab = ProviderModalTab::ApiKey;
     });
+    h.click("res-prov-add-toggle");
     h.park_pointer();
     h.capture_png(&out_dir.join("02f_modal_provider_add_apikey.png"));
 
@@ -5668,10 +5668,9 @@ fn capture_all_settings_audit_shots() {
     h.park_pointer();
     h.capture_png(&out_dir.join("02h_modal_provider_add_oauth.png"));
 
-    h.update_store(|s| {
-        s.editing_provider_id = Some("anthropic".into());
-        s.provider_modal_tab = ProviderModalTab::ApiKey;
-    });
+    h.click("add-prov-cancel");
+    h.click("res-prov-edit-anthropic");
+    h.park_pointer();
     h.capture_png(&out_dir.join("02i_modal_provider_edit.png"));
 
     h.update_store(|s| {
@@ -5927,4 +5926,248 @@ fn capture_all_settings_audit_shots() {
     h_light.assert_contained_in("cred-modal-rescan", "cred-scan-modal", "13h light 18px");
     h_light.assert_contained_in("cred-modal-close-x", "cred-scan-modal", "13h light 18px");
     h_light.capture_png(&out_dir.join("13h_classic_light_credential_scan_18px.png"));
+}
+
+#[test]
+#[ignore]
+fn capture_ask_card_review() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-ask-card-review".to_owned()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let viewport = gpui_kit::size(px(1200.0), px(820.0));
+    let seed_ask = |store: &mut DesktopStore, selected: &[&str]| {
+        store.toasts.clear();
+        store.right_dock_open = false;
+        let Some(tid) = store.active_thread_id.clone() else {
+            return;
+        };
+        let tl = store.timelines.entry(tid).or_default();
+        tl.retain(|it| !matches!(it, TimelineItem::AskUserCard { .. } | TimelineItem::ApprovalCard { .. }));
+        tl.push(TimelineItem::AskUserCard {
+            id: "ask-review-1".into(),
+            question: "宿主机已确认中招（glibc 2.44+r50 未含修复）。接下来怎么处理？可多选。".into(),
+            options: vec![
+                qioqio_desktop::domain::QuestionOption {
+                    id: "opt-1".into(),
+                    label: "完整复现 root shell（我用 sudo 装 setuid victim → 以普通用户攻击 → 验证 uid=0 → 立即清理恢复原状）".into(),
+                    description: String::new(),
+                },
+                qioqio_desktop::domain::QuestionOption {
+                    id: "opt-2".into(),
+                    label: "顺便探测宿主机堆复用前提（越界读已在漏堆字节，跑 UTF-7 marker 扫描评估 Wakefield 完整链可行性）".into(),
+                    description: String::new(),
+                },
+                qioqio_desktop::domain::QuestionOption {
+                    id: "opt-3".into(),
+                    label: "不复现了，直接给我修复方案（升级 glibc / 临时缓解措施）".into(),
+                    description: String::new(),
+                },
+            ],
+            selected_ids: selected.iter().map(|s| (*s).to_owned()).collect(),
+            multi_select: true,
+            custom_note: String::new(),
+            submitted: false,
+            participant: None,
+        });
+    };
+
+    for (name, theme, selected) in [
+        ("ask_light_idle.png", ThemePreference::Light, &[][..]),
+        ("ask_light_selected.png", ThemePreference::Light, &["opt-1"][..]),
+        ("ask_cream_selected.png", ThemePreference::QioQioCream, &["opt-1", "opt-2"][..]),
+        ("ask_midnight_selected.png", ThemePreference::QioQioMidnight, &["opt-1"][..]),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| seed_ask(s, selected));
+        h.park_pointer();
+        h.capture_png(&out_dir.join(name));
+    }
+}
+
+#[test]
+#[ignore]
+fn capture_composer_queue_review() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-queue-review".to_owned()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let viewport = gpui_kit::size(px(1200.0), px(820.0));
+
+    for (prefix, theme) in [
+        ("queue_light", ThemePreference::Light),
+        ("queue_cream", ThemePreference::QioQioCream),
+        ("queue_midnight", ThemePreference::QioQioMidnight),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.toasts.clear();
+            s.right_dock_open = false;
+            s.active_agent_backend = qioqio_desktop::infra::service::AgentBackend::Native;
+            if let Some(tid) = s.active_thread_id.clone() {
+                if let Some(t) = s.threads.iter_mut().find(|t| t.id == tid) {
+                    t.status = qioqio_desktop::domain::SessionStatus::Streaming;
+                    t.agent_backend = qioqio_desktop::infra::service::AgentBackend::Native;
+                    t.work_mode = qioqio_desktop::domain::WorkMode::FullAccess;
+                }
+                s.queued_messages.insert(
+                    tid,
+                    vec![
+                        qioqio_desktop::domain::QueuedMessage {
+                            id: "q-demo-1".into(),
+                            text: "优先检查 glibc 2.44 的 iconv 路径，跳过旧版 CentOS".into(),
+                            created_at: "11:30".into(),
+                            chips: Vec::new(),
+                            schedule_id: None,
+                            schedule_run_id: None,
+                            work_mode_override: None,
+                        },
+                        qioqio_desktop::domain::QueuedMessage {
+                            id: "q-demo-2".into(),
+                            text: "最后汇总成一张精简表格".into(),
+                            created_at: "11:31".into(),
+                            chips: Vec::new(),
+                            schedule_id: None,
+                            schedule_run_id: None,
+                            work_mode_override: None,
+                        },
+                    ],
+                );
+            }
+        });
+        h.type_composer_text("继续补充一个边界检查");
+        h.park_pointer();
+        h.capture_png(&out_dir.join(format!("{prefix}.png")));
+    }
+}
+
+#[test]
+#[ignore]
+fn capture_session_files_review() {
+    let out_dir = PathBuf::from(
+        std::env::var("QIOQIO_HEADLESS_SHOT_DIR")
+            .unwrap_or_else(|_| "/tmp/qioqio-session-files-review".to_owned()),
+    );
+    std::fs::create_dir_all(&out_dir).expect("create shot dir");
+    let tmp = tempfile::tempdir().unwrap();
+    let proj_dir = tmp.path().join("cve-reproduce");
+    std::fs::create_dir_all(proj_dir.join("autopwn")).unwrap();
+    std::fs::create_dir_all(proj_dir.join("lab")).unwrap();
+    let f1 = proj_dir.join("autopwn").join("autopwn.py");
+    let f2 = proj_dir.join("autopwn").join("prober.sh");
+    let f3 = proj_dir.join("autopwn").join("README.md");
+    let f4 = proj_dir.join("lab").join("dcigettext_241.c");
+    for f in [&f1, &f2, &f3, &f4] {
+        std::fs::write(f, "// sample\n").unwrap();
+    }
+    let touched: Vec<String> = [&f1, &f2, &f3, &f4]
+        .iter()
+        .map(|p| p.canonicalize().unwrap().to_string_lossy().into_owned())
+        .chain(std::iter::once("/tmp/probe.log".to_owned()))
+        .collect();
+
+    let viewport = gpui_kit::size(px(1200.0), px(820.0));
+    for (name, theme) in [
+        ("session_files_light.png", ThemePreference::Light),
+        ("session_files_cream.png", ThemePreference::QioQioCream),
+        ("session_files_midnight.png", ThemePreference::QioQioMidnight),
+    ] {
+        let mut h = HeadlessHarness::launch(viewport, theme, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.toasts.clear();
+            s.ensure_no_project_sentinel();
+            s.projects.push(qioqio_desktop::domain::Project {
+                id: "proj-cve".into(),
+                name: "cve-reproduce".into(),
+                root_path: proj_dir.to_string_lossy().into_owned(),
+                default_branch: "main".into(),
+                git_remote: String::new(),
+                collapsed: false,
+                module_overrides: Default::default(),
+                module_option_overrides: Default::default(),
+                remote_host_id: None,
+            });
+            let tid = s.create_thread(
+                Some(qioqio_desktop::domain::NO_PROJECT_ID.to_owned()),
+                Some("CVE".into()),
+            );
+            s.workspace_files.clear();
+            s.workspace_files_source = Some((tid.clone(), tmp.path().join("empty-scratch")));
+            s.session_touched_files = touched.clone();
+            s.session_touched_files_source = Some(tid);
+            s.file_tree_expanded_dirs.insert("session-root::proj::proj-cve".into());
+            s.file_tree_expanded_dirs.insert("session-root::proj::proj-cve/autopwn".into());
+            s.right_dock_open = true;
+            s.right_dock_tab = qioqio_desktop::domain::RightDockTab::Files;
+            s.file_tree_preview_path = None;
+        });
+        h.park_pointer();
+        h.capture_png(&out_dir.join(name));
+    }
+}
+
+#[test]
+#[ignore = "Offscreen provider form review, no requests are sent"]
+fn capture_provider_form_review() {
+    use qioqio_desktop::state::ResourcesTab;
+    let out = std::env::var_os("QIOQIO_HEADLESS_SHOT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("qa-output/provider-review"));
+    std::fs::create_dir_all(&out).unwrap();
+    for (name, theme, language, font, w, h) in [
+        ("light", ThemePreference::Light, LanguagePreference::ZhCn, 16., 1440., 900.),
+        ("cream", ThemePreference::QioQioCream, LanguagePreference::ZhCn, 18., 1440., 900.),
+        ("midnight", ThemePreference::QioQioMidnight, LanguagePreference::EnUs, 20., 1024., 680.),
+        ("night", ThemePreference::Dark, LanguagePreference::ZhCn, 20., 920., 680.),
+    ] {
+        let mut ui = HeadlessHarness::launch(size(px(w), px(h)), theme, PresetId::IdleWorkspace);
+        ui.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(language);
+            s.set_ui_font_size(font);
+            s.primary_mode = PrimaryMode::Settings;
+            s.settings_tab = SettingsTab::ModelProviders;
+            s.resources_tab = ResourcesTab::Providers;
+            s.live_providers.clear();
+            seed_sample_providers(s);
+        });
+        ui.click("res-prov-add-toggle");
+        ui.click("add-prov-tpl-openai");
+        ui.park_pointer();
+        for id in ["add-prov-close-x", "add-prov-test", "add-prov-submit", "add-prov-tpl-openai"] {
+            ui.assert_contained_in(id, "add-prov-panel", name);
+        }
+        ui.assert_contained_in("add-prov-test-notice", "add-prov-panel", name);
+        ui.capture_png(&out.join(format!("provider_{name}_preset.png")));
+        if name == "night" {
+            ui.click("add-prov-submit");
+            ui.assert_contained_in("add-prov-error", "add-prov-panel", name);
+            ui.capture_png(&out.join("provider_night_conflict.png"));
+        }
+        ui.click("add-prov-tpl-custom-provider");
+        ui.click_and_type("add-prov-name", "Team gateway");
+        ui.click_and_type("add-prov-url", "https://models.example.org/v1");
+        for (field, value) in [("add-prov-key", "offline-sample"), ("add-prov-model", "example-chat")] {
+            // Scroll the form until the entire input is above the pinned notice.
+            for _ in 0..8 {
+                let ready = ui.cx.update_window(ui.handle, |_, window, _| {
+                    let input = window.find(field);
+                    let notice = window.find("add-prov-test-notice");
+                    input.visible() && input.bounds().bottom() <= notice.bounds().top()
+                }).unwrap();
+                if ready {
+                    break;
+                }
+                ui.scroll_at(w / 2. - 286., h / 2. + 30., -120.);
+            }
+            ui.click_and_type(field, value);
+        }
+        ui.park_pointer();
+        for id in ["add-prov-key", "add-prov-model", "add-prov-submit"] {
+            ui.assert_contained_in(id, "add-prov-panel", name);
+        }
+        ui.capture_png(&out.join(format!("provider_{name}_custom.png")));
+    }
 }

@@ -1127,4 +1127,10 @@ impl DesktopStore {
         self.config.auto_start_daemon = enabled;
         let _ = self.config.save(&self.config_path);
     }
+
+    /// Persists whether interrupted tasks should automatically resume after Desktop restarts.
+    pub fn set_auto_resume_interrupted_tasks(&mut self, enabled: bool) {
+        self.config.auto_resume_interrupted_tasks = enabled;
+        let _ = self.config.save(&self.config_path);
+    }
 }

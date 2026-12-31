@@ -109,9 +109,16 @@ impl AppState {
                         "act" => Some(WorkMode::Act),
                         "plan" => Some(WorkMode::Plan),
                         "auto" => Some(WorkMode::Auto),
+                        "full_access" | "full-access" | "fullaccess" | "yolo" => {
+                            Some(WorkMode::FullAccess)
+                        }
                         "next" => Some(mode.next()),
                         _ => {
-                            self.store.push_toast(ToastLevel::Warning, "Usage /mode [act|plan|auto|next]", None);
+                            self.store.push_toast(
+                                ToastLevel::Warning,
+                                "Usage /mode [act|plan|auto|full_access|next]",
+                                None,
+                            );
                             None
                         }
                     };
@@ -508,6 +515,90 @@ impl AppState {
         true
     }
 
+    /// Resumes an interrupted thread from its recovered session checkpoint (`events.jsonl` lineage).
+    /// When `full_access` is true, upgrades the thread to `WorkMode::FullAccess` before dispatching.
+    pub fn resume_interrupted_thread(
+        &mut self,
+        thread_id: String,
+        full_access: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if let Some(detail) = self.store.workspace_storage_error.clone() {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Error,
+                crate::i18n::tr(
+                    locale,
+                    "Workspace storage unavailable; cannot resume task",
+                    "工作区存储不可用，无法续跑任务",
+                ),
+                Some(detail),
+            );
+            cx.notify();
+            return false;
+        }
+        if self.store.compaction_in_flight.as_deref() == Some(thread_id.as_str()) {
+            cx.notify();
+            return false;
+        }
+        let already_running = self.store.local_sessions.contains_key(&thread_id)
+            || self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .is_some_and(|t| t.status.is_active_work());
+        if already_running {
+            self.store.dismiss_interrupted_resume(&thread_id);
+            cx.notify();
+            return false;
+        }
+        match self
+            .store
+            .prepare_resume_interrupted_thread(&thread_id, full_access)
+        {
+            Ok(Some(job)) => {
+                let mode_override = full_access.then_some(WorkMode::FullAccess);
+                self.dispatch_turn_job_with_mode(job, mode_override, cx);
+                cx.notify();
+                true
+            }
+            Ok(None) => {
+                cx.notify();
+                false
+            }
+            Err(err) => {
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    crate::i18n::tr(locale, "Could not resume interrupted task", "续跑中断任务失败"),
+                    Some(err),
+                );
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Automatically resumes non-archived threads marked `resume_pending` on startup when
+    /// `config.auto_resume_interrupted_tasks` is enabled.
+    pub fn auto_resume_interrupted_threads_on_startup(&mut self, cx: &mut Context<Self>) -> usize {
+        let pending_tids: Vec<String> = self
+            .store
+            .threads
+            .iter()
+            .filter(|t| !t.archived && t.resume_pending && !t.status.is_active_work())
+            .map(|t| t.id.clone())
+            .collect();
+        let mut resumed = 0usize;
+        for tid in pending_tids {
+            if self.resume_interrupted_thread(tid, false, cx) {
+                resumed += 1;
+            }
+        }
+        resumed
+    }
+
     pub fn send_queued_message_now(&mut self, msg_id: String, cx: &mut Context<Self>) {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
@@ -551,6 +642,54 @@ impl AppState {
             self.store.restore_queued_chips(existing_chips);
             cx.notify();
         }
+    }
+
+    /// Non-destructively injects a queued follow-up message as mid-turn steering into the
+    /// active Native run without cancelling in-flight tools or subagents. Restores the item
+    /// at its original queue position if steering cannot be delivered.
+    pub fn steer_queued_message_now(&mut self, msg_id: String, cx: &mut Context<Self>) -> bool {
+        let Some(tid) = self.store.active_thread_id.clone() else {
+            return false;
+        };
+        if self.store.compaction_in_flight.as_deref() == Some(tid.as_str()) {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "Waiting for context compaction to finish",
+                    "请等待上下文压缩完成后再纠偏",
+                ),
+                None,
+            );
+            cx.notify();
+            return false;
+        }
+        let Some((orig_idx, qm)) = self.store.queued_messages.get_mut(&tid).and_then(|list| {
+            let pos = list.iter().position(|m| m.id == msg_id)?;
+            Some((pos, list.remove(pos)))
+        }) else {
+            return false;
+        };
+        if self
+            .store
+            .queued_messages
+            .get(&tid)
+            .is_some_and(Vec::is_empty)
+        {
+            self.store.queued_messages.remove(&tid);
+        }
+        let chip_header =
+            crate::state::app_state::composer_and_handoff::format_context_chip_header(&qm.chips);
+        let payload = format!("{chip_header}{}", qm.text);
+        if self.steer_active_turn(payload, cx) {
+            return true;
+        }
+        let list = self.store.queued_messages.entry(tid).or_default();
+        let restore_idx = orig_idx.min(list.len());
+        list.insert(restore_idx, qm);
+        cx.notify();
+        false
     }
 
     pub(in crate::state::app_state) fn dispatch_turn_job(
@@ -788,6 +927,7 @@ impl AppState {
                             WorkMode::Plan => "plan",
                             WorkMode::Act => "act",
                             WorkMode::Auto => "auto",
+                            WorkMode::FullAccess => "full_access",
                         }
                         .to_owned(),
                     ));

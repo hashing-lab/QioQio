@@ -12,9 +12,10 @@ use gpui_kit::{
 
 use crate::domain::QueuedMessage;
 use crate::i18n::{Locale, tr};
+use crate::infra::service::AgentBackend;
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
 use super::set_textarea_history_end;
 
@@ -36,9 +37,12 @@ pub(crate) fn merge_restored_prompt(existing_draft: &str, restored_text: &str) -
 /// Renders the refined docked queue tray seated flush above the composer card.
 ///
 /// Each queued message provides:
-/// - **立即发送 / Send now** (`q-send-{id}`): interrupts any active generation quietly and sends
-///   this message immediately (disabled while context compaction is in flight).
-/// - **退回输入框 / Move back to composer** (`q-rm-{id}`): removes the item from the queue and
+/// - **纠偏 / Steer** (`q-steer-{id}`, Native runtime while active): injects the queued message
+///   mid-turn without cancelling the active run or subagents.
+/// - **打断发送 / Interrupt & Send** (or **立即发送 / Send now** when idle) (`q-send-{id}`):
+///   interrupts any active generation quietly and sends this message immediately (disabled while
+///   context compaction is in flight).
+/// - **退回输入框 / Return to composer** (`q-rm-{id}`): removes the item from the queue and
 ///   restores its text + attachments back into the composer textarea rather than silently deleting.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_queue_tray(
@@ -52,11 +56,26 @@ pub(super) fn render_queue_tray(
     cx: &App,
 ) -> impl IntoElement {
     let total = queued.len();
-    let generating = app_state
-        .read(cx)
-        .store
-        .active_thread()
-        .is_some_and(|thread| thread.status.is_active_work());
+    let (generating, supports_mid_run_steer) = {
+        let store = &app_state.read(cx).store;
+        let active = store.active_thread();
+        let generating = active.is_some_and(|thread| thread.status.is_active_work());
+        let backend = active
+            .map(|thread| thread.agent_backend)
+            .unwrap_or(store.active_agent_backend);
+        (generating, backend == AgentBackend::Native)
+    };
+    let steer_btn_label = tr(locale, "Steer", "纠偏");
+    let steer_tip = tr(
+        locale,
+        "Inject steering mid-turn without cancelling active run or subagents (Native runtime)",
+        "向运行中回合无损插入纠偏指令，不中断当前任务与子代理（Native 运行时）",
+    );
+    let send_btn_label = if generating {
+        tr(locale, "Interrupt & Send", "打断发送")
+    } else {
+        tr(locale, "Send now", "立即发送")
+    };
     let send_label = if compacting {
         tr(
             locale,
@@ -67,7 +86,7 @@ pub(super) fn render_queue_tray(
         tr(
             locale,
             "Interrupt current turn and send now",
-            "中断当前生成并立即发送",
+            "立即打断当前运行中的回合，并立刻发出这条消息",
         )
     } else {
         tr(locale, "Send now", "立即发送")
@@ -156,13 +175,19 @@ pub(super) fn render_queue_tray(
                 .pb_1p5()
                 .gap_0p5()
                 .children(queued.into_iter().enumerate().map(|(idx, qm)| {
+                    let qid_steer = qm.id.clone();
                     let qid_send = qm.id.clone();
                     let qid_restore = qm.id.clone();
+                    let st_steer = app_state.clone();
                     let st_send = app_state.clone();
                     let st_restore = app_state.clone();
                     let inp_restore = composer_input.clone();
                     let chip_count = qm.chips.len();
                     let full_text = qm.text.clone();
+                    let can_steer_item = generating
+                        && !compacting
+                        && supports_mid_run_steer
+                        && !full_text.trim().is_empty();
                     let show_full_tooltip = full_text.chars().count() > 64;
                     let display_text = if full_text.trim().is_empty() && chip_count > 0 {
                         tr(locale, "(Attachments only)", "（仅附件）").to_owned()
@@ -257,19 +282,40 @@ pub(super) fn render_queue_tray(
                                     )
                                 }),
                         )
-                        // Icon-only actions. The tooltips and accessibility labels name the effects.
+                        // Compact inline actions: Steer (Native active run), Interrupt & Send / Send now, Return to composer.
                         .child(
                             h_flex()
                                 .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
+                                .when(can_steer_item, |row| {
+                                    row.child(
+                                        action_button(
+                                            ElementId::Name(format!("q-steer-{}", qm.id).into()),
+                                            steer_btn_label,
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .px_2()
+                                        .accessibility_label(steer_tip)
+                                        .tooltip(steer_tip)
+                                        .on_click(move |_, _, cx| {
+                                            st_steer.update(cx, |s, cx| {
+                                                s.steer_queued_message_now(qid_steer.clone(), cx);
+                                            });
+                                        }),
+                                    )
+                                })
                                 .child(
-                                    icon_button(
+                                    action_button(
                                         ElementId::Name(format!("q-send-{}", qm.id).into()),
-                                        LucideIcon::ArrowUp,
+                                        send_btn_label,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
+                                    .px_2()
                                     .disabled(compacting)
                                     .accessibility_label(send_label)
                                     .tooltip(send_label)

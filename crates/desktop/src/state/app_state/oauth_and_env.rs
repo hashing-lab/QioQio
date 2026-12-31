@@ -1,5 +1,15 @@
 use super::*;
 
+impl DesktopStore {
+    /// A result belongs to the exact form draft that started the probe.
+    pub(crate) fn invalidate_provider_probe(&mut self) {
+        self.provider_probe_revision = self.provider_probe_revision.wrapping_add(1);
+        self.provider_modal_testing = false;
+        self.provider_modal_test_result = None;
+        self.add_provider_error = None;
+    }
+}
+
 impl AppState {
     /// Executes a real quota-consuming `ping`/`pong` connectivity & latency test from inside
     /// the Add / Edit Provider modal.
@@ -20,6 +30,8 @@ impl AppState {
         local: bool,
         cx: &mut Context<Self>,
     ) {
+        self.store.invalidate_provider_probe();
+        let revision = self.store.provider_probe_revision;
         self.store.provider_modal_testing = true;
         self.store.provider_modal_test_result = None;
         cx.notify();
@@ -78,6 +90,9 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    if this.store.provider_probe_revision != revision {
+                        return;
+                    }
                     this.store.provider_modal_testing = false;
                     this.store.provider_modal_test_result = Some(res);
                     cx.notify();

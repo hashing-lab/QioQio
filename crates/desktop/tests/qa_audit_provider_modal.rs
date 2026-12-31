@@ -82,34 +82,13 @@ fn qa_prov_modal_submit_empty_inputs_surfaces_error(cx: &mut gpui_kit::TestAppCo
     let qa = QaCase::start("qa_prov_modal_submit_empty_inputs_surfaces_error");
     let ui = launch_en(cx);
     open_modal(&ui, cx);
-    // The name/url inputs are Input entities without registered ids (Testability Gap);
-    // submitting with EMPTY inputs must surface the modal error instead of saving.
-    if ui.exists(cx, "add-prov-submit") {
-        ui.click(cx, "add-prov-submit");
-        ui.render(cx);
-        let error = ui.store_read(cx, |s| s.add_provider_error.clone());
-        let still_open = ui.store_read(cx, |s| s.add_provider_open);
-        assert!(
-            error.is_some() || still_open,
-            "empty submit must surface an error and keep the modal open"
-        );
-        qa_harness::record(
-            "qa_prov_empty_submit_rejected",
-            "NOTE",
-            &format!(
-                "add_provider_error={:?} modal_still_open={still_open}",
-                error.as_ref().map(|e| e.chars().take(60).collect::<String>())
-            ),
-            0,
-        );
-    } else {
-        qa_harness::record(
-            "qa_testability_prov_submit",
-            "NOTE",
-            "add-prov-submit not registered; submit path covered at store level only",
-            0,
-        );
+    ui.click(cx, "add-prov-tpl-custom-provider");
+    ui.render(cx);
+    ui.assert_visible(cx, "add-prov-invalid-url");
+    for id in ["add-prov-submit", "add-prov-test"] {
+        assert_eq!(ui.find(cx, id).disabled(), Some(true));
     }
+    assert!(ui.store_read(cx, |s| s.add_provider_open && !s.add_provider_submitting));
     qa.pass();
 }
 
@@ -127,29 +106,10 @@ fn qa_prov_modal_template_chips_render(cx: &mut gpui_kit::TestAppContext) {
         "add-prov-tpl-openrouter",
         "add-prov-tpl-moonshot",
         "add-prov-tpl-minimax",
-        "add-prov-tpl-local-ollama",
         "add-prov-tpl-custom-provider",
     ];
-    let mut registered = 0;
     for id in known {
-        if ui.exists(cx, id) {
-            registered += 1;
-        }
-    }
-    qa_harness::record(
-        "qa_prov_templates_registration",
-        "NOTE",
-        &format!("{registered}/10 benign template chips registered in the observation registry"),
-        0,
-    );
-    if registered == 0 {
-        qa_harness::record(
-            "qa_testability_prov_template_chips",
-            "NOTE",
-            "template chips render without .test_support(); redline verified against the \
-             PROVIDER_TEMPLATES table + add_provider_template index instead",
-            0,
-        );
+        ui.assert_visible(cx, id);
     }
     // The store holds the selected template INDEX; it must point at a benign template.
     let idx = ui.store_read(cx, |s| s.add_provider_template);
@@ -238,4 +198,116 @@ fn qa_prov_anti_abuse_tooltip_constant_exact(_cx: &mut gpui_kit::TestAppContext)
         "QioQio 不支持滥用"
     );
     qa.pass();
+}
+
+fn replace_field(ui: &UiDriver, cx: &mut gpui_kit::TestAppContext, id: &'static str, value: &str) {
+    ui.click(cx, id);
+    ui.press(cx, if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+    ui.input(cx, value);
+    ui.render(cx);
+}
+
+#[gpui_kit::test]
+fn provider_custom_destination_replaces_brand_and_invalidates_probe(cx: &mut gpui_kit::TestAppContext) {
+    let ui = launch_en(cx);
+    open_modal(&ui, cx);
+    ui.click(cx, "add-prov-tpl-openai");
+    ui.render(cx);
+    assert_eq!(ui.find(cx, "add-prov-tpl-openai").selected(), Some(true));
+    replace_field(&ui, cx, "add-prov-key", "offline-fixture");
+    ui.store_update(cx, |s| s.provider_modal_test_result = Some(Ok("old test".to_owned())));
+    replace_field(&ui, cx, "add-prov-url", "https://custom.example/v1");
+    assert_eq!(ui.find(cx, "add-prov-tpl-custom-provider").selected(), Some(true));
+    assert_eq!(ui.find(cx, "add-prov-tpl-openai").selected(), Some(false));
+    assert!(ui.store_read(cx, |s| s.provider_modal_test_result.is_none()));
+    assert_eq!(ui.store_read(cx, |s| s.add_provider_protocol.clone()), "openai-compat");
+    assert_eq!(ui.find(cx, "add-prov-name").value(), Some("OpenAI"));
+    assert_eq!(ui.find(cx, "add-prov-model").value(), Some("gpt-4o-mini"));
+    ui.assert_visible(cx, "add-prov-target");
+    ui.assert_absent(cx, "add-prov-invalid-url");
+    ui.click(cx, "add-prov-tab-local");
+    ui.render(cx);
+    assert_eq!(ui.find(cx, "add-prov-model").value().unwrap_or_default(), "");
+    assert_eq!(ui.find(cx, "add-prov-url").value(), Some("http://127.0.0.1:11434/v1"));
+}
+
+#[gpui_kit::test]
+fn provider_duplicate_stays_in_form_and_saved_key_needs_new_target_consent(cx: &mut gpui_kit::TestAppContext) {
+    let ui = launch_en(cx);
+    ui.store_update(cx, |s| {
+        s.live_providers = vec![serde_json::from_value(serde_json::json!({
+            "id":"openai", "name":"OpenAI", "baseUrl":"https://api.openai.com/v1",
+            "protocol":"openai-compat", "keyStored":true
+        })).unwrap()];
+    });
+    open_modal(&ui, cx);
+    ui.click(cx, "add-prov-tpl-openai");
+    replace_field(&ui, cx, "add-prov-url", "https://custom.example/v1");
+    replace_field(&ui, cx, "add-prov-key", "offline-fixture");
+    assert_ne!(ui.find(cx, "add-prov-submit").disabled(), Some(true));
+    ui.click(cx, "add-prov-submit");
+    assert!(ui.store_read(cx, |s| s.add_provider_open && !s.add_provider_submitting
+        && s.add_provider_error.as_deref().is_some_and(|e| e.contains("already exists"))));
+    ui.render(cx);
+    ui.assert_visible(cx, "add-prov-error");
+    ui.store_update(cx, |s| s.editing_provider_id = Some("openai".to_owned()));
+    replace_field(&ui, cx, "add-prov-url", "https://another.example/v1");
+    ui.assert_visible(cx, "add-prov-new-key-required");
+    for id in ["add-prov-test", "add-prov-submit"] {
+        assert_eq!(ui.find(cx, id).disabled(), Some(true));
+    }
+    replace_field(&ui, cx, "add-prov-key", "new-fixture");
+    ui.assert_absent(cx, "add-prov-new-key-required");
+    assert_ne!(ui.find(cx, "add-prov-test").disabled(), Some(true));
+}
+
+#[gpui_kit::test]
+fn provider_create_conflict_from_gateway_never_writes_or_tests(cx: &mut gpui_kit::TestAppContext) {
+    use qioqio_desktop::infra::http_client::{CreateGatewayProviderRequest, GatewayEndpointConfig};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let ui = launch_en(cx);
+    open_modal(&ui, cx);
+    let rt = ui.store_read(cx, |s| s.runtime.clone());
+    for (status, body) in [(400, "provider already exists"), (409, "conflict")] {
+        let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = rt.spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut bytes = [0; 4096];
+                let n = stream.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..n]);
+                tx.send(request.lines().next().unwrap().to_owned()).unwrap();
+                let response = format!(
+                    "HTTP/1.1 {status} Error\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        cx.update(|cx| {
+            ui.app_state.update(cx, |state, cx| {
+                state.store.http_client.configure_gateway(Some(GatewayEndpointConfig::loopback(port, None)));
+                state.create_gateway_provider_with_key(
+                    CreateGatewayProviderRequest {
+                        id: "conflict".into(),
+                        name: "Conflict".into(),
+                        base_url: "https://provider.example/v1".into(),
+                        protocol: "openai-compat".into(),
+                        local: false,
+                        discovered_models: None,
+                    },
+                    Some("offline-fixture".into()), true, cx,
+                );
+            });
+        });
+        let finished = ui.wait_until(cx, Duration::from_secs(15), |s| !s.add_provider_submitting);
+        server.abort();
+        assert!(finished);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["POST /api/providers HTTP/1.1"]);
+        assert!(ui.store_read(cx, |s| s.add_provider_open && s.add_provider_error
+            .as_deref().is_some_and(|err| err.contains("already exists"))));
+    }
 }

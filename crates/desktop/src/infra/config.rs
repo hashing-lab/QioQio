@@ -354,6 +354,9 @@ pub struct DesktopConfig {
     pub close_behavior: WindowCloseBehavior,
     /// Automatically detect and start local `qioqiod` on desktop launch.
     pub auto_start_daemon: bool,
+    /// Automatically resume interrupted tasks on desktop restart from their recovered session checkpoint.
+    #[serde(default)]
+    pub auto_resume_interrupted_tasks: bool,
     /// Optional live `qioqiod` Gateway Control API base URL (e.g. `http://127.0.0.1:18082`).
     pub gateway_base_url: Option<String>,
     /// Optional path to the `0600` Bearer token file for Gateway Control API (never stores raw secrets in TOML).
@@ -564,6 +567,7 @@ impl Default for DesktopConfig {
             use_in_memory_db: false,
             close_behavior: WindowCloseBehavior::Quit,
             auto_start_daemon: true,
+            auto_resume_interrupted_tasks: false,
             gateway_base_url: None,
             gateway_token_path: None,
             harness_ipc_target: None,

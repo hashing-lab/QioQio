@@ -142,7 +142,7 @@ fn open_or_activate_main_window(cx: &mut App) {
 
     let options = build_main_window_options(cx);
     let st_close = app_state.clone();
-    if let Err(err) = gpui_kit::open_window(options, cx, |window, cx| {
+    let open_task = gpui_kit::open_window(options, cx, |window, cx| {
         window.on_window_should_close(cx, move |_window, cx| {
             let behavior = st_close.read(cx).store.config.close_behavior;
             match behavior {
@@ -158,17 +158,25 @@ fn open_or_activate_main_window(cx: &mut App) {
                     }
                 }
                 crate::infra::config::WindowCloseBehavior::Quit => {
+                    st_close.update(cx, |s, _| {
+                        s.store.flush_all_active_timelines_to_db();
+                    });
                     cx.quit();
                     true
                 }
             }
         });
         cx.new(|cx| DesktopShell::new(app_state, window, cx))
-    }) {
-        tracing::error!(%err, "failed reopening qioqio-desktop window");
-        return;
-    }
-    cx.activate(true);
+    });
+    cx.spawn(async move |cx| match open_task.await {
+        Ok(_) => {
+            cx.update(|cx| cx.activate(true));
+        }
+        Err(err) => {
+            tracing::error!(%err, "failed reopening qioqio-desktop window");
+        }
+    })
+    .detach();
 }
 
 fn handle_activation_command(raw: &str, cx: &mut App) {
@@ -288,6 +296,38 @@ pub fn run_desktop_app() {
             .expect("failed creating Tokio runtime for qioqio-desktop"),
     );
 
+    #[cfg(unix)]
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::unbounded_channel::<&'static str>();
+    #[cfg(unix)]
+    {
+        let sig_tx = shutdown_tx.clone();
+        runtime.spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sigint = signal(SignalKind::interrupt()).ok();
+            tokio::select! {
+                _ = async {
+                    if let Some(s) = sigterm.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let _ = sig_tx.send("SIGTERM");
+                }
+                _ = async {
+                    if let Some(s) = sigint.as_mut() {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    let _ = sig_tx.send("SIGINT");
+                }
+            }
+        });
+    }
+
     let config_path = DesktopConfig::default_config_path();
     let db_path = DesktopConfig::default_db_path();
     let store = DesktopStore::bootstrap(runtime, config_path, db_path, false, logs);
@@ -324,7 +364,17 @@ pub fn run_desktop_app() {
         }
         apply_desktop_theme(initial_theme, cx);
         bind_global_keys(cx);
-        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_action(|_: &QuitApp, cx| {
+            if let Some(state) = cx
+                .try_global::<MainAppStateGlobal>()
+                .map(|g| g.0.clone())
+            {
+                state.update(cx, |s, _| {
+                    s.store.flush_all_active_timelines_to_db();
+                });
+            }
+            cx.quit();
+        });
         cx.on_action(|_: &HideApp, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
@@ -362,12 +412,51 @@ pub fn run_desktop_app() {
 
         open_or_activate_main_window(cx);
 
+        let auto_resume_enabled = app_state.read(cx).store.config.auto_resume_interrupted_tasks
+            || std::env::var("QIOQIO_DESKTOP_AUTO_RESUME")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
+        if auto_resume_enabled && !app_state.read(cx).store.config.use_in_memory_db {
+            let resume_state = app_state.clone();
+            cx.spawn(async move |cx| {
+                // Allow silent qioqiod / gateway discovery to settle before dispatching resumed turns.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(800))
+                    .await;
+                cx.update(|cx| {
+                    resume_state.update(cx, |s, cx| {
+                        s.auto_resume_interrupted_threads_on_startup(cx);
+                    });
+                });
+            })
+            .detach();
+        }
+
         cx.spawn(async move |cx| {
             while let Some(cmd) = activation_rx.recv().await {
                 cx.update(|cx| handle_activation_command(&cmd, cx));
             }
         })
         .detach();
+
+        #[cfg(unix)]
+        {
+            let sig_state = app_state.clone();
+            cx.spawn(async move |cx| {
+                if let Some(sig_name) = shutdown_rx.recv().await {
+                    tracing::info!(
+                        signal = sig_name,
+                        "received termination signal; flushing active streaming timelines before exit"
+                    );
+                    cx.update(|cx| {
+                        sig_state.update(cx, |s, _| {
+                            s.store.flush_all_active_timelines_to_db();
+                        });
+                        cx.quit();
+                    });
+                }
+            })
+            .detach();
+        }
 
         if let Some(mut auto_rx) = automation_rx.take() {
             let auto_state = app_state.clone();

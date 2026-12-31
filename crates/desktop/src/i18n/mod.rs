@@ -267,9 +267,11 @@ pub enum UiText {
     ComposerModelPickerRouting,
     ComposerModelPickerDone,
     ComposerModeAuto,
+    ComposerModeFullAccess,
     ComposerModeAsk,
     ComposerModePlan,
     ComposerModeAutoDesc,
+    ComposerModeFullAccessDesc,
     ComposerModeAskDesc,
     ComposerModePlanDesc,
 

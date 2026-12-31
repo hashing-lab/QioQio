@@ -138,6 +138,7 @@ pub fn render_schedules_page(
         WorkMode::Act => 0,
         WorkMode::Plan => 1,
         WorkMode::Auto => 2,
+        WorkMode::FullAccess => 3,
     };
 
     let presets: &[(&str, &str)] = match draft.trigger_kind {
@@ -713,6 +714,15 @@ pub fn render_schedules_page(
                                                         .into(),
                                                         icon: None,
                                                     },
+                                                    SegmentedOption {
+                                                        id: "sched-mode-full-access".into(),
+                                                        label: work_mode_label(
+                                                            WorkMode::FullAccess,
+                                                            locale,
+                                                        )
+                                                        .into(),
+                                                        icon: None,
+                                                    },
                                                 ],
                                                 mode_idx,
                                                 ControlSize::Compact,
@@ -723,6 +733,7 @@ pub fn render_schedules_page(
                                                         {
                                                             1 => WorkMode::Plan,
                                                             2 => WorkMode::Auto,
+                                                            3 => WorkMode::FullAccess,
                                                             _ => WorkMode::Act,
                                                         };
                                                         cx.notify();
@@ -1500,6 +1511,7 @@ fn work_mode_label(mode: WorkMode, locale: Locale) -> &'static str {
         WorkMode::Act => tr(locale, "Execute", "执行"),
         WorkMode::Plan => tr(locale, "Plan only", "仅规划"),
         WorkMode::Auto => tr(locale, "Auto", "自动"),
+        WorkMode::FullAccess => tr(locale, "Full Access", "完全访问"),
     }
 }
 

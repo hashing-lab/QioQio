@@ -361,8 +361,28 @@ impl DesktopStore {
         self.refresh_local_approval_status(thread_id);
     }
 
+    pub(super) fn settle_pending_local_approvals_for_full_access(&mut self, thread_id: &str) {
+        let pending_ids: Vec<String> = self
+            .local_approvals
+            .iter()
+            .filter(|(_, (tid, approval))| tid == thread_id && approval.allow_once_choice.is_some())
+            .map(|(card_id, _)| card_id.clone())
+            .collect();
+        for card_id in pending_ids {
+            self.close_local_approval(&card_id, ApprovalDecision::AllowFullAccess);
+        }
+    }
+
     pub(super) fn resolve_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
         if let Some((thread_id, approval)) = self.local_approvals.get(card_id).cloned() {
+            if decision == ApprovalDecision::AllowFullAccess {
+                self.set_thread_work_mode_only(&thread_id, WorkMode::FullAccess);
+                if let Some(handle) = self.local_sessions.get(&thread_id) {
+                    let _ = handle.resolve(card_id, approval.allow_once_choice);
+                }
+                self.close_local_approval(card_id, ApprovalDecision::AllowFullAccess);
+                return;
+            }
             let choice = match decision {
                 ApprovalDecision::AllowOnce => approval.allow_once_choice,
                 ApprovalDecision::Deny => None,
@@ -378,6 +398,7 @@ impl DesktopStore {
                     };
                     Some(choice)
                 }
+                ApprovalDecision::AllowFullAccess => approval.allow_once_choice,
             };
             if let Some(handle) = self.local_sessions.get(&thread_id) {
                 let _ = handle.resolve(card_id, choice);
@@ -405,6 +426,9 @@ impl DesktopStore {
             }
         }
         if let Some(tid) = resolved_thread {
+            if decision == ApprovalDecision::AllowFullAccess {
+                self.set_thread_work_mode_only(&tid, WorkMode::FullAccess);
+            }
             self.refresh_local_approval_status(&tid);
         }
     }

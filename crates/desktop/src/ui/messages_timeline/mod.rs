@@ -52,6 +52,7 @@ pub(crate) mod inline_image;
 mod message_time;
 pub(crate) mod path_links;
 pub(crate) mod process_fold;
+pub(crate) mod table_scroll;
 pub(crate) mod thread_search;
 pub use thread_search::render_thread_search_bar;
 mod turns;
@@ -517,6 +518,7 @@ pub fn render_messages_timeline(
         search_results,
         expanded_process_folds,
         focused_outline_anchor_key,
+        active_resume_pending,
     ) = {
         let store = &app_state.read(cx).store;
         let locale = store.active_locale();
@@ -583,6 +585,9 @@ pub fn render_messages_timeline(
         let search_results = store.active_thread_search_results();
         let expanded_process_folds = store.expanded_process_folds.clone();
         let focused_outline_anchor_key = store.focused_outline_anchor_key.clone();
+        let active_resume_pending = store
+            .active_thread()
+            .is_some_and(|t| t.resume_pending && !t.status.is_active_work());
         (
             locale,
             active_thread_id,
@@ -611,6 +616,7 @@ pub fn render_messages_timeline(
             search_results,
             expanded_process_folds,
             focused_outline_anchor_key,
+            active_resume_pending,
         )
     };
     let _ = research_tier;
@@ -1067,6 +1073,134 @@ pub fn render_messages_timeline(
                                         .pl_2()
                                 })
                                 .child(rendered_item)
+                                .into_any_element(),
+                        );
+                    }
+                    if active_resume_pending
+                        && let Some(ref resume_tid) = active_thread_id
+                    {
+                        let tid_resume = resume_tid.clone();
+                        let tid_full = resume_tid.clone();
+                        let tid_dismiss = resume_tid.clone();
+                        let st_resume = app_state.clone();
+                        let st_full = app_state.clone();
+                        let st_dismiss = app_state.clone();
+                        rendered_rows.push(
+                            v_flex()
+                                .id(ElementId::Name(
+                                    format!("interrupted-resume-card-{resume_tid}").into(),
+                                ))
+                                .flex_shrink_0()
+                                .w_full()
+                                .max_w(px(CHAT_MAX_WIDTH))
+                                .mx_auto()
+                                .px_4()
+                                .py_3()
+                                .gap_2()
+                                .rounded_xl()
+                                .bg(palette.bg_surface)
+                                .border_1()
+                                .border_color(palette.warning.opacity(if palette.is_dark { 0.42 } else { 0.35 }))
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            Icon::new(LucideIcon::RotateCcw)
+                                                .size(palette.icon(14.0))
+                                                .text_color(palette.warning),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(palette.fonts.sm)
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .text_color(palette.text_primary)
+                                                .child(tr(
+                                                    locale,
+                                                    "Task interrupted by restart",
+                                                    "任务因重启中断",
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(palette.fonts.xs)
+                                        .text_color(palette.text_secondary)
+                                        .child(tr(
+                                            locale,
+                                            "Execution history before restart has been restored from the session log. Continue directly from the last checkpoint.",
+                                            "已从会话日志恢复断点前的执行记录，可直接从上次进度继续执行。",
+                                        )),
+                                )
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .pt_0p5()
+                                        .child(
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("resume-task-btn-{resume_tid}").into(),
+                                                ),
+                                                tr(locale, "Resume task", "续跑任务"),
+                                                ControlTone::Primary,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .icon(LucideIcon::Play)
+                                            .on_click(move |_, _, cx| {
+                                                let tid = tid_resume.clone();
+                                                st_resume.update(cx, |s, cx| {
+                                                    s.resume_interrupted_thread(tid, false, cx);
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!(
+                                                        "resume-task-full-access-btn-{resume_tid}"
+                                                    )
+                                                    .into(),
+                                                ),
+                                                tr(
+                                                    locale,
+                                                    "Resume (Full Access)",
+                                                    "免审批续跑",
+                                                ),
+                                                ControlTone::Secondary,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .icon(LucideIcon::ShieldOff)
+                                            .on_click(move |_, _, cx| {
+                                                let tid = tid_full.clone();
+                                                st_full.update(cx, |s, cx| {
+                                                    s.resume_interrupted_thread(tid, true, cx);
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            action_button(
+                                                ElementId::Name(
+                                                    format!("dismiss-resume-btn-{resume_tid}")
+                                                        .into(),
+                                                ),
+                                                tr(locale, "Dismiss", "忽略"),
+                                                ControlTone::Ghost,
+                                                ControlSize::Compact,
+                                                palette,
+                                            )
+                                            .on_click(move |_, _, cx| {
+                                                let tid = tid_dismiss.clone();
+                                                st_dismiss.update(cx, |s, cx| {
+                                                    s.store.dismiss_interrupted_resume(&tid);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                        ),
+                                )
+                                .test_support()
                                 .into_any_element(),
                         );
                     }

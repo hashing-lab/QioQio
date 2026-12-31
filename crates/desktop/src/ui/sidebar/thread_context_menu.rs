@@ -108,10 +108,27 @@ pub(super) fn build_thread_context_menu(
     palette: DesktopPalette,
     cx: &App,
 ) -> ContextMenuBuilder {
-    let targets = app_state.read(cx).store.thread_copy_targets(&thread_id);
+    let (targets, current_project_id, user_projects) = {
+        let store = &app_state.read(cx).store;
+        let targets = store.thread_copy_targets(&thread_id);
+        let cur_pid = store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.project_id.clone())
+            .unwrap_or_else(|| crate::domain::NO_PROJECT_ID.to_owned());
+        let projs: Vec<(String, String, bool)> = store
+            .user_projects()
+            .map(|p| (p.id.clone(), p.name.clone(), p.is_remote()))
+            .collect();
+        (targets, cur_pid, projs)
+    };
+    let can_move_project = !is_working
+        && (!user_projects.is_empty() || current_project_id != crate::domain::NO_PROJECT_ID);
     let st_open = app_state.clone();
     let st_rename = app_state.clone();
     let st_retitle = app_state.clone();
+    let st_move = app_state.clone();
     let st_mods = app_state.clone();
     let st_trace = app_state.clone();
     let st_stop = app_state.clone();
@@ -123,6 +140,7 @@ pub(super) fn build_thread_context_menu(
     let id_open = thread_id.clone();
     let id_rename = thread_id.clone();
     let id_retitle = thread_id.clone();
+    let id_move = thread_id.clone();
     let id_mods = thread_id.clone();
     let id_trace = thread_id.clone();
     let id_stop = thread_id.clone();
@@ -177,6 +195,60 @@ pub(super) fn build_thread_context_menu(
                         s.schedule_auto_thread_title(&id, true, cx);
                         cx.notify();
                     });
+                },
+            )
+        })
+        .when(can_move_project, |m| {
+            m.submenu(
+                "thread-move-project",
+                tr(locale, "Move to project", "移至项目"),
+                Some(LucideIcon::Folder),
+                move |mut sub| {
+                    for (pid, pname, is_remote) in user_projects {
+                        let is_current = pid == current_project_id;
+                        let st_p = st_move.clone();
+                        let tid_p = id_move.clone();
+                        let pid_click = pid.clone();
+                        let icon = if is_remote {
+                            Some(LucideIcon::Globe)
+                        } else {
+                            Some(LucideIcon::Folder)
+                        };
+                        sub = sub.item_full(
+                            format!("thread-move-to-{pid}"),
+                            pname,
+                            icon,
+                            None,
+                            crate::ui::context_menu::ContextMenuTone::Default,
+                            is_current,
+                            is_current,
+                            move |_, cx| {
+                                let t = tid_p.clone();
+                                let p = pid_click.clone();
+                                st_p.update(cx, |s, cx| {
+                                    s.move_thread_to_project_live(&t, &p, cx);
+                                });
+                            },
+                        );
+                    }
+                    let is_no_proj = current_project_id == crate::domain::NO_PROJECT_ID;
+                    let st_none = st_move.clone();
+                    let tid_none = id_move.clone();
+                    sub.separator().item_full(
+                        "thread-move-to-no-project",
+                        tr(locale, "No project", "普通会话（无项目）"),
+                        Some(LucideIcon::MessageSquare),
+                        None,
+                        crate::ui::context_menu::ContextMenuTone::Default,
+                        is_no_proj,
+                        is_no_proj,
+                        move |_, cx| {
+                            let t = tid_none.clone();
+                            st_none.update(cx, |s, cx| {
+                                s.move_thread_to_project_live(&t, crate::domain::NO_PROJECT_ID, cx);
+                            });
+                        },
+                    )
                 },
             )
         })

@@ -4,6 +4,66 @@ use super::super::*;
 use super::classify_live_turn_error;
 
 impl DesktopStore {
+    /// Persists an in-flight streaming timeline snapshot to SQLite WAL.
+    ///
+    /// First token arrival, tool boundaries, approval cards, and shutdown pass `force = true`;
+    /// continuous thinking and markdown deltas pass `force = false` and throttle to at most one
+    /// write per 350ms so even uncatchable crashes lose almost nothing (and zero tool steps).
+    pub(crate) fn persist_streaming_timeline(&mut self, thread_id: &str, force: bool) {
+        const STREAM_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(350);
+        let now = std::time::Instant::now();
+        if !force
+            && self
+                .last_streaming_persist_at
+                .get(thread_id)
+                .is_some_and(|last| now.duration_since(*last) < STREAM_PERSIST_INTERVAL)
+        {
+            return;
+        }
+        let Some(items) = self.timelines.get(thread_id) else {
+            return;
+        };
+        if let Err(err) = self.db.replace_thread_timeline(thread_id, items) {
+            tracing::warn!(%err, thread_id, "failed persisting in-flight streaming timeline");
+            return;
+        }
+        self.last_streaming_persist_at
+            .insert(thread_id.to_owned(), now);
+    }
+
+    /// Flushes every currently active/streaming thread's timeline and status to SQLite before
+    /// Desktop exits (GUI quit, window close, or `SIGTERM`/`SIGINT`) so restarts lose zero
+    /// in-flight progress.
+    pub fn flush_all_active_timelines_to_db(&mut self) {
+        let mut active_tids: std::collections::HashSet<String> = self
+            .threads
+            .iter()
+            .filter(|t| t.status.is_active_work() || self.local_sessions.contains_key(&t.id))
+            .map(|t| t.id.clone())
+            .collect();
+        for (tid, items) in &self.timelines {
+            if items.iter().any(|it| {
+                matches!(
+                    it,
+                    TimelineItem::AssistantTurn {
+                        is_streaming: true,
+                        ..
+                    }
+                )
+            }) {
+                active_tids.insert(tid.clone());
+            }
+        }
+        for tid in active_tids {
+            if let Some(t) = self.threads.iter().find(|t| t.id == tid).cloned()
+                && let Some(items) = self.timelines.get(&tid)
+            {
+                let _ = self.db.commit_thread_and_timeline(&t, items);
+            }
+        }
+        self.db.checkpoint_wal_passive();
+    }
+
     /// Applies a live streaming event from a real local `qioqio-harness` subprocess turn.
     pub fn apply_live_turn_event(&mut self, ev: LiveTurnEvent) {
         match ev {
@@ -50,6 +110,7 @@ impl DesktopStore {
                         return;
                     }
                 }
+                let mut first_thinking_chunk = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -62,6 +123,9 @@ impl DesktopStore {
                         } = item
                             && *id == turn_id
                         {
+                            first_thinking_chunk = thinking
+                                .as_ref()
+                                .is_none_or(|tb| tb.text.trim().is_empty());
                             collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
                             let tb = thinking.get_or_insert_with(|| ThinkingBlock {
                                 text: String::new(),
@@ -82,6 +146,7 @@ impl DesktopStore {
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                     );
                 }
+                self.persist_streaming_timeline(&thread_id, first_thinking_chunk);
             }
             LiveTurnEvent::MarkdownChunk {
                 thread_id,
@@ -98,6 +163,7 @@ impl DesktopStore {
                         return;
                     }
                 }
+                let mut first_markdown_chunk = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -112,6 +178,7 @@ impl DesktopStore {
                         } = item
                             && *id == turn_id
                         {
+                            first_markdown_chunk = markdown.trim().is_empty();
                             let think_ms = self
                                 .active_turn_timings
                                 .get_mut(&turn_id)
@@ -139,6 +206,7 @@ impl DesktopStore {
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                     );
                 }
+                self.persist_streaming_timeline(&thread_id, first_markdown_chunk);
             }
             LiveTurnEvent::ToolUpdate {
                 thread_id,
@@ -230,6 +298,7 @@ impl DesktopStore {
                 if let Some(entry_id) = updated_entry_id {
                     self.maybe_refresh_active_external_child(&thread_id, &turn_id, &entry_id);
                 }
+                self.persist_streaming_timeline(&thread_id, true);
             }
             LiveTurnEvent::AcpCapabilities {
                 executor_id,
@@ -347,6 +416,7 @@ impl DesktopStore {
                 {
                     entry.status = if failed { ToolStatus::Failed } else { ToolStatus::Success };
                 }
+                self.persist_streaming_timeline(&thread_id, true);
             }
             LiveTurnEvent::TurnComplete {
                 thread_id,
@@ -357,6 +427,7 @@ impl DesktopStore {
                 cached_tokens,
             } => {
                 self.finish_local_session(&thread_id, &turn_id);
+                self.last_streaming_persist_at.remove(&thread_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
@@ -431,6 +502,7 @@ impl DesktopStore {
                 let projection = read_session_lineage_projection(&self.runtime, &est_dir);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Completed;
+                    t.resume_pending = false;
                     t.last_activity_ms = Utc::now().timestamp_millis();
                     if let Some(ref proj) = projection {
                         if let Some(req_in) = proj.last_request_input_tokens {
@@ -486,6 +558,7 @@ impl DesktopStore {
                 message,
             } => {
                 self.finish_local_session(&thread_id, &turn_id);
+                self.last_streaming_persist_at.remove(&thread_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
                 let thread_route_prefix = self
                     .threads

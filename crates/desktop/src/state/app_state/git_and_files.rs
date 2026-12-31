@@ -247,19 +247,22 @@ impl AppState {
             .store
             .active_project()
             .and_then(|p| resolve_existing_dir(&p.root_path));
+        let session_dir = self.store.thread_session_dir(&tid);
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
             let snap = inspect_workspace_git(&dir);
             let files = list_workspace_files(&dir, 500);
+            let session_touched =
+                super::session_files::load_session_touched_files(&session_dir, Some(&dir));
             let branches = git_list_branches(&dir);
             let wt_probe_dir = repo_root_hint.as_deref().unwrap_or(&dir);
             let worktrees = git_list_worktrees(wt_probe_dir);
-            let _ = tx.send((snap, files, branches, worktrees, dir));
+            let _ = tx.send((snap, files, session_touched, branches, worktrees, dir));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok((snap, files, branches, worktrees, dir)) = rx.await {
+            if let Ok((snap, files, session_touched, branches, worktrees, dir)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.apply_git_snapshot(&tid, snap);
                     if let Some(main_branch) = worktrees
@@ -279,8 +282,23 @@ impl AppState {
                     if this.store.active_thread_id.as_deref() == Some(tid.as_str())
                         && this.store.active_workdir().as_deref() == Some(dir.as_path())
                     {
+                        let switched_source =
+                            this.store.session_touched_files_source.as_deref()
+                                != Some(tid.as_str());
                         this.store.workspace_files = files;
-                        this.store.workspace_files_source = Some((tid, dir));
+                        this.store.workspace_files_source = Some((tid.clone(), dir));
+                        if switched_source && !session_touched.is_empty() {
+                            for grp in super::session_files::group_session_touched_files(
+                                &session_touched,
+                                &this.store.projects,
+                            ) {
+                                if grp.default_expanded {
+                                    this.store.file_tree_expanded_dirs.insert(grp.dir_key);
+                                }
+                            }
+                        }
+                        this.store.session_touched_files = session_touched;
+                        this.store.session_touched_files_source = Some(tid);
                         this.store.git_branches = branches;
                         this.store.git_worktrees = worktrees;
                     }
@@ -289,6 +307,24 @@ impl AppState {
             }
         })
         .detach();
+    }
+
+    /// Reassigns an idle thread to `target_project_id` and immediately refreshes live workspace
+    /// files / git status when that thread is currently selected.
+    pub fn move_thread_to_project_live(
+        &mut self,
+        thread_id: &str,
+        target_project_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.store.move_thread_to_project(thread_id, target_project_id) {
+            return false;
+        }
+        if self.store.active_thread_id.as_deref() == Some(thread_id) {
+            self.refresh_live_git_diff(cx);
+        }
+        cx.notify();
+        true
     }
 
     /// Stages or unstages an individual unified diff hunk via `git apply --cached [--reverse]`,

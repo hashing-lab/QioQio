@@ -243,18 +243,8 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
                 cx,
             );
         })
-        .table_actions(move |table: &TableData, _, _| {
-            let md = table.markdown.clone();
-            h_flex().w_full().justify_end().child(
-                crate::ui::controls::QuietCopyButton::new(
-                    "copy-table-btn",
-                    tr(locale, "Copy table", "复制表格"),
-                    md,
-                    ControlTone::Ghost,
-                    ControlSize::Compact,
-                    &pal,
-                ),
-            )
+        .table_actions(move |table: &TableData, window, cx| {
+            table_scroll::render_markdown_table_footer(table, Some(locale), &pal, window, cx)
         })
 }
 
@@ -360,18 +350,8 @@ pub(crate) fn render_searchable_markdown_chunk(
                 cx,
             );
         })
-        .table_actions(move |table: &TableData, _, _| {
-            let md = table.markdown.clone();
-            h_flex().w_full().justify_end().child(
-                crate::ui::controls::QuietCopyButton::new(
-                    "copy-table-btn",
-                    tr(locale, "Copy table", "复制表格"),
-                    md,
-                    ControlTone::Ghost,
-                    ControlSize::Compact,
-                    &pal,
-                ),
-            )
+        .table_actions(move |table: &TableData, window, cx| {
+            table_scroll::render_markdown_table_footer(table, Some(locale), &pal, window, cx)
         })
 }
 
@@ -401,6 +381,7 @@ pub(crate) fn render_searchable_plain_markdown(
     let reveal_handler =
         thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
     let is_dark = palette.is_dark;
+    let pal = *palette;
     BaseTextView::new(&state)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
@@ -419,6 +400,9 @@ pub(crate) fn render_searchable_plain_markdown(
             }
         })
         .on_reveal(reveal_handler)
+        .table_actions(move |table: &TableData, window, cx| {
+            table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+        })
 }
 
 fn handle_markdown_link_click(

@@ -1,5 +1,6 @@
 //! Common GPUI presentation for interactive cards. No action policy or mutation lives here.
 use super::*;
+use gpui_kit::Focusable as _;
 
 pub(super) fn interaction_surface(palette: &DesktopPalette) -> gpui_kit::Div {
     v_flex()
@@ -84,12 +85,15 @@ pub(crate) fn render_pending_dock(
         TimelineItem::AskUserCard {
             multi_select,
             options,
+            selected_ids,
             submitted: false,
             ..
-        } => Some((*multi_select, !options.is_empty())),
+        } => Some((*multi_select, !options.is_empty(), selected_ids.len())),
         _ => None,
     };
     let fused_ask_composer = !is_collapsed && current_ask_meta.is_some();
+    let input_focused =
+        fused_ask_composer && composer_input.read(cx).focus_handle(cx).is_focused(window);
 
     let navigate = |direction, label: &'static str, glyph: &'static str, index: usize| {
         let state = state.clone();
@@ -142,8 +146,8 @@ pub(crate) fn render_pending_dock(
         .overflow_hidden()
         .bg(palette.bg_surface)
         .border_1()
-        .border_color(if fused_ask_composer {
-            palette.border_focus.opacity(0.65)
+        .border_color(if input_focused {
+            palette.border_focus
         } else {
             palette.border_subtle
         })
@@ -151,18 +155,20 @@ pub(crate) fn render_pending_dock(
             h_flex()
                 .items_center()
                 .justify_between()
-                .px_4()
+                .pl_4()
+                .pr_2()
                 .py_1p5()
                 .gap_2()
-                .bg(palette.bg_surface_elevated)
+                .bg(palette.bg_surface)
                 .when(!is_collapsed, |hdr| {
-                    hdr.border_b_1().border_color(palette.border_subtle)
+                    hdr.border_b_1()
+                        .border_color(palette.border_subtle.opacity(0.7))
                 })
                 .child(
                     h_flex()
                         .items_center()
                         .min_w_0()
-                        .gap_2()
+                        .gap_1p5()
                         .when(current_ask_meta.is_some(), |row| {
                             row.child(
                                 div()
@@ -186,38 +192,39 @@ pub(crate) fn render_pending_dock(
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary),
                         )
-                        .when_some(current_ask_meta, |row, (is_multi, has_opts)| {
+                        .when_some(current_ask_meta, |row, (is_multi, has_opts, selected_count)| {
                             row.when(has_opts, |r| {
-                                let (badge_bg, badge_fg, badge_lbl) = if is_multi {
+                                let (meta_text, meta_color) = if is_multi && selected_count > 0 {
                                     (
-                                        palette.accent_soft,
+                                        match locale {
+                                            Locale::EnUs => format!("{selected_count} selected"),
+                                            Locale::ZhCn => format!("已选 {selected_count} 项"),
+                                        },
                                         palette.accent,
-                                        tr(locale, "Multi-select", "可多选"),
+                                    )
+                                } else if is_multi {
+                                    (
+                                        tr(locale, "Multi-select", "可多选").to_owned(),
+                                        palette.text_muted,
                                     )
                                 } else {
                                     (
-                                        palette.bg_surface,
+                                        tr(locale, "Single choice", "单选").to_owned(),
                                         palette.text_muted,
-                                        tr(locale, "Single choice", "单选"),
                                     )
                                 };
                                 r.child(
-                                    div()
+                                    inline_label("·", palette.fonts.xs, palette)
                                         .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(1.5))
-                                        .rounded_full()
-                                        .bg(badge_bg)
-                                        .border_1()
-                                        .border_color(if is_multi {
-                                            palette.accent.opacity(0.32)
-                                        } else {
-                                            palette.border_subtle
+                                        .text_color(palette.text_muted.opacity(0.55)),
+                                )
+                                .child(
+                                    inline_label(meta_text, palette.fonts.xs, palette)
+                                        .flex_shrink_0()
+                                        .when(is_multi && selected_count > 0, |el| {
+                                            el.font_weight(gpui_kit::FontWeight::MEDIUM)
                                         })
-                                        .text_size(palette.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(badge_fg)
-                                        .child(badge_lbl),
+                                        .text_color(meta_color),
                                 )
                             })
                         }),
@@ -258,6 +265,7 @@ pub(crate) fn render_pending_dock(
                         ControlSize::Compact,
                         palette,
                     )
+                    .px_2()
                     .on_click(move |_, _, cx| {
                         let next_collapsed = toggle_state.update(cx, |(collapsed, _), cx| {
                             *collapsed = !*collapsed;
@@ -299,6 +307,7 @@ pub(crate) fn render_pending_dock(
                     id,
                     *multi_select,
                     !options.is_empty(),
+                    input_focused,
                     palette,
                     locale,
                 )),
@@ -374,10 +383,10 @@ pub(crate) fn render_pending_dock(
                         .w_full()
                         .min_w_0()
                         .px_4()
-                        .pt_2()
-                        .pb_2p5()
+                        .pt_2p5()
+                        .pb_3()
                         .border_t_1()
-                        .border_color(palette.border_subtle)
+                        .border_color(palette.border_subtle.opacity(0.75))
                         .bg(palette.bg_surface)
                         .child(footer)
                         .test_support(),

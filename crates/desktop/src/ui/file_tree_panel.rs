@@ -12,12 +12,15 @@ use gpui_kit::{
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::ContextChipKind;
+use crate::domain::{ContextChipKind, NO_PROJECT_ID};
 use crate::i18n::{UiText, t, tr};
+use crate::state::app_state::session_files::{
+    SessionFileGroup, group_session_touched_files, suggest_project_for_session_files,
+};
 use crate::state::{AppState, FileTreeSearchMode};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, SegmentedOption, icon_button, segmented_control,
+    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
 };
 
 #[derive(Clone, Debug)]
@@ -45,7 +48,7 @@ fn should_skip_path(path: &str) -> bool {
     })
 }
 
-fn collect_workspace_paths(app_state: &AppState) -> Vec<String> {
+fn collect_workspace_paths(app_state: &AppState) -> (Vec<String>, bool) {
     let store = &app_state.store;
     let source_matches = store.workspace_files_source.as_ref().is_none_or(|(id, _)| {
         store.active_thread_id.as_deref() == Some(id.as_str())
@@ -63,9 +66,89 @@ fn collect_workspace_paths(app_state: &AppState) -> Vec<String> {
             }
         }
     }
+    if set.is_empty()
+        && store.session_touched_files_source.as_deref() == store.active_thread_id.as_deref()
+        && !store.session_touched_files.is_empty()
+    {
+        return (store.session_touched_files.clone(), true);
+    }
     set.sort();
     set.dedup();
-    set
+    (set, false)
+}
+
+fn build_session_touched_tree_entries(
+    groups: &[SessionFileGroup],
+    expanded: &HashSet<String>,
+) -> Vec<TreeEntry> {
+    #[derive(Default)]
+    struct Node {
+        dirs: BTreeMap<String, Node>,
+        files: Vec<(String, String)>,
+    }
+
+    fn insert(node: &mut Node, parts: &[&str], abs_path: &str) {
+        if parts.len() <= 1 {
+            if let Some(name) = parts.first() {
+                node.files.push(((*name).to_owned(), abs_path.to_owned()));
+            }
+            return;
+        }
+        let child = node.dirs.entry(parts[0].to_owned()).or_default();
+        insert(child, &parts[1..], abs_path);
+    }
+
+    fn flatten(
+        node: &Node,
+        key_prefix: &str,
+        depth: usize,
+        expanded: &HashSet<String>,
+        out: &mut Vec<TreeEntry>,
+    ) {
+        for (dir_name, child) in &node.dirs {
+            let full_path = format!("{key_prefix}/{dir_name}");
+            let is_exp = expanded.contains(&full_path);
+            out.push(TreeEntry::Dir {
+                full_path: full_path.clone(),
+                name: dir_name.clone(),
+                depth,
+                expanded: is_exp,
+            });
+            if is_exp {
+                flatten(child, &full_path, depth + 1, expanded, out);
+            }
+        }
+        for (file_name, abs_path) in &node.files {
+            out.push(TreeEntry::File {
+                rel_path: abs_path.clone(),
+                name: file_name.clone(),
+                depth,
+                snippet: None,
+            });
+        }
+    }
+
+    let mut out = Vec::new();
+    for group in groups {
+        let is_exp = expanded.contains(&group.dir_key);
+        out.push(TreeEntry::Dir {
+            full_path: group.dir_key.clone(),
+            name: group.label.clone(),
+            depth: 0,
+            expanded: is_exp,
+        });
+        if is_exp {
+            let mut root = Node::default();
+            for (rel, abs) in &group.files {
+                let parts: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+                if !parts.is_empty() {
+                    insert(&mut root, &parts, abs);
+                }
+            }
+            flatten(&root, &group.dir_key, 1, expanded, &mut out);
+        }
+    }
+    out
 }
 
 fn build_tree_entries(paths: &[String], expanded: &HashSet<String>) -> Vec<TreeEntry> {
@@ -139,7 +222,8 @@ fn search_file_contents(
     query_lower: &str,
 ) -> Vec<TreeEntry> {
     let mut out = Vec::new();
-    let Some(root) = workdir else {
+    let any_absolute = paths.iter().any(|p| Path::new(p).is_absolute());
+    if workdir.is_none() && !any_absolute {
         for p in paths.iter().filter(|p| p.to_lowercase().contains(query_lower)).take(80) {
             let name = Path::new(p)
                 .file_name()
@@ -154,13 +238,19 @@ fn search_file_contents(
             });
         }
         return out;
-    };
+    }
 
     for rel in paths.iter().take(120) {
         if rel.contains("..") {
             continue;
         }
-        let abs = root.join(rel);
+        let abs = if Path::new(rel).is_absolute() {
+            std::path::PathBuf::from(rel)
+        } else if let Some(root) = workdir {
+            root.join(rel)
+        } else {
+            continue;
+        };
         let Ok(meta) = std::fs::metadata(&abs) else {
             continue;
         };
@@ -285,14 +375,30 @@ pub fn render_file_tree_panel(
     if let Some(path) = preview_path.clone() {
         return render_file_document(app_state, composer_input, path, palette, cx).into_any_element();
     }
-    let all_paths = collect_workspace_paths(app_ref);
+    let (all_paths, is_session_touched_fallback) = collect_workspace_paths(app_ref);
     let workdir = store.active_workdir();
+    let suggested_bind_project = if is_session_touched_fallback
+        && store.active_thread().is_some_and(|t| {
+            t.project_id == NO_PROJECT_ID
+                && !t.status.is_active_work()
+                && !store.is_local_session_busy(&t.id)
+        }) {
+        suggest_project_for_session_files(&all_paths, &store.projects)
+            .map(|p| (p.id.clone(), p.name.clone()))
+    } else {
+        None
+    };
+    let active_tid_for_bind = store.active_thread_id.clone();
 
-    let is_focused_dir = focus_dir.is_some() && query_lower.is_empty();
+    let is_focused_dir = focus_dir.is_some() && query_lower.is_empty() && !is_session_touched_fallback;
     let entries: Vec<TreeEntry> = if let Some(ref dir) = focus_dir
         && query_lower.is_empty()
+        && !is_session_touched_fallback
     {
         build_focused_dir_entries(workdir.as_deref(), dir, &all_paths)
+    } else if query_lower.is_empty() && is_session_touched_fallback {
+        let groups = group_session_touched_files(&all_paths, &store.projects);
+        build_session_touched_tree_entries(&groups, &expanded)
     } else if query_lower.is_empty() {
         build_tree_entries(&all_paths, &expanded)
     } else if mode == FileTreeSearchMode::Content {
@@ -415,6 +521,74 @@ pub fn render_file_tree_panel(
                 ))
                 .test_support(),
         )
+        // Session-touched external files fallback bar (when thread workspace has no files)
+        .when(is_session_touched_fallback, |col| {
+            let st_bind = app_state.clone();
+            col.child(
+                h_flex()
+                    .id("ft-session-files-bar")
+                    .w_full()
+                    .min_w_0()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.bg_surface)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(LucideIcon::FolderOpen)
+                                    .size(palette.icon(12.0))
+                                    .text_color(palette.text_muted),
+                            )
+                            .child(
+                                crate::ui::controls::inline_label(
+                                    tr(locale, "Session-touched files", "会话触达的外部文件"),
+                                    palette.fonts.micro,
+                                    palette,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(palette.text_muted),
+                            ),
+                    )
+                    .when_some(
+                        suggested_bind_project.clone().zip(active_tid_for_bind.clone()),
+                        |row, ((pid, pname), tid)| {
+                            let label = match locale {
+                                crate::i18n::Locale::EnUs => format!("Move to {pname}"),
+                                crate::i18n::Locale::ZhCn => format!("归入 {pname}"),
+                            };
+                            row.child(
+                                action_button(
+                                    "ft-bind-suggested-project",
+                                    label,
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .px_2()
+                                .on_click(move |_, _, cx| {
+                                    let t = tid.clone();
+                                    let p = pid.clone();
+                                    st_bind.update(cx, |s, cx| {
+                                        s.move_thread_to_project_live(&t, &p, cx);
+                                    });
+                                }),
+                            )
+                        },
+                    )
+                    .test_support(),
+            )
+        })
         // Focused directory breadcrumb bar (when opened from a Markdown directory link)
         .when_some(focus_dir.clone(), |col, cur_dir| {
             let st_all = app_state.clone();

@@ -4,7 +4,7 @@ use crate::i18n::tr;
 
 use super::super::*;
 
-fn format_context_chip_header(chips: &[ContextChip]) -> String {
+pub(crate) fn format_context_chip_header(chips: &[ContextChip]) -> String {
     if chips.is_empty() {
         return String::new();
     }
@@ -254,6 +254,7 @@ impl DesktopStore {
         );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+        self.last_streaming_persist_at.remove(&thread_id);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
             if Self::is_default_draft_title(&t.title)
@@ -266,6 +267,7 @@ impl DesktopStore {
                 }
             }
             t.status = SessionStatus::Streaming;
+            t.resume_pending = false;
             t.agent_backend = backend;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
@@ -427,9 +429,11 @@ impl DesktopStore {
         );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+        self.last_streaming_persist_at.remove(&thread_id);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
             t.status = SessionStatus::Streaming;
+            t.resume_pending = false;
             t.agent_backend = backend;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
@@ -524,6 +528,7 @@ impl DesktopStore {
         );
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+        self.last_streaming_persist_at.remove(thread_id);
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
@@ -537,6 +542,7 @@ impl DesktopStore {
                 }
             }
             t.status = SessionStatus::Streaming;
+            t.resume_pending = false;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
             if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
@@ -665,6 +671,7 @@ impl DesktopStore {
                 }
             }
             t.status = SessionStatus::Streaming;
+            t.resume_pending = false;
             t.agent_backend = backend;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
@@ -680,12 +687,165 @@ impl DesktopStore {
         }
 
         self.thread_backends.insert(thread_id.to_owned(), backend);
+        self.last_streaming_persist_at.remove(thread_id);
         if is_active {
             self.pending_scroll_to_bottom = true;
             self.timeline_scrolled_up = false;
         }
         self.sim_generation += 1;
         Ok(Some((thread_id.to_owned(), turn_id, prompt_for_agent)))
+    }
+
+    /// Dismisses the post-restart resume banner for `thread_id` and persists the cleared flag.
+    pub fn dismiss_interrupted_resume(&mut self, thread_id: &str) {
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id)
+            && t.resume_pending
+        {
+            t.resume_pending = false;
+            let clone = t.clone();
+            let _ = self.db.upsert_thread(&clone);
+        }
+    }
+
+    /// Prepares a continuation turn for an interrupted thread without changing active navigation,
+    /// clearing `resume_pending` and optionally upgrading the thread to `WorkMode::FullAccess`.
+    ///
+    /// - If the latest user prompt was interrupted **before** any assistant text/thinking/tools
+    ///   landed, attaches a streaming `AssistantTurn` directly under that prompt and re-dispatches
+    ///   the user's original question without injecting a duplicate `"Resume..."` bubble.
+    /// - If partial assistant progress already exists from before the restart, preserves it intact
+    ///   and appends a prefix-matched continuation turn so `events.jsonl` recovery stays 1:1.
+    pub fn prepare_resume_interrupted_thread(
+        &mut self,
+        thread_id: &str,
+        full_access: bool,
+    ) -> Result<Option<(String, String, String)>, String> {
+        if let Some(detail) = self.workspace_storage_error.clone() {
+            return Err(format!("workspace storage unavailable: {detail}"));
+        }
+        let Some(target_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return Err(format!("thread '{thread_id}' not found"));
+        };
+        if full_access {
+            self.set_thread_work_mode_only(thread_id, WorkMode::FullAccess);
+        }
+        let compacting_this_thread = self.compaction_in_flight.as_deref() == Some(thread_id);
+        if self.threads[target_idx].status.is_active_work()
+            || self.is_local_session_busy(thread_id)
+            || compacting_this_thread
+        {
+            self.dismiss_interrupted_resume(thread_id);
+            return Ok(None);
+        }
+
+        let unanswered_last_user: Option<(String, Vec<ContextChip>)> = self
+            .timelines
+            .get(thread_id)
+            .and_then(|items| {
+                let last_u_idx = items.iter().rposition(|item| {
+                    matches!(item, TimelineItem::UserMessage { text, .. } if !text.trim().is_empty())
+                })?;
+                let has_partial_assistant = items[last_u_idx + 1..].iter().any(|item| match item {
+                    TimelineItem::AssistantTurn {
+                        thinking,
+                        work_log,
+                        markdown,
+                        ..
+                    } => {
+                        !markdown.trim().is_empty()
+                            || !work_log.is_empty()
+                            || thinking
+                                .as_ref()
+                                .is_some_and(|tb| !tb.text.trim().is_empty())
+                    }
+                    _ => false,
+                });
+                if has_partial_assistant {
+                    return None;
+                }
+                match &items[last_u_idx] {
+                    TimelineItem::UserMessage { text, chips, .. } => {
+                        Some((text.clone(), chips.clone()))
+                    }
+                    _ => None,
+                }
+            });
+
+        if let Some((last_user_text, last_chips)) = unanswered_last_user {
+            let context_header = format_context_chip_header(&last_chips);
+            let prompt_for_agent = format!("{context_header}{last_user_text}");
+            let backend = self.thread_agent_backend(thread_id);
+            let model_id = self.effective_turn_model_id(thread_id, backend);
+            let turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+            let is_active = self.active_thread_id.as_deref() == Some(thread_id);
+            let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
+            let previous_len = timeline.len();
+            timeline.push(TimelineItem::AssistantTurn {
+                id: turn_id.clone(),
+                model_id,
+                agent_backend: Some(backend),
+                participant: None,
+                task_worktree_id: None,
+                thinking: None,
+                work_log: Vec::new(),
+                work_log_collapsed: false,
+                markdown: String::new(),
+                segments: Vec::new(),
+                is_streaming: true,
+                duration_ms: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            });
+            auto_collapse_aged_thinking(
+                timeline,
+                &self.user_toggled_thinking,
+                THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+            );
+            self.active_turn_timings
+                .insert(turn_id.clone(), ActiveTurnTiming::start_now());
+            self.last_streaming_persist_at.remove(thread_id);
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                let previous_thread = t.clone();
+                t.status = SessionStatus::Streaming;
+                t.resume_pending = false;
+                t.agent_backend = backend;
+                t.updated_at = "now".to_string();
+                t.last_activity_ms = Utc::now().timestamp_millis();
+                if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+                    *t = previous_thread;
+                    timeline.truncate(previous_len);
+                    self.active_turn_timings.remove(&turn_id);
+                    return Err(format!("could not save resumed turn: {err}"));
+                }
+            }
+            self.thread_backends.insert(thread_id.to_owned(), backend);
+            if is_active {
+                self.pending_scroll_to_bottom = true;
+                self.timeline_scrolled_up = false;
+            }
+            self.sim_generation += 1;
+            return Ok(Some((thread_id.to_owned(), turn_id, prompt_for_agent)));
+        }
+
+        let locale = self.active_locale();
+        let display_text = tr(
+            locale,
+            "Continue from where the task was interrupted",
+            "继续从断点完成未结束的任务",
+        );
+        let agent_prompt = match locale {
+            crate::i18n::Locale::EnUs => format!(
+                "{display_text}: review the latest session history and workspace state, do not repeat already-completed steps, and continue executing the remaining work to completion."
+            ),
+            crate::i18n::Locale::ZhCn => format!(
+                "{display_text}：请先回顾最近已完成的会话记录与当前工作区状态，不要重复已完成步骤，从断点处继续完成剩余任务直到正常结束。"
+            ),
+        };
+        self.dismiss_interrupted_resume(thread_id);
+        let prepared = self.prepare_turn_for_thread(thread_id, display_text)?;
+        Ok(prepared.map(|(tid, turn_id, _)| (tid, turn_id, agent_prompt)))
     }
 
     /// Removes `msg_id` from the active thread's queue and returns it so the caller can restore

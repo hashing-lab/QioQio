@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 22;
+const SCHEMA_VERSION: i32 = 23;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -38,6 +38,7 @@ impl DesktopDb {
             let mut has_thread_room_config_col = false;
             let mut has_thread_title_source_col = false;
             let mut has_thread_synced_head_col = false;
+            let mut has_thread_resume_pending_col = false;
             let mut has_project_modules_col = false;
             let mut has_project_module_opts_col = false;
             let mut has_project_remote_host_col = false;
@@ -77,6 +78,7 @@ impl DesktopDb {
                         "room_config_json" => has_thread_room_config_col = true,
                         "title_source" => has_thread_title_source_col = true,
                         "synced_event_head_id" => has_thread_synced_head_col = true,
+                        "resume_pending" => has_thread_resume_pending_col = true,
                         _ => {}
                     }
                 }
@@ -191,6 +193,12 @@ impl DesktopDb {
                     "ALTER TABLE threads ADD COLUMN synced_event_head_id TEXT;",
                 )
                 .context("failed adding synced_event_head_id column to threads")?;
+            }
+            if !has_thread_resume_pending_col {
+                conn.execute_batch(
+                    "ALTER TABLE threads ADD COLUMN resume_pending INTEGER NOT NULL DEFAULT 0;",
+                )
+                .context("failed adding resume_pending column to threads")?;
             }
             // Legacy v1..v5 threads persisted unverified placeholder `context_used_tokens` (e.g. 4_200)
             // and hardcoded `context_limit_tokens = 200_000`.

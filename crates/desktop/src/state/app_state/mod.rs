@@ -763,6 +763,8 @@ pub struct DesktopStore {
     pub provider_search_query: String,
     pub workspace_files: Vec<String>,
     pub workspace_files_source: Option<(ThreadId, PathBuf)>,
+    pub session_touched_files: Vec<String>,
+    pub session_touched_files_source: Option<ThreadId>,
     pub file_tree_search: String,
     pub file_tree_search_mode: FileTreeSearchMode,
     pub file_tree_expanded_dirs: std::collections::HashSet<String>,
@@ -844,6 +846,7 @@ pub struct DesktopStore {
     )>,
     pub(crate) children: child_threads::ChildThreads,
     pub(crate) local_sessions: HashMap<ThreadId, LiveTurnHandle>,
+    pub(crate) last_streaming_persist_at: HashMap<ThreadId, std::time::Instant>,
     pub(crate) local_approvals: HashMap<String, (ThreadId, qioqio_daemon::local_session::LocalApproval)>,
     pub(crate) local_session_status: HashMap<ThreadId, qioqio_daemon::local_session::LocalSessionStatus>,
     /// Per-thread categorized context usage breakdown (e.g. CodeBuddy `usageByCategory`).
@@ -910,6 +913,8 @@ pub struct DesktopStore {
     pub editing_provider_id: Option<String>,
     pub provider_modal_test_result: Option<Result<String, String>>,
     pub provider_modal_testing: bool,
+    pub(crate) provider_probe_revision: u64,
+    pub(crate) provider_key_origin: Option<url::Origin>,
     pub credential_scan_modal_open: bool,
     pub delete_confirm_modal: Option<DeleteConfirmTarget>,
     pub add_provider_template: usize,
@@ -1084,6 +1089,7 @@ pub use research::{ResearchChannelReadiness, ResearchUiState};
 pub use room::{ParsedRoomTargets, RoomDispatchPlan, RoomMemberModalState, parse_room_mentions};
 mod schedule_binding;
 pub(crate) mod schedule_conversation;
+pub(crate) mod session_files;
 mod schedule_nl;
 mod schedule_review;
 mod schedule_notices;

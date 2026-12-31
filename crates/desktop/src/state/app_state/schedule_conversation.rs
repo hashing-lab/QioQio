@@ -49,6 +49,7 @@ fn work_mode_to_schedule(mode: WorkMode) -> ScheduleWorkMode {
         WorkMode::Act => ScheduleWorkMode::Act,
         WorkMode::Plan => ScheduleWorkMode::Plan,
         WorkMode::Auto => ScheduleWorkMode::Auto,
+        WorkMode::FullAccess => ScheduleWorkMode::FullAccess,
     }
 }
 
@@ -329,7 +330,13 @@ pub(crate) fn parse_schedule_deterministic_fallback(
         || lower.contains("plan mode")
     {
         WorkMode::Plan
-    } else if lower.contains("auto mode") || trimmed.contains("全自动") {
+    } else if lower.contains("full access")
+        || lower.contains("full_access")
+        || trimmed.contains("完全访问")
+        || trimmed.contains("完全免审批")
+    {
+        WorkMode::FullAccess
+    } else if lower.contains("auto mode") || trimmed.contains("全自动") || trimmed.contains("自动模式") {
         WorkMode::Auto
     } else {
         previous.map_or(default_work_mode, |p| p.work_mode)

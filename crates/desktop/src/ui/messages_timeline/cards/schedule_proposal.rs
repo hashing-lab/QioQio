@@ -100,6 +100,7 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
         WorkMode::Act => "Act",
         WorkMode::Plan => "Plan",
         WorkMode::Auto => "Auto",
+        WorkMode::FullAccess => "Full Access",
     };
 
     let card_id_confirm = id.to_owned();
@@ -416,6 +417,7 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                                                 WorkMode::Act => "Act",
                                                 WorkMode::Plan => "Plan",
                                                 WorkMode::Auto => "Auto",
+                                                WorkMode::FullAccess => "Full Access",
                                             },
                                             if cur_mode == wm {
                                                 ControlTone::Primary

@@ -10,6 +10,8 @@ mod process_updates;
 mod submission;
 mod turn_controls;
 
+pub(crate) use submission::format_context_chip_header;
+
 use crate::domain::ErrorKind;
 
 fn contains_numeric_code(haystack: &str, code: &str) -> bool {

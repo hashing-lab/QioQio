@@ -327,6 +327,7 @@ pub(super) fn render_user_message(
                         )
                         .into_any_element()
                     } else {
+                        let pal = *palette;
                         TextView::markdown(
                             ElementId::Name(format!("usr-sel-{id}").into()),
                             display_body.to_string(),
@@ -341,6 +342,9 @@ pub(super) fn render_user_message(
                         .line_height(gpui_kit::relative(1.58))
                         .text_size(palette.fonts.body)
                         .text_color(palette.prose_body_fg())
+                        .table_actions(move |table, window, cx| {
+                            table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+                        })
                         .into_any_element()
                     };
                     this.child(body_el)
@@ -484,7 +488,8 @@ pub(crate) fn render_simple_user_bubble(
                 } else {
                     palette.border_subtle
                 })
-                .child(
+                .child({
+                    let pal = *palette;
                     TextView::markdown(
                         ElementId::Name(format!("insp-usr-sel-{id}").into()),
                         text.to_owned(),
@@ -495,8 +500,11 @@ pub(crate) fn render_simple_user_bubble(
                     .blockquote_style(markdown_blockquote_refinement(palette))
                     .line_height(gpui_kit::relative(1.58))
                     .text_size(palette.fonts.body)
-                    .text_color(palette.prose_body_fg()),
-                )
+                    .text_color(palette.prose_body_fg())
+                    .table_actions(move |table, window, cx| {
+                        table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+                    })
+                })
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                     cx.stop_propagation();
                     let msg = copy_user.clone();
@@ -763,7 +771,8 @@ pub(super) fn render_session_handoff_card(
                                         ),
                                     ),
                             )
-                            .child(
+                            .child({
+                                let pal = *palette;
                                 TextView::markdown(
                                     ElementId::Name(format!("handoff-md-{id}").into()),
                                     payload.to_owned(),
@@ -774,8 +783,13 @@ pub(super) fn render_session_handoff_card(
                                 .blockquote_style(markdown_blockquote_refinement(palette))
                                 .line_height(gpui_kit::relative(1.58))
                                 .text_size(palette.fonts.xs)
-                                .text_color(palette.text_secondary),
-                            )
+                                .text_color(palette.text_secondary)
+                                .table_actions(move |table, window, cx| {
+                                    table_scroll::render_markdown_table_footer(
+                                        table, None, &pal, window, cx,
+                                    )
+                                })
+                            })
                             .test_support(),
                         ElementId::Name(format!("anim-handoff-body-{id}").into()),
                     ))
@@ -939,6 +953,7 @@ fn render_thinking_disclosure(
                 )
                 .into_any_element()
             } else {
+                let pal = *palette;
                 TextView::markdown(ElementId::Name(sel_id), clean_text)
                     .selectable(true)
                     .style(markdown_text_view_style(palette))
@@ -947,6 +962,9 @@ fn render_thinking_disclosure(
                     .line_height(gpui_kit::relative(1.55))
                     .text_size(palette.fonts.sm)
                     .text_color(palette.text_secondary)
+                    .table_actions(move |table, window, cx| {
+                        table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+                    })
                     .into_any_element()
             };
             box_el.child(motion::animate_expand_reveal(

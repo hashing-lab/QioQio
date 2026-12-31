@@ -663,6 +663,7 @@ impl DesktopStore {
                 .map(str::to_owned),
             room_config: None,
             synced_event_head_id: None,
+            resume_pending: false,
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {

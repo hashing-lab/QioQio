@@ -187,11 +187,15 @@ pub(super) fn render_orca_thread_row(
     let st_more = app_state.clone();
 
     let agent_name = agent_backend.display_name();
-    let status_label = match effective_status {
-        crate::domain::SessionStatus::PendingApproval => tr(locale, "Waiting for your approval", "正在等你审批"),
-        crate::domain::SessionStatus::WaitingUserInput => tr(locale, "Waiting for your input", "正在等你输入"),
-        crate::domain::SessionStatus::PlanReview => tr(locale, "Waiting for you to confirm the plan", "正在等你确认计划"),
-        status => status.label_for(locale),
+    let status_label = if thread.resume_pending && !thread.status.is_active_work() {
+        tr(locale, "Interrupted by restart — resumable", "因重启中断，可续跑")
+    } else {
+        match effective_status {
+            crate::domain::SessionStatus::PendingApproval => tr(locale, "Waiting for your approval", "正在等你审批"),
+            crate::domain::SessionStatus::WaitingUserInput => tr(locale, "Waiting for your input", "正在等你输入"),
+            crate::domain::SessionStatus::PlanReview => tr(locale, "Waiting for you to confirm the plan", "正在等你确认计划"),
+            status => status.label_for(locale),
+        }
     };
     let age_display = format_sidebar_age(thread.last_activity_ms, &thread.updated_at, locale);
     let age_tooltip = format_tooltip_age(thread.last_activity_ms, &thread.updated_at, locale);
@@ -239,7 +243,27 @@ pub(super) fn render_orca_thread_row(
             palette.bg_sidebar
         },
         palette,
-    );
+    )
+    .or_else(|| {
+        (thread.resume_pending && !thread.status.is_active_work()).then(|| {
+            div()
+                .id(ElementId::Name(
+                    format!("wb-resume-dot-{prefix}-{}", thread.id).into(),
+                ))
+                .w(px(14.0))
+                .h(px(14.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(LucideIcon::RotateCcw)
+                        .size(palette.icon(11.5))
+                        .text_color(palette.warning),
+                )
+                .test_support()
+                .into_any_element()
+        })
+    });
     // Idle/completed rows reserve ONLY the age/actions slot (zero static agent icon clutter);
     // active/attention/error rows prepend a compact 14px semantic status dot that stays visible on hover.
     let age_slot_w = (30.0 * palette.ui_scale).round().max(46.0);
@@ -823,7 +847,9 @@ pub(super) fn render_orca_thread_row(
                 if !is_range {
                     s.store.sidebar_selection.set_anchor(&tid);
                     s.store.select_thread(&tid);
-                    if s.store.remote_ssh_target_for_thread(&tid).is_some() {
+                    if s.store.right_dock_open
+                        || s.store.remote_ssh_target_for_thread(&tid).is_some()
+                    {
                         s.refresh_live_git_diff(cx);
                     }
                 }

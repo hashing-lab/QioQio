@@ -1378,6 +1378,7 @@ impl AppState {
         let provider_id = req.id.clone();
         let provider_id_ui = req.id.clone();
         let is_local = req.local;
+        let locale = self.store.active_locale();
         let clean_key = api_key
             .map(|k| k.trim().to_owned())
             .filter(|k| !k.is_empty());
@@ -1401,11 +1402,16 @@ impl AppState {
                 Ok(_) => Ok(()),
                 Err(err) => {
                     let msg = format!("{err:#}");
-                    // If importing a key for an already-registered provider, proceed to save key cleanly.
-                    if clean_key.is_some()
-                        && (msg.to_ascii_lowercase().contains("already exists")
-                            || msg.contains("409"))
-                    {
+                    // Only explicit credential imports may target an existing entry.
+                    // The daemon also returns HTTP 400 for duplicate IDs.
+                    let conflict = msg.contains("returned HTTP 409")
+                        || msg.to_ascii_lowercase().contains("already exists");
+                    if conflict && from_add_form {
+                        Err(tr(locale,
+                            "This provider ID already exists. Choose another name or edit the existing provider.",
+                            "供应商标识已存在。请更换显示名称，或编辑已有供应商。",
+                        ).to_owned())
+                    } else if conflict && clean_key.is_some() {
                         Ok(())
                     } else {
                         Err(msg)

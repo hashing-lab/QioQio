@@ -352,19 +352,28 @@ pub(super) fn build_mode_popover(
         ),
         (
             WorkMode::Auto,
-            LucideIcon::ShieldAlert,
+            LucideIcon::Zap,
             t(locale, UiText::ComposerModeAuto),
             t(locale, UiText::ComposerModeAutoDesc),
         ),
+        (
+            WorkMode::FullAccess,
+            LucideIcon::ShieldAlert,
+            t(locale, UiText::ComposerModeFullAccess),
+            t(locale, UiText::ComposerModeFullAccessDesc),
+        ),
     ];
 
-    let full_access_fg: gpui_kit::Hsla = palette.warning;
-    let full_access_bg: gpui_kit::Hsla = palette.warning_soft;
+    let auto_fg: gpui_kit::Hsla = palette.warning;
+    let auto_bg: gpui_kit::Hsla = palette.warning_soft;
+    let full_access_fg: gpui_kit::Hsla = palette.danger;
+    let full_access_bg: gpui_kit::Hsla = palette.danger_soft;
 
     let (trigger_icon, trigger_fg, trigger_bg) = match current {
         WorkMode::Act => (LucideIcon::Shield, palette.text_secondary, None),
         WorkMode::Plan => (LucideIcon::Eye, palette.accent, Some(palette.accent_soft)),
-        WorkMode::Auto => (LucideIcon::ShieldAlert, palette.warning, Some(palette.warning_soft)),
+        WorkMode::Auto => (LucideIcon::Zap, auto_fg, Some(auto_bg)),
+        WorkMode::FullAccess => (LucideIcon::ShieldAlert, full_access_fg, Some(full_access_bg)),
     };
 
     let trigger_btn = toolbar_select_trigger(
@@ -409,16 +418,21 @@ pub(super) fn build_mode_popover(
                     ))
                     .children(modes.into_iter().map(|(mode, icon, title, desc)| {
                         let selected = mode == current;
-                        let is_full = mode == WorkMode::Auto;
+                        let is_auto = mode == WorkMode::Auto;
+                        let is_full = mode == WorkMode::FullAccess;
                         let st = app.clone();
                         let pop_close = pop.clone();
                         let title_fg = if is_full {
                             full_access_fg
+                        } else if is_auto {
+                            auto_fg
                         } else {
                             palette.text_primary
                         };
                         let icon_fg = if is_full {
                             full_access_fg
+                        } else if is_auto {
+                            auto_fg
                         } else if mode == WorkMode::Plan {
                             palette.accent
                         } else {
@@ -426,6 +440,8 @@ pub(super) fn build_mode_popover(
                         };
                         let desc_fg = if is_full {
                             full_access_fg.opacity(0.85)
+                        } else if is_auto {
+                            auto_fg.opacity(0.85)
                         } else {
                             palette.text_muted
                         };
@@ -442,6 +458,8 @@ pub(super) fn build_mode_popover(
                             .bg(if selected {
                                 if is_full {
                                     full_access_bg
+                                } else if is_auto {
+                                    auto_bg
                                 } else {
                                     palette.bg_row_active
                                 }
@@ -500,6 +518,8 @@ pub(super) fn build_mode_popover(
                                         .size(palette.controls.icon_sm)
                                         .text_color(if is_full {
                                             full_access_fg
+                                        } else if is_auto {
+                                            auto_fg
                                         } else {
                                             palette.accent
                                         }),

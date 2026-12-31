@@ -175,8 +175,8 @@ pub(super) fn render_providers_tab(
                                         s.store.add_provider_template = 0;
                                         s.store.add_provider_protocol =
                                             tpl.protocol.to_owned();
-                                        s.store.add_provider_error = None;
-                                        s.store.provider_modal_test_result = None;
+                                        s.store.invalidate_provider_probe();
+                                        s.store.provider_key_origin = None;
                                         cx.notify();
                                     });
                                 }),
@@ -535,8 +535,8 @@ pub(super) fn render_providers_tab(
                                                     };
                                                     s.store.add_provider_protocol =
                                                         p.protocol.clone();
-                                                    s.store.add_provider_error = None;
-                                                    s.store.provider_modal_test_result = None;
+                                                    s.store.invalidate_provider_probe();
+                                                    s.store.provider_key_origin = None;
                                                     s.store.add_provider_open = true;
                                                     cx.notify();
                                                 });

@@ -303,7 +303,7 @@ impl SidebarFilter {
     }
 }
 
-/// 3-tier execution mode matching qioqio-harness `WorkMode` permission modes.
+/// 4-tier execution mode matching qioqio-harness `WorkMode` permission modes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkMode {
@@ -311,16 +311,18 @@ pub enum WorkMode {
     Act,
     Plan,
     Auto,
+    FullAccess,
 }
 
 impl WorkMode {
-    pub const ALL: [Self; 3] = [Self::Act, Self::Plan, Self::Auto];
+    pub const ALL: [Self; 4] = [Self::Act, Self::Plan, Self::Auto, Self::FullAccess];
 
     pub fn next(self) -> Self {
         match self {
             Self::Act => Self::Plan,
             Self::Plan => Self::Auto,
-            Self::Auto => Self::Act,
+            Self::Auto => Self::FullAccess,
+            Self::FullAccess => Self::Act,
         }
     }
 
@@ -332,7 +334,8 @@ impl WorkMode {
         match self {
             Self::Act => tr(locale, "Act", "执行前确认"),
             Self::Plan => tr(locale, "Plan", "仅规划"),
-            Self::Auto => tr(locale, "Auto", "全自动"),
+            Self::Auto => tr(locale, "Auto", "自动"),
+            Self::FullAccess => tr(locale, "Full Access", "完全访问"),
         }
     }
 
@@ -340,7 +343,8 @@ impl WorkMode {
         match self {
             Self::Act => "Act · Supervised",
             Self::Plan => "Plan · Read-Only",
-            Self::Auto => "Auto · Full Access",
+            Self::Auto => "Auto · Standard Tools",
+            Self::FullAccess => "Full Access · No Approvals",
         }
     }
 }
@@ -691,6 +695,10 @@ pub struct Thread {
     /// Read-only projection watermark: latest `events.jsonl` HEAD already projected into `timeline_items`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synced_event_head_id: Option<String>,
+    /// Set to `true` when Desktop restarts while this thread was actively executing a turn,
+    /// enabling explicit or automatic task resume from the recovered session checkpoint.
+    #[serde(default)]
+    pub resume_pending: bool,
 }
 
 impl Thread {
@@ -959,6 +967,7 @@ pub enum ApprovalDecision {
     AllowOnce,
     AllowSession,
     AllowSessionAll,
+    AllowFullAccess,
     Deny,
 }
 
@@ -976,6 +985,7 @@ impl ApprovalDecision {
                 "Always Allowed Reads (Session)",
                 "当前会话已永远允许读取",
             ),
+            Self::AllowFullAccess => tr(locale, "Allowed · Full Access", "已允许 · 完全访问"),
             Self::Deny => tr(locale, "Denied", "已拒绝"),
         }
     }

@@ -870,14 +870,14 @@ impl DesktopShell {
             if has_options {
                 tr(
                     active_locale,
-                    "Type a custom answer or extra note (optional), Enter to submit...",
-                    "输入自定义回答或补充说明（可选），Enter 直接提交…",
+                    "Optional note or custom answer (Enter to submit)",
+                    "补充说明或自定义回答（可选，Enter 提交）",
                 )
             } else {
                 tr(
                     active_locale,
-                    "Type your answer, Enter to submit...",
-                    "请输入你的回答，Enter 直接提交…",
+                    "Type your answer (Enter to submit)",
+                    "输入你的回答（Enter 提交）",
                 )
             }
         } else if composer_ghost_active {
@@ -913,8 +913,14 @@ impl DesktopShell {
         {
             self.last_composer_ghost_active = composer_ghost_active;
             room_ph_state.update(cx, |k, _| *k = desired_key);
+            let (min_rows, max_rows) = if active_ask_has_options.is_some() {
+                (1, 5)
+            } else {
+                (2, 7)
+            };
             self.composer_input.update(cx, |i, cx| {
                 i.set_placeholder(desired_ph, window, cx);
+                i.set_auto_grow(min_rows, max_rows, cx);
             });
         }
         if terminal_open_now {
@@ -1097,12 +1103,15 @@ impl DesktopShell {
                 cx,
             );
         });
+        self.provider_name_input.update(cx, |i, cx| {
+            i.set_placeholder(tr(locale, "Provider name", "供应商名称"), window, cx);
+        });
         self.add_provider_key_input.update(cx, |i, cx| {
             i.set_placeholder(
                 tr(
                     locale,
-                    "API key (stored in OS Keychain; optional for Ollama)",
-                    "API Key（存入系统密钥库；Ollama 本地服务可选）",
+                    "Enter a key for this endpoint",
+                    "输入此地址对应的密钥",
                 ),
                 window,
                 cx,
@@ -1112,8 +1121,8 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "Model ID for ping/pong test (e.g. glm-4.7, gpt-4o-mini)",
-                    "用于 Ping 测试的模型 ID（如 glm-4.7、gpt-4o-mini）",
+                    "Model ID for this test only",
+                    "仅用于本次测试的模型 ID",
                 ),
                 window,
                 cx,

@@ -313,11 +313,12 @@ impl AppState {
         cx: &mut Context<Self>,
     ) -> Option<DaemonResult<()>> {
         match cmd {
-            "/plan" | "/act" | "/auto" => {
+            "/plan" | "/act" | "/auto" | "/full-access" | "/full_access" => {
                 let mode = match cmd {
                     "/plan" => WorkMode::Plan,
                     "/act" => WorkMode::Act,
-                    _ => WorkMode::Auto,
+                    "/auto" => WorkMode::Auto,
+                    _ => WorkMode::FullAccess,
                 };
                 self.set_thread_work_mode_by_id(thread_id, mode);
                 cx.notify();
@@ -336,6 +337,9 @@ impl AppState {
                     "act" => Ok(WorkMode::Act),
                     "plan" => Ok(WorkMode::Plan),
                     "auto" => Ok(WorkMode::Auto),
+                    "full_access" | "full-access" | "fullaccess" | "yolo" => {
+                        Ok(WorkMode::FullAccess)
+                    }
                     "next" => Ok(current.next()),
                     other => Err(DaemonError::InvalidTarget(format!(
                         "unsupported /mode argument '{other}'"
@@ -387,11 +391,7 @@ impl AppState {
     }
 
     fn set_thread_work_mode_by_id(&mut self, thread_id: &str, mode: WorkMode) {
-        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.work_mode = mode;
-            let _ = self.store.db.upsert_thread(t);
-            self.store.refresh_db_stats();
-        }
+        self.store.set_thread_work_mode_only(thread_id, mode);
     }
 
     fn set_thread_status_by_id(&mut self, thread_id: &str, status: SessionStatus) {
@@ -443,7 +443,8 @@ impl AppState {
             ApprovalDecision::Deny => SessionStatus::Idle,
             ApprovalDecision::AllowOnce
             | ApprovalDecision::AllowSession
-            | ApprovalDecision::AllowSessionAll => SessionStatus::Completed,
+            | ApprovalDecision::AllowSessionAll
+            | ApprovalDecision::AllowFullAccess => SessionStatus::Completed,
         };
         self.set_thread_status_by_id(thread_id, next_status);
         Ok(())
@@ -668,6 +669,7 @@ impl AppState {
             scenario_id: Some(scenario),
             room_config: None,
             synced_event_head_id: None,
+            resume_pending: false,
         };
         let _ = self.store.db.upsert_thread(&thread);
         if let Some(proj) = self.store.projects.iter_mut().find(|p| p.id == proj_id) {

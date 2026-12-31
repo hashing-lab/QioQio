@@ -171,8 +171,159 @@ impl DesktopStore {
 
         let mut next_thread = prev_thread.clone();
 
-        // Backfill external/background turns written to `events.jsonl` while Desktop was offline
-        // (e.g. `qioqiod` headless scheduled runs), strictly preserving existing timeline items.
+        // 1. Hydrate missing or crash-truncated assistant turns for already-persisted UserMessages
+        //    from authoritative `events.jsonl` lineage (fixes restarts where SQLite had an empty
+        //    or stale streaming placeholder while `events.jsonl` captured real tool/model steps).
+        let is_locally_active = self.local_sessions.contains_key(thread_id);
+        let mut matched_proj_turn_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
+        if !is_locally_active && !proj.turns.is_empty() {
+            let user_positions: Vec<(usize, String)> = next_timeline
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| match item {
+                    TimelineItem::UserMessage { text, .. } => Some((idx, text.trim().to_owned())),
+                    _ => None,
+                })
+                .collect();
+            let mut cursor_proj = 0usize;
+            let mut inserted_offset = 0usize;
+            for (pos_i, (orig_u_idx, user_text)) in user_positions.iter().enumerate() {
+                let u_idx = orig_u_idx + inserted_offset;
+                let next_u_idx = user_positions
+                    .get(pos_i + 1)
+                    .map_or(next_timeline.len(), |(next_orig, _)| next_orig + inserted_offset);
+                let found_proj = proj
+                    .turns
+                    .iter()
+                    .enumerate()
+                    .skip(cursor_proj)
+                    .find(|(_, pt)| user_prompt_matches_projected(user_text, &pt.user_text))
+                    .map(|(pi, _)| pi);
+                let Some(mut proj_idx) = found_proj else {
+                    continue;
+                };
+                matched_proj_turn_indices.insert(proj_idx);
+                // When an unanswered prompt was retried in-place (without duplicating the
+                // UserMessage bubble), `events.jsonl` holds the interrupted empty UserInput
+                // immediately followed by the identical retried UserInput with real output.
+                if !proj.turns[proj_idx].has_assistant_content()
+                    && let Some(next_pt) = proj.turns.get(proj_idx + 1)
+                    && next_pt.has_assistant_content()
+                    && user_prompt_matches_projected(user_text, &next_pt.user_text)
+                    && user_positions
+                        .get(pos_i + 1)
+                        .is_none_or(|(_, next_u_text)| {
+                            !user_prompt_matches_projected(next_u_text, &next_pt.user_text)
+                        })
+                {
+                    proj_idx += 1;
+                    matched_proj_turn_indices.insert(proj_idx);
+                }
+                cursor_proj = proj_idx + 1;
+                let proj_turn = &proj.turns[proj_idx];
+                if !proj_turn.has_assistant_content() {
+                    continue;
+                }
+                let existing_asst_idx = next_timeline[u_idx + 1..next_u_idx]
+                    .iter()
+                    .position(|item| matches!(item, TimelineItem::AssistantTurn { .. }))
+                    .map(|rel| u_idx + 1 + rel);
+                match existing_asst_idx {
+                    None => {
+                        let recovered = build_assistant_turn_from_projected(
+                            proj_turn,
+                            format!("rec-a-{}", proj_turn.user_event_id),
+                            &next_thread.model_id,
+                            next_thread.agent_backend,
+                        );
+                        next_timeline.insert(u_idx + 1, recovered);
+                        inserted_offset += 1;
+                        if proj_turn.last_timestamp_ms > next_thread.last_activity_ms {
+                            next_thread.last_activity_ms = proj_turn.last_timestamp_ms;
+                            next_thread.updated_at = proj_turn.last_timestamp_hhmm.clone();
+                        }
+                    }
+                    Some(asst_idx) => {
+                        let needs_hydrate = match &next_timeline[asst_idx] {
+                            TimelineItem::AssistantTurn {
+                                is_streaming,
+                                thinking,
+                                work_log,
+                                markdown,
+                                ..
+                            } if !*is_streaming => {
+                                let db_empty = markdown.trim().is_empty()
+                                    && work_log.is_empty()
+                                    && thinking
+                                        .as_ref()
+                                        .is_none_or(|tb| tb.text.trim().is_empty());
+                                let proj_has_more_tools = proj_turn.tools.len() > work_log.len();
+                                let proj_has_more_md = proj_turn.assistant_markdown.trim().len()
+                                    > markdown.trim().len().saturating_add(32);
+                                db_empty || proj_has_more_tools || proj_has_more_md
+                            }
+                            _ => false,
+                        };
+                        if needs_hydrate {
+                            let (orig_id, orig_model, orig_backend, t_in, t_out, t_cached, cost) =
+                                match &next_timeline[asst_idx] {
+                                    TimelineItem::AssistantTurn {
+                                        id,
+                                        model_id,
+                                        agent_backend,
+                                        tokens_in,
+                                        tokens_out,
+                                        cached_tokens,
+                                        cost_usd,
+                                        ..
+                                    } => (
+                                        id.clone(),
+                                        model_id.clone(),
+                                        agent_backend.unwrap_or(next_thread.agent_backend),
+                                        *tokens_in,
+                                        *tokens_out,
+                                        *cached_tokens,
+                                        *cost_usd,
+                                    ),
+                                    _ => unreachable!(),
+                                };
+                            let mut rebuilt = build_assistant_turn_from_projected(
+                                proj_turn,
+                                orig_id,
+                                if orig_model.trim().is_empty() {
+                                    &next_thread.model_id
+                                } else {
+                                    &orig_model
+                                },
+                                orig_backend,
+                            );
+                            if let TimelineItem::AssistantTurn {
+                                tokens_in,
+                                tokens_out,
+                                cached_tokens,
+                                cost_usd,
+                                ..
+                            } = &mut rebuilt
+                            {
+                                *tokens_in = t_in;
+                                *tokens_out = t_out;
+                                *cached_tokens = t_cached;
+                                *cost_usd = cost;
+                            }
+                            next_timeline[asst_idx] = rebuilt;
+                            if proj_turn.last_timestamp_ms > next_thread.last_activity_ms {
+                                next_thread.last_activity_ms = proj_turn.last_timestamp_ms;
+                                next_thread.updated_at = proj_turn.last_timestamp_hhmm.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Backfill external/background turns written to `events.jsonl` while Desktop was offline
+        //    (e.g. `qioqiod` headless scheduled runs), strictly preserving existing timeline items.
         let existing_user_count = next_timeline
             .iter()
             .filter(|item| matches!(item, TimelineItem::UserMessage { .. }))
@@ -198,14 +349,25 @@ impl DesktopStore {
             } else if let Some(wm_idx) = watermark_pos {
                 proj.turns
                     .iter()
-                    .filter(|turn| {
-                        event_pos
-                            .get(turn.user_event_id.as_str())
-                            .is_some_and(|&pos| pos > wm_idx)
+                    .enumerate()
+                    .filter(|(pi, turn)| {
+                        !matched_proj_turn_indices.contains(pi)
+                            && turn.has_assistant_content()
+                            && event_pos
+                                .get(turn.user_event_id.as_str())
+                                .is_some_and(|&pos| pos > wm_idx)
                     })
+                    .map(|(_, turn)| turn)
                     .collect()
             } else if prev_thread.synced_event_head_id.is_none() {
-                proj.turns.iter().skip(existing_user_count).collect()
+                proj.turns
+                    .iter()
+                    .enumerate()
+                    .filter(|(pi, turn)| {
+                        !matched_proj_turn_indices.contains(pi) && turn.has_assistant_content()
+                    })
+                    .map(|(_, turn)| turn)
+                    .collect()
             } else {
                 // Watermark was rolled back off the active lineage; do not duplicate prior turns.
                 Vec::new()
@@ -225,75 +387,12 @@ impl DesktopStore {
                 timestamp: turn.user_timestamp.clone(),
                 target_member_handles: Vec::new(),
             });
-            let thinking = turn.thinking_text.as_ref().map(|text| ThinkingBlock {
-                text: text.clone(),
-                duration_ms: 0,
-                expanded: false,
-                is_active: false,
-            });
-            let work_log: Vec<WorkLogEntry> = turn
-                .tools
-                .iter()
-                .map(|tool| WorkLogEntry {
-                    id: format!("ext-tool-{}", tool.call_id),
-                    kind: tool.kind,
-                    status: if tool.is_error {
-                        ToolStatus::Failed
-                    } else {
-                        ToolStatus::Success
-                    },
-                    title: tool.tool_name.clone(),
-                    target: tool.target.clone(),
-                    duration_ms: tool.duration_ms,
-                    summary: tool.summary.clone(),
-                    detail_output: tool.detail_output.clone(),
-                    expanded: false,
-                    diff_stats: None,
-                    delegated_agent: None,
-                })
-                .collect();
-            let mut segments = Vec::new();
-            if let Some(ref tb) = thinking {
-                segments.push(TurnSegment::Thinking(tb.clone()));
-            }
-            if !work_log.is_empty() {
-                segments.push(TurnSegment::ToolGroup {
-                    id: format!("ext-tg-{}", turn.user_event_id),
-                    entry_ids: work_log.iter().map(|e| e.id.clone()).collect(),
-                    collapsed: true,
-                });
-            }
-            if !turn.assistant_markdown.is_empty() {
-                segments.push(TurnSegment::Markdown {
-                    id: format!("ext-md-{}", turn.user_event_id),
-                    text: turn.assistant_markdown.clone(),
-                });
-            }
-            next_timeline.push(TimelineItem::AssistantTurn {
-                id: asst_item_id,
-                model_id: turn
-                    .model_id
-                    .clone()
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| next_thread.model_id.clone()),
-                agent_backend: Some(next_thread.agent_backend),
-                participant: None,
-                task_worktree_id: None,
-                thinking,
-                work_log,
-                work_log_collapsed: true,
-                segments,
-                markdown: turn.assistant_markdown.clone(),
-                is_streaming: false,
-                duration_ms: turn
-                    .last_timestamp_ms
-                    .saturating_sub(turn.user_timestamp_ms)
-                    .max(0) as u64,
-                tokens_in: 0,
-                tokens_out: 0,
-                cached_tokens: 0,
-                cost_usd: 0.0,
-            });
+            next_timeline.push(build_assistant_turn_from_projected(
+                turn,
+                asst_item_id,
+                &next_thread.model_id,
+                next_thread.agent_backend,
+            ));
             if turn.last_timestamp_ms > next_thread.last_activity_ms {
                 next_thread.last_activity_ms = turn.last_timestamp_ms;
                 next_thread.updated_at = turn.last_timestamp_hhmm.clone();
@@ -302,6 +401,12 @@ impl DesktopStore {
         }
         if backfilled_any && self.active_thread_id.as_deref() != Some(thread_id) {
             next_thread.unread = true;
+        }
+        if !is_locally_active
+            && proj.tail_interrupted_in_flight
+            && prev_thread.synced_event_head_id != proj.head_event_id
+        {
+            next_thread.resume_pending = true;
         }
         if proj.head_event_id.is_some() {
             next_thread.synced_event_head_id = proj.head_event_id.clone();
@@ -407,6 +512,40 @@ impl DesktopStore {
         let tids: Vec<String> = self.threads.iter().map(|t| t.id.clone()).collect();
         for tid in tids {
             self.reconcile_thread_projection_from_runtime(&tid);
+        }
+    }
+
+    /// Removes non-streaming empty `AssistantTurn` placeholders that remained empty even after
+    /// `events.jsonl` runtime reconciliation (i.e. neither SQLite nor the event log had output).
+    pub fn prune_empty_settled_assistant_placeholders(&mut self) {
+        let tids: Vec<String> = self.timelines.keys().cloned().collect();
+        for tid in tids {
+            if self.local_sessions.contains_key(&tid) {
+                continue;
+            }
+            let Some(items) = self.timelines.get_mut(&tid) else {
+                continue;
+            };
+            let before = items.len();
+            items.retain(|item| match item {
+                TimelineItem::AssistantTurn {
+                    is_streaming: false,
+                    thinking,
+                    work_log,
+                    markdown,
+                    ..
+                } => {
+                    !markdown.trim().is_empty()
+                        || !work_log.is_empty()
+                        || thinking
+                            .as_ref()
+                            .is_some_and(|tb| !tb.text.trim().is_empty())
+                }
+                _ => true,
+            });
+            if items.len() != before {
+                let _ = self.db.replace_thread_timeline(&tid, items);
+            }
         }
     }
 
@@ -547,5 +686,165 @@ impl DesktopStore {
                 );
             }
         }
+    }
+}
+
+fn user_prompt_matches_projected(timeline_user_text: &str, projected_user_text: &str) -> bool {
+    let a = timeline_user_text.trim();
+    let b = projected_user_text.trim();
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    if a == b || b.ends_with(a) || b.contains(a) || a.contains(b) {
+        return true;
+    }
+    if ((a == "续跑中断的任务" || a == "继续从断点完成未结束的任务")
+        && b.contains("因桌面端重启而中断"))
+        || ((a == "Resume interrupted task"
+            || a == "Continue from where the task was interrupted")
+            && b.contains("interrupted by a Desktop restart"))
+    {
+        return true;
+    }
+    let a_head: String = a.chars().take(64).collect();
+    let b_head: String = b.chars().take(64).collect();
+    a_head == b_head
+}
+
+fn build_assistant_turn_from_projected(
+    turn: &crate::state::live_turn::SessionProjectedTurn,
+    asst_item_id: String,
+    fallback_model_id: &str,
+    agent_backend: AgentBackend,
+) -> TimelineItem {
+    use crate::state::live_turn::SessionProjectedSegment;
+
+    let thinking = turn.thinking_text.as_ref().map(|text| ThinkingBlock {
+        text: text.clone(),
+        duration_ms: 0,
+        expanded: false,
+        is_active: false,
+    });
+    let mut work_log: Vec<WorkLogEntry> = Vec::with_capacity(turn.tools.len());
+    let mut entry_id_by_call_id: std::collections::HashMap<String, String> =
+        std::collections::HashMap::with_capacity(turn.tools.len());
+    for tool in &turn.tools {
+        let entry_id = format!("ext-tool-{}", tool.call_id);
+        let status = if !tool.has_result || tool.is_error {
+            ToolStatus::Failed
+        } else {
+            ToolStatus::Success
+        };
+        let summary = if !tool.has_result && tool.summary.trim().is_empty() {
+            "Interrupted before completion".to_owned()
+        } else {
+            tool.summary.clone()
+        };
+        entry_id_by_call_id.insert(tool.call_id.clone(), entry_id.clone());
+        work_log.push(WorkLogEntry {
+            id: entry_id,
+            kind: tool.kind,
+            status,
+            title: tool.tool_name.clone(),
+            target: tool.target.clone(),
+            duration_ms: tool.duration_ms,
+            summary,
+            detail_output: tool.detail_output.clone(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        });
+    }
+
+    let mut segments: Vec<TurnSegment> = Vec::new();
+    let mut tg_seq = 0usize;
+    let mut md_seq = 0usize;
+    if !turn.segments.is_empty() {
+        for seg in &turn.segments {
+            match seg {
+                SessionProjectedSegment::Thinking(text) => {
+                    segments.push(TurnSegment::Thinking(ThinkingBlock {
+                        text: text.clone(),
+                        duration_ms: 0,
+                        expanded: false,
+                        is_active: false,
+                    }));
+                }
+                SessionProjectedSegment::ToolCall(call_id) => {
+                    let Some(entry_id) = entry_id_by_call_id.get(call_id) else {
+                        continue;
+                    };
+                    if let Some(TurnSegment::ToolGroup { entry_ids, .. }) = segments.last_mut() {
+                        if !entry_ids.contains(entry_id) {
+                            entry_ids.push(entry_id.clone());
+                        }
+                    } else {
+                        tg_seq += 1;
+                        segments.push(TurnSegment::ToolGroup {
+                            id: format!("ext-tg-{}-{tg_seq}", turn.user_event_id),
+                            entry_ids: vec![entry_id.clone()],
+                            collapsed: true,
+                        });
+                    }
+                }
+                SessionProjectedSegment::Markdown(text) => {
+                    if let Some(TurnSegment::Markdown { text: prev, .. }) = segments.last_mut() {
+                        if !prev.is_empty() {
+                            prev.push_str("\n\n");
+                        }
+                        prev.push_str(text);
+                    } else {
+                        md_seq += 1;
+                        segments.push(TurnSegment::Markdown {
+                            id: format!("ext-md-{}-{md_seq}", turn.user_event_id),
+                            text: text.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    } else {
+        if let Some(ref tb) = thinking {
+            segments.push(TurnSegment::Thinking(tb.clone()));
+        }
+        if !work_log.is_empty() {
+            segments.push(TurnSegment::ToolGroup {
+                id: format!("ext-tg-{}", turn.user_event_id),
+                entry_ids: work_log.iter().map(|e| e.id.clone()).collect(),
+                collapsed: true,
+            });
+        }
+        if !turn.assistant_markdown.is_empty() {
+            segments.push(TurnSegment::Markdown {
+                id: format!("ext-md-{}", turn.user_event_id),
+                text: turn.assistant_markdown.clone(),
+            });
+        }
+    }
+
+    TimelineItem::AssistantTurn {
+        id: asst_item_id,
+        model_id: turn
+            .model_id
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| fallback_model_id.to_owned()),
+        agent_backend: Some(agent_backend),
+        participant: None,
+        task_worktree_id: None,
+        thinking,
+        work_log,
+        work_log_collapsed: true,
+        segments,
+        markdown: turn.assistant_markdown.clone(),
+        is_streaming: false,
+        duration_ms: turn
+            .last_timestamp_ms
+            .saturating_sub(turn.user_timestamp_ms)
+            .max(0) as u64,
+        tokens_in: 0,
+        tokens_out: 0,
+        cached_tokens: 0,
+        cost_usd: 0.0,
     }
 }

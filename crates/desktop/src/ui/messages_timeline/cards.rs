@@ -305,6 +305,7 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
     id: &str,
     _multi_select: bool,
     has_options: bool,
+    input_focused: bool,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> gpui_kit::Div {
@@ -324,14 +325,22 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
     v_flex()
         .w_full()
         .min_w_0()
-        .gap_1p5()
+        .gap_2p5()
         .child(
             div()
                 .id(ElementId::Name(format!("ask-input-wrap-{id}").into()))
                 .w_full()
                 .min_w_0()
-                .min_h(px(34.0))
-                .px_1()
+                .px_1p5()
+                .py_0p5()
+                .rounded(palette.controls.radius_lg)
+                .bg(palette.bg_terminal)
+                .border_1()
+                .border_color(if input_focused {
+                    palette.border_focus
+                } else {
+                    palette.border_subtle
+                })
                 .child(
                     crate::ui::context_menu::with_textarea_edit_context_menu(
                         Textarea::new(composer_input)
@@ -355,7 +364,8 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
                     h_flex()
                         .items_center()
                         .flex_wrap()
-                        .gap_1()
+                        .gap_0p5()
+                        .ml(px(-8.0))
                         .child(
                             action_button(
                                 ElementId::Name(format!("ask-skip-{id}").into()),
@@ -364,6 +374,7 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .px_2()
                             .tooltip(tr(
                                 locale,
                                 "Skip this question and let QioQio proceed with its recommended default",
@@ -391,6 +402,7 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .px_2()
                                 .tooltip(tr(
                                     locale,
                                     "Ask QioQio to explain each option's pros/cons before deciding",
@@ -412,6 +424,13 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
                             )
                         })
                         .child(
+                            div()
+                                .w(px(1.0))
+                                .h(px(12.0))
+                                .mx_1()
+                                .bg(palette.border_subtle),
+                        )
+                        .child(
                             action_button(
                                 ElementId::Name(format!("ask-stop-{id}").into()),
                                 tr(locale, "Stop", "中断"),
@@ -419,6 +438,7 @@ pub(in crate::ui::messages_timeline) fn render_ask_user_fused_composer_footer(
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .px_2()
                             .tooltip(tr(
                                 locale,
                                 "Interrupt and cancel the current turn",
@@ -474,152 +494,152 @@ fn render_ask_user_options_list(
     submitted: bool,
     palette: &DesktopPalette,
 ) -> gpui_kit::Div {
-    let hover_bg = palette.bg_surface_elevated;
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .gap_1()
-        .children(options.iter().enumerate().map(|(idx, opt)| {
-            let selected = selected_ids.iter().any(|s| s == &opt.id);
-            let has_desc = !opt.description.trim().is_empty();
-            let cid = id.to_string();
-            let oid = opt.id.clone();
-            let st = app_state.clone();
+    let hover_bg = palette.bg_row_hover;
+    let mut list = v_flex().w_full().min_w_0();
+    let mut prev_selected = false;
 
-            let indicator = if multi_select {
-                div()
-                    .flex_shrink_0()
-                    .mt(px(3.0))
-                    .size(px(14.5))
-                    .rounded(px(4.0))
-                    .border_1()
-                    .border_color(if selected {
-                        palette.accent
-                    } else {
-                        palette.text_muted.opacity(0.65)
-                    })
-                    .bg(if selected {
-                        palette.accent
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, |d| {
-                        d.child(
-                            Icon::new(LucideIcon::Check)
-                                .size(palette.icon(10.0))
-                                .text_color(palette.bg_surface),
-                        )
-                    })
+    for (idx, opt) in options.iter().enumerate() {
+        let selected = selected_ids.iter().any(|s| s == &opt.id);
+        let has_desc = !opt.description.trim().is_empty();
+        let cid = id.to_string();
+        let oid = opt.id.clone();
+        let st = app_state.clone();
+
+        if idx > 0 {
+            if selected || prev_selected {
+                list = list.child(div().h(px(2.0)));
             } else {
-                div()
-                    .flex_shrink_0()
-                    .mt(px(3.0))
-                    .size(px(14.5))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(if selected {
-                        palette.accent
-                    } else {
-                        palette.text_muted.opacity(0.65)
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(selected, |d| {
-                        d.child(div().size(px(6.5)).rounded_full().bg(palette.accent))
-                    })
-            };
+                list = list.child(
+                    div()
+                        .w_full()
+                        .px_2()
+                        .child(div().w_full().h(px(1.0)).bg(palette.border_subtle.opacity(0.5))),
+                );
+            }
+        }
+        prev_selected = selected;
 
-            let index_badge = div()
+        let indicator = if multi_select {
+            div()
                 .flex_shrink_0()
-                .mt(px(2.0))
-                .min_w(px(16.0))
-                .h(px(16.0))
-                .px(px(3.0))
+                .mt(px(3.5))
+                .size(px(15.0))
                 .rounded(px(4.0))
-                .bg(if selected {
-                    palette.accent.opacity(0.16)
+                .border_1()
+                .border_color(if selected {
+                    palette.accent
                 } else {
-                    palette.bg_surface_elevated
+                    palette.text_muted.opacity(0.55)
+                })
+                .bg(if selected {
+                    palette.accent
+                } else {
+                    gpui_kit::transparent_black()
                 })
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(palette.fonts.micro)
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                .text_color(if selected {
-                    palette.accent
-                } else {
-                    palette.text_muted
+                .when(selected, |d| {
+                    d.child(
+                        Icon::new(LucideIcon::Check)
+                            .size(palette.icon(10.0))
+                            .text_color(palette.on_accent),
+                    )
                 })
-                .child(format!("{}", idx + 1));
-
-            h_flex()
-                .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
-                .w_full()
-                .min_w_0()
-                .px_2p5()
-                .py_1p5()
-                .gap_2()
-                .items_start()
-                .rounded(palette.controls.radius_md)
+        } else {
+            div()
+                .flex_shrink_0()
+                .mt(px(3.5))
+                .size(px(15.0))
+                .rounded_full()
                 .border_1()
                 .border_color(if selected {
-                    palette.accent.opacity(0.38)
+                    palette.accent
                 } else {
-                    palette.border_subtle.opacity(0.6)
+                    palette.text_muted.opacity(0.55)
                 })
-                .when(selected, |row| row.bg(palette.accent_soft))
-                .when(!submitted, |row| {
-                    row.cursor_pointer()
-                        .when(!selected, |r| r.hover(move |s| s.bg(hover_bg)))
-                        .on_click(move |_, _, cx| {
-                            let c = cid.clone();
-                            let o = oid.clone();
-                            st.update(cx, |s, cx| {
-                                s.store.toggle_ask_user_option(&c, &o);
-                                cx.notify();
-                            });
-                        })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(selected, |d| {
+                    d.child(div().size(px(6.5)).rounded_full().bg(palette.accent))
                 })
-                .child(indicator)
-                .child(index_badge)
-                .child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .gap_0p5()
-                        .child(
+        };
+
+        let row = h_flex()
+            .id(ElementId::Name(format!("ask-{id}-{}", opt.id).into()))
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_2()
+            .gap_2p5()
+            .items_start()
+            .rounded(palette.controls.radius_lg)
+            .when(selected, |row| row.bg(palette.accent_soft))
+            .when(!submitted, |row| {
+                row.cursor_pointer()
+                    .when(!selected, |r| r.hover(move |s| s.bg(hover_bg)))
+                    .on_click(move |_, _, cx| {
+                        let c = cid.clone();
+                        let o = oid.clone();
+                        st.update(cx, |s, cx| {
+                            s.store.toggle_ask_user_option(&c, &o);
+                            cx.notify();
+                        });
+                    })
+            })
+            .child(indicator)
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(palette.fonts.sm)
+                            .line_height(gpui_kit::relative(1.45))
+                            .font_weight(if selected {
+                                gpui_kit::FontWeight::MEDIUM
+                            } else {
+                                gpui_kit::FontWeight::NORMAL
+                            })
+                            .text_color(palette.text_primary)
+                            .child(opt.label.clone()),
+                    )
+                    .when(has_desc, |col| {
+                        col.child(
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_size(palette.fonts.sm)
+                                .text_size(palette.fonts.xs)
                                 .line_height(gpui_kit::relative(1.4))
-                                .font_weight(if selected {
-                                    gpui_kit::FontWeight::MEDIUM
-                                } else {
-                                    gpui_kit::FontWeight::NORMAL
-                                })
-                                .text_color(palette.text_primary)
-                                .child(opt.label.clone()),
+                                .text_color(palette.text_muted)
+                                .child(opt.description.clone()),
                         )
-                        .when(has_desc, |col| {
-                            col.child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .text_size(palette.fonts.xs)
-                                    .line_height(gpui_kit::relative(1.35))
-                                    .text_color(palette.text_muted)
-                                    .child(opt.description.clone()),
-                            )
-                        }),
-                )
-                .test_support()
-        }))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .mt(px(3.5))
+                    .pl_1()
+                    .text_size(palette.fonts.micro)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if selected {
+                        palette.accent
+                    } else {
+                        palette.text_muted.opacity(0.55)
+                    })
+                    .child(format!("{}", idx + 1)),
+            )
+            .test_support();
+
+        list = list.child(row);
+    }
+
+    list
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -890,9 +910,18 @@ pub(super) fn render_ask_user_card_ex(
     }
 
     let surface = if docked {
-        interaction_body()
+        v_flex().w_full().min_w_0().px_2().pt_3().pb_2().gap_2()
     } else {
-        interaction_surface(palette)
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .px_2()
+            .py_3()
+            .gap_2()
+            .rounded_2xl()
+            .bg(palette.bg_surface)
+            .border_1()
+            .border_color(palette.border_subtle)
     };
 
     surface
@@ -900,6 +929,7 @@ pub(super) fn render_ask_user_card_ex(
             v_flex()
                 .w_full()
                 .min_w_0()
+                .px_2()
                 .gap_1p5()
                 .when(participant.is_some() || submitted, |hdr| {
                     hdr.child(
@@ -958,7 +988,12 @@ pub(super) fn render_ask_user_card_ex(
             ))
         })
         .when(!submitted && !docked, |this| {
-            this.child(render_ask_user_footer(app_state, id, palette, locale))
+            this.child(
+                div()
+                    .w_full()
+                    .px_2()
+                    .child(render_ask_user_footer(app_state, id, palette, locale)),
+            )
         })
         .into_any_element()
 }

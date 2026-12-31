@@ -71,21 +71,21 @@ impl DesktopShell {
                 "提交说明（例如：feat(desktop): 完善功能）",
             ))
         });
-        let provider_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("Anthropic"));
+        let provider_name_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr(initial_locale, "Provider name", "供应商名称")));
         let provider_url_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https://api.anthropic.com"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("https://example.com/v1"));
         let add_provider_key_input = cx.new(|cx| {
             InputState::new(window, cx).masked(true).placeholder(tr(
                 initial_locale,
-                "API key (stored in OS Keychain; optional for Ollama)",
-                "API Key（存入系统密钥库；Ollama 本地服务可选）",
+                "Enter a key for this endpoint",
+                "输入此地址对应的密钥",
             ))
         });
         let provider_test_model_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Model ID for ping/pong test (e.g. glm-4.7, gpt-4o-mini)",
-                "用于 Ping 测试的模型 ID（如 glm-4.7、gpt-4o-mini）",
+                "Model ID for this test only",
+                "仅用于本次测试的模型 ID",
             ))
         });
         let provider_key_input = cx.new(|cx| {
@@ -410,6 +410,43 @@ impl DesktopShell {
             }
             cx.notify();
         }));
+
+        // Bind a freshly entered key to the displayed origin, never to a brand preset.
+        for input in [
+            &provider_url_input,
+            &add_provider_key_input,
+            &provider_test_model_input,
+            &provider_name_input,
+        ] {
+            subs.push(cx.subscribe_in(
+                input,
+                window,
+                |this, input, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        let url = this.provider_url_input.read(cx).value();
+                        let origin = crate::ui::provider_modal::origin(url.as_ref());
+                        let url_changed = input == &this.provider_url_input;
+                        let key_changed = input == &this.add_provider_key_input;
+                        let clear_key = this.app_state.update(cx, |s, cx| {
+                            let store = &mut s.store;
+                            store.invalidate_provider_probe();
+                            let clear = url_changed && (origin.is_none() || store.provider_key_origin != origin);
+                            if clear {
+                                store.provider_key_origin = None;
+                            } else if key_changed {
+                                store.provider_key_origin = origin;
+                            }
+                            cx.notify();
+                            clear
+                        });
+                        if clear_key && !this.add_provider_key_input.read(cx).value().is_empty() {
+                            this.add_provider_key_input.update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                    }
+                    cx.notify();
+                },
+            ));
+        }
 
         let st_search = app_state.clone();
         subs.push(cx.subscribe_in(

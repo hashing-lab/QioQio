@@ -230,6 +230,7 @@ impl RenderOnce for DocumentPreview {
             let view = if html {
                 TextView::html((document.clone(), "html"), content)
             } else {
+                let pal = palette;
                 TextView::markdown((document.clone(), "markdown"), content)
                     .style(crate::ui::messages_timeline::code_block::markdown_text_view_style(&palette))
                     .inline_code_style(
@@ -242,6 +243,11 @@ impl RenderOnce for DocumentPreview {
                         crate::ui::messages_timeline::code_block::markdown_blockquote_refinement(&palette),
                     )
                     .line_height(gpui_kit::relative(1.58))
+                    .table_actions(move |table, window, cx| {
+                        crate::ui::messages_timeline::table_scroll::render_markdown_table_footer(
+                            table, None, &pal, window, cx,
+                        )
+                    })
             };
             let view = view
                 .selectable(true)

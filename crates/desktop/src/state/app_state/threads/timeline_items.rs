@@ -348,11 +348,15 @@ impl DesktopStore {
                 }
             }
         }
+        if decision == ApprovalDecision::AllowFullAccess {
+            self.set_active_thread_work_mode_only(WorkMode::FullAccess);
+        }
         let next_status = match decision {
             ApprovalDecision::Deny => SessionStatus::Idle,
             ApprovalDecision::AllowOnce
             | ApprovalDecision::AllowSession
-            | ApprovalDecision::AllowSessionAll => SessionStatus::Completed,
+            | ApprovalDecision::AllowSessionAll
+            | ApprovalDecision::AllowFullAccess => SessionStatus::Completed,
         };
         if let Some(bridge) = &self.active_harness_bridge {
             let approved = !matches!(decision, ApprovalDecision::Deny);

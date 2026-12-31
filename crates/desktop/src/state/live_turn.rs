@@ -219,6 +219,12 @@ impl LiveTurnHandle {
                 .is_ok()
     }
 
+    pub fn set_work_mode(&self, work_mode: qioqio_daemon::local_session::LocalWorkMode) -> bool {
+        self.input
+            .send(LocalSessionInput::SetWorkMode { work_mode })
+            .is_ok()
+    }
+
     pub fn resolve(&self, request_id: &str, choice: Option<usize>) -> bool {
         self.resolve_with_answer(request_id, choice, None)
     }

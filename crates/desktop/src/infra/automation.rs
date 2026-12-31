@@ -162,6 +162,7 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
                         "scenario_id": t.scenario_id,
                         "work_mode": t.work_mode,
                         "reasoning_effort": t.reasoning_effort,
+                        "resume_pending": t.resume_pending,
                         "timeline_len": store.timelines.get(&t.id).map_or(0, Vec::len),
                         "has_local_session": store.local_sessions.contains_key(&t.id),
                     })
@@ -268,6 +269,7 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
                     "scenario_id": thread.scenario_id,
                     "work_mode": thread.work_mode,
                     "reasoning_effort": thread.reasoning_effort,
+                    "resume_pending": thread.resume_pending,
                 },
                 "pending_approvals": pending_approvals,
                 "pending_questions": pending_questions,
@@ -487,6 +489,47 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
                     Ok(Err(e)) => json!({"ok": false, "error": e.to_string()}),
                     Err(_) => json!({"ok": false, "error": "no reply"}),
                 }
+            })
+        }
+        "resume_thread" => {
+            let Some(thread_id) = payload.get("thread_id").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "missing 'thread_id'"});
+            };
+            let full_access = payload
+                .get("full_access")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let thread_id = thread_id.to_owned();
+            app_state.update(cx, |this, cx| {
+                if !this.store.threads.iter().any(|t| t.id == thread_id) {
+                    return json!({"ok": false, "error": format!("thread '{thread_id}' not found")});
+                }
+                let started = this.resume_interrupted_thread(thread_id.clone(), full_access, cx);
+                json!({"ok": true, "thread_id": thread_id, "resumed": started})
+            })
+        }
+        "set_work_mode" => {
+            let Some(thread_id) = payload.get("thread_id").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "missing 'thread_id'"});
+            };
+            let Some(mode_raw) = payload.get("work_mode").and_then(Value::as_str) else {
+                return json!({"ok": false, "error": "missing 'work_mode'"});
+            };
+            let mode = match mode_raw.trim().to_ascii_lowercase().as_str() {
+                "plan" => crate::domain::WorkMode::Plan,
+                "act" => crate::domain::WorkMode::Act,
+                "auto" => crate::domain::WorkMode::Auto,
+                "full_access" | "full-access" | "fullaccess" => crate::domain::WorkMode::FullAccess,
+                other => return json!({"ok": false, "error": format!("invalid work_mode '{other}'")}),
+            };
+            let thread_id = thread_id.to_owned();
+            app_state.update(cx, |this, cx| {
+                if !this.store.threads.iter().any(|t| t.id == thread_id) {
+                    return json!({"ok": false, "error": format!("thread '{thread_id}' not found")});
+                }
+                this.store.set_thread_work_mode_only(&thread_id, mode);
+                cx.notify();
+                json!({"ok": true, "thread_id": thread_id, "work_mode": mode})
             })
         }
         "navigate" => {

@@ -38,6 +38,7 @@ pub(super) fn work_mode_slug(mode: WorkMode) -> &'static str {
         WorkMode::Act => "act",
         WorkMode::Plan => "plan",
         WorkMode::Auto => "auto",
+        WorkMode::FullAccess => "full_access",
     }
 }
 

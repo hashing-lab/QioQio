@@ -1,3 +1,6 @@
+mod form;
+pub(crate) use form::origin;
+
 use std::collections::HashSet;
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -172,8 +175,8 @@ pub const PROVIDER_TEMPLATES: &[ProviderTemplate] = &[
     ProviderTemplate {
         label: "Custom",
         id: "custom-provider",
-        name: "Custom Provider",
-        base_url: "https://api.example.com/v1",
+        name: "",
+        base_url: "",
         protocol: "openai-compat",
         default_test_model: "",
         local: false,
@@ -236,7 +239,7 @@ pub fn slugify_provider_id(name: &str, fallback: &str) -> String {
     }
 }
 
-/// Centered Add / Edit Provider + OAuth Wizard Modal (`w(px(560.0))`).
+/// Centered Add / Edit Provider + OAuth Wizard modal.
 #[allow(clippy::too_many_arguments)]
 pub fn render_provider_modal(
     app_state: &Entity<AppState>,
@@ -246,7 +249,7 @@ pub fn render_provider_modal(
     provider_test_model: &Entity<InputState>,
     oauth_code: &Entity<InputState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -263,8 +266,37 @@ pub fn render_provider_modal(
     let testing = store.provider_modal_testing;
     let test_result = store.provider_modal_test_result.clone();
     let pending_oauth = store.pending_oauth_flow.clone();
-    let existing_provider_ids: HashSet<String> =
-        store.live_providers.iter().map(|p| p.id.clone()).collect();
+    let preferred_width = px(560.) * palette.ui_scale.min(1.35);
+    let width = (window.viewport_size().width - px(32.)).clamp(px(0.), preferred_width);
+    let max_height = (window.viewport_size().height - px(32.)).clamp(px(0.), px(780.));
+    let form = form::Form {
+        app: app_state,
+        name: provider_name,
+        url: provider_url,
+        key: add_provider_key,
+        model: provider_test_model,
+        palette,
+        locale,
+    };
+    let url_value = provider_url.read(cx).value();
+    let endpoint = form::endpoint(url_value.as_ref());
+    let destination = endpoint.as_ref().map(url::Url::origin);
+    let selected = form::selected_template(tpl_idx, url_value.as_ref());
+    let existing = editing_id.as_ref().and_then(|id| store.live_providers.iter().find(|p| &p.id == id));
+    let changed_saved_target = existing.is_some_and(|p| {
+        p.key_stored && origin(&p.base_url) != destination
+    });
+    let has_key = !add_provider_key.read(cx).value().trim().is_empty();
+    let invalid_target = endpoint.is_none() || (has_key && store.provider_key_origin != destination);
+    let requires_key = changed_saved_target && !has_key;
+    let target_label = destination.as_ref().map(url::Origin::ascii_serialization);
+    let invalid_address_hint = || {
+        div().id("add-prov-invalid-url")
+            .text_size(palette.fonts.xs).text_color(palette.warning)
+            .child(tr(locale, "Enter an HTTP or HTTPS base URL without credentials, query or fragment.",
+                "请输入 HTTP 或 HTTPS 服务地址，不含账号、查询参数或片段。")).test_support()
+    };
+    let has_name = !provider_name.read(cx).value().trim().is_empty();
 
     let st_bg = app_state.clone();
     let st_close_x = app_state.clone();
@@ -286,11 +318,13 @@ pub fn render_provider_modal(
         let st = app_state.clone();
         let n_in = provider_name.clone();
         let u_in = provider_url.clone();
+        let k_in = add_provider_key.clone();
+        let m_in = provider_test_model.clone();
         h_flex()
             .id(id)
             .flex_1()
             .cursor_pointer()
-            .h(px(28.0))
+            .h(palette.controls.default_h)
             .rounded_md()
             .items_center()
             .justify_center()
@@ -308,18 +342,25 @@ pub fn render_provider_modal(
                 }
             })
             .on_click(move |_, window, cx| {
-                if tab == ProviderModalTab::LocalServer {
-                    n_in.update(cx, |i, cx| i.set_value("Local Ollama", window, cx));
-                    u_in.update(cx, |i, cx| {
-                        i.set_value("http://127.0.0.1:11434/v1", window, cx);
-                    });
+                if selected {
+                    return;
+                }
+                let local = tab == ProviderModalTab::LocalServer;
+                let restore_api = st.read(cx).store.provider_modal_tab == ProviderModalTab::LocalServer;
+                if local || restore_api {
+                    let t = &PROVIDER_TEMPLATES[tpl_idx];
+                    n_in.update(cx, |i, cx| i.set_value(if local { "Local Ollama" } else { t.name }, window, cx));
+                    u_in.update(cx, |i, cx| i.set_value(if local { "http://127.0.0.1:11434/v1" } else { t.base_url }, window, cx));
+                    m_in.update(cx, |i, cx| i.set_value(if local { "" } else { t.default_test_model }, window, cx));
+                    k_in.update(cx, |i, cx| i.set_value("", window, cx));
                 }
                 st.update(cx, |s, cx| {
                     s.store.provider_modal_tab = tab;
-                    s.store.add_provider_error = None;
-                    s.store.provider_modal_test_result = None;
-                    if tab == ProviderModalTab::LocalServer {
+                    s.store.invalidate_provider_probe();
+                    if local {
                         s.store.add_provider_protocol = "openai-compat".to_owned();
+                    } else if restore_api {
+                        s.store.add_provider_protocol = PROVIDER_TEMPLATES[tpl_idx].protocol.to_owned();
                     }
                     cx.notify();
                 });
@@ -342,24 +383,9 @@ pub fn render_provider_modal(
             .test_support()
     };
 
-    let tpl = &PROVIDER_TEMPLATES[tpl_idx];
-    let is_local_tab = active_tab == ProviderModalTab::LocalServer || tpl.local;
-    let fallback_id = tpl.id.to_owned();
-    let fallback_name = if active_tab == ProviderModalTab::LocalServer {
-        "Local Ollama".to_owned()
-    } else {
-        tpl.name.to_owned()
-    };
-    let fallback_url = if active_tab == ProviderModalTab::LocalServer {
-        "http://127.0.0.1:11434/v1".to_owned()
-    } else {
-        tpl.base_url.to_owned()
-    };
-    let fallback_test_model = if active_tab == ProviderModalTab::LocalServer {
-        String::new()
-    } else {
-        tpl.default_test_model.to_owned()
-    };
+    let tpl = &PROVIDER_TEMPLATES[selected];
+    let is_local_tab = active_tab == ProviderModalTab::LocalServer;
+    let fallback_id = if is_local_tab { "local-ollama" } else { tpl.id };
     let current_proto = if add_protocol.trim().is_empty() {
         tpl.protocol.to_owned()
     } else {
@@ -369,8 +395,7 @@ pub fn render_provider_modal(
     let url_for_test = provider_url.clone();
     let key_for_test = add_provider_key.clone();
     let model_for_test = provider_test_model.clone();
-    let fallback_url_for_test = fallback_url.clone();
-    let fallback_model_for_test = fallback_test_model.clone();
+
     let proto_for_test = current_proto.clone();
     let edit_id_for_test = editing_id.clone();
 
@@ -401,14 +426,15 @@ pub fn render_provider_modal(
             .child(motion::animate_modal_card(
                 v_flex()
                     .id("add-prov-panel")
-                    .w(px(560.0))
-                    .max_h(px(680.0))
+                    .w(width)
+                    .max_h(max_height)
                     .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Modal Header
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px_5()
                             .py_3p5()
                             .items_center()
@@ -447,6 +473,7 @@ pub fn render_provider_modal(
                     .when(!is_editing, |card| {
                         card.child(
                             h_flex()
+                                .flex_shrink_0()
                                 .mx_5()
                                 .mt_3()
                                 .p_0p5()
@@ -480,7 +507,7 @@ pub fn render_provider_modal(
                             .w_full()
                             .px_5()
                             .py_4()
-                            .gap_3p5()
+                            .gap_3()
                             .overflow_y_scrollbar()
                             .id("add-prov-modal-scroll")
                             // Tab 1 & Edit Mode: Brand Template Grid + Name + URL + Protocol + API Key
@@ -491,142 +518,7 @@ pub fn render_provider_modal(
                                     ("gemini", "Gemini"),
                                 ];
                                 body.when(!is_editing, |col| {
-                                    col.child(
-                                        h_flex()
-                                            .flex_wrap()
-                                            .gap_1p5()
-                                            .children(
-                                                PROVIDER_TEMPLATES
-                                                    .iter()
-                                                    .enumerate()
-                                                    .filter(|(_, item)| !item.local)
-                                                    .map(
-                                                |(idx, tpl_item)| {
-                                                    let tpl_brand = BrandIcon::for_provider_or_model(
-                                                        &format!(
-                                                            "{} {}",
-                                                            tpl_item.id, tpl_item.label
-                                                        ),
-                                                    );
-                                                    if tpl_item.abuse_blocked {
-                                                        return crate::ui::controls::control_button(ElementId::Name(
-                                                            format!("add-prov-tpl-{}", tpl_item.id)
-                                                                .into(),
-                                                        ), crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Compact, palette)
-                                                        .with_size(gpui_kit::component::Size::Small)
-                                                        .disabled(true)
-                                                        .cursor_not_allowed()
-                                                        .opacity(0.45)
-                                                        .h_auto()
-                                                        .px_2p5()
-                                                        .py_1()
-                                                        .rounded_md()
-                                                        .border_1()
-                                                        .border_color(palette.border_subtle)
-                                                        .text_size(palette.fonts.xs)
-                                                        .text_color(palette.text_muted)
-                                                        .tooltip(ANTI_ABUSE_TOOLTIP)
-                                                        .child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap_1p5()
-                                                                .child(render_brand_icon(
-                                                                    tpl_brand,
-                                                                    palette.icon(13.0),
-                                                                    palette,
-                                                                ))
-                                                                .child(tpl_item.label_for(locale)),
-                                                        )
-                                                        .into_any_element();
-                                                    }
-                                                    let active = idx == tpl_idx;
-                                                    let already_cfg =
-                                                        existing_provider_ids.contains(tpl_item.id);
-                                                    let st_t = app_state.clone();
-                                                    let n_in = provider_name.clone();
-                                                    let u_in = provider_url.clone();
-                                                    let m_in = provider_test_model.clone();
-                                                    let t_name = tpl_item.name;
-                                                    let t_url = tpl_item.base_url;
-                                                    let t_proto = tpl_item.protocol;
-                                                    let t_model = tpl_item.default_test_model;
-                                                    h_flex()
-                                                        .id(ElementId::Name(
-                                                            format!("add-prov-tpl-{}", tpl_item.id)
-                                                                .into(),
-                                                        ))
-                                                        .items_center()
-                                                        .gap_1p5()
-                                                        .cursor_pointer()
-                                                        .px_2p5()
-                                                        .py_1p5()
-                                                        .rounded_lg()
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            palette.accent
-                                                        } else {
-                                                            palette.border_subtle
-                                                        })
-                                                        .bg(if active {
-                                                            palette.bg_row_active
-                                                        } else {
-                                                            palette.bg_sidebar
-                                                        })
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(if active {
-                                                            gpui_kit::FontWeight::SEMIBOLD
-                                                        } else {
-                                                            gpui_kit::FontWeight::MEDIUM
-                                                        })
-                                                        .text_color(if active {
-                                                            palette.text_primary
-                                                        } else {
-                                                            palette.text_secondary
-                                                        })
-                                                        .hover(|s| s.bg(palette.bg_row_hover))
-                                                        .on_click(move |_, window, cx| {
-                                                            n_in.update(cx, |i, cx| {
-                                                                i.set_value(t_name, window, cx);
-                                                            });
-                                                            u_in.update(cx, |i, cx| {
-                                                                i.set_value(t_url, window, cx);
-                                                            });
-                                                            m_in.update(cx, |i, cx| {
-                                                                i.set_value(t_model, window, cx);
-                                                            });
-                                                            st_t.update(cx, |s, cx| {
-                                                                s.store.add_provider_template = idx;
-                                                                s.store.add_provider_protocol =
-                                                                    t_proto.to_owned();
-                                                                s.store.add_provider_error = None;
-                                                                s.store.provider_modal_test_result =
-                                                                    None;
-                                                                cx.notify();
-                                                            });
-                                                        })
-                                                        .child(render_brand_icon(
-                                                            tpl_brand,
-                                                            palette.icon(13.0),
-                                                            palette,
-                                                        ))
-                                                        .child(tpl_item.label_for(locale))
-                                                        .when(already_cfg, |chip| {
-                                                            chip.child(
-                                                                div()
-                                                                    .text_size(palette.fonts.micro)
-                                                                    .text_color(palette.text_muted)
-                                                                    .child(tr(
-                                                                        locale,
-                                                                        "· Added",
-                                                                        "· 已配置",
-                                                                    )),
-                                                            )
-                                                        })
-                                                        .test_support()
-                                                        .into_any_element()
-                                                },
-                                            )),
-                                    )
+                                    col.child(form.templates(selected, f32::from(width), cx))
                                 })
                                 .child(
                                     v_flex()
@@ -635,14 +527,10 @@ pub fn render_provider_modal(
                                             div()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(palette.text_secondary)
-                                                .child(t(locale, UiText::ProvidersDisplayName)),
+                                                .child(tr(locale, "Provider display name", "供应商显示名称")),
                                         )
                                         .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(provider_name).small(),
-                                                provider_name,
-                                                app_state,
-                                            ),
+                                            form.input("add-prov-name", provider_name, window, cx),
                                         ),
                                 )
                                 .child(
@@ -655,12 +543,9 @@ pub fn render_provider_modal(
                                                 .child(t(locale, UiText::ProvidersBaseUrl)),
                                         )
                                         .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(provider_url).small(),
-                                                provider_url,
-                                                app_state,
-                                            ),
-                                        ),
+                                            form.input("add-prov-url", provider_url, window, cx),
+                                        )
+                                        .when(invalid_target, |field| field.child(invalid_address_hint())),
                                 )
                                 .child(
                                     v_flex()
@@ -700,6 +585,7 @@ pub fn render_provider_modal(
                                                         st_p.update(cx, |s, cx| {
                                                             s.store.add_provider_protocol =
                                                                 pv.to_owned();
+                                                        s.store.invalidate_provider_probe();
                                                             cx.notify();
                                                         });
                                                     }
@@ -711,29 +597,38 @@ pub fn render_provider_modal(
                                     v_flex()
                                         .gap_1()
                                         .child(
-                                            div()
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .justify_between()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(palette.text_secondary)
-                                                .child(if is_local_tab {
+                                                .child(div().flex_shrink_0().child(if is_local_tab {
                                                     t(locale, UiText::ProvidersApiKeyOptional)
                                                 } else {
                                                     t(locale, UiText::ProvidersApiKeyKeychain)
+                                                }))
+                                                .flex_wrap()
+                                                .when_some(target_label, |row, target| {
+                                                    row.child(div().id("add-prov-target").min_w_0()
+                                                        .aria_label(target.clone())
+                                                        .text_size(palette.fonts.micro)
+                                                        .text_color(palette.text_secondary)
+                                                        .child(format!("{} {target}", tr(locale, "Sent to", "发送至")))
+                                                        .test_support())
                                                 }),
                                         )
-                                        .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(add_provider_key).small().mask_toggle(),
-                                                add_provider_key,
-                                                app_state,
-                                            ),
-                                        )
-                                        .when(is_editing, |hint| {
-                                            hint.child(
-                                                div()
-                                                    .text_size(palette.fonts.micro)
-                                                    .text_color(palette.text_muted)
-                                                    .child(t(locale, UiText::ModalKeyKeepHint)),
-                                            )
+                                        .child(form.input("add-prov-key", add_provider_key, window, cx).mask_toggle())
+                                        .when(is_editing && !changed_saved_target, |hint| {
+                                            hint.child(div().text_size(palette.fonts.micro)
+                                                .text_color(palette.text_muted)
+                                                .child(t(locale, UiText::ModalKeyKeepHint)))
+                                        })
+                                        .when(requires_key, |hint| {
+                                            hint.child(div().id("add-prov-new-key-required")
+                                                .text_size(palette.fonts.xs).text_color(palette.warning)
+                                                .child(tr(locale, "The destination changed. Enter a key for this address.",
+                                                    "接收地址已更改，请重新输入该地址的密钥。")).test_support())
                                         }),
                                 )
                                 .child(
@@ -746,26 +641,12 @@ pub fn render_provider_modal(
                                                 .text_color(palette.text_secondary)
                                                 .child(tr(
                                                     locale,
-                                                    "Test Model (optional)",
-                                                    "测试模型（可选）",
+                                                    "Test model (optional, only used for this test)",
+                                                    "测试模型（可选，仅用于本次测试）",
                                                 )),
                                         )
                                         .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(provider_test_model).small(),
-                                                provider_test_model,
-                                                app_state,
-                                            ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.micro)
-                                                .text_color(palette.text_muted)
-                                                .child(tr(
-                                                    locale,
-                                                    "Test Connection sends a minimal inference request (uses tiny quota) to verify credentials and latency.",
-                                                    "点击「测试连接」将发送一次极简推理请求（消耗极少额度）以验证凭据与延迟。",
-                                                )),
+                                            form.input("add-prov-model", provider_test_model, window, cx),
                                         )
                                         .test_support(),
                                 )
@@ -804,7 +685,7 @@ pub fn render_provider_modal(
                                                 st_l.update(cx, |s, cx| {
                                                     s.store.add_provider_protocol =
                                                         "openai-compat".to_owned();
-                                                    s.store.provider_modal_test_result = None;
+                                                    s.store.invalidate_provider_probe();
                                                     cx.notify();
                                                 });
                                             })
@@ -818,14 +699,10 @@ pub fn render_provider_modal(
                                             div()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(palette.text_secondary)
-                                                .child(t(locale, UiText::ProvidersDisplayName)),
+                                                .child(tr(locale, "Provider display name", "供应商显示名称")),
                                         )
                                         .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(provider_name).small(),
-                                                provider_name,
-                                                app_state,
-                                            ),
+                                            form.input("add-prov-name", provider_name, window, cx),
                                         ),
                                 )
                                 .child(
@@ -838,12 +715,9 @@ pub fn render_provider_modal(
                                                 .child(t(locale, UiText::ProvidersBaseUrl)),
                                         )
                                         .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(provider_url).small(),
-                                                provider_url,
-                                                app_state,
-                                            ),
-                                        ),
+                                            form.input("add-prov-url", provider_url, window, cx),
+                                        )
+                                        .when(invalid_target, |field| field.child(invalid_address_hint())),
                                 )
                                 .child(
                                     v_flex()
@@ -860,21 +734,12 @@ pub fn render_provider_modal(
                                                 )),
                                         )
                                         .child(
-                                            crate::ui::context_menu::with_input_edit_context_menu(
-                                                Input::new(provider_test_model).small(),
-                                                provider_test_model,
-                                                app_state,
-                                            ),
+                                            form.input("add-prov-model", provider_test_model, window, cx),
                                         )
                                         .test_support(),
                                 )
                                 .child({
-                                    let url_val = provider_url.read(cx).value().trim().to_ascii_lowercase();
-                                    let is_loopback = url_val.is_empty()
-                                        || url_val.contains("://127.0.0.1")
-                                        || url_val.contains("://localhost")
-                                        || url_val.contains("://[::1]")
-                                        || url_val.contains("://0.0.0.0");
+                                    let is_loopback = endpoint.as_ref().is_some_and(form::is_loopback);
                                     div()
                                         .text_size(palette.fonts.micro)
                                         .text_color(if is_loopback {
@@ -882,7 +747,9 @@ pub fn render_provider_modal(
                                         } else {
                                             palette.warning
                                         })
-                                        .child(if is_loopback {
+                                        .child(if endpoint.is_none() {
+                                            ""
+                                        } else if is_loopback {
                                             t(locale, UiText::ModalLocalHint)
                                         } else {
                                             tr(
@@ -1175,98 +1042,40 @@ pub fn render_provider_modal(
                                             )
                                         }),
                                 )
-                            })
-                            // Test Connection / Local Probe Result feedback
-                            .when_some(test_result, |body, res| {
-                                let (is_ok, msg) = match res {
-                                    Ok(ok_msg) => (true, ok_msg),
-                                    Err(err_msg) => (false, err_msg),
-                                };
-                                body.child(
-                                    h_flex()
-                                        .id("add-prov-test-feedback")
-                                        .px_3()
-                                        .py_2()
-                                        .gap_2()
-                                        .items_center()
-                                        .rounded_xl()
-                                        .bg(if is_ok {
-                                            palette.success_soft
-                                        } else {
-                                            palette.danger_soft
-                                        })
-                                        .border_1()
-                                        .border_color(if is_ok {
-                                            palette.success.opacity(0.32)
-                                        } else {
-                                            palette.danger.opacity(0.32)
-                                        })
-                                        .child(
-                                            Icon::new(if is_ok {
-                                                LucideIcon::Check
-                                            } else {
-                                                LucideIcon::CircleAlert
-                                            })
-                                            .size(palette.icon(13.5))
-                                            .text_color(if is_ok {
-                                                palette.success
-                                            } else {
-                                                palette.danger
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(if is_ok {
-                                                    palette.success
-                                                } else {
-                                                    palette.danger
-                                                })
-                                                .child(msg),
-                                        )
-                                        .test_support(),
-                                )
-                            })
-                            // Inline Validation / Server Error Banner
-                            .when_some(add_error, |body, err_msg| {
-                                body.child(
-                                    h_flex()
-                                        .id("add-prov-error")
-                                        .px_3()
-                                        .py_2()
-                                        .gap_2()
-                                        .items_center()
-                                        .rounded_xl()
-                                        .bg(palette.danger_soft)
-                                        .border_1()
-                                        .border_color(palette.danger.opacity(0.32))
-                                        .child(
-                                            Icon::new(LucideIcon::CircleAlert)
-                                                .size(palette.icon(13.5))
-                                                .text_color(palette.danger),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(palette.fonts.xs)
-                                                .text_color(palette.danger)
-                                                .child(err_msg),
-                                        )
-                                        .test_support(),
-                                )
                             }),
                     )
+                    // Keep the cost notice and the latest outcome next to the actions,
+                    // even when the form is scrolled to the templates.
+                    .when_some(
+                        add_error.map(|msg| ("add-prov-error", Err(msg)))
+                            .or_else(|| test_result.map(|res| ("add-prov-test-feedback", res))),
+                        |panel, (id, result)| panel.child(form.feedback(id, result, max_height)),
+                    )
+                    .when(active_tab == ProviderModalTab::ApiKey || is_editing, |panel| {
+                        panel.child(
+                            div()
+                                .id("add-prov-test-notice")
+                                .flex_shrink_0()
+                                .px_5()
+                                .py_2()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_secondary)
+                                .child(tr(
+                                    locale,
+                                    "Testing may incur charges. Saving a key also checks connectivity.",
+                                    "测试会发送一次简短请求，可能产生费用。保存密钥后会自动检查连接。",
+                                ))
+                                .test_support(),
+                        )
+                    })
                     // Fixed Modal Footer (Left: Test Connection / Probe, Right: Cancel + Primary Save)
                     .child(
                         h_flex()
+                            .flex_shrink_0()
                             .px_5()
                             .py_3()
                             .items_center()
                             .justify_between()
-                            .bg(palette.bg_surface_elevated)
                             .border_t_1()
                             .border_color(palette.border_subtle)
                             .child(
@@ -1286,27 +1095,18 @@ pub fn render_provider_modal(
                                                 ControlSize::Default,
                                                 palette,
                                             )
-                                            .disabled(testing)
+                                            .disabled(testing || submitting || invalid_target || requires_key)
                                             .on_click(move |_, _, cx| {
                                                 let raw_url =
                                                     url_for_test.read(cx).value().to_string();
-                                                let effective_url = if raw_url.trim().is_empty() {
-                                                    fallback_url_for_test.clone()
-                                                } else {
-                                                    raw_url.trim().to_owned()
-                                                };
+                                                let effective_url = raw_url.trim().to_owned();
                                                 let raw_key =
                                                     key_for_test.read(cx).value().to_string();
                                                 let key_opt = (!raw_key.trim().is_empty())
                                                     .then(|| raw_key.trim().to_owned());
                                                 let raw_model =
                                                     model_for_test.read(cx).value().to_string();
-                                                let effective_model = if raw_model.trim().is_empty()
-                                                {
-                                                    fallback_model_for_test.clone()
-                                                } else {
-                                                    raw_model.trim().to_owned()
-                                                };
+                                                let effective_model = raw_model.trim().to_owned();
                                                 let eid = edit_id_for_test.clone();
                                                 let proto = proto_for_test.clone();
                                                 st_test.update(cx, |s, cx| {
@@ -1365,7 +1165,7 @@ pub fn render_provider_modal(
                                                     ControlSize::Default,
                                                     palette,
                                                 )
-                                                .disabled(submitting)
+                                                .disabled(submitting || invalid_target || requires_key || !has_name)
                                                 .on_click(move |_, window, cx| {
                                                         let raw_name = name_for_sub
                                                             .read(cx)
@@ -1380,38 +1180,20 @@ pub fn render_provider_modal(
                                                             .value()
                                                             .to_string();
 
-                                                        let effective_url =
-                                                            if raw_url.trim().is_empty() {
-                                                                fallback_url.clone()
-                                                            } else {
-                                                                raw_url.trim().to_owned()
-                                                            };
-                                                        if effective_url.is_empty()
-                                                            || (!effective_url
-                                                                .starts_with("http://")
-                                                                && !effective_url
-                                                                    .starts_with("https://"))
+                                                        let effective_url = raw_url.trim().to_owned();
+                                                        let clean_name = raw_name.trim().to_owned();
+                                                        let id = slugify_provider_id(&clean_name, fallback_id);
+                                                        if edit_id_for_sub.is_none()
+                                                            && st_submit.read(cx).store.live_providers.iter().any(|p| p.id == id)
                                                         {
                                                             st_submit.update(cx, |s, cx| {
-                                                                s.store.add_provider_error = Some(
-                                                                    tr(
-                                                                        locale,
-                                                                        "Please enter a valid API Base URL starting with http:// or https://",
-                                                                        "请输入以 http:// 或 https:// 开头的有效 API Base URL",
-                                                                    )
-                                                                    .to_owned(),
-                                                                );
+                                                                s.store.add_provider_error = Some(tr(locale,
+                                                                    "This provider ID already exists. Choose another name or edit the existing provider.",
+                                                                    "供应商标识已存在。请更换显示名称，或编辑已有供应商。").to_owned());
                                                                 cx.notify();
                                                             });
                                                             return;
                                                         }
-
-                                                        let clean_name =
-                                                            if raw_name.trim().is_empty() {
-                                                                fallback_name.clone()
-                                                            } else {
-                                                                raw_name.trim().to_owned()
-                                                            };
                                                         let key_opt = (!raw_key.trim().is_empty())
                                                             .then(|| raw_key.trim().to_owned());
                                                         if key_opt.is_some() {
@@ -1435,10 +1217,6 @@ pub fn render_provider_modal(
                                                                 );
                                                             });
                                                         } else {
-                                                            let id = slugify_provider_id(
-                                                                &clean_name,
-                                                                &fallback_id,
-                                                            );
                                                             let req = CreateGatewayProviderRequest {
                                                                 id,
                                                                 name: clean_name,

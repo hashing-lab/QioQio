@@ -1,5 +1,16 @@
 use super::*;
 
+pub(in crate::state::app_state) const fn work_mode_to_local(
+    mode: WorkMode,
+) -> qioqio_daemon::local_session::LocalWorkMode {
+    match mode {
+        WorkMode::Act => qioqio_daemon::local_session::LocalWorkMode::Act,
+        WorkMode::Plan => qioqio_daemon::local_session::LocalWorkMode::Plan,
+        WorkMode::Auto => qioqio_daemon::local_session::LocalWorkMode::Auto,
+        WorkMode::FullAccess => qioqio_daemon::local_session::LocalWorkMode::FullAccess,
+    }
+}
+
 impl DesktopStore {
     pub fn set_active_status(&mut self, status: SessionStatus) {
         self.update_active_thread(|t| t.status = status);
@@ -11,12 +22,32 @@ impl DesktopStore {
             self.config.default_work_mode = mode;
             let _ = self.config.save(&self.config_path);
         }
-        self.update_active_thread(|t| t.work_mode = mode);
-        self.refresh_db_stats();
+        self.set_active_thread_work_mode_only(mode);
     }
 
     pub(in crate::state::app_state) fn set_active_thread_work_mode_only(&mut self, mode: WorkMode) {
-        self.update_active_thread(|t| t.work_mode = mode);
+        if let Some(tid) = self.active_thread_id.clone() {
+            self.set_thread_work_mode_only(&tid, mode);
+        } else {
+            self.refresh_db_stats();
+        }
+    }
+
+    pub(crate) fn set_thread_work_mode_only(
+        &mut self,
+        thread_id: &str,
+        mode: WorkMode,
+    ) {
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+            t.work_mode = mode;
+            let _ = self.db.upsert_thread(t);
+        }
+        if let Some(handle) = self.local_sessions.get(thread_id) {
+            let _ = handle.set_work_mode(work_mode_to_local(mode));
+        }
+        if mode == WorkMode::FullAccess {
+            self.settle_pending_local_approvals_for_full_access(thread_id);
+        }
         self.refresh_db_stats();
     }
 
@@ -202,6 +233,65 @@ impl DesktopStore {
         self.sync_terminal_cwd_to_active_project();
         self.refresh_local_skills();
         self.refresh_db_stats();
+    }
+
+    /// Reassigns an idle thread to `target_project_id` (an existing user project or `NO_PROJECT_ID`),
+    /// persisting the new binding to SQLite and clearing stale workspace/file indices when active.
+    pub fn move_thread_to_project(&mut self, thread_id: &str, target_project_id: &str) -> bool {
+        let Some(t_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
+            return false;
+        };
+        if self.threads[t_idx].status.is_active_work() || self.local_sessions.contains_key(thread_id)
+        {
+            return false;
+        }
+        if self.threads[t_idx].project_id == target_project_id {
+            return false;
+        }
+        if target_project_id == NO_PROJECT_ID {
+            self.ensure_no_project_sentinel();
+            let _ = DesktopConfig::ensure_session_scratch_dir(thread_id);
+        } else if let Some(proj) = self.projects.iter_mut().find(|p| p.id == target_project_id) {
+            proj.collapsed = false;
+            let _ = self.db.upsert_project(proj);
+        } else {
+            return false;
+        }
+        let Some(thread) = self.threads.get_mut(t_idx) else {
+            return false;
+        };
+        thread.project_id = target_project_id.to_owned();
+        if matches!(thread.workspace_strategy, WorkspaceStrategy::Worktree { .. }) {
+            thread.workspace_strategy = WorkspaceStrategy::Local;
+        }
+        if target_project_id == NO_PROJECT_ID {
+            thread.diff_added = 0;
+            thread.diff_removed = 0;
+        }
+        let thread_clone = thread.clone();
+        if let Err(err) = self.db.upsert_thread(&thread_clone) {
+            tracing::warn!(%err, thread_id, target_project_id, "failed persisting thread project move");
+            return false;
+        }
+        if self.active_thread_id.as_deref() == Some(thread_id) {
+            self.workspace_files.clear();
+            self.workspace_files_source = None;
+            self.session_touched_files.clear();
+            self.session_touched_files_source = None;
+            self.file_tree_focus_dir = None;
+            self.file_tree_expanded_dirs.clear();
+            self.git_branches.clear();
+            self.git_worktrees.clear();
+            if target_project_id == NO_PROJECT_ID {
+                self.diffs.insert(thread_id.to_owned(), Vec::new());
+                self.selected_diff_file_id = None;
+            }
+            self.sync_draft_execution_location_from_active_thread();
+            self.sync_terminal_cwd_to_active_project();
+            self.refresh_local_skills();
+        }
+        self.refresh_db_stats();
+        true
     }
 
     /// Switches the draft execution location (`This Computer` vs `Remote SSH`) on the Composer shelf.

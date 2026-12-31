@@ -915,6 +915,30 @@ pub(super) fn render_settings_appearance_tab(
                                 });
                             }
                         },
+                    ))
+                    .child(setting_toggle_row(
+                        tr(
+                            locale,
+                            "Auto-resume interrupted tasks on restart",
+                            "重启后自动续跑中断任务",
+                        ),
+                        tr(
+                            locale,
+                            "Automatically continue threads that were actively executing when Desktop closed or restarted.",
+                            "桌面端重启后，自动从断点继续执行上次尚未结束的任务。",
+                        ),
+                        "set-view-auto-resume",
+                        cfg.auto_resume_interrupted_tasks,
+                        palette,
+                        {
+                            let st_resume = app_state.clone();
+                            move |v, cx| {
+                                st_resume.update(cx, |s, cx| {
+                                    s.store.set_auto_resume_interrupted_tasks(v);
+                                    cx.notify();
+                                });
+                            }
+                        },
                     )),
             )
             .into_any_element()

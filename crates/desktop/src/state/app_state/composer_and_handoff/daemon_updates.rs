@@ -278,6 +278,7 @@ impl DesktopStore {
                 chunk,
                 tokens_out,
             } => {
+                let mut first_markdown_chunk = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     for item in items.iter_mut().rev() {
                         if let TimelineItem::AssistantTurn {
@@ -292,6 +293,7 @@ impl DesktopStore {
                         } = item
                             && *id == turn_id
                         {
+                            first_markdown_chunk = markdown.trim().is_empty();
                             let think_ms = self
                                 .active_turn_timings
                                 .get_mut(&turn_id)
@@ -310,6 +312,7 @@ impl DesktopStore {
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                     );
                 }
+                self.persist_streaming_timeline(&thread_id, first_markdown_chunk);
             }
             HarnessUiDelta::ToolUpdate {
                 thread_id,
@@ -369,6 +372,7 @@ impl DesktopStore {
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                     );
                 }
+                self.persist_streaming_timeline(&thread_id, true);
             }
             HarnessUiDelta::ApprovalRequested {
                 thread_id,
@@ -381,7 +385,7 @@ impl DesktopStore {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::PendingApproval;
                 }
-                let items = self.timelines.entry(thread_id).or_default();
+                let items = self.timelines.entry(thread_id.clone()).or_default();
                 super::super::turn_projection::anchor_interaction_in_active_turn(
                     items,
                     None,
@@ -402,6 +406,7 @@ impl DesktopStore {
                     &self.user_toggled_thinking,
                     THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                 );
+                self.persist_streaming_timeline(&thread_id, true);
             }
             HarnessUiDelta::AskUserRequested {
                 thread_id,
@@ -414,7 +419,7 @@ impl DesktopStore {
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::WaitingUserInput;
                 }
-                let items = self.timelines.entry(thread_id).or_default();
+                let items = self.timelines.entry(thread_id.clone()).or_default();
                 super::super::turn_projection::anchor_interaction_in_active_turn(
                     items,
                     None,
@@ -453,6 +458,7 @@ impl DesktopStore {
                     &self.user_toggled_thinking,
                     THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                 );
+                self.persist_streaming_timeline(&thread_id, true);
             }
             HarnessUiDelta::Notice { kind, message } => {
                 if (kind == "compact_noop" || kind == "error:compact_failed")

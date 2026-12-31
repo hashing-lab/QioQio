@@ -175,6 +175,7 @@ impl DesktopStore {
                 .map(crate::domain::normalize_desktop_scenario_id),
             room_config: None,
             synced_event_head_id: None,
+            resume_pending: false,
         };
         let _ = self.db.upsert_thread(&thread);
         if let Some(proj) = self.projects.iter_mut().find(|p| p.id == thread.project_id) {
@@ -225,6 +226,7 @@ impl DesktopStore {
                     qioqio_contract::ScheduleWorkMode::Plan => WorkMode::Plan,
                     qioqio_contract::ScheduleWorkMode::Act => WorkMode::Act,
                     qioqio_contract::ScheduleWorkMode::Auto => WorkMode::Auto,
+                    qioqio_contract::ScheduleWorkMode::FullAccess => WorkMode::FullAccess,
                 };
                 self.create_dedicated_schedule_thread(
                     Some(tid.clone()),

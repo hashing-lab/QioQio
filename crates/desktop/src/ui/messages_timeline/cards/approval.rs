@@ -261,10 +261,12 @@ pub(in crate::ui::messages_timeline) fn render_approval_card_footer(
     let id_once = id.to_string();
     let id_sess = id.to_string();
     let id_sess_all = id.to_string();
+    let id_full_access = id.to_string();
     let id_deny = id.to_string();
     let st_once = app_state.clone();
     let st_sess = app_state.clone();
     let st_sess_all = app_state.clone();
+    let st_full_access = app_state.clone();
     let st_deny = app_state.clone();
 
     interaction_footer()
@@ -298,6 +300,32 @@ pub(in crate::ui::messages_timeline) fn render_approval_card_footer(
                     cx.notify();
                 });
             })
+        })
+        .when(is_high, |row| {
+            let id_full_high = id_full_access.clone();
+            let st_full_high = st_full_access.clone();
+            row.child(
+                action_button(
+                    ElementId::Name(format!("appr-full-access-{id}").into()),
+                    tr(locale, "No Approvals", "完全免审批"),
+                    ControlTone::Secondary,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .tooltip(tr(
+                    locale,
+                    "Allow now and switch this thread to Full Access — bypass all future approval prompts",
+                    "允许本次并将当前会话切换为「完全访问」模式，后续所有操作（含高风险）均免审批",
+                ))
+                .on_click(move |_, _, cx| {
+                    let cid = id_full_high.clone();
+                    st_full_high.update(cx, |s, cx| {
+                        s.store
+                            .resolve_approval(&cid, ApprovalDecision::AllowFullAccess);
+                        cx.notify();
+                    });
+                }),
+            )
         })
         .child(if is_high {
             action_button(
@@ -371,6 +399,30 @@ pub(in crate::ui::messages_timeline) fn render_approval_card_footer(
                     st_sess_all.update(cx, |s, cx| {
                         s.store
                             .resolve_approval(&cid, ApprovalDecision::AllowSessionAll);
+                        cx.notify();
+                    });
+                }),
+            )
+        })
+        .when(!is_high, |row| {
+            row.child(
+                action_button(
+                    ElementId::Name(format!("appr-full-access-{id}").into()),
+                    tr(locale, "No Approvals", "完全免审批"),
+                    ControlTone::Secondary,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .tooltip(tr(
+                    locale,
+                    "Allow now and switch this thread to Full Access — bypass all future approval prompts",
+                    "允许本次并将当前会话切换为「完全访问」模式，后续所有操作（含高风险）均免审批",
+                ))
+                .on_click(move |_, _, cx| {
+                    let cid = id_full_access.clone();
+                    st_full_access.update(cx, |s, cx| {
+                        s.store
+                            .resolve_approval(&cid, ApprovalDecision::AllowFullAccess);
                         cx.notify();
                     });
                 }),

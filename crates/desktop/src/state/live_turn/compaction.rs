@@ -117,10 +117,20 @@ pub struct SessionProjectedToolEntry {
     pub summary: String,
     pub detail_output: String,
     pub is_error: bool,
+    pub has_result: bool,
     pub duration_ms: u64,
 }
 
-/// Complete user->assistant turn projected read-only from `<session_dir>/events.jsonl` active lineage.
+/// Chronological segment captured from `events.jsonl` so crash/restart recovery preserves
+/// interleaved reasoning, tool calls, and assistant prose in exact execution order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionProjectedSegment {
+    Thinking(String),
+    ToolCall(String),
+    Markdown(String),
+}
+
+/// Complete or interrupted user->assistant turn projected read-only from `<session_dir>/events.jsonl` active lineage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionProjectedTurn {
     pub user_event_id: String,
@@ -132,8 +142,22 @@ pub struct SessionProjectedTurn {
     pub thinking_text: Option<String>,
     pub model_id: Option<String>,
     pub tools: Vec<SessionProjectedToolEntry>,
+    pub segments: Vec<SessionProjectedSegment>,
+    pub interrupted_in_flight: bool,
     pub last_timestamp_ms: i64,
     pub last_timestamp_hhmm: String,
+}
+
+impl SessionProjectedTurn {
+    #[must_use]
+    pub fn has_assistant_content(&self) -> bool {
+        !self.assistant_markdown.trim().is_empty()
+            || !self.tools.is_empty()
+            || self
+                .thinking_text
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+    }
 }
 
 /// Read-only authoritative runtime projection recovered from `<session_dir>/events.jsonl` active lineage.
@@ -143,6 +167,9 @@ pub struct SessionLineageProjection {
     pub lineage_event_ids: Vec<String>,
     pub compactions: Vec<SessionCompactionRecord>,
     pub turns: Vec<SessionProjectedTurn>,
+    /// `true` when the latest active lineage ended mid-turn (e.g., pending `UserInput`,
+    /// `ModelRequest`, `ToolCall`, or `ToolResult` without a concluding assistant reply).
+    pub tail_interrupted_in_flight: bool,
     pub active_context_tokens_est: Option<u64>,
     /// Context window capacity reported directly by an ACP runtime's `usage_update` (`size`).
     pub reported_context_limit_tokens: Option<u64>,
@@ -182,15 +209,15 @@ pub fn read_session_lineage_projection(
     let mut compactions = Vec::new();
     let mut turns: Vec<SessionProjectedTurn> = Vec::new();
     let mut current_turn: Option<SessionProjectedTurn> = None;
-    let flush_turn = |slot: &mut Option<SessionProjectedTurn>, out: &mut Vec<SessionProjectedTurn>| {
-        if let Some(turn) = slot.take()
-            && (!turn.assistant_markdown.trim().is_empty()
-                || !turn.tools.is_empty()
-                || turn.thinking_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
-        {
-            out.push(turn);
-        }
-    };
+    let flush_turn =
+        |slot: &mut Option<SessionProjectedTurn>, out: &mut Vec<SessionProjectedTurn>| {
+            // Preserve every UserInput turn in 1:1 positional alignment with `events.jsonl`
+            // (including turns killed before the first model/tool response) so identical
+            // repeated prompts cannot steal a later turn's assistant output during recovery.
+            if let Some(turn) = slot.take() {
+                out.push(turn);
+            }
+        };
     for (idx, env) in lineage.iter().enumerate() {
         match &env.payload {
             qioqio_core::EventPayload::UserInput { content, .. } => {
@@ -208,6 +235,8 @@ pub fn read_session_lineage_projection(
                     thinking_text: None,
                     model_id: None,
                     tools: Vec::new(),
+                    segments: Vec::new(),
+                    interrupted_in_flight: true,
                     last_timestamp_ms: ts_ms,
                     last_timestamp_hhmm: env
                         .timestamp
@@ -227,16 +256,19 @@ pub fn read_session_lineage_projection(
                     let cid = call_id.as_str().to_owned();
                     if !turn.tools.iter().any(|t| t.call_id == cid) {
                         turn.tools.push(SessionProjectedToolEntry {
-                            call_id: cid,
+                            call_id: cid.clone(),
                             tool_name: tool_name.clone(),
                             kind: super::decode::tool_kind_from_name(tool_name),
                             target,
                             summary: String::new(),
                             detail_output: String::new(),
                             is_error: false,
+                            has_result: false,
                             duration_ms: 0,
                         });
+                        turn.segments.push(SessionProjectedSegment::ToolCall(cid));
                     }
+                    turn.interrupted_in_flight = true;
                     turn.last_event_id = env.id.as_str().to_owned();
                     turn.last_timestamp_ms = env.timestamp.timestamp_millis();
                     turn.last_timestamp_hhmm = env
@@ -265,6 +297,7 @@ pub fn read_session_lineage_projection(
                         .unwrap_or_default();
                     if let Some(existing) = turn.tools.iter_mut().find(|t| t.call_id == cid) {
                         existing.is_error = output.is_error;
+                        existing.has_result = true;
                         existing.duration_ms = *duration_ms;
                         existing.summary = summary;
                         existing.detail_output = detail;
@@ -277,9 +310,13 @@ pub fn read_session_lineage_projection(
                             summary,
                             detail_output: detail,
                             is_error: output.is_error,
+                            has_result: true,
                             duration_ms: *duration_ms,
                         });
+                        turn.segments
+                            .push(SessionProjectedSegment::ToolCall(cid.to_owned()));
                     }
+                    turn.interrupted_in_flight = true;
                     turn.last_event_id = env.id.as_str().to_owned();
                     turn.last_timestamp_ms = env.timestamp.timestamp_millis();
                     turn.last_timestamp_hhmm = env
@@ -303,20 +340,28 @@ pub fn read_session_lineage_projection(
                     if let Some(think) = reasoning_content
                         && !think.trim().is_empty()
                     {
+                        let trimmed = think.trim();
                         match turn.thinking_text.as_mut() {
                             Some(buf) => {
                                 buf.push_str("\n\n");
-                                buf.push_str(think.trim());
+                                buf.push_str(trimmed);
                             }
-                            None => turn.thinking_text = Some(think.trim().to_owned()),
+                            None => turn.thinking_text = Some(trimmed.to_owned()),
                         }
+                        turn.segments
+                            .push(SessionProjectedSegment::Thinking(trimmed.to_owned()));
                     }
                     if !content.trim().is_empty() {
+                        let trimmed = content.trim();
                         if !turn.assistant_markdown.is_empty() {
                             turn.assistant_markdown.push_str("\n\n");
                         }
-                        turn.assistant_markdown.push_str(content.trim());
+                        turn.assistant_markdown.push_str(trimmed);
+                        turn.segments
+                            .push(SessionProjectedSegment::Markdown(trimmed.to_owned()));
                     }
+                    // A text-bearing ModelResponse concludes the turn unless followed by ToolCall/ModelRequest.
+                    turn.interrupted_in_flight = content.trim().is_empty();
                     turn.last_event_id = env.id.as_str().to_owned();
                     turn.last_timestamp_ms = env.timestamp.timestamp_millis();
                     turn.last_timestamp_hhmm = env
@@ -336,10 +381,14 @@ pub fn read_session_lineage_projection(
                 if let Some(turn) = current_turn.as_mut()
                     && !content.trim().is_empty()
                 {
+                    let trimmed = content.trim();
                     if !turn.assistant_markdown.is_empty() {
                         turn.assistant_markdown.push_str("\n\n");
                     }
-                    turn.assistant_markdown.push_str(content.trim());
+                    turn.assistant_markdown.push_str(trimmed);
+                    turn.segments
+                        .push(SessionProjectedSegment::Markdown(trimmed.to_owned()));
+                    turn.interrupted_in_flight = false;
                     turn.last_event_id = env.id.as_str().to_owned();
                     turn.last_timestamp_ms = env.timestamp.timestamp_millis();
                     turn.last_timestamp_hhmm = env
@@ -405,9 +454,23 @@ pub fn read_session_lineage_projection(
                     has_following_activity,
                 });
             }
-            other => push_active_msg_from_event(other, &mut active),
+            other => {
+                if let Some(turn) = current_turn.as_mut()
+                    && matches!(
+                        other,
+                        qioqio_core::EventPayload::ModelRequest { .. }
+                            | qioqio_core::EventPayload::SteeringInject { .. }
+                    )
+                {
+                    turn.interrupted_in_flight = true;
+                }
+                push_active_msg_from_event(other, &mut active);
+            }
         }
     }
+    let tail_interrupted_in_flight = current_turn
+        .as_ref()
+        .is_some_and(|t| t.interrupted_in_flight);
     flush_turn(&mut current_turn, &mut turns);
     let last_native_model_idx = lineage.iter().rposition(|env| {
         matches!(env.payload, qioqio_core::EventPayload::ModelResponse { .. })
@@ -518,6 +581,7 @@ pub fn read_session_lineage_projection(
         lineage_event_ids,
         compactions,
         turns,
+        tail_interrupted_in_flight,
         active_context_tokens_est,
         reported_context_limit_tokens,
         usage_by_category,
