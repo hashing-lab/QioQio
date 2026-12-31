@@ -85,11 +85,17 @@ pub(super) fn resolve_send_targets(
         return resolved;
     }
 
-    if let Some(def_id) = default_target_member_id
-        && let Some(found) = find_spec(members, def_id)
-    {
-        push_unique(&mut resolved, found);
-        return resolved;
+    if let Some(def_id) = default_target_member_id {
+        if def_id.eq_ignore_ascii_case("@all") || def_id.eq_ignore_ascii_case("all") {
+            for m in members {
+                push_unique(&mut resolved, m);
+            }
+            return resolved;
+        }
+        if let Some(found) = find_spec(members, def_id) {
+            push_unique(&mut resolved, found);
+            return resolved;
+        }
     }
     if let Some(lead) = members.iter().find(|m| m.is_lead) {
         push_unique(&mut resolved, lead);
@@ -342,13 +348,14 @@ pub(super) async fn handle_room_send(
         let (prior, user_entry) = {
             let mut feed = shared.feed.lock().await;
             let prior = feed.latest_seq();
-            let entry = feed.append(
+            let entry = feed.append_with_request_id(
                 RoomFeedKind::User,
                 None,
                 None,
                 target_handles,
                 shared.redactor.redact_str(trimmed_prompt),
                 None,
+                Some(request_id.clone()),
             )?;
             (prior, entry)
         };

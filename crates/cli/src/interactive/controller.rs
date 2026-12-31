@@ -187,7 +187,14 @@ pub enum ControllerEvent {
 
 pub(super) enum ActorMessage {
     Command(ControllerCommand),
-    HostedPrompt(String),
+    HostedPrompt {
+        prompt: String,
+        metadata: BTreeMap<String, serde_json::Value>,
+    },
+    RollbackToHead {
+        target: Option<EventId>,
+        reply: oneshot::Sender<Result<crate::interactive::history::RollbackResult>>,
+    },
     Slash { cmd: SlashCommand, reply: oneshot::Sender<Result<SlashOutcome>> },
     CompactStructured {
         target_tokens: Option<usize>,
@@ -306,6 +313,17 @@ impl InteractiveSessionController {
             })
             .map_err(|_| anyhow!("controller already shut down"))?;
         rx.await.map_err(|_| anyhow!("controller dropped compact reply"))?
+    }
+
+    pub async fn rollback_to_head(
+        &self,
+        target: Option<EventId>,
+    ) -> Result<crate::interactive::history::RollbackResult> {
+        let (reply, rx) = oneshot::channel();
+        self.actor_tx
+            .send(ActorMessage::RollbackToHead { target, reply })
+            .map_err(|_| anyhow!("controller already shut down"))?;
+        rx.await.map_err(|_| anyhow!("controller dropped rollback reply"))?
     }
 
     pub fn write_lock(&self) -> Option<Arc<qioqio_core::SessionWriteLock>> {
@@ -492,6 +510,7 @@ pub(super) struct ActorState {
     pub(super) orchestrator: Option<Arc<MultiAgentOrchestratorPlugin>>,
     pub(super) output_compressor: Option<Arc<OutputCompressorPlugin>>,
     pub(super) pyrit_redteam: Option<Arc<qioqio_plugins::PyritRedteamPlugin>>,
+    pub(super) context_hygiene: Option<Arc<qioqio_plugins::m05_context_hygiene::ContextHygienePlugin>>,
     pub(super) telemetry: Arc<HarnessTelemetryCollector>,
     pub(super) shared_telemetry: Arc<StdRwLock<Arc<HarnessTelemetryCollector>>>,
     pub(super) shared_mux: Arc<StdRwLock<Arc<qioqio_tools::MuxSessionManager>>>,
@@ -544,6 +563,9 @@ pub(super) struct ActorState {
     pub(super) shared_context_window: Arc<StdRwLock<Option<u64>>>,
     pub(super) shared_write_lock: Arc<StdRwLock<Option<Arc<qioqio_core::SessionWriteLock>>>>,
     pub(super) rate_limit_tracker: Arc<qioqio_llm::RateLimitTracker>,
+    /// Set after `/rewind`, `/tree rollback`, or `RollbackToHead` so a persistent external ACP
+    /// worker forces `session/new` on its next turn instead of retaining rolled-back remote memory.
+    pub(super) acp_needs_session_reset: bool,
 }
 
 impl ActorState {
@@ -666,6 +688,14 @@ impl ActorState {
     }
 
     pub(super) fn spawn_turn(&mut self, prompt: String) -> ActiveTurn {
+        self.spawn_turn_with_metadata(prompt, BTreeMap::new())
+    }
+
+    pub(super) fn spawn_turn_with_metadata(
+        &mut self,
+        prompt: String,
+        turn_metadata: BTreeMap<String, serde_json::Value>,
+    ) -> ActiveTurn {
         let now = Instant::now();
         self.turn_started_at = Some(now);
         self.stream_previews.clear();
@@ -676,6 +706,7 @@ impl ActorState {
         let (done_tx, done_rx) = oneshot::channel();
         let is_followup = self.turn_index > 0;
         self.turn_index = self.turn_index.saturating_add(1);
+        let acp_force_new_session = std::mem::take(&mut self.acp_needs_session_reset);
         let mut base_ctx = self.base_ctx.clone();
         base_ctx.cancel_rx = Some(cancel_rx);
         let rt = TurnRuntime {
@@ -697,6 +728,8 @@ impl ActorState {
             safety_guard: self.safety_guard.clone(),
             interactive_limit_gate: !self.untrusted_repo
                 && !self.profile.plugins.config.m10_safety_guard.fail_closed,
+            turn_metadata,
+            acp_force_new_session,
         };
         let history_handle = self.history_plugin.history_handle();
         tokio::spawn(async move {

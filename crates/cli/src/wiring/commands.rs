@@ -262,6 +262,10 @@ pub async fn exec_replay(args: ReplayArgs) -> Result<Value> {
     }
 }
 
+/// Sentinel rollback target recognized by `tree --rollback` and Remote-SSH `RewindSession`
+/// to move `.head` to `None` (empty session before Turn 1).
+pub const SESSION_START_ROLLBACK_TARGET: &str = "__session_start__";
+
 pub async fn exec_tree(args: TreeArgs) -> Result<Value> {
     if !args.log.is_file() {
         bail!("event log '{}' does not exist", args.log.display());
@@ -275,23 +279,27 @@ pub async fn exec_tree(args: TreeArgs) -> Result<Value> {
         JsonlTreeEventLog::open_read_only(&args.log)?
     };
     if let Some(target_str) = &args.rollback {
-        let all = log.all_events().await?;
-        let active_lineage = match log.head().await? {
-            Some(hid) => log.lineage(&hid).await?,
-            None => Vec::new(),
-        };
-        let target = crate::interactive::history::resolve_checkpoint_target(
-            &all,
-            &active_lineage,
-            target_str,
-        )
-        .with_context(|| {
-            format!(
-                "cannot rollback '{}' to '{target_str}'",
-                args.log.display()
+        if target_str.trim() == SESSION_START_ROLLBACK_TARGET {
+            log.set_head(None).await?;
+        } else {
+            let all = log.all_events().await?;
+            let active_lineage = match log.head().await? {
+                Some(hid) => log.lineage(&hid).await?,
+                None => Vec::new(),
+            };
+            let target = crate::interactive::history::resolve_checkpoint_target(
+                &all,
+                &active_lineage,
+                target_str,
             )
-        })?;
-        log.set_head(Some(target)).await?;
+            .with_context(|| {
+                format!(
+                    "cannot rollback '{}' to '{target_str}'",
+                    args.log.display()
+                )
+            })?;
+            log.set_head(Some(target)).await?;
+        }
     }
 
     let head_id = log.head().await?;

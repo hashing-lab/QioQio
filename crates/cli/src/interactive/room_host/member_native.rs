@@ -1,6 +1,6 @@
 //! Native member execution runtime and Lead M11 wiring over the shared Room M04 blackboard.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,6 +71,7 @@ impl NativeMemberRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_native_member_turn(
     shared: &Arc<RoomShared>,
     slot: &Arc<MemberSlot>,
@@ -78,6 +79,8 @@ pub(super) async fn execute_native_member_turn(
     effective_workdir: &Path,
     turn_id: &str,
     composed_prompt: String,
+    turn_room_seq: u64,
+    request_id: &str,
 ) -> Result<RawTurnResult> {
     let shared_work_mode = shared.current_work_mode();
     let effective_work_mode = if spec.read_only || shared_work_mode == LocalWorkMode::Plan {
@@ -140,13 +143,32 @@ pub(super) async fn execute_native_member_turn(
     }
     let _control_guard = ActiveControlGuard::new(Arc::clone(slot));
 
+    // Drop any leftover controller events emitted before this turn (e.g. startup syncs or
+    // cancelled/background notices) so a stale `HostedTurnFinished` can never be misread as
+    // the result of the newly submitted prompt.
+    while native.events.try_recv().is_ok() {}
+
     let redactor = native.controller.secret_redactor();
+    let mut turn_metadata = BTreeMap::new();
+    if turn_room_seq > 0 {
+        turn_metadata.insert(
+            qioqio_core::USER_INPUT_ROOM_FEED_SEQ_KEY.to_owned(),
+            serde_json::json!(turn_room_seq),
+        );
+    }
+    if !request_id.trim().is_empty() {
+        turn_metadata.insert(
+            qioqio_core::USER_INPUT_REQUEST_ID_KEY.to_owned(),
+            serde_json::json!(request_id),
+        );
+    }
     native
         .controller
         .actor_tx
-        .send(ActorMessage::HostedPrompt(
-            redactor.redact_str(&expanded.expanded_prompt),
-        ))
+        .send(ActorMessage::HostedPrompt {
+            prompt: redactor.redact_str(&expanded.expanded_prompt),
+            metadata: turn_metadata,
+        })
         .map_err(|_| anyhow!("member controller actor stopped"))?;
 
     let mut attempts: HashMap<EventId, u64> = HashMap::new();

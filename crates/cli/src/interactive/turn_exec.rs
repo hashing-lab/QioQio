@@ -373,6 +373,12 @@ pub(crate) struct TurnRuntime {
     /// `MaxStopRetriesExceeded`, and non-user-denied `HookBlocked`) pause and ask the operator via
     /// HITL before stopping.
     pub interactive_limit_gate: bool,
+    /// Optional anchor metadata propagated onto persisted `EventPayload::UserInput` records
+    /// (`client_msg_id`, `room_feed_seq`, `request_id`).
+    pub turn_metadata: BTreeMap<String, serde_json::Value>,
+    /// When `true`, forces a persistent external ACP worker to open a fresh `session/new`
+    /// carrying the post-rollback `history_snapshot` instead of reusing stale remote state.
+    pub acp_force_new_session: bool,
 }
 
 pub(crate) fn build_turn_task(
@@ -383,12 +389,24 @@ pub(crate) fn build_turn_task(
     is_external: bool,
     history: &[ChatMessage],
 ) -> AgentTask {
+    let raw_prompt = prompt.clone();
     let effective_prompt = if is_external && !history.is_empty() {
         format_external_history_prompt(history, &prompt)
     } else {
         prompt
     };
     let mut task = make_agent_task(&rt.profile, role, effective_prompt.clone(), None, false);
+    for (k, v) in qioqio_core::extract_user_input_anchor_metadata(&rt.turn_metadata) {
+        task.metadata.insert(k, v);
+    }
+    if is_external {
+        task.metadata
+            .insert("raw_user_prompt".to_owned(), json!(raw_prompt));
+        if rt.acp_force_new_session {
+            task.metadata
+                .insert("acp_force_new_session".to_owned(), json!(true));
+        }
+    }
     if !is_external && !history.is_empty()
         && let Ok(serialized) = serde_json::to_value(history)
     {
@@ -485,8 +503,23 @@ async fn run_single_role_turn(
     let mut ctx = rt.base_ctx.clone();
     ctx.agent_id = AgentId::from_string(role.to_owned());
     let ext = is_external_executor(exec.as_ref());
+    let raw_prompt = prompt.clone();
     let task = build_turn_task(rt, role, prompt, is_followup, ext, history_snapshot);
     if ext {
+        if !raw_prompt.trim().is_empty() {
+            let user_meta = qioqio_core::extract_user_input_anchor_metadata(&rt.turn_metadata);
+            ctx.session
+                .append_event(EventEnvelope::new(
+                    None,
+                    ctx.agent_id.clone(),
+                    exec.kind(),
+                    EventPayload::UserInput {
+                        content: raw_prompt,
+                        metadata: user_meta,
+                    },
+                ))
+                .await?;
+        }
         execute_external_with_guards(
             &rt.profile,
             exec.as_ref(),

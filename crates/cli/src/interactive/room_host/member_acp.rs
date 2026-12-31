@@ -9,9 +9,10 @@ use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
 use qioqio_core::{
-    AgentExecutor, AgentId, AgentTask, DefaultSessionState, EventLog, ExecutionContext,
-    ExecutorKindTag, JsonlTreeEventLog, RunTermination, SessionId, SessionOwnerInfo, SessionState,
-    TaskId, TokenUsage,
+    AgentExecutor, AgentId, AgentTask, DefaultSessionState, EventEnvelope, EventLog, EventPayload,
+    ExecutionContext, ExecutorKindTag, JsonlTreeEventLog, RunTermination, SessionId,
+    SessionOwnerInfo, SessionState, TaskId, TokenUsage, USER_INPUT_REQUEST_ID_KEY,
+    USER_INPUT_ROOM_FEED_SEQ_KEY,
 };
 use qioqio_daemon::local_session::{RoomMemberSpec, RoomMemberState};
 use qioqio_plugins::m10_safety_guard::HitlApprover;
@@ -53,6 +54,7 @@ impl AcpMemberRuntime {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_acp_member_turn(
     shared: &Arc<RoomShared>,
     slot: &Arc<MemberSlot>,
@@ -60,6 +62,9 @@ pub(super) async fn execute_acp_member_turn(
     effective_workdir: &Path,
     turn_id: &str,
     composed_prompt: String,
+    raw_prompt: String,
+    turn_room_seq: u64,
+    request_id: &str,
 ) -> Result<RawTurnResult> {
     let generation = slot.runtime_generation.load(Ordering::SeqCst);
     let mut rt_guard = slot.runtime.lock().await;
@@ -82,8 +87,46 @@ pub(super) async fn execute_acp_member_turn(
         bail!("ACP runtime disappeared unexpectedly");
     };
 
+    // When launching a fresh ACP runtime after startup or rewind, seed `first_turn_prompt` with
+    // the member's persisted `.head` lineage BEFORE appending the new turn's `UserInput`.
+    let prior_history_block = if !acp.first_turn_done {
+        if let Ok(Some(hid)) = acp.event_log.head().await
+            && let Ok(lineage) = acp.event_log.lineage(&hid).await
+        {
+            let rebuilt = crate::interactive::history::rebuild_messages_from_lineage(&lineage, &[]);
+            (!rebuilt.is_empty()).then_some(rebuilt)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    if !raw_prompt.trim().is_empty() {
+        let mut user_meta = BTreeMap::new();
+        if turn_room_seq > 0 {
+            user_meta.insert(USER_INPUT_ROOM_FEED_SEQ_KEY.to_owned(), json!(turn_room_seq));
+        }
+        if !request_id.trim().is_empty() {
+            user_meta.insert(USER_INPUT_REQUEST_ID_KEY.to_owned(), json!(request_id));
+        }
+        let _ = acp
+            .session
+            .append_event(EventEnvelope::new(
+                None,
+                AgentId::from_string(spec.handle.clone()),
+                acp.executor.kind(),
+                EventPayload::UserInput {
+                    content: shared.redactor.redact_str(&raw_prompt),
+                    metadata: user_meta,
+                },
+            ))
+            .await;
+    }
+
     let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
     let mut current_prompt = composed_prompt;
+    let mut pending_prior_history = prior_history_block;
     let mut last_state = RoomMemberState::Thinking;
     let mut total_usage = TokenUsage::default();
     let mut total_steps = 0u32;
@@ -104,14 +147,20 @@ pub(super) async fn execute_acp_member_turn(
         }
         let _control_guard = ActiveControlGuard::new(Arc::clone(slot));
 
+        let prompt_with_history = match pending_prior_history.take() {
+            Some(hist) if !hist.is_empty() => {
+                crate::interactive::history::format_external_history_prompt(&hist, &current_prompt)
+            }
+            _ => current_prompt.clone(),
+        };
         let first_turn_prompt = match &acp.role_prompt {
             Some(rp) if !rp.trim().is_empty() => format!(
                 "[Role Instructions ({})]\n{}\n\n{}",
                 spec.handle,
                 rp.trim(),
-                current_prompt
+                prompt_with_history
             ),
-            _ => current_prompt.clone(),
+            _ => prompt_with_history,
         };
         let mut metadata = BTreeMap::new();
         metadata.insert("persistent_session".to_owned(), json!(true));

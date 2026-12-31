@@ -87,6 +87,32 @@ impl RoomFeedStore {
             .map_or(0, |entry| entry.seq)
     }
 
+    pub(super) fn first_entry_from_seq(&self, target_seq: u64) -> Option<&RoomFeedEntry> {
+        self.entries.iter().find(|entry| entry.seq >= target_seq)
+    }
+
+    /// Atomically truncates `room_feed.jsonl` to retain only entries with `seq < target_seq`,
+    /// returning the new latest seq (`0` when rewound to empty).
+    pub(super) fn truncate_before_seq(&mut self, target_seq: u64) -> Result<u64> {
+        self.entries.retain(|entry| entry.seq < target_seq);
+        let new_latest = self.entries.last().map_or(0, |entry| entry.seq);
+        self.next_seq = new_latest.saturating_add(1);
+
+        let tmp_path = self.path.with_extension("jsonl.tmp");
+        {
+            let mut tmp = fs::File::create(&tmp_path)
+                .with_context(|| format!("create temp room feed '{}'", tmp_path.display()))?;
+            for entry in &self.entries {
+                serde_json::to_writer(&mut tmp, entry)?;
+                tmp.write_all(b"\n")?;
+            }
+            tmp.sync_all()?;
+        }
+        fs::rename(&tmp_path, &self.path)
+            .with_context(|| format!("replace room feed '{}'", self.path.display()))?;
+        Ok(new_latest)
+    }
+
     pub(super) fn append(
         &mut self,
         kind: RoomFeedKind,
@@ -95,6 +121,28 @@ impl RoomFeedStore {
         target_handles: Vec<String>,
         text: String,
         task_worktree: Option<RoomTaskWorktree>,
+    ) -> Result<RoomFeedEntry> {
+        self.append_with_request_id(
+            kind,
+            member_id,
+            handle,
+            target_handles,
+            text,
+            task_worktree,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_with_request_id(
+        &mut self,
+        kind: RoomFeedKind,
+        member_id: Option<String>,
+        handle: Option<String>,
+        target_handles: Vec<String>,
+        text: String,
+        task_worktree: Option<RoomTaskWorktree>,
+        request_id: Option<String>,
     ) -> Result<RoomFeedEntry> {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
@@ -107,6 +155,7 @@ impl RoomFeedStore {
             text,
             timestamp: Utc::now().to_rfc3339(),
             task_worktree,
+            request_id,
         };
         let mut file = OpenOptions::new()
             .create(true)

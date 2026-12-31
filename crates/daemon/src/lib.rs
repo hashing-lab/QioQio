@@ -19,6 +19,7 @@ pub mod relay_transport;
 pub mod remote_hub;
 pub mod remote_ipc;
 pub mod remote_protocol;
+pub mod room_rewind;
 pub mod server;
 pub mod server_loop;
 pub mod ssh_bootstrap;

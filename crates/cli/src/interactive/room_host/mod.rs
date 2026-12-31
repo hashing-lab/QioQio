@@ -8,6 +8,7 @@ mod feed;
 mod member;
 mod member_acp;
 mod member_native;
+mod rewind;
 mod stream;
 mod worktree;
 
@@ -107,6 +108,7 @@ struct RoomShared {
     pending_approvals: Arc<StdMutex<HashMap<String, PendingReply>>>,
     host_nonce: String,
     turn_seq: AtomicU64,
+    rewind_epoch: AtomicU64,
     room_dispatcher: OnceLock<Arc<dyn RoomMemberDispatcher>>,
 }
 
@@ -498,8 +500,10 @@ pub(super) async fn serve_room(
     let workspace_secrets = collect_workspace_env_secrets(&workdir);
     let redactor = SecretRedactor::from_profile(&config.profile, workspace_secrets);
 
-    let mut feed_store = RoomFeedStore::open(session_dir.join("room_feed.jsonl"))?;
-    if feed_store.latest_seq() == 0 {
+    let feed_path = session_dir.join("room_feed.jsonl");
+    let feed_existed = feed_path.is_file();
+    let mut feed_store = RoomFeedStore::open(feed_path)?;
+    if !feed_existed && feed_store.latest_seq() == 0 {
         seed_room_feed_from_single_agent_events(
             &mut feed_store,
             &session_dir.join("events.jsonl"),
@@ -549,6 +553,7 @@ pub(super) async fn serve_room(
         pending_approvals: Arc::new(StdMutex::new(HashMap::new())),
         host_nonce,
         turn_seq: AtomicU64::new(0),
+        rewind_epoch: AtomicU64::new(0),
         room_dispatcher: OnceLock::new(),
     });
 
@@ -613,6 +618,12 @@ pub(super) async fn serve_room(
             }
             LocalSessionInput::RoomResetMember { member_id } => {
                 let _ = handle_room_reset(&shared, member_id).await;
+            }
+            LocalSessionInput::RoomRewind {
+                request_id,
+                target_seq,
+            } => {
+                let _ = rewind::handle_room_rewind(&shared, request_id, target_seq).await;
             }
             LocalSessionInput::SetWorkMode { work_mode } => {
                 shared.set_work_mode(work_mode);

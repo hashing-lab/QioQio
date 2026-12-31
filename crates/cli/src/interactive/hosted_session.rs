@@ -113,7 +113,10 @@ impl LocalHost {
     async fn run(&mut self, action: LocalSessionAction) -> Result<()> {
         self.write_status().await?;
         match action {
-            LocalSessionAction::Turn { prompt } => self.run_turn(prompt).await,
+            LocalSessionAction::Turn {
+                prompt,
+                client_msg_id,
+            } => self.run_turn(prompt, client_msg_id).await,
             LocalSessionAction::SwitchScenario { scenario } => self.select_scenario(scenario).await,
             LocalSessionAction::ReadBlackboard => self.write_blackboard().await,
             LocalSessionAction::WriteBlackboard { key, value } => {
@@ -156,7 +159,7 @@ impl LocalHost {
         }
     }
 
-    async fn run_turn(&mut self, prompt: String) -> Result<()> {
+    async fn run_turn(&mut self, prompt: String, client_msg_id: Option<String>) -> Result<()> {
         if prompt.trim().is_empty() {
             bail!("Desktop turn prompt is empty");
         }
@@ -196,11 +199,22 @@ impl LocalHost {
             qioqio_tools::explicit_read_grants::grant_session_read_paths(session_id, paths);
         }
         self.write_blackboard().await?;
+        // Drain any leftover controller events before starting the new hosted turn so stale
+        // `HostedTurnFinished` notifications cannot bleed across turns.
+        while self.events.try_recv().is_ok() {}
+        let mut turn_metadata = BTreeMap::new();
+        if let Some(msg_id) = client_msg_id.filter(|s| !s.trim().is_empty()) {
+            turn_metadata.insert(
+                qioqio_core::USER_INPUT_CLIENT_MSG_ID_KEY.to_owned(),
+                json!(msg_id),
+            );
+        }
         self.controller
             .actor_tx
-            .send(ActorMessage::HostedPrompt(
-                self.redactor.redact_str(&expanded.expanded_prompt),
-            ))
+            .send(ActorMessage::HostedPrompt {
+                prompt: self.redactor.redact_str(&expanded.expanded_prompt),
+                metadata: turn_metadata,
+            })
             .map_err(|_| anyhow!("Desktop session controller stopped"))?;
 
         let mut approvals = HashMap::new();
@@ -221,6 +235,19 @@ impl LocalHost {
                         write_model_update(&mut attempts, request_id, update)?;
                     }
                     ControllerEvent::EventObserved(event) => {
+                        if let EventPayload::UserInput { metadata, .. } = &event.payload {
+                            write_line(&LocalSessionOutput::UserInputPersisted {
+                                client_msg_id: metadata
+                                    .get(qioqio_core::USER_INPUT_CLIENT_MSG_ID_KEY)
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                                event_id: event.id.as_str().to_owned(),
+                                parent_event_id: event
+                                    .parent_id
+                                    .as_ref()
+                                    .map(|p| p.as_str().to_owned()),
+                            })?;
+                        }
                         if let EventPayload::BlackboardMutation { key, op, .. } = &event.payload {
                             let kind = self.controller.blackboard().read(key).await?.map(|entry| entry.kind);
                             write_line(&LocalSessionOutput::LocalBlackboardMutation {
@@ -740,7 +767,8 @@ fn resolve_control(
             | LocalSessionInput::RoomCancelMember { .. }
             | LocalSessionInput::RoomUpsertMember { .. }
             | LocalSessionInput::RoomRemoveMember { .. }
-            | LocalSessionInput::RoomResetMember { .. },
+            | LocalSessionInput::RoomResetMember { .. }
+            | LocalSessionInput::RoomRewind { .. },
         ) => false,
         Some(LocalSessionInput::Cancel | LocalSessionInput::RoomClose) | None => {
             true

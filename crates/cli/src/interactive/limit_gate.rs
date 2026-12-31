@@ -576,6 +576,8 @@ mod tests {
             hitl,
             safety_guard: Some(safety_guard),
             interactive_limit_gate: true,
+            turn_metadata: BTreeMap::new(),
+            acp_force_new_session: false,
         };
         (rt, ctx)
     }

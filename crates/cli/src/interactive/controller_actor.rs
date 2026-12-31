@@ -39,7 +39,13 @@ impl ActorState {
         match session_repair::classify_turn_failure(err) {
             session_repair::TurnFailureClass::RateLimit => {
                 self.consecutive_policy_failures = 0;
-                if !session_repair::self_heal_enabled(&self.user_aux) {
+                // Hosted Desktop / Multi-Agent Room sessions manage turn lifecycle and retries
+                // explicitly at the UI/room layer; arming an unattached background self-heal
+                // timer emits orphaned `HostedTurnFinished` events between turns that later
+                // collide with the next `ActorMessage::HostedPrompt`.
+                if self.scenario_switch.hosted_state().is_some()
+                    || !session_repair::self_heal_enabled(&self.user_aux)
+                {
                     return;
                 }
                 let Some(prompt) = self.last_turn_prompt.clone() else {
@@ -98,34 +104,40 @@ impl ActorState {
     /// never touched) and updates metrics/history handles. `None` rolls back to the very
     /// beginning (empty log head / empty history) for streaks starting on the first turn.
     pub(super) async fn rollback_conversation_to(
-        &self,
+        &mut self,
         target: Option<&qioqio_core::EventId>,
     ) -> anyhow::Result<RollbackResult> {
-        let Some(target) = target else {
-            self.base_ctx.event_log.set_head(None).await?;
-            *self.history_plugin.history_handle().write().await = Vec::new();
-            let metrics = compute_lineage_metrics(
-                &[],
-                &self.profile.scenario.id,
-                &self.effective_default_role,
-                &self.default_model,
-            );
-            return Ok(RollbackResult {
-                // The log has no events left; surface the cleared state as a fresh head.
-                target_id: qioqio_core::EventId::from_string("<session-start>".to_owned()),
-                entries: Vec::new(),
-                metrics,
-            });
+        let res = match target {
+            None => {
+                self.base_ctx.event_log.set_head(None).await?;
+                *self.history_plugin.history_handle().write().await = Vec::new();
+                let metrics = compute_lineage_metrics(
+                    &[],
+                    &self.profile.scenario.id,
+                    &self.effective_default_role,
+                    &self.default_model,
+                );
+                RollbackResult {
+                    // The log has no events left; surface the cleared state as a fresh head.
+                    target_id: qioqio_core::EventId::from_string("<session-start>".to_owned()),
+                    entries: Vec::new(),
+                    metrics,
+                }
+            }
+            Some(target) => {
+                rollback_session_tree(
+                    self.base_ctx.session.as_ref(),
+                    &self.history_plugin.history_handle(),
+                    target.as_str(),
+                    &self.profile.scenario.id,
+                    &self.effective_default_role,
+                    &self.default_model,
+                )
+                .await?
+            }
         };
-        rollback_session_tree(
-            self.base_ctx.session.as_ref(),
-            &self.history_plugin.history_handle(),
-            target.as_str(),
-            &self.profile.scenario.id,
-            &self.effective_default_role,
-            &self.default_model,
-        )
-        .await
+        self.acp_needs_session_reset = true;
+        Ok(res)
     }
 
     /// Handles the user's answer to the content-policy repair prompt.
@@ -672,12 +684,35 @@ async fn handle_actor_msg(
     msg: ActorMessage,
 ) -> bool {
     match msg {
-        ActorMessage::HostedPrompt(prompt) => {
+        ActorMessage::HostedPrompt { prompt, metadata } => {
+            state.heal = None;
             if active_turn.is_none() && state.scenario_switch.hosted_state().is_some() {
                 state.capture_turn_spawn_state(&prompt).await;
                 state.emit(ControllerEvent::StatusChanged(RunUiState::Running));
-                *active_turn = Some(state.spawn_turn(prompt));
+                *active_turn = Some(state.spawn_turn_with_metadata(prompt, metadata));
             }
+            false
+        }
+        ActorMessage::RollbackToHead { target, reply } => {
+            let res = if active_turn.is_some() {
+                Err(anyhow!(
+                    "cannot rollback session while a turn is running; cancel the active turn first"
+                ))
+            } else {
+                state.heal = None;
+                match state.rollback_conversation_to(target.as_ref()).await {
+                    Ok(res) => {
+                        state.metrics = res.metrics.clone();
+                        state.sync_metrics_snapshot();
+                        state.last_turn_verified = None;
+                        state.emit(ControllerEvent::HistoryReplaced(res.entries.clone()));
+                        state.emit(ControllerEvent::MetricsUpdated(res.metrics.clone()));
+                        Ok(res)
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+            let _ = reply.send(res);
             false
         }
         ActorMessage::Slash { cmd, reply } => {

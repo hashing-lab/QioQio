@@ -180,6 +180,7 @@ fn result<'a>(frames: &'a [Value], name: &str) -> &'a Value {
 fn turn(prompt: impl Into<String>) -> LocalSessionAction {
     LocalSessionAction::Turn {
         prompt: prompt.into(),
+        client_msg_id: None,
     }
 }
 

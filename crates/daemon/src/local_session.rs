@@ -91,12 +91,18 @@ pub struct RoomFeedEntry {
     pub timestamp: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_worktree: Option<RoomTaskWorktree>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum LocalSessionAction {
-    Turn { prompt: String },
+    Turn {
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<String>,
+    },
     SwitchScenario { scenario: String },
     ReadBlackboard,
     WriteBlackboard { key: String, value: String },
@@ -176,6 +182,12 @@ pub enum LocalSessionInput {
     },
     RoomResetMember {
         member_id: String,
+    },
+    RoomRewind {
+        request_id: String,
+        /// Rewinds the public room feed and every affected member to before `target_seq`
+        /// (retaining entries with `seq < target_seq`).
+        target_seq: u64,
     },
     RoomClose,
 }
@@ -361,6 +373,21 @@ pub enum LocalSessionOutput {
     RoomFeedAppended {
         entry: RoomFeedEntry,
     },
+    UserInputPersisted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_msg_id: Option<String>,
+        event_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_event_id: Option<String>,
+    },
+    RoomRewound {
+        request_id: String,
+        latest_seq: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rewound_members: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     LocalDone,
 }
 
@@ -489,6 +516,70 @@ mod tests {
         assert!(matches!(
             decoded_out,
             LocalSessionOutput::LocalBackgroundJobOutput { ref job_id, alive: false, .. } if job_id == "bg_4"
+        ));
+    }
+
+    #[test]
+    fn rewind_and_anchor_wire_frames_roundtrip() {
+        let turn = LocalSessionAction::Turn {
+            prompt: "hello".into(),
+            client_msg_id: Some("u-1234".into()),
+        };
+        let encoded_turn = serde_json::to_string(&turn).unwrap();
+        let decoded_turn: LocalSessionAction = serde_json::from_str(&encoded_turn).unwrap();
+        assert!(matches!(
+            decoded_turn,
+            LocalSessionAction::Turn { ref prompt, ref client_msg_id }
+                if prompt == "hello" && client_msg_id.as_deref() == Some("u-1234")
+        ));
+
+        let legacy_turn: LocalSessionAction =
+            serde_json::from_str(r#"{"action":"turn","prompt":"legacy"}"#).unwrap();
+        assert!(matches!(
+            legacy_turn,
+            LocalSessionAction::Turn { ref prompt, client_msg_id: None } if prompt == "legacy"
+        ));
+
+        let rewind = LocalSessionInput::RoomRewind {
+            request_id: "rw-1".into(),
+            target_seq: 5,
+        };
+        assert_eq!(
+            serde_json::from_str::<LocalSessionInput>(&serde_json::to_string(&rewind).unwrap())
+                .unwrap(),
+            rewind
+        );
+
+        let rewound = LocalSessionOutput::RoomRewound {
+            request_id: "rw-1".into(),
+            latest_seq: 4,
+            rewound_members: vec!["m-lead".into(), "m-acp".into()],
+            error: None,
+        };
+        let decoded_rewound: LocalSessionOutput =
+            serde_json::from_str(&serde_json::to_string(&rewound).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_rewound,
+            LocalSessionOutput::RoomRewound { ref request_id, latest_seq: 4, ref rewound_members, error: None }
+                if request_id == "rw-1" && rewound_members.len() == 2
+        ));
+
+        let persisted = LocalSessionOutput::UserInputPersisted {
+            client_msg_id: Some("u-1234".into()),
+            event_id: "ev-42".into(),
+            parent_event_id: Some("ev-41".into()),
+        };
+        let decoded_persisted: LocalSessionOutput =
+            serde_json::from_str(&serde_json::to_string(&persisted).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_persisted,
+            LocalSessionOutput::UserInputPersisted {
+                ref client_msg_id,
+                ref event_id,
+                ref parent_event_id,
+            } if client_msg_id.as_deref() == Some("u-1234")
+                && event_id == "ev-42"
+                && parent_event_id.as_deref() == Some("ev-41")
         ));
     }
 }

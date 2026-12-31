@@ -439,6 +439,7 @@ impl ActorState {
                             self.sync_metrics_snapshot();
                             self.last_turn_verified = None;
                         }
+                        self.acp_needs_session_reset = true;
                         self.emit(ControllerEvent::RewindTimelineUpdated(updated_tl));
                         Ok(outcome)
                     }

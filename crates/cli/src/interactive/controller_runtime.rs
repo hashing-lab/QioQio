@@ -230,6 +230,17 @@ impl ActorState {
                 m18.set_refusal_judge(judge_prov, judge_model);
             }
         }
+        if let Some((prov, guard)) = self.role_llms.get(&self.effective_default_role) {
+            crate::wiring::compact_cmd::attach_m05_semantic_compactor(
+                self.context_hygiene.as_ref(),
+                &self.profile,
+                &self.effective_default_role,
+                prov,
+                guard.as_ref(),
+                Some(&self.llm_trace),
+                self.mock_script.is_some(),
+            );
+        }
 
         self.sync_untrusted_repo();
         if let Some(rp) = &self.runtime_policy {
@@ -575,6 +586,7 @@ impl ActorState {
             self.orchestrator = assembled.orchestrator;
             self.output_compressor = assembled.output_compressor;
             self.pyrit_redteam = assembled.pyrit_redteam;
+            self.context_hygiene = assembled.context_hygiene;
             self.rate_limit_tracker = assembled.rate_limit_tracker;
             assembled
                 .telemetry
@@ -734,6 +746,17 @@ impl ActorState {
             ) {
                 m18.set_refusal_judge(judge_prov, judge_model);
             }
+        }
+        if let Some((prov, guard)) = self.role_llms.get(&self.effective_default_role) {
+            crate::wiring::compact_cmd::attach_m05_semantic_compactor(
+                self.context_hygiene.as_ref(),
+                &self.profile,
+                &self.effective_default_role,
+                prov,
+                guard.as_ref(),
+                Some(&self.llm_trace),
+                self.mock_script.is_some(),
+            );
         }
 
         self.sync_untrusted_repo();

@@ -320,7 +320,19 @@ pub(super) async fn run_member_turn(
     advance_seq_to: u64,
     private: bool,
 ) -> MemberTurnOutcome {
+    let start_rewind_epoch = shared.rewind_epoch.load(Ordering::SeqCst);
     let _exec_guard = slot.exec_lock.lock().await;
+    if shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch {
+        return MemberTurnOutcome {
+            final_text: String::new(),
+            tokens_in: 0,
+            tokens_out: 0,
+            steps: 0,
+            cancelled: true,
+            error: None,
+            task_worktree: None,
+        };
+    }
     let spec = slot.spec_snapshot();
     let member_id = spec.id.clone();
     let handle = spec.handle.clone();
@@ -405,6 +417,8 @@ pub(super) async fn run_member_turn(
     };
     slot.last_seen_seq.fetch_max(advance_seq_to, Ordering::SeqCst);
 
+    let raw_prompt = prompt.clone();
+    let turn_room_seq = if private { prior_seq } else { advance_seq_to };
     let room_ctx = shared.room_context_header(&spec, private).await;
     let composed_prompt = match (room_ctx, delta) {
         (Some(ctx), Some(delta_block)) => format!("{ctx}\n\n{delta_block}\n\n{prompt}"),
@@ -417,7 +431,7 @@ pub(super) async fn run_member_turn(
         member_id: member_id.clone(),
         handle: handle.clone(),
         turn_id: turn_id.clone(),
-        request_id,
+        request_id: request_id.clone(),
         task_worktree: task_worktree.clone(),
         private,
     });
@@ -437,6 +451,8 @@ pub(super) async fn run_member_turn(
             &effective_workdir,
             &turn_id,
             composed_prompt,
+            turn_room_seq,
+            &request_id,
         )
         .await
     } else {
@@ -447,17 +463,21 @@ pub(super) async fn run_member_turn(
             &effective_workdir,
             &turn_id,
             composed_prompt,
+            raw_prompt,
+            turn_room_seq,
+            &request_id,
         )
         .await
     };
 
+    let rewound_mid_turn = shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch;
     let (final_text, tokens_in, tokens_out, steps, cancelled, error) = match exec_result {
         Ok(res) => (
             shared.redactor.redact_str(&res.final_text),
             res.tokens_in,
             res.tokens_out,
             res.steps,
-            res.cancelled,
+            res.cancelled || rewound_mid_turn,
             None,
         ),
         Err(err) => (
@@ -465,12 +485,21 @@ pub(super) async fn run_member_turn(
             0,
             0,
             0,
-            false,
-            Some(shared.redactor.redact_str(&err.to_string())),
+            rewound_mid_turn,
+            if rewound_mid_turn {
+                None
+            } else {
+                Some(shared.redactor.redact_str(&err.to_string()))
+            },
         ),
     };
 
-    if !private && !cancelled && error.is_none() && !final_text.trim().is_empty() {
+    if !private
+        && !cancelled
+        && !rewound_mid_turn
+        && error.is_none()
+        && !final_text.trim().is_empty()
+    {
         let kind = if spec.is_lead {
             RoomFeedKind::LeaderUpdate
         } else {

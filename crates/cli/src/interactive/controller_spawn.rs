@@ -504,6 +504,7 @@ async fn spawn_controller_with_role_llms(
     let output_compressor = assembled.output_compressor;
     let blackboard_plugin = assembled.blackboard_plugin;
     let pyrit_redteam = assembled.pyrit_redteam;
+    let context_hygiene = assembled.context_hygiene;
     let telemetry = assembled.telemetry;
     let scenario_switch = assembled.scenario_switch;
     let rate_limit_tracker = assembled.rate_limit_tracker;
@@ -639,6 +640,17 @@ async fn spawn_controller_with_role_llms(
         ) {
             m18.set_refusal_judge(judge_prov, judge_model);
         }
+    }
+    if let Some((prov, guard)) = role_llms.get(&effective_default_role) {
+        crate::wiring::compact_cmd::attach_m05_semantic_compactor(
+            context_hygiene.as_ref(),
+            &profile,
+            &effective_default_role,
+            prov,
+            guard.as_ref(),
+            Some(&llm_trace),
+            mock_script.is_some(),
+        );
     }
     shared_compaction_supported.store(
         role_executors
@@ -808,6 +820,7 @@ async fn spawn_controller_with_role_llms(
         orchestrator,
         output_compressor,
         pyrit_redteam,
+        context_hygiene,
         telemetry,
         shared_telemetry: Arc::clone(&shared_telemetry),
         shared_mux: Arc::clone(&shared_mux),
@@ -853,6 +866,7 @@ async fn spawn_controller_with_role_llms(
         shared_context_window: Arc::clone(&shared_context_window),
         shared_write_lock: Arc::clone(&shared_write_lock),
         rate_limit_tracker,
+        acp_needs_session_reset: false,
     };
     actor_state
         .backend_hook

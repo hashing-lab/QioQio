@@ -364,6 +364,7 @@ impl ActorState {
                 .await?;
                 self.metrics = res.metrics.clone();
                 self.sync_metrics_snapshot();
+                self.acp_needs_session_reset = true;
                 Ok(SlashOutcome::HistorySynced {
                     notice: format!("Rolled back .head to event '{}'.", res.target_id),
                     entries: res.entries,
