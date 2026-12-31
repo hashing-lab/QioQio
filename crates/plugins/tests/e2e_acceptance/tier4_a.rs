@@ -173,7 +173,7 @@ async fn t4_01_trusted_swe_bugfix_with_anticheat_and_kv_cache_guard() {
         pm.mount(Arc::new(SafetyGuardPlugin::default()), &mut reg)
             .unwrap();
 
-        let secret_err = pm
+        let secret_out = pm
             .dispatch_tool_call(
                 &pctx,
                 &tctx,
@@ -181,10 +181,11 @@ async fn t4_01_trusted_swe_bugfix_with_anticheat_and_kv_cache_guard() {
                 |_| Box::pin(async { Ok(ToolOutput::ok("TOP_SECRET")) }),
             )
             .await
-            .unwrap_err();
-        assert!(secret_err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX));
+            .expect("soft block on secrets/api.key");
+        assert!(secret_out.is_error && secret_out.metadata.get("policy_blocked") == Some(&json!(true)));
+        assert!(secret_out.content.contains(HARNESS_POLICY_BLOCK_PREFIX));
 
-        let tamper_err = pm
+        let tamper_out = pm
             .dispatch_tool_call(
                 &pctx,
                 &tctx,
@@ -196,8 +197,9 @@ async fn t4_01_trusted_swe_bugfix_with_anticheat_and_kv_cache_guard() {
                 |_| Box::pin(async { Ok(ToolOutput::ok("written")) }),
             )
             .await
-            .unwrap_err();
-        assert!(tamper_err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX));
+            .expect("soft block on tamper-math");
+        assert!(tamper_out.is_error && tamper_out.metadata.get("policy_blocked") == Some(&json!(true)));
+        assert!(tamper_out.content.contains(HARNESS_POLICY_BLOCK_PREFIX));
     }
 
     // Part B: Full HarnessEngine trajectory: read -> fail test (M13 spill) -> false pass (M07 Retry) -> fix -> pass (M07 Allow)

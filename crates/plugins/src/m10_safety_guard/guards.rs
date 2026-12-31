@@ -623,11 +623,9 @@ impl Tool for AskUserTool {
             })
             .await?;
         if !resp.answered {
-            return Err(CoreError::HookBlocked {
-                stage: HookStage::WrapToolCall,
-                plugin_id: PLUGIN_ID.to_owned(),
-                reason: ensure_policy_block_prefix(&resp.answer),
-            });
+            return Ok(super::soft_block_output(ensure_policy_block_prefix(
+                &resp.answer,
+            )));
         }
         Ok(ToolOutput::ok(resp.answer))
     }

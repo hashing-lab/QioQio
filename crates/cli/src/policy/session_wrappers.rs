@@ -646,9 +646,12 @@ impl SessionState for EventEnrichingSession {
     }
 }
 
-/// Wraps `ToolDispatcher` so that if `M10`/`M06` aborts a tool call with `CoreError::SafetyViolation`
-/// or `CoreError::HookBlocked`, a `HookDecision` event is persisted to the session `EventLog` before
-/// the fatal error stops `HarnessEngine`.
+/// Wraps `ToolDispatcher` so that if any tool, sandbox, or guard (`M10`, `M06`, `M01`, `M02`,
+/// `M11`, `M16`, `RuntimePolicyPlugin`, etc.) rejects a tool call with `CoreError::SafetyViolation`
+/// or `CoreError::HookBlocked`, a `HookDecision` audit event is persisted to the session `EventLog`
+/// and the rejection is returned to the model as a soft `ToolOutput::err` (with `policy_blocked:
+/// true`) instead of hard-terminating the turn and cancelling sibling tool calls.
+/// `CoreError::Cancelled` and `CoreError::BudgetExceeded` still propagate as fatal turn controls.
 pub struct SafetyObservingDispatcher {
     inner: Arc<dyn ToolDispatcher>,
     session: Arc<dyn SessionState>,
@@ -698,8 +701,7 @@ impl ToolRunner for SafetyObservingRunner<'_> {
         };
         match result {
             Ok(out) => Ok(out),
-            Err(err @ CoreError::SafetyViolation(_)) => {
-                let reason_str = err.to_string();
+            Err(CoreError::SafetyViolation(reason)) => {
                 let _ = self
                     .session
                     .append_event(EventEnvelope::new(
@@ -710,44 +712,35 @@ impl ToolRunner for SafetyObservingRunner<'_> {
                             stage: HookStage::WrapToolCall,
                             plugin_id: "m10_safety_guard".to_owned(),
                             decision: "block".to_owned(),
-                            reason: Some(reason_str.clone()),
+                            reason: Some(reason.clone()),
                         },
                     ))
                     .await;
-                if reason_str.contains("escapes allowed scope") {
-                    Ok(ToolOutput::err(reason_str))
-                } else {
-                    Err(err)
-                }
+                Ok(ToolOutput::err(reason)
+                    .with_metadata("policy_blocked", serde_json::json!(true)))
             }
-            Err(err @ CoreError::HookBlocked { .. }) => {
-                if let CoreError::HookBlocked {
-                    stage,
-                    ref plugin_id,
-                    ref reason,
-                } = err
-                {
-                    let _ = self
-                        .session
-                        .append_event(EventEnvelope::new(
-                            None,
-                            ctx.agent_id.clone(),
-                            qioqio_core::ExecutorKind::Native,
-                            EventPayload::HookDecision {
-                                stage,
-                                plugin_id: plugin_id.clone(),
-                                decision: "block".to_owned(),
-                                reason: Some(reason.clone()),
-                            },
-                        ))
-                        .await;
-                    if *plugin_id == "m06_sandbox_isolation"
-                        && reason.contains("sandbox guard denied")
-                    {
-                        return Ok(ToolOutput::err(reason.clone()));
-                    }
-                }
-                Err(err)
+            Err(CoreError::HookBlocked {
+                stage,
+                plugin_id,
+                reason,
+            }) => {
+                let _ = self
+                    .session
+                    .append_event(EventEnvelope::new(
+                        None,
+                        ctx.agent_id.clone(),
+                        qioqio_core::ExecutorKind::Native,
+                        EventPayload::HookDecision {
+                            stage,
+                            plugin_id: plugin_id.clone(),
+                            decision: "block".to_owned(),
+                            reason: Some(reason.clone()),
+                        },
+                    ))
+                    .await;
+                Ok(ToolOutput::err(reason)
+                    .with_metadata("policy_blocked", serde_json::json!(true))
+                    .with_metadata("plugin_id", serde_json::json!(plugin_id)))
             }
             Err(err) => Err(err),
         }

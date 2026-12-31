@@ -124,7 +124,7 @@ async fn t2_f1_04_m10_symlink_escape_returns_prefix_at_offset_0() {
     let m10 = SafetyGuardPlugin::default();
     let rt = Arc::new(ReadTool::new());
     let tc = tctx.clone();
-    let err = m10
+    let out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -136,13 +136,9 @@ async fn t2_f1_04_m10_symlink_escape_returns_prefix_at_offset_0() {
             }),
         )
         .await
-        .unwrap_err();
-    match err {
-        CoreError::SafetyViolation(msg) => {
-            assert_eq!(msg.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0), "got: {msg}");
-        }
-        other => panic!("expected SafetyViolation, got {other:?}"),
-    }
+        .expect("soft block on symlink escape");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert_eq!(out.content.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0), "got: {}", out.content);
 }
 
 #[tokio::test]
@@ -154,7 +150,7 @@ async fn t2_f1_05_m10_hitl_rejection_for_require_approval_tool_preserves_prefix(
     cfg.require_approval_tools.insert("write".to_owned());
     let m10 = SafetyGuardPlugin::new(cfg, None);
 
-    let err = m10
+    let out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -166,13 +162,9 @@ async fn t2_f1_05_m10_hitl_rejection_for_require_approval_tool_preserves_prefix(
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("ok")) })),
         )
         .await
-        .unwrap_err();
-    match err {
-        CoreError::HookBlocked { reason, .. } => {
-            assert_eq!(reason.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0), "got: {reason}");
-        }
-        other => panic!("expected HookBlocked, got {other:?}"),
-    }
+        .expect("soft block on HITL rejection");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert_eq!(out.content.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0), "got: {}", out.content);
 }
 
 #[tokio::test]

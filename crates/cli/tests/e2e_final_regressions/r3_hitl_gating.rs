@@ -259,7 +259,7 @@ allowed_cidrs = ["10.10.0.0/16"]
                 )
                 .push_text("worker", "done")
                 .write_to(&dir, "rm.json");
-            let out_eof = HarnessCmd::new(&dir)
+            let _out_eof = HarnessCmd::new(&dir)
                 .args(["run", "--profile", "software-dev", "--profile-overlay"])
                 .arg(&overlay)
                 .args(["--prompt", "rm eof", "--workdir"])
@@ -270,8 +270,15 @@ allowed_cidrs = ["10.10.0.0/16"]
                 .arg(&script_rm)
                 .arg("--json")
                 .run();
-            assert_failure_diagnostic(&out_eof, "destructive_write must block rm on EOF");
-            assert!(ws.join("scratch_rm").exists());
+            assert!(ws.join("scratch_rm").exists(), "destructive_write must block rm on EOF");
+            let eof_events = read_events_jsonl(&sess_rm_eof.join("events.jsonl"));
+            assert!(
+                eof_events.iter().any(|e| {
+                    e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                        && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
+                }),
+                "expected hook_decision block on rm EOF: {eof_events:?}"
+            );
 
             let sess_rm_yes = dir.mkdir("sess_rm_yes");
             let out_yes = HarnessCmd::new(&dir)
@@ -302,7 +309,7 @@ allowed_cidrs = ["10.10.0.0/16"]
                 )
                 .push_text("worker", "done")
                 .write_to(&dir, "del.json");
-            let del_eof = HarnessCmd::new(&dir)
+            let _del_eof = HarnessCmd::new(&dir)
                 .args(["run", "--profile", "software-dev", "--profile-overlay"])
                 .arg(&overlay)
                 .args(["--prompt", "del eof", "--workdir"])
@@ -313,11 +320,18 @@ allowed_cidrs = ["10.10.0.0/16"]
                 .arg(&script_del)
                 .arg("--json")
                 .run();
-            assert_failure_diagnostic(
-                &del_eof,
-                "protect_existing_tests must block edit assertion deletion on EOF",
+            assert!(
+                dir.read_file("ws/tests/unit_test.rs").contains("assert_eq!(1, 1);"),
+                "protect_existing_tests must block edit assertion deletion on EOF"
             );
-            assert!(dir.read_file("ws/tests/unit_test.rs").contains("assert_eq!(1, 1);"));
+            let del_events = read_events_jsonl(&sess_del_eof.join("events.jsonl"));
+            assert!(
+                del_events.iter().any(|e| {
+                    e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                        && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
+                }),
+                "expected hook_decision block on tamper EOF: {del_events:?}"
+            );
 
             let sess_del_yes = dir.mkdir("sess_del_yes");
             let del_yes = HarnessCmd::new(&dir)
@@ -365,17 +379,27 @@ hitl_required_actions = ["file_write"]
                 .push_text("worker", "done")
                 .write_to(&dir, "m.json");
 
-            let out_eof = HarnessCmd::new(&dir)
+            let sess_fw_eof = dir.mkdir("sess_fw_eof");
+            let _out_eof = HarnessCmd::new(&dir)
                 .args(["run", "--profile", "software-dev", "--profile-overlay"])
                 .arg(&overlay)
                 .args(["--prompt", "write eof", "--workdir"])
                 .arg(&ws)
+                .args(["--session-dir"])
+                .arg(&sess_fw_eof)
                 .args(["--mock-script"])
                 .arg(&script)
                 .arg("--json")
                 .run();
-            assert_failure_diagnostic(&out_eof, "file_write must block write on EOF");
-            assert!(!ws.join("out.txt").exists());
+            assert!(!ws.join("out.txt").exists(), "file_write must block write on EOF");
+            let fw_events = read_events_jsonl(&sess_fw_eof.join("events.jsonl"));
+            assert!(
+                fw_events.iter().any(|e| {
+                    e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                        && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
+                }),
+                "expected hook_decision block on file_write EOF: {fw_events:?}"
+            );
 
             let out_yes = HarnessCmd::new(&dir)
                 .args(["run", "--profile", "software-dev", "--profile-overlay"])
@@ -653,13 +677,26 @@ fn final_reg_r3_headless_json_hitl_never_deadlocks_on_open_stdin_pipe() {
         std::thread::sleep(Duration::from_millis(50));
     };
 
-    assert!(
-        !status.success(),
-        "HITL-gated `rm -rf` with no scripted approval must fail closed"
-    );
+    let _ = status;
     assert!(
         ws.join("scratch_keep").exists(),
         "fail-closed HITL denial must leave scratch_keep untouched"
+    );
+    let events = read_events_jsonl(&sess.join("events.jsonl"));
+    assert!(
+        events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
+        }),
+        "HITL-gated `rm -rf` with no scripted approval must record hook_decision block: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("rm1")
+                && e.pointer("/payload/output/is_error").and_then(Value::as_bool) == Some(false)
+        }),
+        "blocked rm1 must never succeed"
     );
     drop(_held_stdin);
 }

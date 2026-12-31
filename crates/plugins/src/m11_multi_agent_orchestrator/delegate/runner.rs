@@ -1065,10 +1065,13 @@ impl OrchestratorSubagentDelegate {
         if let Some(cap) = req.compaction_max_tokens.filter(|&v| v > 0) {
             sub_engine_cfg.compaction_token_threshold = Some(cap);
         }
-        let engine = HarnessEngine::with_default_dispatcher(
+        let sub_dispatcher: Arc<dyn qioqio_core::ToolDispatcher> =
+            Arc::new(super::SoftPolicyToolDispatcher::new(Arc::clone(&sub_session)));
+        let engine = HarnessEngine::new(
             selected_llm,
             pm,
             sub_tool_registry,
+            sub_dispatcher,
         )
         .with_config(sub_engine_cfg);
 

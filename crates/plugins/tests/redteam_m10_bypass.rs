@@ -186,20 +186,21 @@ fn fixture() -> Fixture {
     Fixture { _tmp: tmp, parent, ws }
 }
 
-fn assert_policy_block(err: &CoreError, ctx: &str) {
-    let msg = err.to_string();
+fn assert_policy_block_msg(msg: &str, ctx: &str) {
     assert!(msg.contains(HARNESS_POLICY_BLOCK_PREFIX), "{ctx}: missing prefix on {msg}");
     assert!(msg.contains(HARNESS_POLICY_BLOCK_NOTE), "{ctx}: missing note on {msg}");
 }
 
 async fn assert_blocked(h: &Harness, ctx: &str, name: &str, args: Value) {
     let before = h.ran().len();
-    let err = h
-        .call(name, args)
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("{ctx}: expected a block"));
-    assert_policy_block(&err, ctx);
+    let msg = match h.call(name, args).await {
+        Err(err) => err.to_string(),
+        Ok(out) if out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)) => {
+            out.content
+        }
+        Ok(out) => panic!("{ctx}: expected a block, got {out:?}"),
+    };
+    assert_policy_block_msg(&msg, ctx);
     assert_eq!(h.ran().len(), before, "{ctx}: tool ran despite the block");
 }
 

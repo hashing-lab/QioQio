@@ -261,10 +261,17 @@ pub(super) async fn run_cold_seed_probe(
         .as_ref()
         .map(|rt| rt.engine_config.clone())
         .unwrap_or_default();
-    let engine = HarnessEngine::with_default_dispatcher(
+    let seed_dispatcher: Arc<dyn qioqio_core::ToolDispatcher> = Arc::new(
+        crate::policy::SafetyObservingDispatcher::new(
+            Arc::new(qioqio_tools::ToolScheduler::new()),
+            Arc::clone(&exec_ctx.session),
+        ),
+    );
+    let engine = HarnessEngine::new(
         seed_llm,
         pm,
         Arc::clone(driver.tool_registry()),
+        seed_dispatcher,
     )
     .with_config(seed_engine_cfg);
     let outcome = match engine.run(task, &exec_ctx).await {

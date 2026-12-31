@@ -229,7 +229,32 @@ pub struct SafetyGuardPlugin {
     pub(super) untrusted_flag: AtomicBool,
 }
 
+pub(super) fn soft_block_output(reason: String) -> ToolOutput {
+    ToolOutput::err(reason)
+        .with_metadata("policy_blocked", serde_json::json!(true))
+        .with_metadata("plugin_id", serde_json::json!(PLUGIN_ID))
+}
+
+fn policy_block_reason(err: CoreError) -> String {
+    match err {
+        CoreError::SafetyViolation(msg) => ensure_policy_block_prefix(&msg),
+        CoreError::HookBlocked { reason, .. } => ensure_policy_block_prefix(&reason),
+        other => ensure_policy_block_prefix(&other.to_string()),
+    }
+}
+
 impl SafetyGuardPlugin {
+    async fn soft_block_tool(
+        &self,
+        ctx: &PluginContext,
+        decision: &str,
+        reason: String,
+    ) -> ToolOutput {
+        self.log_hook_decision(ctx, HookStage::WrapToolCall, decision, reason.clone())
+            .await;
+        soft_block_output(reason)
+    }
+
     fn build_with_error(
         config: SafetyGuardConfig,
         hitl: Option<Arc<dyn HitlApprover>>,
@@ -676,16 +701,12 @@ impl HarnessPlugin for SafetyGuardPlugin {
             self.options.enforce_ai_ignore_files,
         ) {
             Ok(insp) => insp,
-            Err(err) => {
-                self.log_hook_decision(
-                    ctx,
-                    HookStage::WrapToolCall,
-                    "safety_violation",
-                    err.to_string(),
-                )
-                .await;
-                return Err(err);
+            Err(err @ (CoreError::SafetyViolation(_) | CoreError::HookBlocked { .. })) => {
+                return Ok(self
+                    .soft_block_tool(ctx, "block", policy_block_reason(err))
+                    .await);
             }
+            Err(err) => return Err(err),
         };
         let (one_shot_sensitive_reads, one_shot_writes) =
             if path_inspection.high_risk_targets.is_empty() {
@@ -696,28 +717,17 @@ impl HarnessPlugin for SafetyGuardPlugin {
                     .await
                 {
                     Ok(grants) => grants,
-                    Err(err) => {
-                        self.log_hook_decision(
-                            ctx,
-                            HookStage::WrapToolCall,
-                            "block",
-                            err.to_string(),
-                        )
-                        .await;
-                        return Err(err);
+                    Err(err @ (CoreError::HookBlocked { .. } | CoreError::SafetyViolation(_))) => {
+                        return Ok(self
+                            .soft_block_tool(ctx, "block", policy_block_reason(err))
+                            .await);
                     }
+                    Err(err) => return Err(err),
                 }
             } else {
                 let first = &path_inspection.high_risk_targets[0];
-                let err = CoreError::SafetyViolation(format_harness_policy_block(&first.reason));
-                self.log_hook_decision(
-                    ctx,
-                    HookStage::WrapToolCall,
-                    "safety_violation",
-                    err.to_string(),
-                )
-                .await;
-                return Err(err);
+                let reason = format_harness_policy_block(&first.reason);
+                return Ok(self.soft_block_tool(ctx, "block", reason).await);
             };
         let one_shot_reads = if path_inspection.out_of_scope_reads.is_empty() {
             Vec::new()
@@ -727,20 +737,28 @@ impl HarnessPlugin for SafetyGuardPlugin {
                 .await
             {
                 Ok(paths) => paths,
-                Err(err) => {
-                    self.log_hook_decision(
-                        ctx,
-                        HookStage::WrapToolCall,
-                        "safety_violation",
-                        err.to_string(),
-                    )
-                    .await;
-                    return Err(err);
+                Err(err @ (CoreError::SafetyViolation(_) | CoreError::HookBlocked { .. })) => {
+                    return Ok(self
+                        .soft_block_tool(ctx, "block", policy_block_reason(err))
+                        .await);
                 }
+                Err(err) => return Err(err),
             }
         };
-        self.check_test_tamper_protection(ctx, tool_ctx, &call).await?;
-        if let Err(err) = hitl::check_denied_and_hitl_with_escalation(
+        match self.check_test_tamper_protection(ctx, tool_ctx, &call).await {
+            Ok(()) => {}
+            Err(CoreError::HookBlocked { reason, .. }) => {
+                // `check_test_tamper_protection` already recorded the `HookDecision` event.
+                return Ok(soft_block_output(ensure_policy_block_prefix(&reason)));
+            }
+            Err(err @ CoreError::SafetyViolation(_)) => {
+                return Ok(self
+                    .soft_block_tool(ctx, "block", policy_block_reason(err))
+                    .await);
+            }
+            Err(err) => return Err(err),
+        }
+        match hitl::check_denied_and_hitl_with_escalation(
             ctx,
             &call.name,
             &call.arguments,
@@ -755,9 +773,13 @@ impl HarnessPlugin for SafetyGuardPlugin {
         )
         .await
         {
-            self.log_hook_decision(ctx, HookStage::WrapToolCall, "block", err.to_string())
-                .await;
-            return Err(err);
+            Ok(()) => {}
+            Err(err @ (CoreError::HookBlocked { .. } | CoreError::SafetyViolation(_))) => {
+                return Ok(self
+                    .soft_block_tool(ctx, "block", policy_block_reason(err))
+                    .await);
+            }
+            Err(err) => return Err(err),
         }
         let tool_name = call.name.clone();
         let search_args = if self.options.enforce_ai_ignore_files

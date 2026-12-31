@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use qioqio_core::{
-    CoreError, HarnessPlugin, InMemoryBlackboardStore, LlmProvider, Tool, ToolCallId,
+    HarnessPlugin, InMemoryBlackboardStore, LlmProvider, Tool, ToolCallId,
     ToolCallNext, ToolCallSpec, ToolOutput,
 };
 use qioqio_llm::{FailoverConfig, FailoverProviderPool, MockLlmProvider, RateLimitTracker};
@@ -71,7 +71,7 @@ async fn t1_f1_03_m10_path_guard_blocked_read_returns_prefix() {
     let read_tool = Arc::new(ReadTool::new());
     let tc = tctx.clone();
 
-    let err = m10
+    let out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -83,13 +83,9 @@ async fn t1_f1_03_m10_path_guard_blocked_read_returns_prefix() {
             }),
         )
         .await
-        .unwrap_err();
-    match err {
-        CoreError::SafetyViolation(msg) => {
-            assert!(msg.starts_with(HARNESS_POLICY_BLOCK_PREFIX), "got: {msg}");
-        }
-        other => panic!("expected SafetyViolation, got {other:?}"),
-    }
+        .expect("m10 block returns soft error");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert!(out.content.starts_with(HARNESS_POLICY_BLOCK_PREFIX), "got: {}", out.content);
 }
 
 #[tokio::test]
@@ -105,7 +101,7 @@ async fn t1_f1_04_m10_bash_policy_denial_includes_prefix_and_note() {
         None,
     );
 
-    let err = m10
+    let out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -117,14 +113,10 @@ async fn t1_f1_04_m10_bash_policy_denial_includes_prefix_and_note() {
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("ran")) })),
         )
         .await
-        .unwrap_err();
-    match err {
-        CoreError::SafetyViolation(msg) => {
-            assert!(msg.starts_with(HARNESS_POLICY_BLOCK_PREFIX), "got: {msg}");
-            assert!(msg.contains(HARNESS_POLICY_BLOCK_NOTE), "got: {msg}");
-        }
-        other => panic!("expected SafetyViolation, got {other:?}"),
-    }
+        .expect("m10 block returns soft error");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert!(out.content.starts_with(HARNESS_POLICY_BLOCK_PREFIX), "got: {}", out.content);
+    assert!(out.content.contains(HARNESS_POLICY_BLOCK_NOTE), "got: {}", out.content);
 }
 
 #[tokio::test]
@@ -134,7 +126,7 @@ async fn t1_f1_05_m10_fail_closed_hitl_rejection_carries_prefix() {
     let (pctx, tctx) = make_plugin_ctx(dir.path(), bb);
     let m10 = SafetyGuardPlugin::new(SafetyGuardConfig::default(), None);
 
-    let err = m10
+    let out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -146,14 +138,10 @@ async fn t1_f1_05_m10_fail_closed_hitl_rejection_carries_prefix() {
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("ran")) })),
         )
         .await
-        .unwrap_err();
-    match err {
-        CoreError::HookBlocked { reason, .. } => {
-            assert!(reason.starts_with(HARNESS_POLICY_BLOCK_PREFIX), "got: {reason}");
-            assert!(reason.contains(HARNESS_POLICY_BLOCK_NOTE), "got: {reason}");
-        }
-        other => panic!("expected HookBlocked, got {other:?}"),
-    }
+        .expect("m10 fail-closed HITL rejection returns soft error");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert!(out.content.starts_with(HARNESS_POLICY_BLOCK_PREFIX), "got: {}", out.content);
+    assert!(out.content.contains(HARNESS_POLICY_BLOCK_NOTE), "got: {}", out.content);
 }
 
 #[tokio::test]

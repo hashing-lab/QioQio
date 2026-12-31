@@ -280,7 +280,7 @@ enabled = [
         .push_text("worker", "done")
         .write_to(&dir, "m.json");
 
-    let out = HarnessCmd::new(&dir)
+    let _out = HarnessCmd::new(&dir)
         .args(["run", "--profile", "code-audit", "--profile-overlay"])
         .arg(&overlay)
         .args(["--prompt", "audit", "--workdir"])
@@ -291,10 +291,17 @@ enabled = [
         .arg(&script)
         .arg("--json")
         .run();
-    assert_failure_diagnostic(&out, "code-audit + m06 overlay must still block write");
     assert!(!dir.exists("mutated.txt"));
     let events = read_events_jsonl(&sess_dir.join("events.jsonl"));
     assert!(count_payload_type(&events, "hook_decision") >= 1);
+    assert!(
+        !events.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("tool_result")
+                && e.pointer("/payload/call_id").and_then(Value::as_str) == Some("c1")
+                && e.pointer("/payload/output/is_error").and_then(Value::as_bool) == Some(false)
+        }),
+        "blocked write c1 must not succeed"
+    );
 }
 
 #[test]

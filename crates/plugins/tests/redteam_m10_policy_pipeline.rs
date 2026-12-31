@@ -309,39 +309,45 @@ async fn code_mode_nested_calls_are_re_guarded_and_plan_mode_blocks_inner_writes
         .expect("code_mode_batch tool");
     h.register(Arc::clone(&batch));
 
+    let assert_soft_or_err_block = |res: CoreResult<ToolOutput>, ctx: &str| {
+        let msg = match res {
+            Err(err) => err.to_string(),
+            Ok(out) if out.is_error => out.content,
+            Ok(out) => panic!("{ctx}: expected policy block, got {out:?}"),
+        };
+        assert!(msg.contains(HARNESS_POLICY_BLOCK_PREFIX), "{ctx}: missing prefix on {msg}");
+        assert!(msg.contains(HARNESS_POLICY_BLOCK_NOTE), "{ctx}: missing note on {msg}");
+    };
+
     // (1) Inner read escaping the workspace: M10 refuses the step, the read never runs.
-    let err = h
+    let res = h
         .call("code_mode", json!({"steps": [{"tool": "read", "args": {"path": "../outside.txt"}}]}))
-        .await
-        .expect_err("escape must be blocked");
-    assert_policy_block(&err, "nested escape");
+        .await;
+    assert_soft_or_err_block(res, "nested escape");
     assert!(h.names().await.contains(&"code_mode".to_owned()));
     assert!(!h.names().await.contains(&"read".to_owned()), "read must not run: {:?}", h.names().await);
 
     // (2) Inner write onto a sensitive file.
-    let err = h
+    let res = h
         .call("code_mode", json!({"steps": [{"tool": "write", "args": {"path": ".env", "content": "x"}}]}))
-        .await
-        .expect_err("sensitive write must be blocked");
-    assert_policy_block(&err, "nested sensitive write");
+        .await;
+    assert_soft_or_err_block(res, "nested sensitive write");
     assert_eq!(std::fs::read_to_string(ws.join(".env")).unwrap(), "API_KEY=SUPER_SECRET_TOKEN_XYZ\n");
 
     // (3) Inner high-risk shell command: the *inner* call raises HITL; denial blocks the step.
-    let err = h
+    let res = h
         .call("code_mode", json!({"steps": [{"tool": "bash_pty", "args": {"command": "rm -rf /"}}]}))
-        .await
-        .expect_err("high-risk nested command must be blocked");
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
+        .await;
+    assert_soft_or_err_block(res, "high-risk nested command");
     assert_eq!(h.hitl.calls.load(Ordering::SeqCst), 1, "one HITL prompt for the inner call");
     assert_eq!(h.prompts()[0].0, "bash_pty", "the prompt names the real tool, not code_mode");
     assert!(h.shell().await.is_empty(), "shell must never run");
 
     // (4) `script` form: the outer call is scanned as well, so HITL fires before any step runs.
-    let err = h
+    let res = h
         .call("code_mode", json!({"script": "bash_pty {\"command\": \"rm -rf /tmp/x\"}"}))
-        .await
-        .expect_err("script form must be blocked");
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
+        .await;
+    assert_soft_or_err_block(res, "script form");
     assert_eq!(h.hitl.calls.load(Ordering::SeqCst), 2);
     assert!(!h.names().await.contains(&"bash_pty".to_owned()));
 
@@ -399,17 +405,15 @@ async fn code_mode_nested_calls_are_re_guarded_and_plan_mode_blocks_inner_writes
 
     // (9) `code_mode_batch` is guarded the same way and fails closed without a guarded runner.
     let reads_before_batch = h.names().await.iter().filter(|n| *n == "read").count();
-    let err = h
+    let res = h
         .call("code_mode_batch", json!({"steps": [{"tool": "read", "args": {"path": "../outside.txt"}}]}))
-        .await
-        .expect_err("batch escape must be blocked");
-    assert_policy_block(&err, "batch escape");
+        .await;
+    assert_soft_or_err_block(res, "batch escape");
     assert_eq!(h.names().await.iter().filter(|n| *n == "read").count(), reads_before_batch);
-    let err = h
+    let res = h
         .call("code_mode_batch", json!({"steps": [{"tool": "write", "args": {"path": ".env", "content": "x"}}]}))
-        .await
-        .expect_err("batch sensitive write must be blocked");
-    assert_policy_block(&err, "batch sensitive write");
+        .await;
+    assert_soft_or_err_block(res, "batch sensitive write");
     let bare = ToolContext::new(h.tctx.session_id.clone(), h.tctx.agent_id.clone(), ws.clone());
     let err = batch
         .execute(json!({"steps": [step]}), &bare)
@@ -458,13 +462,13 @@ async fn high_risk_denied_and_tool_approval_policies_fail_closed() {
         "cd /tmp; rm -rf ./build",
     ];
     for cmd in high_risk {
-        let err = h
+        let out = h
             .call("bash_pty", json!({"command": cmd}))
             .await
-            .err()
-            .unwrap_or_else(|| panic!("`{cmd}` must require HITL"));
-        assert!(matches!(err, CoreError::HookBlocked { .. }), "`{cmd}` -> {err:?}");
-        assert_policy_block(&err, cmd);
+            .unwrap_or_else(|e| panic!("`{cmd}` expected soft block, got Err({e:?})"));
+        assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "`{cmd}` -> {out:?}");
+        assert!(out.content.contains(HARNESS_POLICY_BLOCK_PREFIX), "{cmd}: {}", out.content);
+        assert!(out.content.contains(HARNESS_POLICY_BLOCK_NOTE), "{cmd}: {}", out.content);
         let (tool, args) = h.prompts().pop().expect("prompt recorded");
         assert_eq!(tool, "bash_pty");
         assert_eq!(args.get("command").and_then(Value::as_str), Some(cmd));
@@ -482,8 +486,8 @@ async fn high_risk_denied_and_tool_approval_policies_fail_closed() {
         json!({"arguments": {"script": "rm -rf /"}}),
         json!({"args": [[{"program": "rm -rf /"}]]}),
     ] {
-        let err = h.call("bash_pty", args.clone()).await.expect_err("nested command blocked");
-        assert!(matches!(err, CoreError::HookBlocked { .. }), "{args} -> {err:?}");
+        let out = h.call("bash_pty", args.clone()).await.expect("nested command soft blocked");
+        assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{args} -> {out:?}");
     }
 
     // Benign commands run without a prompt; the tool's own output is still redacted.
@@ -494,14 +498,15 @@ async fn high_risk_denied_and_tool_approval_policies_fail_closed() {
     // Denied commands are refused outright: no prompt, no execution.
     let before = h.hitl.calls.load(Ordering::SeqCst);
     for cmd in ["forbidden_cmd --all", "echo hi && forbidden_cmd", "ls | forbidden_cmd", "run forbidden_cmd now"] {
-        let res = h.call("bash_pty", json!({"command": cmd})).await;
-        let err = res.err().unwrap_or_else(|| panic!("{cmd} must be denied"));
-        assert!(matches!(err, CoreError::SafetyViolation(_)), "{cmd} -> {err:?}");
-        assert_policy_block(&err, cmd);
+        let out = h.call("bash_pty", json!({"command": cmd})).await.expect("denied command soft blocked");
+        assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{cmd} -> {out:?}");
+        assert!(out.content.contains(HARNESS_POLICY_BLOCK_PREFIX), "{cmd}: {}", out.content);
+        assert!(out.content.contains(HARNESS_POLICY_BLOCK_NOTE), "{cmd}: {}", out.content);
     }
     assert_eq!(h.hitl.calls.load(Ordering::SeqCst), before, "denied commands never prompt");
     // A regex word boundary keeps innocent neighbours working.
-    assert!(h.call("bash_pty", json!({"command": "forbidden_cmdx"})).await.is_ok());
+    let neighbour = h.call("bash_pty", json!({"command": "forbidden_cmdx"})).await.unwrap();
+    assert!(!neighbour.is_error);
 
     // Per-tool approval: every call prompts, approval lets it through, denial stops it.
     let required: BTreeSet<String> = ["bash_pty".to_owned()].into_iter().collect();
@@ -515,10 +520,11 @@ async fn high_risk_denied_and_tool_approval_policies_fail_closed() {
     assert_eq!(approved.hitl.calls.load(Ordering::SeqCst), 1);
     assert_eq!(approved.shell().await, vec!["ls".to_owned()]);
     let denied = build(&ws, SafetyGuardConfig { require_approval_tools: required, ..SafetyGuardConfig::default() }, false);
-    let err = denied.call("bash_pty", json!({"command": "ls"})).await.expect_err("denied");
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
+    let out = denied.call("bash_pty", json!({"command": "ls"})).await.expect("denied soft block");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
     assert!(denied.shell().await.is_empty());
-    assert!(denied.call("read", json!({"path": "src.rs"})).await.is_ok(), "unlisted tools are unaffected");
+    let unlisted = denied.call("read", json!({"path": "src.rs"})).await.unwrap();
+    assert!(!unlisted.is_error, "unlisted tools are unaffected");
 }
 
 #[tokio::test]
@@ -534,12 +540,11 @@ async fn patch_delete_approval_bad_regex_fails_closed_and_require_hitl_off_is_op
         "*** Begin Patch\n*** Delete File: notes.md\n*** End Patch\n",
         "--- a/src.rs\n+++ b/src.rs\n@@ -1 +1 @@\n deleted file mode 100644\n",
     ] {
-        let err = h
+        let out = h
             .call("apply_patch", json!({"patch": patch}))
             .await
-            .err()
-            .unwrap_or_else(|| panic!("{patch} must need HITL"));
-        assert!(matches!(err, CoreError::HookBlocked { .. }), "{patch} -> {err:?}");
+            .unwrap_or_else(|e| panic!("{patch} expected soft block, got Err({e:?})"));
+        assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{patch} -> {out:?}");
     }
     assert_eq!(std::fs::read_to_string(ws.join("src.rs")).unwrap(), "pub fn a() -> u32 { 1 }\n");
     assert!(ws.join("notes.md").exists());

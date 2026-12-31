@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use qioqio_core::{
     AgentCapabilities, AgentExecutor, AgentId, AgentRunOutcome, AgentTask, BlackboardStore,
-    BudgetLimits, CoreError, CoreResult, DefaultSessionState, EventEnvelope, EventLog, EventPayload,
+    BudgetLimits, CoreResult, DefaultSessionState, EventEnvelope, EventLog, EventPayload,
     ExecOutput, ExecRequest, ExecutionContext, ExecutorKind, ExecutorRegistry, FinishReason,
     InMemoryBlackboardStore, InMemoryEventLog, LlmProvider, LlmRequest, LlmResponse,
     RunTermination, SandboxHandle, SandboxKind, SandboxProvider, SandboxSpec, SessionId,
@@ -236,7 +236,8 @@ async fn m11_spawn_subagent_context_isolation_strategy_caps_timeout_and_acp() {
     assert!(outcome.file_line_refs.contains(&"src/main.rs:12".to_owned()));
     assert!(!outcome.aborted);
 
-    // 1b. Fail-closed wrap_tool_call blocks `write` under StaticSearch even if LLM calls it
+    // 1b. Soft-block wrap_tool_call blocks `write` under StaticSearch without crashing the subagent
+    let seen_write_reqs = Arc::new(Mutex::new(Vec::new()));
     let write_block_plugin = MultiAgentOrchestratorPlugin::new(
         MultiAgentOrchestratorConfig::default(),
         Arc::new(ExecutorRegistry::new()),
@@ -244,18 +245,29 @@ async fn m11_spawn_subagent_context_isolation_strategy_caps_timeout_and_acp() {
     )
     .with_native_runtime(NativeSubagentRuntime::new(
         Arc::new(ScriptedSubagentLlm {
-            seen_requests: Arc::new(Mutex::new(Vec::new())),
+            seen_requests: Arc::clone(&seen_write_reqs),
             mode: "static_tries_write",
         }),
         Arc::clone(&reg_arc),
     ));
-    let blocked_res = SpawnSubagentTool::new(write_block_plugin.subagent_delegate())
+    let blocked_out = SpawnSubagentTool::new(write_block_plugin.subagent_delegate())
         .execute(
             json!({"task": "Try write", "executor": "native", "strategy": "static_search"}),
             &tctx,
         )
-        .await;
-    assert!(matches!(blocked_res, Err(CoreError::SafetyViolation(_))));
+        .await
+        .expect("StaticSearch write block should return soft error and allow subagent recovery");
+    assert!(!blocked_out.is_error, "expected subagent recovery: {blocked_out:?}");
+    assert!(!tctx.work_dir.join("foo.txt").exists(), "blocked write must never create foo.txt");
+    {
+        let reqs = seen_write_reqs.lock().unwrap();
+        assert!(
+            reqs.iter()
+                .skip(1)
+                .any(|r| r.messages.iter().any(|m| m.content.contains("forbids tool 'write'"))),
+            "expected soft scope error fed back to subagent: {reqs:?}"
+        );
+    }
 
     {
         let captured = seen_reqs.lock().unwrap();

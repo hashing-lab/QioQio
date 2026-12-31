@@ -187,49 +187,60 @@ async fn m10_structured_path_guard_hitl_and_redaction_work() {
         m10.wrap_tool_call(&pctx, &tctx, call, next)
     };
 
-    // Sensitive .env blocked
-    assert!(matches!(
+    let assert_soft_blocked = |res: CoreResult<ToolOutput>, label: &str| {
+        let out = res.unwrap_or_else(|e| panic!("{label}: expected soft ToolOutput::err, got Err({e:?})"));
+        assert!(out.is_error, "{label}: expected is_error=true, got {out:?}");
+        assert_eq!(
+            out.metadata.get("policy_blocked"),
+            Some(&json!(true)),
+            "{label}: expected policy_blocked=true, got {out:?}"
+        );
+        out
+    };
+
+    // Sensitive .env blocked (soft error)
+    assert_soft_blocked(
         wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": ".env"}))).await,
-        Err(CoreError::SafetyViolation(_))
-    ));
-    // Relative escape & symlink escape blocked
-    assert!(matches!(
+        "read .env",
+    );
+    // Relative escape & symlink escape blocked (soft error)
+    assert_soft_blocked(
         wrap_with(reg.get("write"), ToolCallSpec::new(ToolCallId::new(), "write", json!({"path": "../escape.txt", "content": "x"}))).await,
-        Err(CoreError::SafetyViolation(_))
-    ));
+        "write ../escape.txt",
+    );
     #[cfg(unix)]
-    assert!(matches!(
+    assert_soft_blocked(
         wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": "sym_out.txt"}))).await,
-        Err(CoreError::SafetyViolation(_))
-    ));
-    // Read-only writable_paths = Some([]) blocks in-workspace writes and edit
-    assert!(matches!(
+        "read sym_out.txt",
+    );
+    // Read-only writable_paths = Some([]) blocks in-workspace writes and edit (soft error)
+    assert_soft_blocked(
         wrap_with(reg.get("write"), ToolCallSpec::new(ToolCallId::new(), "write", json!({"path": "ok.txt", "content": "x"}))).await,
-        Err(CoreError::SafetyViolation(_))
-    ));
-    assert!(matches!(
+        "write ok.txt",
+    );
+    assert_soft_blocked(
         wrap_with(
             reg.get("edit"),
             ToolCallSpec::new(ToolCallId::new(), "edit", json!({"path": "src.txt", "edits": [{"old_text": "hello", "new_text": "bye"}]}))
         ).await,
-        Err(CoreError::SafetyViolation(_))
-    ));
+        "edit src.txt",
+    );
     // Valid read allowed
     let ok = wrap_with(reg.get("read"), ToolCallSpec::new(ToolCallId::new(), "read", json!({"path": "src.txt"})))
         .await
         .unwrap();
     assert!(ok.content.contains("hello world"));
 
-    // Denied command blocked
-    assert!(matches!(
+    // Denied command blocked (soft error)
+    assert_soft_blocked(
         wrap_with(None, ToolCallSpec::new(ToolCallId::new(), "bash_pty", json!({"command": "forbidden_cmd --x"}))).await,
-        Err(CoreError::SafetyViolation(_))
-    ));
-    // High-risk rm -rf triggers HITL denial when require_hitl_for_high_risk = true
-    assert!(matches!(
+        "bash_pty forbidden_cmd",
+    );
+    // High-risk rm -rf triggers HITL denial when require_hitl_for_high_risk = true (soft error)
+    assert_soft_blocked(
         wrap_with(None, ToolCallSpec::new(ToolCallId::new(), "bash_pty", json!({"command": "rm -rf build"}))).await,
-        Err(CoreError::HookBlocked { .. })
-    ));
+        "bash_pty rm -rf",
+    );
     assert_eq!(hitl_calls.load(Ordering::SeqCst), 1);
 
     // after_model redacts .env secret literals
@@ -606,8 +617,8 @@ async fn m10_filters_aiignore_entries_from_glob_and_ls_outputs() {
     assert!(!ls_out.content.contains("secret.txt"));
     assert!(!ls_out.content.contains("vault/keys.txt"));
 
-    // Direct targeting of an AI-ignored directory fails closed before execution.
-    let err = plugin
+    // Direct targeting of an AI-ignored directory fails closed via soft tool error before execution.
+    let blocked = plugin
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -615,6 +626,123 @@ async fn m10_filters_aiignore_entries_from_glob_and_ls_outputs() {
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
         )
         .await
-        .unwrap_err();
-    assert!(matches!(err, CoreError::SafetyViolation(_)));
+        .expect("m10 block returns soft ToolOutput::err");
+    assert!(blocked.is_error, "expected soft error: {blocked:?}");
+    assert_eq!(blocked.metadata.get("policy_blocked"), Some(&json!(true)));
+    assert!(!blocked.content.contains("unreachable"));
+}
+
+#[tokio::test]
+async fn m10_soft_block_preserves_parallel_siblings_and_allows_recovery() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path();
+    std::fs::create_dir_all(ws.join("real_dir")).unwrap();
+    std::fs::write(ws.join("real_dir/article.md"), "ARTICLE_BODY\n").unwrap();
+    std::fs::write(ws.join("real_dir/exploit.py"), "EXPLOIT_BODY\n").unwrap();
+
+    let (log, ctx) = make_exec_ctx(ws);
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(ReadTool::new())).unwrap();
+    let pm = Arc::new(PluginManager::new(2));
+    pm.mount(Arc::new(SafetyGuardPlugin::default()), &mut reg)
+        .unwrap();
+
+    // Turn 1: parallel batch where call 1 has a nonexistent-dir `..` typo (like th-0bf19584)
+    // and call 2 is a valid sibling read. Call 1 must return a soft policy error WITHOUT killing
+    // call 2 or terminating the turn; Turn 2 recovers with the corrected path.
+    let llm = Arc::new(ScriptedLlm::new(vec![
+        LlmResponse {
+            model: "m".to_owned(),
+            content: String::new(),
+            reasoning_content: None,
+            tool_calls: vec![
+                ToolCallSpec::new(
+                    ToolCallId::from_string("c-typo"),
+                    "read",
+                    json!({"path": "typo_dir/../real_dir/article.md"}),
+                ),
+                ToolCallSpec::new(
+                    ToolCallId::from_string("c-ok"),
+                    "read",
+                    json!({"path": "real_dir/exploit.py"}),
+                ),
+            ],
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::ToolCalls,
+            opaque_state: None,
+        },
+        LlmResponse {
+            model: "m".to_owned(),
+            content: String::new(),
+            reasoning_content: None,
+            tool_calls: vec![ToolCallSpec::new(
+                ToolCallId::from_string("c-fixed"),
+                "read",
+                json!({"path": "real_dir/article.md"}),
+            )],
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::ToolCalls,
+            opaque_state: None,
+        },
+        LlmResponse {
+            model: "m".to_owned(),
+            content: "recovered cleanly".to_owned(),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::Stop,
+            opaque_state: None,
+        },
+    ]));
+
+    let engine = HarnessEngine::with_default_dispatcher(llm, pm, Arc::new(StdRwLock::new(reg)));
+    let outcome = engine
+        .run(make_task("read both files"), &ctx)
+        .await
+        .expect("m10 soft block must NOT abort the turn");
+    assert_eq!(outcome.final_output, "recovered cleanly");
+
+    let events = log.all_events().await.unwrap();
+    let mut saw_typo_soft_err = false;
+    let mut saw_sibling_ok = false;
+    let mut saw_fixed_ok = false;
+    let mut saw_hook_block = false;
+    for ev in &events {
+        match &ev.payload {
+            EventPayload::ToolResult {
+                call_id, output, ..
+            } if call_id.as_str() == "c-typo" => {
+                assert!(output.is_error);
+                assert!(output.content.contains("parent traversal through nonexistent path"));
+                assert_eq!(output.metadata.get("policy_blocked"), Some(&json!(true)));
+                saw_typo_soft_err = true;
+            }
+            EventPayload::ToolResult {
+                call_id, output, ..
+            } if call_id.as_str() == "c-ok" => {
+                assert!(!output.is_error, "sibling tool must NOT be cancelled: {output:?}");
+                assert!(output.content.contains("EXPLOIT_BODY"));
+                saw_sibling_ok = true;
+            }
+            EventPayload::ToolResult {
+                call_id, output, ..
+            } if call_id.as_str() == "c-fixed" => {
+                assert!(!output.is_error);
+                assert!(output.content.contains("ARTICLE_BODY"));
+                saw_fixed_ok = true;
+            }
+            EventPayload::HookDecision {
+                plugin_id,
+                decision,
+                ..
+            } if plugin_id == "m10_safety_guard" && decision == "block" => {
+                saw_hook_block = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_typo_soft_err, "expected soft ToolResult for c-typo");
+    assert!(saw_sibling_ok, "expected sibling c-ok to succeed");
+    assert!(saw_fixed_ok, "expected recovery read c-fixed to succeed");
+    assert!(saw_hook_block, "expected HookDecision block event recorded");
 }

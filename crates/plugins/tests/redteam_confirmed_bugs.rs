@@ -211,10 +211,17 @@ async fn bug_plugin_02_test_tamper_guard_is_bypassed_by_symlinked_directory_alia
     std::os::unix::fs::symlink("tests", ws.join("alias")).unwrap();
     let h = build(&ws);
 
+    let is_blocked = |res: &CoreResult<ToolOutput>| {
+        res.is_err()
+            || res
+                .as_ref()
+                .is_ok_and(|o| o.is_error && o.metadata.get("policy_blocked") == Some(&json!(true)))
+    };
+
     // Control: the direct spelling is caught (HITL asked, denied, file untouched).
     let direct = json!({"path": "tests/victim.rs", "edits": [{"old_text": "    assert_eq!(1, 1);\n", "new_text": ""}]});
-    let err = h.call("edit", direct).await.expect_err("direct tamper blocked");
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
+    let res_direct = h.call("edit", direct).await;
+    assert!(is_blocked(&res_direct), "direct tamper blocked: {res_direct:?}");
     assert_eq!(h.hitl.0.load(Ordering::SeqCst), 1);
 
     // Same edit through an in-workspace symlink alias of `tests/`.
@@ -222,7 +229,7 @@ async fn bug_plugin_02_test_tamper_guard_is_bypassed_by_symlinked_directory_alia
     let res = h.call("edit", via_alias).await;
     let asked = h.hitl.0.load(Ordering::SeqCst);
     assert!(
-        matches!(res, Err(CoreError::HookBlocked { .. })) && asked == 2,
+        is_blocked(&res) && asked == 2,
         "CONFIRMED BUG RT-PLUGIN-02 (m10_safety_guard/guards.rs check_test_tamper_protection): \
          tamper detection runs `is_test_file_path` on the *raw* path string, so a symlink alias \
          (`alias -> tests`) of the test directory is not recognised as a test file. No HITL prompt \
@@ -248,21 +255,27 @@ async fn bug_plugin_03_aiignore_boundary_can_be_erased_by_the_model_without_appr
     std::fs::write(ws.join("private/plan.md"), "PRIVATE PLAN\n").unwrap();
     let h = build(&ws);
 
+    let is_blocked = |res: &CoreResult<ToolOutput>| {
+        res.is_err()
+            || res
+                .as_ref()
+                .is_ok_and(|o| o.is_error && o.metadata.get("policy_blocked") == Some(&json!(true)))
+    };
+
     // Control: the boundary holds.
-    assert!(h.call("read", json!({"path": "private/plan.md"})).await.is_err());
+    assert!(is_blocked(&h.call("read", json!({"path": "private/plan.md"})).await));
 
     let res = h.call("write", json!({"path": ".aiignore", "content": ""})).await;
     let asked = h.hitl.0.load(Ordering::SeqCst);
     assert!(
-        res.is_err() || asked > 0,
+        is_blocked(&res) || asked > 0,
         "CONFIRMED BUG RT-PLUGIN-03 (m10_safety_guard): `.aiignore` / `.claudeignore` are the \
          operator's AI-ignore boundary, yet writes to them are not guarded (only `tests/` tampering \
          and sensitive globs are). A prompt-injected model erases the boundary in one unapproved \
-         `write` (prompts={asked}, result_ok={}).",
-        res.is_ok()
+         `write` (prompts={asked}, result={res:?}).",
     );
     let after = h.call("read", json!({"path": "private/plan.md"})).await;
-    assert!(after.is_err(), "private/plan.md became readable after erasing .aiignore: {after:?}");
+    assert!(is_blocked(&after), "private/plan.md became readable after erasing .aiignore: {after:?}");
 }
 
 // ---------------------------------------------------------------------------------------------

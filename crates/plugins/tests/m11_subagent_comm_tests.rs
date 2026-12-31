@@ -361,7 +361,7 @@ async fn native_subagent_proactive_message_leader_default_on_and_toggle_off() {
                     .with_parent_session(Arc::clone(&parent_session_off)),
             );
 
-    let err_off = SpawnSubagentTool::new(plugin_off.subagent_delegate())
+    let out_off = SpawnSubagentTool::new(plugin_off.subagent_delegate())
         .execute(
             json!({
                 "task": "Inspect src/auth.rs",
@@ -371,18 +371,22 @@ async fn native_subagent_proactive_message_leader_default_on_and_toggle_off() {
             &tctx,
         )
         .await
-        .expect_err("hallucinated message_leader call must fail closed when disabled");
-    assert!(
-        err_off.to_string().contains("forbids tool 'message_leader'"),
-        "expected fail-closed scope guard error, got: {err_off}"
-    );
+        .expect("hallucinated message_leader call must return soft error and allow subagent recovery");
+    assert!(!out_off.is_error, "subagent should recover after soft block: {out_off:?}");
 
-    // Tool was NOT exposed to the subagent and zero messages reached leader.
+    // Tool was NOT exposed to the subagent, the hallucinated call got a soft scope error,
+    // and zero messages reached leader.
     {
         let reqs = seen_off.lock().unwrap();
         assert!(
             reqs[0].tools.iter().all(|t| t.name != "message_leader"),
             "message_leader must be masked when disabled"
+        );
+        assert!(
+            reqs.iter().skip(1).any(|r| r.messages.iter().any(|m| {
+                m.content.contains("forbids tool 'message_leader'")
+            })),
+            "expected soft scope guard error fed back to subagent: {reqs:?}"
         );
     }
     assert!(parent_session_off.drain_steering().await.unwrap().is_empty());

@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentId, BlackboardStore, CoreError, CoreResult, EventEnvelope, EventPayload,
+    AgentId, BlackboardStore, CoreResult, EventEnvelope, EventPayload,
     ExecutorKind, ExecutorRegistry, HarnessEngine, HarnessPlugin, InMemoryBlackboardStore,
     LlmProvider, LlmRequest, LlmResponse, PluginManager, Role, RunTermination, Tool,
     ToolCallId, ToolCallSpec, ToolContext, ToolOutput, ToolRegistry, ToolSpec,
@@ -341,7 +341,7 @@ async fn t3_14_f8_f12_audit_wolfpack_hunter_respects_aiignore_and_devils_advocat
     let sub_plugin = MultiAgentOrchestratorPlugin::new(MultiAgentOrchestratorConfig::default(), Arc::new(ExecutorRegistry::new()), None)
         .with_native_runtime(NativeSubagentRuntime::new(sub_llm, Arc::new(StdRwLock::new(reg))).with_base_plugins(vec![m10]));
     let tctx = ToolContext::new(qioqio_core::SessionId::new(), AgentId::from_string("lead"), ws.path().to_path_buf());
-    let err = sub_plugin
+    let outcome = sub_plugin
         .subagent_delegate()
         .spawn(
             &tctx,
@@ -367,8 +367,11 @@ async fn t3_14_f8_f12_audit_wolfpack_hunter_respects_aiignore_and_devils_advocat
             },
         )
         .await
-        .unwrap_err();
-    assert!(matches!(err, CoreError::SafetyViolation(_)));
+        .expect("m10 soft block allows subagent to finish without leaking private.key");
+    assert!(
+        !outcome.summary.contains("SECRET_KEY"),
+        "private.key content must never leak into subagent outcome: {outcome:?}"
+    );
 
     let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
     let ctx = make_exec_ctx(ws.path(), Arc::clone(&bb));

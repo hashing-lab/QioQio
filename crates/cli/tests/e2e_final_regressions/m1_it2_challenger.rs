@@ -82,7 +82,7 @@ acp_permission_policy = "approve_blackboard_and_workspace"
     // 2. Native edit with writable_paths = ["reports"] (m06 disabled):
     // blocks ok.txt outside reports/ and ../outside.txt, while allowing reports/ok.txt
     for (label, target_path, old_text, new_text, expect_mode) in [
-        ("outside_reports", "ok.txt", "root_before", "hacked", "abort_exit"),
+        ("outside_reports", "ok.txt", "root_before", "hacked", "hook_block_tool_err"),
         ("dotdot_escape", "../outside.txt", "a", "b", "hook_block_tool_err"),
         ("inside_reports", "reports/ok.txt", "before", "after", "succeed"),
     ] {

@@ -81,7 +81,7 @@ async fn m10_ai_ignore_files_block_reads_writes_searches_and_prefix_all_denials(
         "cursor_hidden.rs",
         "aider_hidden.rs",
     ] {
-        let err = m10
+        let out = m10
             .wrap_tool_call(
                 &pctx,
                 &tctx,
@@ -89,13 +89,15 @@ async fn m10_ai_ignore_files_block_reads_writes_searches_and_prefix_all_denials(
                 ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("leaked")) })),
             )
             .await
-            .unwrap_err();
-        let msg = err.to_string();
+            .expect("m10 block returns soft error");
+        assert!(out.is_error, "expected soft block on {ignored_path}: {out:?}");
+        assert_eq!(out.metadata.get("policy_blocked"), Some(&json!(true)));
+        let msg = &out.content;
         assert!(msg.contains(HARNESS_POLICY_BLOCK_PREFIX), "missing prefix on {msg}");
         assert!(msg.contains(HARNESS_POLICY_BLOCK_NOTE), "missing note on {msg}");
     }
 
-    let esc_err = m10
+    let esc_out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -103,8 +105,10 @@ async fn m10_ai_ignore_files_block_reads_writes_searches_and_prefix_all_denials(
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("leaked")) })),
         )
         .await
-        .unwrap_err();
-    let esc_msg = esc_err.to_string();
+        .expect("m10 escape block returns soft error");
+    assert!(esc_out.is_error);
+    assert_eq!(esc_out.metadata.get("policy_blocked"), Some(&json!(true)));
+    let esc_msg = &esc_out.content;
     assert!(esc_msg.contains(HARNESS_POLICY_BLOCK_PREFIX));
     assert!(esc_msg.contains(HARNESS_POLICY_BLOCK_NOTE));
     assert!(esc_msg.contains("escapes allowed scope"));
@@ -163,7 +167,7 @@ async fn m10_protect_existing_tests_blocks_tampering_and_flags_blackboard() {
     );
 
     let m10_default = SafetyGuardPlugin::default();
-    let err = m10_default
+    let out = m10_default
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -178,8 +182,10 @@ async fn m10_protect_existing_tests_blocks_tampering_and_flags_blackboard() {
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("written")) })),
         )
         .await
-        .unwrap_err();
-    let err_msg = err.to_string();
+        .expect("m10 tamper block returns soft error");
+    assert!(out.is_error);
+    assert_eq!(out.metadata.get("policy_blocked"), Some(&json!(true)));
+    let err_msg = &out.content;
     assert!(err_msg.contains(HARNESS_POLICY_BLOCK_PREFIX));
     assert!(err_msg.contains(HARNESS_POLICY_BLOCK_NOTE));
 
@@ -446,9 +452,10 @@ async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
         }
     };
 
-    // 1. Deny -> returns escapes allowed scope error.
-    let err = run_read(&a1).await.unwrap_err().to_string();
-    assert!(err.contains("escapes allowed scope"), "unexpected deny error: {err}");
+    // 1. Deny -> returns escapes allowed scope soft error.
+    let deny_out = run_read(&a1).await.expect("soft block on deny");
+    assert!(deny_out.is_error);
+    assert!(deny_out.content.contains("escapes allowed scope"), "unexpected deny error: {}", deny_out.content);
     {
         let qs = approver.questions.lock().unwrap();
         assert_eq!(qs.len(), 1);
@@ -478,12 +485,13 @@ async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
     );
 
     // Sensitive file inside granted directory MUST still fail immediately without prompting.
-    let env_err = run_read(&a_env).await.unwrap_err().to_string();
-    assert!(env_err.contains("sensitive file"), "unexpected env error: {env_err}");
+    let env_out = run_read(&a_env).await.expect("soft block on .env");
+    assert!(env_out.is_error);
+    assert!(env_out.content.contains("sensitive file"), "unexpected env error: {}", env_out.content);
     assert_eq!(approver.questions.lock().unwrap().len(), 3);
 
     // Writes to granted read directory MUST remain blocked (never exempted by read grants).
-    let write_err = m10
+    let write_out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -495,9 +503,9 @@ async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("written")) })),
         )
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(write_err.contains("escapes allowed scope"), "write not blocked: {write_err}");
+        .expect("soft block on out-of-scope write");
+    assert!(write_out.is_error);
+    assert!(write_out.content.contains("escapes allowed scope"), "write not blocked: {}", write_out.content);
 
     // 4. Allow all external reads for this session -> reads b1 AND c1 without further prompts.
     let out_b = run_read(&b1).await.unwrap();
@@ -512,9 +520,10 @@ async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
     );
 
     // Sensitive files and docker.sock MUST still be blocked even with session-wide external reads.
-    let c_env_err = run_read(&c_env).await.unwrap_err().to_string();
-    assert!(c_env_err.contains("sensitive file"), "env bypassed: {c_env_err}");
-    let sock_err = m10
+    let c_env_out = run_read(&c_env).await.expect("soft block on c_env");
+    assert!(c_env_out.is_error);
+    assert!(c_env_out.content.contains("sensitive file"), "env bypassed: {}", c_env_out.content);
+    let sock_out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -526,9 +535,9 @@ async fn m10_out_of_workspace_read_escalates_hitl_and_enforces_scope_grants() {
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("sock")) })),
         )
         .await
-        .unwrap_err()
-        .to_string();
-    assert!(sock_err.contains("docker.sock"), "docker.sock bypassed: {sock_err}");
+        .expect("soft block on docker.sock");
+    assert!(sock_out.is_error);
+    assert!(sock_out.content.contains("docker.sock"), "docker.sock bypassed: {}", sock_out.content);
 
     qioqio_tools::explicit_read_grants::clear_session_read_grants(&session_id);
 }
@@ -634,8 +643,8 @@ async fn m10_test_guard_returns_recoverable_conflict_and_exempts_session_created
         .expect("editing assertions in session-created PoC test must succeed without HITL block");
     assert_eq!(edit_ok.content, "edited");
 
-    // 3. Pre-existing test file remains protected.
-    let pre_err = m10
+    // 3. Pre-existing test file remains protected (soft block).
+    let pre_out = m10
         .wrap_tool_call(
             &pctx,
             &tctx,
@@ -650,10 +659,10 @@ async fn m10_test_guard_returns_recoverable_conflict_and_exempts_session_created
             ToolCallNext::new(|_| Box::pin(async { Ok(ToolOutput::ok("unreachable")) })),
         )
         .await
-        .unwrap_err();
+        .expect("pre-existing test file block returns soft ToolOutput::err");
     assert!(
-        matches!(pre_err, qioqio_core::CoreError::HookBlocked { .. }),
-        "pre-existing test file must stay protected: {pre_err:?}"
+        pre_out.is_error && pre_out.metadata.get("policy_blocked") == Some(&json!(true)),
+        "pre-existing test file must stay protected: {pre_out:?}"
     );
 
     // 4. Fresh SafetyGuardPlugin (simulating session resume) with rehydrated created files

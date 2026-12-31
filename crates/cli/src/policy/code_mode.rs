@@ -143,13 +143,26 @@ impl PolicyGuardedCodeModeTool {
             .await;
 
         match res {
-            Ok(output) => StepDispatchOutcome::Completed(PolicyStepResultRecord {
-                id,
-                tool: tool_name,
-                is_error: output.is_error,
-                duration_ms: elapsed_ms(),
-                content: output.content,
-            }),
+            Ok(output) => {
+                let rec = PolicyStepResultRecord {
+                    id,
+                    tool: tool_name,
+                    is_error: output.is_error,
+                    duration_ms: elapsed_ms(),
+                    content: output.content,
+                };
+                if rec.is_error
+                    && output
+                        .metadata
+                        .get("policy_blocked")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                {
+                    StepDispatchOutcome::PolicyBlocked(rec)
+                } else {
+                    StepDispatchOutcome::Completed(rec)
+                }
+            }
             Err(err @ CoreError::Cancelled) | Err(err @ CoreError::BudgetExceeded(_)) => {
                 StepDispatchOutcome::Fatal(err)
             }

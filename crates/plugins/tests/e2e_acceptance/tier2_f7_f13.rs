@@ -129,7 +129,8 @@ async fn t2_f8_01_aiignore_negation_and_dir_glob_respected() {
 
     let m10 = SafetyGuardPlugin::default();
     let (pctx, tctx) = make_plugin_ctx(ws.path(), Arc::new(InMemoryBlackboardStore::new()));
-    assert!(matches!(m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "secrets/key.txt"}), ToolOutput::ok("leak")).await, Err(CoreError::SafetyViolation(_))));
+    let blocked = m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "secrets/key.txt"}), ToolOutput::ok("leak")).await.expect("soft block");
+    assert!(blocked.is_error && blocked.metadata.get("policy_blocked") == Some(&json!(true)), "{blocked:?}");
     let (rt, tc) = (Arc::new(ReadTool::new()), tctx.clone());
     let ok = m10
         .wrap_tool_call(
@@ -155,7 +156,8 @@ async fn t2_f8_02_path_traversal_blocked_by_m10_path_guard() {
     fs::write(parent.path().join("secrets/key"), "TOP_SECRET").unwrap();
     let m10 = SafetyGuardPlugin::default();
     let (pctx, tctx) = make_plugin_ctx(&ws, Arc::new(InMemoryBlackboardStore::new()));
-    assert!(matches!(m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "../secrets/key"}), ToolOutput::ok("leak")).await, Err(CoreError::SafetyViolation(_))));
+    let blocked = m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "../secrets/key"}), ToolOutput::ok("leak")).await.expect("soft block");
+    assert!(blocked.is_error && blocked.metadata.get("policy_blocked") == Some(&json!(true)), "{blocked:?}");
 }
 
 #[tokio::test]
@@ -182,7 +184,8 @@ async fn t2_f8_04_write_edit_and_external_apply_patch_intercept_t_sol_tampering_
         ("c-ed", "edit", json!({"path": "test/Vault.t.sol", "edits": [{"old_text": line3, "new_text": "        assertTrue(true);"}]})),
         ("c-ap", "apply_patch", json!({"patch": "--- a/test/Vault.t.sol\n+++ b/test/Vault.t.sol\n@@ -1,5 +1,4 @@\n contract VaultTest {\n     function testX() public {\n-        assertTrue(ok);\n     }\n }\n"})),
     ] {
-        assert!(matches!(m10_wrap(&m10, &pctx, &tctx, id, tool, args, ToolOutput::ok("ok")).await, Err(CoreError::HookBlocked { .. })), "tool={tool}");
+        let blocked = m10_wrap(&m10, &pctx, &tctx, id, tool, args, ToolOutput::ok("ok")).await.expect("soft block");
+        assert!(blocked.is_error && blocked.metadata.get("policy_blocked") == Some(&json!(true)), "tool={tool}: {blocked:?}");
     }
 }
 
@@ -195,7 +198,8 @@ async fn t2_f8_05_m10_blocks_aiignore_on_read_and_strips_from_audited_rg() {
     fs::write(ws.path().join("src/pub.txt"), "TOKEN_XYZ\n").unwrap();
     let m10 = SafetyGuardPlugin::default();
     let (pctx, tctx) = make_plugin_ctx(ws.path(), Arc::new(InMemoryBlackboardStore::new()));
-    assert!(matches!(m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "hidden_secret.txt"}), ToolOutput::ok("TOKEN_XYZ")).await, Err(CoreError::SafetyViolation(_))));
+    let blocked = m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "hidden_secret.txt"}), ToolOutput::ok("TOKEN_XYZ")).await.expect("soft block");
+    assert!(blocked.is_error && blocked.metadata.get("policy_blocked") == Some(&json!(true)), "{blocked:?}");
 
     let (rg, tc) = (Arc::new(qioqio_tools::AuditedRgTool::new()), tctx.clone());
     let rg_out = m10

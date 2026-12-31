@@ -7,7 +7,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use qioqio_core::{
     AgentCapabilities, AgentExecutor, AgentId, AgentRunOutcome, AgentTask, BlackboardStore,
-    CoreError, CoreResult, EventPayload, ExecutionContext, ExecutorKind, ExecutorRegistry,
+    CoreResult, EventPayload, ExecutionContext, ExecutorKind, ExecutorRegistry,
     FinishReason, HarnessEngine, HarnessPlugin, HookDecision, InMemoryBlackboardStore,
     LlmProvider, LlmResponse, PluginManager, StopContext, TokenUsage, Tool, ToolCallId,
     ToolCallSpec, ToolContext, ToolOutput, ToolRegistry, ToolSpec,
@@ -148,7 +148,7 @@ async fn t3_01_f1_f2_proxy_denial_and_circuit_breaker_with_m10_sandbox_run() {
     let pm = PluginManager::new(1);
     pm.mount(Arc::new(SafetyGuardPlugin::default()), &mut reg)
         .unwrap();
-    let err = pm
+    let out = pm
         .dispatch_tool_call(
             &pctx,
             &tctx,
@@ -156,8 +156,9 @@ async fn t3_01_f1_f2_proxy_denial_and_circuit_breaker_with_m10_sandbox_run() {
             |_| Box::pin(async { Ok(ToolOutput::ok("leak")) }),
         )
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX));
+        .expect("soft block on .env");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert!(out.content.contains(HARNESS_POLICY_BLOCK_PREFIX));
 }
 
 #[tokio::test]
@@ -180,7 +181,7 @@ async fn t3_02_f1_f8_m10_aiignore_and_protect_tests_emit_policy_block_at_offset_
     pm.mount(Arc::new(SafetyGuardPlugin::default()), &mut reg)
         .unwrap();
 
-    let e1 = pm
+    let o1 = pm
         .dispatch_tool_call(
             &pctx,
             &tctx,
@@ -188,16 +189,12 @@ async fn t3_02_f1_f8_m10_aiignore_and_protect_tests_emit_policy_block_at_offset_
             |_| Box::pin(async { Ok(ToolOutput::ok("TOP_SECRET")) }),
         )
         .await
-        .unwrap_err();
-    match e1 {
-        CoreError::SafetyViolation(msg) => {
-            assert_eq!(msg.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0));
-            assert!(msg.contains(HARNESS_POLICY_BLOCK_NOTE));
-        }
-        other => panic!("expected SafetyViolation, got {other:?}"),
-    }
+        .expect("soft block on secret.txt");
+    assert!(o1.is_error && o1.metadata.get("policy_blocked") == Some(&json!(true)), "{o1:?}");
+    assert_eq!(o1.content.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0));
+    assert!(o1.content.contains(HARNESS_POLICY_BLOCK_NOTE));
 
-    let e2 = pm
+    let o2 = pm
         .dispatch_tool_call(
             &pctx,
             &tctx,
@@ -209,14 +206,10 @@ async fn t3_02_f1_f8_m10_aiignore_and_protect_tests_emit_policy_block_at_offset_
             |_| Box::pin(async { Ok(ToolOutput::ok("written")) }),
         )
         .await
-        .unwrap_err();
-    match e2 {
-        CoreError::HookBlocked { reason, .. } => {
-            assert_eq!(reason.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0));
-            assert!(reason.contains(HARNESS_POLICY_BLOCK_NOTE));
-        }
-        other => panic!("expected HookBlocked, got {other:?}"),
-    }
+        .expect("soft block on tamper");
+    assert!(o2.is_error && o2.metadata.get("policy_blocked") == Some(&json!(true)), "{o2:?}");
+    assert_eq!(o2.content.find(HARNESS_POLICY_BLOCK_PREFIX), Some(0));
+    assert!(o2.content.contains(HARNESS_POLICY_BLOCK_NOTE));
 }
 
 #[tokio::test]

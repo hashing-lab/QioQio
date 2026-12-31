@@ -1015,10 +1015,14 @@ impl FrontierPump {
                     cancel_rx: tool_ctx.cancel.clone(),
                 };
                 let probe_llm = rt.probe_llm.as_ref().unwrap_or(&rt.llm);
-                let engine = HarnessEngine::with_default_dispatcher(
+                let probe_dispatcher: Arc<dyn qioqio_core::ToolDispatcher> = Arc::new(
+                    super::delegate::SoftPolicyToolDispatcher::new(Arc::clone(&exec_ctx.session)),
+                );
+                let engine = HarnessEngine::new(
                     Arc::clone(probe_llm),
                     pm,
                     Arc::clone(&rt.tool_registry),
+                    probe_dispatcher,
                 )
                 .with_config(rt.engine_config.clone());
                 let safe_deadline = wait_for_safe_probe_deadline(

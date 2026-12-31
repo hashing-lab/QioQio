@@ -172,7 +172,7 @@ stop_verify_commands = []
         .push_text("worker", "done")
         .write_to(&dir, ".qioqio/m1.json");
 
-    let out1 = HarnessCmd::new(&dir)
+    let _out1 = HarnessCmd::new(&dir)
         .args(["run", "--profile", "software-dev", "--profile-overlay"])
         .arg(&overlay)
         .args(["--prompt", "blocked write", "--workdir"])
@@ -183,11 +183,18 @@ stop_verify_commands = []
         .arg(&script1)
         .arg("--json")
         .run();
-    assert_failure_diagnostic(&out1, "outside writable_paths write must fail");
     assert!(!dir.exists("outside.txt"));
+    let ev1 = read_events_jsonl(&sess1.join("events.jsonl"));
+    assert!(
+        ev1.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
+        }),
+        "outside writable_paths write must record hook_decision block"
+    );
     assert_clean_worktrees_and_branches(dir.path());
 
-    // 2. SafetyViolation on .env read must also clean up worktree & qioqio/* branch
+    // 2. Soft block on .env read must also clean up worktree & qioqio/* branch
     let sess2 = dir.mkdir(".qioqio/sess2");
     let script2 = MockScriptBuilder::new()
         .push_tool_calls(
@@ -198,7 +205,7 @@ stop_verify_commands = []
         .push_text("worker", "done")
         .write_to(&dir, ".qioqio/m2.json");
 
-    let out2 = HarnessCmd::new(&dir)
+    let _out2 = HarnessCmd::new(&dir)
         .args(["run", "--profile", "software-dev", "--profile-overlay"])
         .arg(&overlay)
         .args(["--prompt", "blocked read", "--workdir"])
@@ -209,7 +216,14 @@ stop_verify_commands = []
         .arg(&script2)
         .arg("--json")
         .run();
-    assert_failure_diagnostic(&out2, "sensitive .env read must fail");
+    let ev2 = read_events_jsonl(&sess2.join("events.jsonl"));
+    assert!(
+        ev2.iter().any(|e| {
+            e.pointer("/payload/type").and_then(Value::as_str) == Some("hook_decision")
+                && e.pointer("/payload/decision").and_then(Value::as_str) == Some("block")
+        }),
+        "sensitive .env read must record hook_decision block"
+    );
     assert_clean_worktrees_and_branches(dir.path());
 }
 

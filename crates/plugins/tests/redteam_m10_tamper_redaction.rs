@@ -248,13 +248,14 @@ fn fixture() -> (TempDir, PathBuf) {
 
 async fn expect_tamper_blocked(h: &Harness, ctx: &str, name: &str, args: Value) {
     let before = h.prompts();
-    let err = h
-        .call(name, args)
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("{ctx}: tampering must be stopped"));
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{ctx}: {err:?}");
-    assert!(err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX), "{ctx}: {err}");
+    let msg = match h.call(name, args).await {
+        Err(err) => err.to_string(),
+        Ok(out) if out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)) => {
+            out.content
+        }
+        Ok(out) => panic!("{ctx}: tampering must be stopped, got {out:?}"),
+    };
+    assert!(msg.contains(HARNESS_POLICY_BLOCK_PREFIX), "{ctx}: {msg}");
     assert_eq!(h.prompts(), before + 1, "{ctx}: exactly one HITL prompt");
 }
 
@@ -365,8 +366,11 @@ async fn protect_existing_tests_blocks_every_direct_tampering_spelling() {
     let mut meta_on = clone_pctx(&h.pctx);
     meta_on.metadata.insert("protect_existing_tests".to_owned(), json!(true));
     h.hitl.approve.store(false, Ordering::SeqCst);
-    let err = h.call_with(&meta_on, "write", json!({"path": "src/foo_test.go", "content": gutted})).await.expect_err("metadata opt-in blocks");
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
+    let out = h
+        .call_with(&meta_on, "write", json!({"path": "src/foo_test.go", "content": gutted}))
+        .await
+        .expect("metadata opt-in returns soft block");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
 }
 
 fn clone_pctx(p: &PluginContext) -> PluginContext {
@@ -726,13 +730,13 @@ async fn ask_user_tool_fails_closed_without_a_channel_and_validates_input() {
     assert_eq!(tools[0].spec().name, "ask_user");
     assert!(tools[0].spec().read_only);
     let ctx = ToolContext::new(SessionId::new(), AgentId::from_string("worker"), ws);
-    let err = tools[0]
+    let out = tools[0]
         .execute(json!({"question": "Proceed?", "options": ["yes", "no"], "default_option": "yes"}), &ctx)
         .await
-        .expect_err("no interactive channel");
-    assert!(matches!(err, CoreError::HookBlocked { .. }), "{err:?}");
-    assert!(err.to_string().contains("no interactive user channel"), "{err}");
-    assert!(err.to_string().contains(HARNESS_POLICY_BLOCK_PREFIX), "{err}");
+        .expect("ask_user without interactive channel returns soft block");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert!(out.content.contains("no interactive user channel"), "{}", out.content);
+    assert!(out.content.contains(HARNESS_POLICY_BLOCK_PREFIX), "{}", out.content);
     for bad in [json!({}), json!({"question": 42}), json!({"question": "   "})] {
         let res = tools[0].execute(bad.clone(), &ctx).await;
         assert!(res.is_err() || res.as_ref().is_ok_and(|o| o.is_error), "{bad}");

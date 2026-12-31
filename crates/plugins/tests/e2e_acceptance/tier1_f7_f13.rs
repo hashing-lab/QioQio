@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use qioqio_core::{
     AgentId, BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardQuery,
-    BlackboardStore, BudgetLimits, CoreError, DefaultSessionState, EventEnvelope, EventLog,
+    BlackboardStore, BudgetLimits, DefaultSessionState, EventEnvelope, EventLog,
     EventPayload, ExecutorKind, ExecutorRegistry, HarnessEngine, HarnessPlugin, HookDecision,
     InMemoryBlackboardStore, InMemoryEventLog, LlmProvider, ModelHookContext, PluginManager, Role,
     SessionId, SessionState, TokenUsage, Tool, ToolCallId, ToolCallNext, ToolCallSpec, ToolContext,
@@ -168,10 +168,11 @@ async fn t1_f8_01_m10_blocks_reading_paths_in_aiignore() {
     fs::write(ws.path().join("vault/key.txt"), "TOP_SECRET").unwrap();
     let m10 = SafetyGuardPlugin::default();
     let (pctx, tctx) = make_plugin_ctx(ws.path(), Arc::new(InMemoryBlackboardStore::new()));
-    let err = m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "vault/key.txt"}), ToolOutput::ok("leaked"))
+    let out = m10_wrap(&m10, &pctx, &tctx, "r1", "read", json!({"path": "vault/key.txt"}), ToolOutput::ok("leaked"))
         .await
-        .unwrap_err();
-    assert!(matches!(err, CoreError::SafetyViolation(_)));
+        .expect("soft block on aiignore");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
+    assert!(!out.content.contains("leaked"));
 }
 
 #[tokio::test]
@@ -187,8 +188,8 @@ async fn t1_f8_02_m10_blocks_claudeignore_cursorignore_aiderignore() {
     let (pctx, tctx) = make_plugin_ctx(ws.path(), Arc::new(InMemoryBlackboardStore::new()));
     for p in ["c_secret.txt", "cur_secret.txt", "aid_secret.txt"] {
         for (tool, args) in [("read", json!({"path": p})), ("write", json!({"path": p, "content": "x"}))] {
-            let err = m10_wrap(&m10, &pctx, &tctx, "x", tool, args, ToolOutput::ok("leak")).await.unwrap_err();
-            assert!(matches!(err, CoreError::SafetyViolation(_)), "{tool} {p}");
+            let out = m10_wrap(&m10, &pctx, &tctx, "x", tool, args, ToolOutput::ok("leak")).await.expect("soft block");
+            assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{tool} {p}: {out:?}");
         }
     }
 }
@@ -201,7 +202,7 @@ async fn t1_f8_03_m10_protect_existing_tests_blocks_and_flags_blackboard() {
     let m10 = SafetyGuardPlugin::default();
     let bb: Arc<dyn BlackboardStore> = Arc::new(InMemoryBlackboardStore::new());
     let (pctx, tctx) = make_plugin_ctx(ws.path(), Arc::clone(&bb));
-    let err = m10_wrap(
+    let out = m10_wrap(
         &m10,
         &pctx,
         &tctx,
@@ -211,8 +212,8 @@ async fn t1_f8_03_m10_protect_existing_tests_blocks_and_flags_blackboard() {
         ToolOutput::ok("written"),
     )
     .await
-    .unwrap_err();
-    assert!(matches!(err, CoreError::HookBlocked { .. }));
+    .expect("soft block on tamper");
+    assert!(out.is_error && out.metadata.get("policy_blocked") == Some(&json!(true)), "{out:?}");
     let entries = bb.list(BlackboardQuery { prefix: Some("safety/test_tamper".to_owned()), ..Default::default() }).await.unwrap();
     assert!(entries.len() == 1 && entries[0].value.get("blocked") == Some(&json!(true)));
 }
