@@ -12,6 +12,119 @@ use crate::domain::{
 
 use super::DesktopDb;
 
+/// Raw `thread_tasks` row preserved across `DesktopDb::seed_snapshot` table rebuilds.
+pub(super) struct ThreadTaskRow {
+    pub id: String,
+    pub thread_id: String,
+    pub position: i64,
+    pub title: String,
+    pub status_json: String,
+    pub source_json: String,
+    pub detail: Option<String>,
+    pub updated_at_ms: i64,
+}
+
+/// Raw `thread_milestones` row preserved across `DesktopDb::seed_snapshot` table rebuilds.
+pub(super) struct ThreadMilestoneRow {
+    pub id: String,
+    pub thread_id: String,
+    pub position: i64,
+    pub title: String,
+    pub status_json: String,
+    pub source_json: String,
+    pub checkpoint_git_ref: Option<String>,
+    pub reached_at_ms: Option<i64>,
+}
+
+pub(super) fn read_all_thread_task_rows(conn: &rusqlite::Connection) -> Result<Vec<ThreadTaskRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, position, title, status_json, source_json, detail, updated_at_ms
+         FROM thread_tasks ORDER BY thread_id, position ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ThreadTaskRow {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            position: row.get(2)?,
+            title: row.get(3)?,
+            status_json: row.get(4)?,
+            source_json: row.get(5)?,
+            detail: row.get(6)?,
+            updated_at_ms: row.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(super) fn insert_thread_task_row(conn: &rusqlite::Connection, row: &ThreadTaskRow) -> Result<()> {
+    conn.execute(
+        "INSERT INTO thread_tasks (id, thread_id, position, title, status_json, source_json, detail, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            row.id,
+            row.thread_id,
+            row.position,
+            row.title,
+            row.status_json,
+            row.source_json,
+            row.detail,
+            row.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn read_all_thread_milestone_rows(
+    conn: &rusqlite::Connection,
+) -> Result<Vec<ThreadMilestoneRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, position, title, status_json, source_json, checkpoint_git_ref, reached_at_ms
+         FROM thread_milestones ORDER BY thread_id, position ASC",
+    )?;
+    let rows = stmt.query_map([], |row| {
+        Ok(ThreadMilestoneRow {
+            id: row.get(0)?,
+            thread_id: row.get(1)?,
+            position: row.get(2)?,
+            title: row.get(3)?,
+            status_json: row.get(4)?,
+            source_json: row.get(5)?,
+            checkpoint_git_ref: row.get(6)?,
+            reached_at_ms: row.get(7)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(super) fn insert_thread_milestone_row(
+    conn: &rusqlite::Connection,
+    row: &ThreadMilestoneRow,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO thread_milestones (id, thread_id, position, title, status_json, source_json, checkpoint_git_ref, reached_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            row.id,
+            row.thread_id,
+            row.position,
+            row.title,
+            row.status_json,
+            row.source_json,
+            row.checkpoint_git_ref,
+            row.reached_at_ms,
+        ],
+    )?;
+    Ok(())
+}
+
 impl DesktopDb {
     pub fn load_all_thread_tasks(&self) -> Result<HashMap<ThreadId, Vec<ThreadTaskItem>>> {
         let conn = self.lock_conn()?;
@@ -147,27 +260,6 @@ impl DesktopDb {
             }
         }
         Ok(out)
-    }
-
-    pub fn replace_scheduled_tasks(&self, tasks: &[ScheduledTask]) -> Result<()> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM scheduled_tasks", [])?;
-        for task in tasks {
-            tx.execute(
-                "INSERT INTO scheduled_tasks (id, project_id, thread_id, payload_json, updated_at_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    task.id,
-                    task.project_id,
-                    task.thread_id,
-                    serde_json::to_string(task)?,
-                    task.updated_at_ms,
-                ],
-            )?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn upsert_scheduled_task(&self, task: &ScheduledTask) -> Result<()> {

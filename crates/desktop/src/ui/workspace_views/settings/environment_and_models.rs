@@ -619,7 +619,7 @@ fn render_research_channels_env_card(
                     )
                     .on_click(move |_, _, cx| {
                         st_probe.update(cx, |s, cx| {
-                            s.refresh_research_extension_status(cx);
+                            s.probe_research_extension_status_interactive(cx);
                             cx.notify();
                         });
                     }),

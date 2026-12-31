@@ -243,8 +243,12 @@ pub(super) fn render_checkpoint_marker(
                             .on_click(move |_, _, cx| {
                                 st_diff.update(cx, |s, cx| {
                                     s.store.diff_scope = DiffScope::Checkpoint(turn_index);
-                                    s.store.right_dock_open = true;
-                                    s.store.right_dock_tab = RightDockTab::Diff;
+                                    s.store.activate_dock_item(
+                                        crate::state::app_state::right_tabs::DockItem::Tool(
+                                            RightDockTab::Diff,
+                                        ),
+                                    );
+                                    s.refresh_live_git_diff(cx);
                                     cx.notify();
                                 });
                             }),

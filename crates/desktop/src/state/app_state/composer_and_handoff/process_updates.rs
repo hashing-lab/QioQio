@@ -745,7 +745,9 @@ impl DesktopStore {
                         .db
                         .sync_thread_timeline_dirty(&thread_id, items, &dirty_indices);
                 }
-                if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                if self.is_room_thread(&thread_id) {
+                    self.refresh_room_aggregate_status(&thread_id);
+                } else if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Error;
                     let _ = self.db.upsert_thread(t);
                 }

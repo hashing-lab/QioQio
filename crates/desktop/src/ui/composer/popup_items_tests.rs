@@ -117,6 +117,8 @@ fn build_popup_items_ranks_basename_and_marks_slash_args() {
     store.assets.global_dir_override = Some(tmp.path().join("empty_global_assets"));
     store.assets.project_dir_override = Some(tmp.path().join("empty_project_assets"));
     store.assets.session_dir_override = Some(tmp.path().join("empty_session_assets"));
+    // Isolate slash catalog count from host-installed skills under ~/.claude/skills or ~/.agents/skills.
+    store.local_skills.clear();
     store.workspace_files = vec![
         "crates/shell_utils/src/helper.rs".to_owned(),
         "crates/desktop/src/ui/shell.rs".to_owned(),
@@ -215,6 +217,8 @@ fn room_at_mentions_group_members_first_and_keep_single_agent_invariance() {
     store.assets.global_dir_override = Some(tmp.path().join("empty_global_assets"));
     store.assets.project_dir_override = Some(tmp.path().join("empty_project_assets"));
     store.assets.session_dir_override = Some(tmp.path().join("empty_session_assets"));
+    // Isolate slash catalog count from host-installed skills under ~/.claude/skills or ~/.agents/skills.
+    store.local_skills.clear();
     store.workspace_files = vec![
         "src/coder.rs".to_owned(),
         "src/reviewer.rs".to_owned(),

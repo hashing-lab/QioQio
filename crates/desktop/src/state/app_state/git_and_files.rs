@@ -1,5 +1,19 @@
 use super::*;
 
+impl DesktopStore {
+    /// Resolves the live Git working directory targeted by Diff staging and Commit actions:
+    /// respects `DiffScope::TaskWorktree` first, then the active thread's `active_workdir()`
+    /// (including `WorkspaceStrategy::Worktree`), verified as a live Git checkout.
+    #[must_use]
+    pub fn active_git_action_workdir(&self) -> Option<PathBuf> {
+        let dir = match &self.diff_scope {
+            DiffScope::TaskWorktree { path, .. } => resolve_existing_dir(path),
+            _ => self.active_workdir(),
+        }?;
+        detect_git_branch(&dir).map(|_| dir)
+    }
+}
+
 impl AppState {
     pub fn new(store: DesktopStore) -> Self {
         Self {
@@ -355,11 +369,7 @@ impl AppState {
         hunk_id: String,
         cx: &mut Context<Self>,
     ) {
-        let maybe_real = self
-            .store
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path))
-            .filter(|d| detect_git_branch(d).is_some());
+        let maybe_real = self.store.active_git_action_workdir();
         let maybe_target = self
             .store
             .active_diffs()

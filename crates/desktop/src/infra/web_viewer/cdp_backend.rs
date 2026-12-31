@@ -372,6 +372,7 @@ enum PendingRpcKind {
     CreateBrowserContext { tab_id: String },
     CreateTarget { tab_id: String },
     AttachToTarget { tab_id: String },
+    Navigate { tab_id: String, url: String },
     NavHistoryUpdate { tab_id: String },
     NavHistoryGoBack { tab_id: String },
     NavHistoryGoForward { tab_id: String },
@@ -818,7 +819,15 @@ impl CdpActor {
                 let (mm, pm) = emulation_set_device_metrics_override(width, height, scale);
                 let _ = b.send_rpc(mm, pm, Some(&sess), None);
                 let (mn, pn) = page_navigate(url);
-                b.send_rpc(mn, pn, Some(&sess), None)?;
+                b.send_rpc(
+                    mn,
+                    pn,
+                    Some(&sess),
+                    Some(PendingRpcKind::Navigate {
+                        tab_id: tab_id.to_owned(),
+                        url: url.to_owned(),
+                    }),
+                )?;
                 let _ = self.event_tx.send(WebBackendEvent::LoadingChanged {
                     tab_id: tab_id.to_owned(),
                     is_loading: true,
@@ -1095,12 +1104,37 @@ impl CdpActor {
                     let _ = b.send_rpc(ms, ps, Some(&session_id), None);
                     if let Some(url) = pending_url {
                         let (mn, pn) = page_navigate(&url);
-                        let _ = b.send_rpc(mn, pn, Some(&session_id), None);
+                        let _ = b.send_rpc(
+                            mn,
+                            pn,
+                            Some(&session_id),
+                            Some(PendingRpcKind::Navigate {
+                                tab_id: tab_id.clone(),
+                                url,
+                            }),
+                        );
                         let _ = self.event_tx.send(WebBackendEvent::LoadingChanged {
                             tab_id,
                             is_loading: true,
                         });
                     }
+                }
+            }
+            PendingRpcKind::Navigate { tab_id, url } => {
+                let err_msg = error.map(|e| e.message).or_else(|| {
+                    result
+                        .as_ref()
+                        .and_then(|r| r.get("errorText"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned)
+                });
+                if let Some(msg) = err_msg {
+                    let _ = self.event_tx.send(WebBackendEvent::LoadFailed {
+                        tab_id,
+                        url,
+                        error: msg,
+                    });
                 }
             }
             PendingRpcKind::NavHistoryUpdate { tab_id } => {
@@ -1295,6 +1329,19 @@ impl CdpActor {
                 }
                 if url == "about:blank" && !tab.has_navigated {
                     tab.top_frame_id = Some(frame_id);
+                    return;
+                }
+                if url.starts_with("chrome-error://") || url.starts_with("about:neterror") {
+                    let target_url = if tab.current_url.is_empty() {
+                        url.clone()
+                    } else {
+                        tab.current_url.clone()
+                    };
+                    let _ = self.event_tx.send(WebBackendEvent::LoadFailed {
+                        tab_id,
+                        url: target_url,
+                        error: format!("Navigation failed ({url})"),
+                    });
                     return;
                 }
                 if validate_web_url(&url).is_err() {

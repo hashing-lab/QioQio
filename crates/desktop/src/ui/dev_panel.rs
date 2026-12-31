@@ -618,6 +618,7 @@ fn render_state_tab(
                             .on_click(move |_, _, cx| {
                                 st.update(cx, |s, cx| {
                                     s.store.config.mock_stream_delay_ms = ms;
+                                    s.store.save_config();
                                     cx.notify();
                                 });
                             })

@@ -12,46 +12,6 @@ use super::{
 };
 
 impl AgentHttpClient {
-    /// Directly probes a local OpenAI-compatible server (`{base_url}/models`) to inspect available models.
-    pub async fn probe_local_models_url(base_url: &str) -> Result<Vec<String>> {
-        let trimmed = base_url.trim().trim_end_matches('/');
-        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
-            return Err(anyhow!("URL must start with http:// or https://"));
-        }
-        let target = if trimmed.ends_with("/v1") || trimmed.ends_with("/models") {
-            if trimmed.ends_with("/models") {
-                trimmed.to_owned()
-            } else {
-                format!("{trimmed}/models")
-            }
-        } else {
-            format!("{trimmed}/v1/models")
-        };
-        let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(4));
-        if is_loopback_http_url(&target) {
-            builder = builder.no_proxy();
-        }
-        let client = builder.build()?;
-        let resp = client
-            .get(&target)
-            .send()
-            .await
-            .with_context(|| format!("GET {target} failed"))?;
-        if !resp.status().is_success() {
-            return Err(anyhow!("GET {target} returned HTTP {}", resp.status()));
-        }
-        let body: Value = resp.json().await.context("decode /models JSON")?;
-        let mut ids = Vec::new();
-        if let Some(arr) = body.get("data").and_then(|d| d.as_array()) {
-            for item in arr {
-                if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                    ids.push(id.to_owned());
-                }
-            }
-        }
-        Ok(ids)
-    }
-
     /// Tests live upstream connectivity for a provider (`POST /api/providers/{id}/test`).
     pub async fn test_provider(
         &self,

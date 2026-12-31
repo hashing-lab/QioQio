@@ -308,20 +308,6 @@ impl AgentHttpClient {
             }
         }
     }
-
-    pub async fn create_mock_pull_request(&self, branch: &str, title: &str) -> Result<String> {
-        let started = Instant::now();
-        let mode = self.mode();
-        tokio::time::sleep(Duration::from_millis(80)).await;
-        let elapsed = started.elapsed().as_millis() as u64;
-        if mode == MockHttpMode::Offline {
-            self.push_trace("POST", "/v1/git/pr", 0, elapsed, "offline");
-            return Err(anyhow!("cannot create PR while simulated network is offline"));
-        }
-        let url = format!("https://github.com/qioqio/harness/pull/149 ({branch})");
-        self.push_trace("POST", "/v1/git/pr", 201, elapsed, title);
-        Ok(url)
-    }
 }
 
 #[cfg(test)]

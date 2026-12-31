@@ -1018,3 +1018,84 @@ fn incremental_timeline_sync_updates_dirty_rows_appends_and_falls_back_on_trunca
     let loaded3 = db.load_workspace().expect("load3").expect("snapshot3");
     assert_eq!(loaded3.timelines[&th.id].len(), 4);
 }
+
+#[test]
+fn upsert_thread_updates_project_id_and_seed_snapshot_preserves_tasks_and_milestones() {
+    use crate::domain::{
+        MilestoneSource, MilestoneStatus, TaskSource, TaskStepStatus, ThreadMilestone,
+        ThreadTaskItem,
+    };
+
+    let db = DesktopDb::open_in_memory().expect("in-memory db");
+    let mut snap = build_preset_snapshot(PresetId::IdleWorkspace);
+    // Ensure a second project exists so we can move a thread across projects.
+    let second_proj = crate::domain::Project {
+        id: "proj-second".into(),
+        name: "second-repo".into(),
+        root_path: "/tmp/second-repo".into(),
+        default_branch: "main".into(),
+        git_remote: String::new(),
+        collapsed: false,
+        module_overrides: Default::default(),
+        module_option_overrides: Default::default(),
+        remote_host_id: None,
+    };
+    snap.projects.push(second_proj);
+    db.seed_snapshot(&snap).expect("seed initial");
+
+    let mut moved = snap.threads[0].clone();
+    let tid = moved.id.clone();
+
+    // Seed a task and a milestone for the thread before re-seeding snapshot.
+    db.replace_thread_tasks(
+        &tid,
+        &[ThreadTaskItem {
+            id: "task-keep-1".into(),
+            thread_id: tid.clone(),
+            title: "Preserve me across seed_snapshot".into(),
+            status: TaskStepStatus::InProgress,
+            source: TaskSource::User,
+            detail: String::new(),
+            updated_at_ms: 100,
+        }],
+    )
+    .expect("save task");
+    db.replace_thread_milestones(
+        &tid,
+        &[ThreadMilestone {
+            id: "ms-keep-1".into(),
+            thread_id: tid.clone(),
+            title: "Milestone stays intact".into(),
+            status: MilestoneStatus::Active,
+            source: MilestoneSource::User,
+            checkpoint_git_ref: None,
+            reached_at_ms: None,
+        }],
+    )
+    .expect("save milestone");
+
+    // A3.1: upsert_thread must update project_id on conflict.
+    moved.project_id = "proj-second".into();
+    db.upsert_thread(&moved).expect("upsert moved thread");
+    let reloaded = db.load_workspace().expect("load").expect("non-empty");
+    assert_eq!(
+        reloaded
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .project_id,
+        "proj-second"
+    );
+
+    // A3.2: seed_snapshot must NOT cascade-delete tasks or milestones for surviving threads.
+    db.seed_snapshot(&reloaded).expect("re-seed snapshot");
+    let all_tasks = db.load_all_thread_tasks().expect("load tasks");
+    let all_ms = db.load_all_thread_milestones().expect("load milestones");
+    let tasks_after = all_tasks.get(&tid).expect("thread tasks survive");
+    let ms_after = all_ms.get(&tid).expect("thread milestones survive");
+    assert_eq!(tasks_after.len(), 1);
+    assert_eq!(tasks_after[0].id, "task-keep-1");
+    assert_eq!(ms_after.len(), 1);
+    assert_eq!(ms_after[0].id, "ms-keep-1");
+}

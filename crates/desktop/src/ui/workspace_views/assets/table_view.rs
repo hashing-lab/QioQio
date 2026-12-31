@@ -400,6 +400,12 @@ pub(super) fn render_assets_table_view(
                                     let scope_rec = rec.scope;
                                     let del_target = DeleteConfirmTarget::for_asset(rec);
                                     let st_sel = app_state.clone();
+                                    let st_ctx = app_state.clone();
+                                    let rec_ctx = rec.clone();
+                                    let path_ctx = store
+                                        .resolved_asset_dir(rec.scope)
+                                        .as_deref()
+                                        .and_then(|root| rec.resolved_local_path(root));
                                     let st_focus = app_state.clone();
                                     let st_edit = app_state.clone();
                                     let st_del = app_state.clone();
@@ -446,6 +452,18 @@ pub(super) fn render_assets_table_view(
                                                 }
                                                 cx.notify();
                                             });
+                                        })
+                                        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                            cx.stop_propagation();
+                                            super::list_and_cards::open_asset_row_context_menu(
+                                                &st_ctx,
+                                                &rec_ctx,
+                                                path_ctx.clone(),
+                                                ev.position,
+                                                locale,
+                                                window,
+                                                cx,
+                                            );
                                         })
                                         .when(show_checkboxes, |row| {
                                             row.child(super::list_and_cards::render_select_checkbox_pub(

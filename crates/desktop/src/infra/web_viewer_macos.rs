@@ -37,35 +37,39 @@ pub const CONSOLE_BRIDGE_INIT_SCRIPT: &str = r#"(function() {
     }
   }
 
-  var origError = console.error;
-  console.error = function() {
-    try {
-      var parts = [];
-      for (var i = 0; i < arguments.length; i++) {
-        parts.push(formatArg(arguments[i]));
-      }
-      var stack = null;
-      for (var j = 0; j < arguments.length; j++) {
-        if (arguments[j] instanceof Error && arguments[j].stack) {
-          stack = String(arguments[j].stack);
-          break;
+  function wrapConsole(orig, kind, level) {
+    return function() {
+      try {
+        var parts = [];
+        for (var i = 0; i < arguments.length; i++) {
+          parts.push(formatArg(arguments[i]));
         }
+        var stack = null;
+        for (var j = 0; j < arguments.length; j++) {
+          if (arguments[j] instanceof Error && arguments[j].stack) {
+            stack = String(arguments[j].stack);
+            break;
+          }
+        }
+        post({
+          kind: kind,
+          level: level,
+          message: parts.join(' '),
+          source_url: window.location ? String(window.location.href || '') : null,
+          line: null,
+          column: null,
+          stack: stack,
+          timestamp_ms: Date.now()
+        });
+      } catch (_) {}
+      if (typeof orig === 'function') {
+        return orig.apply(console, arguments);
       }
-      post({
-        kind: 'console_error',
-        level: 'error',
-        message: parts.join(' '),
-        source_url: window.location ? String(window.location.href || '') : null,
-        line: null,
-        column: null,
-        stack: stack,
-        timestamp_ms: Date.now()
-      });
-    } catch (_) {}
-    if (typeof origError === 'function') {
-      return origError.apply(console, arguments);
-    }
-  };
+    };
+  }
+  console.error = wrapConsole(console.error, 'console_error', 'error');
+  console.warn = wrapConsole(console.warn, 'console_warn', 'warn');
+  console.log = wrapConsole(console.log, 'console_log', 'log');
 
   window.addEventListener('error', function(event) {
     try {

@@ -150,11 +150,14 @@ impl DesktopStore {
         {
             return cached.snapshot.clone();
         }
-        // Legacy workspace-wide blackboards have no session ownership.
+        // Legacy workspace-wide blackboards have no session ownership (local threads only;
+        // Remote-SSH snapshots are already strictly keyed by `thread_id`).
         let mut bb = self.active_blackboard_snapshot();
-        if bb.store_path.as_deref().is_some_and(|path| {
-            path.parent() != self.active_thread_session_dir().as_deref()
-        }) {
+        if self.active_remote_ssh_target().is_none()
+            && bb.store_path.as_deref().is_some_and(|path| {
+                path.parent() != self.active_thread_session_dir().as_deref()
+            })
+        {
             bb = Default::default();
         }
         let status_frontier = self
@@ -193,11 +196,16 @@ impl DesktopStore {
 
     /// Opens `RightDockTab::Research`, optionally selecting a sub-tab (`Plan` / `Sources` / `Report`).
     pub fn open_research_panel(&mut self, sub_tab: Option<ResearchSubTab>) {
+        self.primary_mode = super::PrimaryMode::Workspace;
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         self.fact_cloud_expanded = false;
+        self.web_expanded = false;
+        self.child_review_expanded = false;
+        self.set_file_preview_expanded(false);
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::Research;
+        self.remember_dock_item(super::right_tabs::DockItem::Tool(RightDockTab::Research));
         if let Some(tab) = sub_tab {
             self.research_ui.sub_tab = tab;
         }
@@ -656,6 +664,18 @@ impl AppState {
         let _ = self.store.record_mid_run_steer_note(&tid, trimmed);
         cx.notify();
         true
+    }
+
+    /// User-initiated probe from Settings: discovers local `qioqiod` or warns if offline, then probes.
+    pub fn probe_research_extension_status_interactive(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_live_gateway_or_warn(
+            "Start qioqiod before probing browser extension status.",
+            "请先启动 qioqiod 后再检测浏览器扩展连接状态。",
+            cx,
+        ) {
+            return;
+        }
+        self.refresh_research_extension_status(cx);
     }
 
     /// Probes `GET /api/v1/research/extension-status` on `qioqiod` without blocking the UI thread.

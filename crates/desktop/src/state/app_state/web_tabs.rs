@@ -566,6 +566,23 @@ impl DesktopStore {
         }
     }
 
+    pub fn set_web_zoom(&mut self, tab_id: &str, zoom: f64) {
+        let clamped = (zoom * 100.0).round().clamp(50.0, 200.0) / 100.0;
+        let is_live = if let Some(tab) = self.web_tabs.get_mut(tab_id) {
+            tab.zoom_factor = clamped;
+            let _ = self.db.upsert_web_tab(tab);
+            tab.lifecycle == WebLifecycleState::Live
+        } else {
+            return;
+        };
+        if is_live {
+            self.send_web_runtime_command(WebViewerCommand::SetZoom {
+                tab_id: tab_id.to_owned(),
+                zoom: clamped,
+            });
+        }
+    }
+
     pub fn send_web_input(&mut self, tab_id: &str, event: WebInputEvent) {
         if self
             .web_tabs
@@ -829,6 +846,7 @@ impl DesktopStore {
     }
 
     pub fn sync_web_viewer_settings(&mut self) {
+        let prev_effective = self.web_runtime.effective_backend_kind();
         self.config.web_viewer.sanitize();
         let max_live = self.config.web_viewer.max_live_pages;
         self.evict_excess_live_web_tabs(max_live, None);
@@ -837,15 +855,35 @@ impl DesktopStore {
             .web_profile_config(self.config.web_viewer.default_incognito);
         profile.profile_dir = self.web_profile_dir();
         self.send_web_runtime_command(WebViewerCommand::Configure { profile });
-    }
-
-    pub fn drain_web_backend_events(&mut self) -> usize {
-        let events = self.web_runtime.drain_events();
-        let count = events.len();
-        for ev in events {
-            self.handle_web_backend_event(ev);
+        let next_effective = self.web_runtime.effective_backend_kind();
+        if prev_effective != next_effective {
+            let live_tabs: Vec<(String, String, bool)> = self
+                .web_tabs
+                .values()
+                .filter(|t| {
+                    t.lifecycle == WebLifecycleState::Live && !t.url.trim().is_empty()
+                })
+                .map(|t| (t.id.clone(), t.url.clone(), t.incognito))
+                .collect();
+            let (width, height, scale_factor) = self.current_viewport_metrics();
+            for (tab_id, url, incognito) in live_tabs {
+                self.web_live_frames.remove(&tab_id);
+                if let Some(tab) = self.web_tabs.get_mut(&tab_id) {
+                    tab.is_loading = true;
+                    tab.load_status = WebLoadStatus::Loading;
+                    tab.active_backend = Some(next_effective);
+                    tab.static_document = None;
+                }
+                self.send_web_runtime_command(WebViewerCommand::Navigate {
+                    tab_id,
+                    url,
+                    incognito,
+                    width,
+                    height,
+                    scale_factor,
+                });
+            }
         }
-        count
     }
 
     pub fn handle_web_backend_event(&mut self, event: WebBackendEvent) {
@@ -1011,9 +1049,20 @@ impl DesktopStore {
                 }
             }
             WebBackendEvent::MissingBrowser { tab_id, guidance } => {
+                let locale = self.active_locale();
+                let localized_guidance = if locale == Locale::ZhCn
+                    && (guidance.trim().is_empty()
+                        || guidance == qioqio_tools::chromium_install_guidance("en-US"))
+                {
+                    qioqio_tools::chromium_install_guidance("zh-CN")
+                } else {
+                    guidance
+                };
                 if let Some(tab) = self.web_tabs.get_mut(&tab_id) {
                     tab.is_loading = false;
-                    tab.load_status = WebLoadStatus::MissingBrowser { guidance };
+                    tab.load_status = WebLoadStatus::MissingBrowser {
+                        guidance: localized_guidance,
+                    };
                 }
             }
         }

@@ -674,24 +674,67 @@ impl AppState {
                 cx.notify();
 
                 let room_tid = thread_id.clone();
+                let room_op_id = self
+                    .store
+                    .local_sessions
+                    .get(&thread_id)
+                    .map(|h| h.turn_id.clone())
+                    .unwrap_or_else(|| format!("room-{thread_id}"));
                 let weak = cx.entity().downgrade();
                 cx.spawn(async move |_, cx| {
                     while let Some(ev) = rx.recv().await {
-                        let (refresh_diff, public_ok_done) = match &ev {
-                            LiveTurnEvent::LocalOutput {
-                                output:
-                                    qioqio_daemon::local_session::LocalSessionOutput::RoomMemberTurnFinished {
-                                        private,
-                                        error,
-                                        ..
-                                    },
-                                ..
-                            } => (true, !*private && error.is_none()),
-                            _ => (false, false),
-                        };
+                        let (refresh_diff, public_ok_done, schedule_updated, live_view_updated, loopback_hint) =
+                            match &ev {
+                                LiveTurnEvent::LocalOutput {
+                                    output:
+                                        qioqio_daemon::local_session::LocalSessionOutput::RoomMemberTurnFinished {
+                                            private,
+                                            error,
+                                            ..
+                                        },
+                                    ..
+                                } => (true, !*private && error.is_none(), false, false, None),
+                                LiveTurnEvent::ScheduleUpdated { .. } => {
+                                    (false, false, true, false, None)
+                                }
+                                LiveTurnEvent::LiveViewUpdated { .. } => {
+                                    (false, false, false, true, None)
+                                }
+                                LiveTurnEvent::MarkdownChunk { chunk, .. } => (
+                                    false,
+                                    false,
+                                    false,
+                                    false,
+                                    crate::state::app_state::live_views::has_loopback_url_hint(chunk)
+                                        .then(|| chunk.clone()),
+                                ),
+                                LiveTurnEvent::ToolUpdate { entry, .. } => {
+                                    let candidate = format!("{}\n{}", entry.summary, entry.detail_output);
+                                    (
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                        crate::state::app_state::live_views::has_loopback_url_hint(
+                                            &candidate,
+                                        )
+                                        .then_some(candidate),
+                                    )
+                                }
+                                _ => (false, false, false, false, None),
+                            };
                         if weak
                             .update(cx, |this, cx| {
                                 this.store.apply_live_turn_event(ev);
+                                if schedule_updated {
+                                    this.refresh_schedules_from_daemon(cx);
+                                }
+                                if live_view_updated {
+                                    this.probe_active_thread_live_views(false, cx);
+                                }
+                                if let Some(text) = loopback_hint {
+                                    this.maybe_auto_open_loopback_web_preview(&room_tid, &text, cx);
+                                }
                                 if refresh_diff {
                                     this.refresh_live_git_diff(cx);
                                 }
@@ -705,6 +748,10 @@ impl AppState {
                             break;
                         }
                     }
+                    let _ = weak.update(cx, |this, cx| {
+                        this.store.finish_local_session(&room_tid, &room_op_id);
+                        cx.notify();
+                    });
                 })
                 .detach();
             }

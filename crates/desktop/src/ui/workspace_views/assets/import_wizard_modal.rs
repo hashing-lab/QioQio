@@ -393,31 +393,59 @@ pub fn render_structured_import_modal(
                                                     .children(wiz.saved_templates.iter().map(|t| {
                                                         let tl = t.clone();
                                                         let st_ld = app_state.clone();
-                                                        action_button(
-                                                            ElementId::Name(
-                                                                format!("assets-imp-tpl-{t}")
-                                                                    .into(),
-                                                            ),
-                                                            t.clone(),
-                                                            if wiz.template_name == *t {
-                                                                ControlTone::Secondary
-                                                            } else {
-                                                                ControlTone::Ghost
-                                                            },
-                                                            ControlSize::Compact,
-                                                            palette,
-                                                        )
-                                                        .on_click(move |_, _, cx| {
-                                                            let name = tl.clone();
-                                                            st_ld.update(cx, |s, cx| {
-                                                                let _ = s
-                                                                    .store
-                                                                    .load_structured_import_template(
-                                                                        &name,
-                                                                    );
-                                                                cx.notify();
-                                                            });
-                                                        })
+                                                        let st_del_tpl = app_state.clone();
+                                                        let tl_del = t.clone();
+                                                        h_flex()
+                                                            .items_center()
+                                                            .gap_0p5()
+                                                            .child(
+                                                                action_button(
+                                                                    ElementId::Name(
+                                                                        format!("assets-imp-tpl-{t}")
+                                                                            .into(),
+                                                                    ),
+                                                                    t.clone(),
+                                                                    if wiz.template_name == *t {
+                                                                        ControlTone::Secondary
+                                                                    } else {
+                                                                        ControlTone::Ghost
+                                                                    },
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    let name = tl.clone();
+                                                                    st_ld.update(cx, |s, cx| {
+                                                                        let _ = s
+                                                                            .store
+                                                                            .load_structured_import_template(
+                                                                                &name,
+                                                                            );
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                icon_button(
+                                                                    ElementId::Name(
+                                                                        format!("assets-imp-tpl-del-{t}")
+                                                                            .into(),
+                                                                    ),
+                                                                    LucideIcon::X,
+                                                                    ControlSize::Compact,
+                                                                    palette,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    let name = tl_del.clone();
+                                                                    st_del_tpl.update(cx, |s, cx| {
+                                                                        s.store
+                                                                            .delete_structured_import_template(
+                                                                                &name,
+                                                                            );
+                                                                        cx.notify();
+                                                                    });
+                                                                }),
+                                                            )
                                                     })),
                                             )
                                             .child(

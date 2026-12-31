@@ -55,42 +55,57 @@ where
 }
 
 pub fn build_app_menus() -> Vec<Menu> {
+    build_app_menus_for_locale(crate::i18n::Locale::EnUs)
+}
+
+pub fn build_app_menus_for_locale(locale: crate::i18n::Locale) -> Vec<Menu> {
+    use crate::i18n::tr;
     vec![
         Menu::new("QioQio").items(vec![
-            MenuItem::action("Settings...", OpenSettings),
+            MenuItem::action(tr(locale, "Settings...", "设置…"), OpenSettings),
             MenuItem::separator(),
-            MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuItem::os_submenu(tr(locale, "Services", "服务"), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("Hide QioQio", HideApp),
-            MenuItem::action("Hide Others", HideOthers),
-            MenuItem::action("Show All", ShowAllApps),
+            MenuItem::action(tr(locale, "Hide QioQio", "隐藏 QioQio"), HideApp),
+            MenuItem::action(tr(locale, "Hide Others", "隐藏其他"), HideOthers),
+            MenuItem::action(tr(locale, "Show All", "全部显示"), ShowAllApps),
             MenuItem::separator(),
-            MenuItem::action("Quit QioQio", QuitApp),
+            MenuItem::action(tr(locale, "Quit QioQio", "退出 QioQio"), QuitApp),
         ]),
-        Menu::new("File").items(vec![
-            MenuItem::action("New Thread", NewThread),
+        Menu::new(tr(locale, "File", "文件")).items(vec![
+            MenuItem::action(tr(locale, "New Thread", "新对话"), NewThread),
             MenuItem::separator(),
-            MenuItem::action("Close Window", CloseWindow),
+            MenuItem::action(tr(locale, "Close Window", "关闭窗口"), CloseWindow),
         ]),
-        Menu::new("Edit").items(vec![
-            MenuItem::os_action("Undo", Undo, OsAction::Undo),
-            MenuItem::os_action("Redo", Redo, OsAction::Redo),
+        Menu::new(tr(locale, "Edit", "编辑")).items(vec![
+            MenuItem::os_action(tr(locale, "Undo", "撤销"), Undo, OsAction::Undo),
+            MenuItem::os_action(tr(locale, "Redo", "重做"), Redo, OsAction::Redo),
             MenuItem::separator(),
-            MenuItem::os_action("Cut", Cut, OsAction::Cut),
-            MenuItem::os_action("Copy", Copy, OsAction::Copy),
-            MenuItem::os_action("Paste", Paste, OsAction::Paste),
-            MenuItem::os_action("Select All", SelectAll, OsAction::SelectAll),
+            MenuItem::os_action(tr(locale, "Cut", "剪切"), Cut, OsAction::Cut),
+            MenuItem::os_action(tr(locale, "Copy", "复制"), Copy, OsAction::Copy),
+            MenuItem::os_action(tr(locale, "Paste", "粘贴"), Paste, OsAction::Paste),
+            MenuItem::os_action(
+                tr(locale, "Select All", "全选"),
+                SelectAll,
+                OsAction::SelectAll,
+            ),
         ]),
-        Menu::new("View").items(vec![
-            MenuItem::action("Command Palette...", ToggleCommandPalette),
+        Menu::new(tr(locale, "View", "视图")).items(vec![
+            MenuItem::action(
+                tr(locale, "Command Palette...", "命令面板…"),
+                ToggleCommandPalette,
+            ),
             MenuItem::separator(),
-            MenuItem::action("Toggle Sidebar", ToggleSidebar),
-            MenuItem::action("Toggle Diff Panel", ToggleDiffPanel),
-            MenuItem::action("Toggle Terminal", ToggleTerminalDrawer),
+            MenuItem::action(tr(locale, "Toggle Sidebar", "切换侧边栏"), ToggleSidebar),
+            MenuItem::action(tr(locale, "Toggle Diff Panel", "切换 Diff 面板"), ToggleDiffPanel),
+            MenuItem::action(
+                tr(locale, "Toggle Terminal", "切换终端"),
+                ToggleTerminalDrawer,
+            ),
         ]),
-        Menu::new("Window").items(vec![
-            MenuItem::action("Minimize", MinimizeWindow),
-            MenuItem::action("Zoom", ZoomWindow),
+        Menu::new(tr(locale, "Window", "窗口")).items(vec![
+            MenuItem::action(tr(locale, "Minimize", "最小化"), MinimizeWindow),
+            MenuItem::action(tr(locale, "Zoom", "缩放"), ZoomWindow),
         ]),
     ]
 }
@@ -154,6 +169,9 @@ fn open_or_activate_main_window(cx: &mut App) {
                     }
                     #[cfg(not(target_os = "macos"))]
                     {
+                        st_close.update(cx, |s, _| {
+                            s.store.flush_all_active_timelines_to_db();
+                        });
                         true
                     }
                 }
@@ -194,6 +212,7 @@ fn handle_activation_command(raw: &str, cx: &mut App) {
 
     if let Some(link) = parse_extension_login_uri(trimmed) {
         app_state.update(cx, |s, cx| {
+            s.store.pending_extension_pair_id = Some(link.pair_id.clone());
             s.store.integrations_tab = IntegrationsTab::Browser;
             s.store
                 .navigate_to_settings_tab(crate::state::SettingsTab::Extensions, 0.0, false);
@@ -398,7 +417,7 @@ pub fn run_desktop_app() {
         cx.on_action(|_: &HideApp, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
         cx.on_action(|_: &ShowAllApps, cx| cx.unhide_other_apps());
-        cx.set_menus(build_app_menus());
+        cx.set_menus(build_app_menus_for_locale(initial_locale));
 
         let app_state = cx.new(|_| AppState::new(store));
         cx.set_global(MainAppStateGlobal(app_state.clone()));

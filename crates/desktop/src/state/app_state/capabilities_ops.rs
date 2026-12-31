@@ -681,6 +681,24 @@ impl AppState {
         match set_skill_enabled(&qhome, wd.as_deref(), scope, &skill_name, enabled) {
             Ok(()) => {
                 self.store.refresh_capabilities_catalog();
+                if scope == CapabilityScope::Global
+                    && let Some(entry) = self
+                        .store
+                        .capabilities_ui
+                        .skills
+                        .iter()
+                        .find(|s| {
+                            s.scope == Some(CapabilityScope::Global)
+                                && (s.name == skill_name || s.slug == skill_name)
+                        })
+                        .cloned()
+                {
+                    if enabled {
+                        self.best_effort_sync_skill_to_qioqiod(entry, cx);
+                    } else {
+                        self.best_effort_delete_skill_from_qioqiod(entry.slug, cx);
+                    }
+                }
             }
             Err(err) => {
                 self.store.push_toast(
@@ -884,6 +902,17 @@ impl AppState {
                     },
                 );
                 self.store.refresh_capabilities_catalog();
+                if entry.scope == Some(CapabilityScope::Global)
+                    && let Some(updated) = self
+                        .store
+                        .capabilities_ui
+                        .skills
+                        .iter()
+                        .find(|s| s.scope == Some(CapabilityScope::Global) && s.slug == entry.slug)
+                        .cloned()
+                {
+                    self.best_effort_sync_skill_to_qioqiod(updated, cx);
+                }
                 self.store.push_toast(
                     ToastLevel::Success,
                     format!("Updated skill ${}", entry.name),
@@ -899,34 +928,6 @@ impl AppState {
             }
         }
         cx.notify();
-    }
-
-    fn best_effort_sync_skill_to_qioqiod(&self, entry: SkillEntry, cx: &mut Context<Self>) {
-        if self.store.http_client.gateway_config().is_none() {
-            return;
-        }
-        let Ok(raw_md) = read_skill_markdown(&entry.path) else {
-            return;
-        };
-        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
-        let weak = cx.entity().downgrade();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        rt.spawn(async move {
-            let _ = client
-                .upsert_qioqio_skill(&entry.slug, &entry.name, &entry.description, &raw_md)
-                .await;
-            let snap = client.fetch_capabilities_snapshot().await;
-            let _ = tx.send(snap);
-        });
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(snap)) = rx.await {
-                let _ = weak.update(cx, |this, cx| {
-                    this.store.live_capabilities = Some(snap);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
     }
 
     // -------------------------------------------------------------------------
@@ -1047,6 +1048,9 @@ impl AppState {
                     && let Some(ref orig) = modal.editing_original_name
                 {
                     let _ = delete_mcp_server(&qhome, wd.as_deref(), orig_scope, orig);
+                    if orig_scope == CapabilityScope::Global {
+                        self.best_effort_delete_mcp_from_qioqiod(orig);
+                    }
                 }
                 self.store.capabilities_ui.mcp_add_modal = None;
                 self.store.mark_mcp_changed_for_active_session();
@@ -1148,6 +1152,9 @@ impl AppState {
             Ok(()) => {
                 self.store.mark_mcp_changed_for_active_session();
                 self.store.refresh_capabilities_catalog();
+                if scope == CapabilityScope::Global {
+                    self.sync_global_mcp_from_disk(&server_name, cx);
+                }
             }
             Err(err) => {
                 self.store.push_toast(
@@ -1255,15 +1262,6 @@ impl AppState {
         let wd = self.store.active_workdir();
         let mut entry = load_existing_mcp_secrets(&qhome, wd.as_deref(), scope, &server_name)
             .unwrap_or_default();
-        if entry.env.is_empty()
-            && entry.headers.is_empty()
-            && let Some(existing) = resolve_runtime_mcp_configs(&qhome, wd.as_deref(), false, None)
-                .into_iter()
-                .find(|s| s.scope == scope && s.record.name == server_name)
-        {
-            entry.env = existing.env;
-            entry.headers = existing.headers;
-        }
         if is_header {
             entry.headers.insert(clean_key.clone(), value);
         } else {
@@ -1272,6 +1270,7 @@ impl AppState {
         match set_mcp_secrets(&qhome, wd.as_deref(), scope, &server_name, entry.clone()) {
             Ok(_) => {
                 // Also record key name in server record so config metadata stays accurate.
+                let mut updated_rec = None;
                 if let Some(item) = self
                     .store
                     .capabilities_ui
@@ -1289,12 +1288,18 @@ impl AppState {
                     } else if !rec.env_keys.contains(&clean_key) {
                         rec.env_keys.push(clean_key.clone());
                     }
-                    let _ = upsert_mcp_server(&qhome, wd.as_deref(), scope, rec, None);
+                    let _ = upsert_mcp_server(&qhome, wd.as_deref(), scope, rec.clone(), None);
+                    updated_rec = Some(rec);
                 }
                 self.store.capabilities_ui.mcp_secret_gen =
                     self.store.capabilities_ui.mcp_secret_gen.wrapping_add(1);
                 self.store.mark_mcp_changed_for_active_session();
                 self.store.refresh_capabilities_catalog();
+                if scope == CapabilityScope::Global
+                    && let Some(rec) = updated_rec
+                {
+                    self.best_effort_sync_mcp_to_qioqiod(rec, entry.env, entry.headers, cx);
+                }
             }
             Err(err) => {
                 self.store.push_toast(
@@ -1318,6 +1323,9 @@ impl AppState {
         let _ = delete_mcp_secrets(&qhome, wd.as_deref(), scope, &server_name);
         self.store.mark_mcp_changed_for_active_session();
         self.store.refresh_capabilities_catalog();
+        if scope == CapabilityScope::Global {
+            self.best_effort_clear_mcp_secrets_in_qioqiod(&server_name, cx);
+        }
         cx.notify();
     }
 
@@ -1351,6 +1359,9 @@ impl AppState {
         match upsert_mcp_server(&qhome, wd.as_deref(), scope, rec, None) {
             Ok(_) => {
                 self.store.refresh_capabilities_catalog();
+                if scope == CapabilityScope::Global {
+                    self.sync_global_mcp_from_disk(&server_name, cx);
+                }
             }
             Err(err) => {
                 self.store.push_toast(
@@ -1545,61 +1556,9 @@ impl AppState {
         })
         .detach();
     }
-
-    fn best_effort_sync_mcp_to_qioqiod(
-        &self,
-        rec: McpServerRecord,
-        env_secrets: BTreeMap<String, String>,
-        header_secrets: BTreeMap<String, String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.store.http_client.gateway_config().is_none() {
-            return;
-        }
-        let id = format!("qioqio-mcp-{}", rec.name);
-        let cmd_or_url = match rec.transport {
-            McpTransportKind::Stdio => rec.command.clone().unwrap_or_default(),
-            McpTransportKind::StreamableHttp | McpTransportKind::Sse => {
-                rec.url.clone().unwrap_or_default()
-            }
-        };
-        let payload = serde_json::json!({
-            "id": id,
-            "name": rec.name,
-            "transport": rec.transport.as_str(),
-            "commandOrUrl": cmd_or_url,
-            "args": rec.args,
-            "envKeys": rec.env_keys,
-            "targetAgents": rec.target_agents,
-            "enabled": !rec.disabled,
-            "note": rec.note,
-        });
-        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
-        let weak = cx.entity().downgrade();
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        rt.spawn(async move {
-            let _ = client.upsert_external_mcp(payload).await;
-            if !env_secrets.is_empty() || !header_secrets.is_empty() {
-                let _ = client
-                    .put_gateway_mcp_secrets(&id, &env_secrets, &header_secrets)
-                    .await;
-            }
-            let snap = client.fetch_capabilities_snapshot().await;
-            let _ = tx.send(snap);
-        });
-        cx.spawn(async move |_, cx| {
-            if let Ok(Ok(snap)) = rx.await {
-                let _ = weak.update(cx, |this, cx| {
-                    this.store.live_capabilities = Some(snap);
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
-    }
 }
 
-fn load_existing_mcp_secrets(
+pub(super) fn load_existing_mcp_secrets(
     qioqio_home: &std::path::Path,
     workspace_root: Option<&std::path::Path>,
     scope: CapabilityScope,

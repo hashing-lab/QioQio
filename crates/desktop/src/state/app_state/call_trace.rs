@@ -537,19 +537,27 @@ impl DesktopStore {
 
     /// Opens the session trace directory in the OS file manager (`open` / `xdg-open` / `explorer`).
     pub fn reveal_call_trace_dir(&mut self) {
-        let Some(dir) = self
-            .trace_inspector
-            .as_ref()
-            .and_then(|s| {
-                s.trace
-                    .trace_file_path
-                    .parent()
-                    .map(std::path::Path::to_path_buf)
-            })
-        else {
+        let Some((thread_id, dir)) = self.trace_inspector.as_ref().and_then(|s| {
+            s.trace
+                .trace_file_path
+                .parent()
+                .map(|p| (s.thread_id.clone(), p.to_path_buf()))
+        }) else {
             return;
         };
         let locale = self.active_locale();
+        if self.remote_ssh_target_for_thread(&thread_id).is_some() {
+            self.push_toast(
+                ToastLevel::Info,
+                tr(
+                    locale,
+                    "Remote SSH trace folder (not on local disk)",
+                    "远端 SSH 轨迹目录（位于远端主机）",
+                ),
+                Some(dir.display().to_string()),
+            );
+            return;
+        }
         let target = if dir.exists() {
             dir.clone()
         } else if let Some(parent) = dir.parent().filter(|p| p.exists()) {

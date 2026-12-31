@@ -11,9 +11,10 @@ use chrono::Utc;
 use serde_json::Value;
 
 use crate::i18n::{Locale, tr};
+use crate::infra::config::DesktopConfig;
 use crate::infra::service::{
-    AgentBackend, find_tool_binary, inspect_local_ca_status, probe_local_acp_backends,
-    qioqio_home_dir,
+    AgentBackend, find_qioqiod_bin, find_tool_binary, inspect_local_ca_status,
+    probe_local_acp_backends, qioqio_home_dir,
 };
 use crate::state::live_turn::{enriched_gui_path, find_qioqio_harness_bin};
 
@@ -172,18 +173,6 @@ impl EnvCheckReport {
     }
 }
 
-fn find_sibling_or_path(bin: &str) -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let sibling = dir.join(bin);
-        if sibling.is_file() {
-            return Some(sibling);
-        }
-    }
-    find_tool_binary(bin)
-}
-
 fn detect_env_api_keys() -> Vec<&'static str> {
     const VARS: &[(&str, &str)] = &[
         ("ANTHROPIC_API_KEY", "Anthropic"),
@@ -255,7 +244,7 @@ pub fn run_env_self_check_blocking(
         }),
     }
 
-    let qioqiod_bin = find_sibling_or_path("qioqiod");
+    let qioqiod_bin = find_qioqiod_bin();
     if gateway_connected {
         let ep = gateway_base_url.unwrap_or_else(|| "127.0.0.1".to_owned());
         items.push(EnvCheckItem {
@@ -300,7 +289,15 @@ pub fn run_env_self_check_blocking(
         .map(|s| s.backend.short_label())
         .collect();
     let env_keys = detect_env_api_keys();
-    let legacy_creds_path = qioqio_home_dir().join("credentials.toml");
+    let primary_creds_path = qioqio_home_dir().join("credentials.toml");
+    let dot_creds_path = DesktopConfig::qioqio_home_dir().join("credentials.toml");
+    let legacy_creds_path = if primary_creds_path.is_file() {
+        primary_creds_path
+    } else if dot_creds_path.is_file() {
+        dot_creds_path
+    } else {
+        primary_creds_path
+    };
     let legacy_creds_exists = legacy_creds_path.is_file();
     let auth_json = harness_bin.as_ref().and_then(probe_harness_auth_status);
     let harness_registered = auth_json
@@ -367,18 +364,18 @@ pub fn run_env_self_check_blocking(
     let acp_specs: &[(AgentBackend, Option<&str>, &str)] = &[
         (
             AgentBackend::AcpClaudeCode,
-            Some("@zed-industries/claude-agent-acp"),
-            "npm install -g @zed-industries/claude-agent-acp",
+            Some("@agentclientprotocol/claude-agent-acp"),
+            AgentBackend::AcpClaudeCode.install_hint(),
         ),
         (
             AgentBackend::AcpCodex,
-            Some("@zed-industries/codex-acp"),
-            "npm install -g @zed-industries/codex-acp",
+            Some("@agentclientprotocol/codex-acp"),
+            AgentBackend::AcpCodex.install_hint(),
         ),
         (
             AgentBackend::AcpPi,
             Some("pi-acp"),
-            "npm install -g pi-acp",
+            AgentBackend::AcpPi.install_hint(),
         ),
         (
             AgentBackend::AcpAntigravity,
@@ -387,13 +384,13 @@ pub fn run_env_self_check_blocking(
         ),
         (
             AgentBackend::AcpZcode,
-            None,
-            "Install official ZCode CLI so `zcode-acp-server` is on PATH",
+            Some("zcode-acp-server"),
+            AgentBackend::AcpZcode.install_hint(),
         ),
         (
             AgentBackend::AcpCodeBuddy,
             Some("@tencent-ai/codebuddy-code"),
-            "npm install -g @tencent-ai/codebuddy-code",
+            AgentBackend::AcpCodeBuddy.install_hint(),
         ),
     ];
 

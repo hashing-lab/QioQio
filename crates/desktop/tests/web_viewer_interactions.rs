@@ -849,8 +849,13 @@ fn overlay_occlusion_hides_viewport_across_palette_modal_context_menu_and_popove
     ui.press(cx, "escape");
     assert!(!occluded(cx), "closing ContextMenu must clear occlusion");
 
-    // 4. FloatingPopover (`cmp-backend-popover` via `FloatingPopoverRegistry`)
-    ui.open_agent_picker(cx);
+    // 4. FloatingPopover (`cmp-backend-popover` or overflow `cmp-more-popover` via `FloatingPopoverRegistry`)
+    if ui.exists(cx, "cmp-backend-btn") {
+        ui.open_agent_picker(cx);
+    } else {
+        ui.click(cx, "cmp-more-btn");
+        ui.assert_visible(cx, "cmp-more-list");
+    }
     assert!(cx.update(|cx| has_open_floating_popover(cx)), "FloatingPopoverRegistry must track open popover");
     assert!(occluded(cx), "FloatingPopover must occlude web viewport");
     ui.press(cx, "escape");

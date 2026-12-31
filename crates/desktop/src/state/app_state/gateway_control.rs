@@ -77,6 +77,7 @@ impl AppState {
         self.store.config.gateway_token_path = token_path;
         let resolved = self.store.config.resolve_gateway_endpoint();
         self.store.http_client.configure_gateway(resolved);
+        self.store.save_config();
         cx.notify();
     }
 
@@ -392,13 +393,9 @@ impl AppState {
     }
 
     /// Runs live routing policy dry-run (`POST /api/rules/dry-run`).
-    pub fn run_gateway_dry_run(&self, host: String, cx: &mut Context<Self>) {
+    pub fn run_gateway_dry_run(&self, host_or_model: String, cx: &mut Context<Self>) {
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
-        let clean_host = if host.trim().is_empty() {
-            "api.anthropic.com".to_owned()
-        } else {
-            host.trim().to_owned()
-        };
+        let clean_host = self.resolve_dry_run_host(&host_or_model);
         let input = qioqio_contract::api::DryRunInput {
             app_stable_key: None,
             host: clean_host,
@@ -433,7 +430,14 @@ impl AppState {
     }
 
     /// Refreshes all live Integrations surfaces (External Agents, Skills/MCP, Browser Extension, Endpoints/Bypass).
-    pub fn refresh_gateway_integrations(&self, cx: &mut Context<Self>) {
+    pub fn refresh_gateway_integrations(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_live_gateway_or_warn(
+            "Start qioqiod first to refresh Gateway integrations.",
+            "请先启动 qioqiod 服务后再刷新网关集成数据。",
+            cx,
+        ) {
+            return;
+        }
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
@@ -480,7 +484,14 @@ impl AppState {
     }
 
     /// Triggers a live Capabilities scan (`POST /api/capabilities/scan`).
-    pub fn scan_gateway_capabilities(&self, cx: &mut Context<Self>) {
+    pub fn scan_gateway_capabilities(&mut self, cx: &mut Context<Self>) {
+        if !self.ensure_live_gateway_or_warn(
+            "Start qioqiod first to scan Gateway capabilities.",
+            "请先启动 qioqiod 服务后再执行网关能力扫描。",
+            cx,
+        ) {
+            return;
+        }
         let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
@@ -526,6 +537,11 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => {
+                            if this.store.pending_extension_pair_id.as_deref()
+                                == Some(pair_id.as_str())
+                            {
+                                this.store.pending_extension_pair_id = None;
+                            }
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {

@@ -895,7 +895,7 @@ impl DesktopStore {
         pending_push
     }
 
-    fn cache_authoritative_schedule(&mut self, task: ScheduledTask) {
+    pub(super) fn cache_authoritative_schedule(&mut self, task: ScheduledTask) {
         if let Some(gateway) = self.http_client.gateway_config() {
             let result = self.db.save_daemon_schedule_cache(gateway.base_url.trim_end_matches('/'), &task, false);
             if let Err(err) = result {

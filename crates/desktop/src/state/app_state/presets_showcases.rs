@@ -73,6 +73,7 @@ impl DesktopStore {
             .map(|t| t.id.clone())
             .unwrap_or_else(|| {
                 let created = self.create_thread(None, Some(title.clone()));
+                let _ = self.db.delete_thread(&created);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == created) {
                     t.id = "dev-showcase-room".to_owned();
                 }
@@ -330,6 +331,11 @@ impl DesktopStore {
             },
         );
 
+        if let Some(thread) = self.threads.iter().find(|t| t.id == tid)
+            && let Some(items) = self.timelines.get(&tid)
+        {
+            let _ = self.db.commit_thread_and_timeline(thread, items);
+        }
         self.primary_mode = PrimaryMode::Workspace;
         self.select_thread(&tid);
         self.keep_dev_panel_open_if_active(keep_dev);
@@ -376,6 +382,7 @@ impl DesktopStore {
             .map(|t| t.id.clone())
             .unwrap_or_else(|| {
                 let created = self.create_thread(None, Some(sched_title.clone()));
+                let _ = self.db.delete_thread(&created);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == created) {
                     t.id = "dev-showcase-schedule-thread".to_owned();
                 }
@@ -556,6 +563,11 @@ impl DesktopStore {
             },
         ];
         self.timelines.insert(tid.clone(), timeline);
+        if let Some(thread) = self.threads.iter().find(|t| t.id == tid)
+            && let Some(items) = self.timelines.get(&tid)
+        {
+            let _ = self.db.commit_thread_and_timeline(thread, items);
+        }
         self.primary_mode = PrimaryMode::Workspace;
         self.select_thread(&tid);
         self.keep_dev_panel_open_if_active(keep_dev);
@@ -970,12 +982,14 @@ impl DesktopStore {
                 existing.archived = false;
             } else {
                 let created = self.create_thread(None, Some(title.to_owned()));
+                let _ = self.db.delete_thread(&created);
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == created) {
                     t.id = id.to_owned();
                     t.status = status;
                     t.diff_added = added;
                     t.diff_removed = removed;
                     t.unread = unread;
+                    let _ = self.db.upsert_thread(t);
                 }
                 if let Some(items) = self.timelines.remove(&created) {
                     self.timelines.insert(id.to_owned(), items);

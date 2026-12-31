@@ -26,6 +26,8 @@ pub(super) fn render_integrations_agents_tab(
         .map(|i| (i.backend, store.acp_probed_model_count(i.backend)))
         .collect();
     let active_backend = store.active_agent_backend;
+    let gw_offline = store.http_client.gateway_config().is_none();
+    let st_start_gw = app_state.clone();
     let st_refresh = app_state.clone();
 
     let st_rescan_acp = app_state.clone();
@@ -292,22 +294,42 @@ pub(super) fn render_integrations_agents_tab(
                                 )),
                         )
                         .child(
-                            action_button(
-                                "int-agents-refresh",
-                                tr(
-                                    int_locale,
-                                    "Refresh",
-                                    "刷新",
+                            h_flex()
+                                .gap_2()
+                                .when(gw_offline, |row| {
+                                    row.child(
+                                        action_button(
+                                            "int-agents-start-gw",
+                                            tr(int_locale, "Start qioqiod", "启动 qioqiod"),
+                                            ControlTone::Primary,
+                                            ControlSize::Default,
+                                            palette,
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            st_start_gw.update(cx, |s, cx| {
+                                                s.start_or_connect_qioqiod(cx);
+                                            });
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    action_button(
+                                        "int-agents-refresh",
+                                        tr(
+                                            int_locale,
+                                            "Refresh",
+                                            "刷新",
+                                        ),
+                                        ControlTone::Secondary,
+                                        ControlSize::Default,
+                                        palette,
+                                    )
+                                    .on_click(move |_, _, cx| {
+                                        st_refresh.update(cx, |s, cx| {
+                                            s.refresh_gateway_integrations(cx);
+                                        });
+                                    }),
                                 ),
-                                ControlTone::Secondary,
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                    st_refresh.update(cx, |s, cx| {
-                                        s.refresh_gateway_integrations(cx);
-                                    });
-                                }),
                         ),
                 )
                 .child(

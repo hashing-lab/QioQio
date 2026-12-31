@@ -58,6 +58,23 @@ pub fn render_skill_add_modal(
             ))
         },
     );
+    let blank_slug_sub_in = blank_slug_input.clone();
+    let st_slug_change = app_state.clone();
+    let _blank_slug_sub = window.use_keyed_state(
+        ElementId::Name(format!("{key_prefix}-slug-sub").into()),
+        cx,
+        move |window, cx| {
+            window.subscribe(
+                &blank_slug_sub_in,
+                cx,
+                move |_, ev: &gpui_kit::component::input::InputEvent, _, cx| {
+                    if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                        st_slug_change.update(cx, |_, cx| cx.notify());
+                    }
+                },
+            )
+        },
+    );
     let blank_desc_input = window.use_keyed_state(
         ElementId::Name(format!("{key_prefix}-desc").into()),
         cx,
@@ -184,8 +201,19 @@ pub fn render_skill_add_modal(
                 return;
             }
             st_scope.update(cx, |s, cx| {
+                let existing_slugs: std::collections::HashSet<String> = s
+                    .store
+                    .capabilities_ui
+                    .skills
+                    .iter()
+                    .filter(|sk| sk.scope == Some(sc))
+                    .map(|sk| sk.slug.clone())
+                    .collect();
                 if let Some(m) = s.store.capabilities_ui.skill_add_modal.as_mut() {
                     m.scope = sc;
+                    for cand in &mut m.candidates {
+                        cand.already_exists = existing_slugs.contains(&cand.slug);
+                    }
                 }
                 cx.notify();
             });

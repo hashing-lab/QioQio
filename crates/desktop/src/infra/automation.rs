@@ -294,7 +294,7 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
         }
         "create_thread" => {
             let select = payload.get("select").and_then(Value::as_bool).unwrap_or(true);
-            let req = RemoteCreateThreadRequest {
+            let mut req = RemoteCreateThreadRequest {
                 project_id: payload.get("project_id").and_then(Value::as_str).map(ToOwned::to_owned),
                 title: payload.get("title").and_then(Value::as_str).map(ToOwned::to_owned),
                 initial_prompt: payload.get("initial_prompt").and_then(Value::as_str).map(ToOwned::to_owned),
@@ -309,6 +309,11 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
                 .get("reasoning_effort")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
+            let deferred_initial_prompt = if reasoning_effort.is_some() {
+                req.initial_prompt.take()
+            } else {
+                None
+            };
             app_state.update(cx, |this, cx| {
                 let (tx, mut rx) = oneshot::channel();
                 this.handle_remote_bridge_command(
@@ -334,6 +339,21 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
                         },
                         cx,
                     );
+                }
+                if let Some(prompt) = deferred_initial_prompt {
+                    let (send_tx, mut send_rx) = oneshot::channel();
+                    this.handle_remote_bridge_command(
+                        DesktopRemoteCommand::SendPrompt {
+                            thread_id: created.id.clone(),
+                            prompt,
+                            chips: Vec::new(),
+                            reply: send_tx,
+                        },
+                        cx,
+                    );
+                    if let Ok(Err(err)) = send_rx.try_recv() {
+                        return json!({"ok": false, "error": err.to_string()});
+                    }
                 }
                 if select {
                     this.store.select_thread(&created.id);

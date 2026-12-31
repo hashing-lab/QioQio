@@ -140,6 +140,7 @@ pub enum HarnessUiDelta {
 pub struct HarnessSessionBridge {
     session_id: SessionId,
     compaction_capability: std::sync::Arc<std::sync::RwLock<SessionCapability>>,
+    active_turn_id: std::sync::Arc<std::sync::RwLock<String>>,
     cmd_tx: mpsc::UnboundedSender<ClientFrame>,
 }
 
@@ -162,6 +163,8 @@ impl HarnessSessionBridge {
         let compaction_capability =
             std::sync::Arc::new(std::sync::RwLock::new(snap.compaction_capability));
         let cap_for_task = std::sync::Arc::clone(&compaction_capability);
+        let active_turn_id = std::sync::Arc::new(std::sync::RwLock::new(turn_id));
+        let turn_id_for_task = std::sync::Arc::clone(&active_turn_id);
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ClientFrame>();
         let (delta_tx, delta_rx) = mpsc::unbounded_channel::<HarnessUiDelta>();
@@ -240,10 +243,14 @@ impl HarnessSessionBridge {
                                         return;
                                     }
                                 }
+                                let current_turn_id = turn_id_for_task
+                                    .read()
+                                    .map(|g| g.clone())
+                                    .unwrap_or_default();
                                 for delta in translate_server_frame_with_baseline(
                                     frame,
                                     &thread_id,
-                                    &turn_id,
+                                    &current_turn_id,
                                     head_seq,
                                 ) {
                                     if delta_tx.send(delta).is_err() {
@@ -284,10 +291,25 @@ impl HarnessSessionBridge {
             Self {
                 session_id,
                 compaction_capability,
+                active_turn_id,
                 cmd_tx,
             },
             delta_rx,
         ))
+    }
+
+    pub fn set_active_turn_id(&self, turn_id: impl Into<String>) {
+        if let Ok(mut g) = self.active_turn_id.write() {
+            *g = turn_id.into();
+        }
+    }
+
+    #[must_use]
+    pub fn active_turn_id(&self) -> String {
+        self.active_turn_id
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn session_id(&self) -> &SessionId {
@@ -520,9 +542,23 @@ pub fn translate_server_frame_with_baseline(
             let is_historical = welcome_head_seq > 0 && seq <= welcome_head_seq;
             match event.payload {
                 EventPayload::ModelResponse {
-                    content, usage, ..
+                    content,
+                    reasoning_content,
+                    tool_calls,
+                    usage,
+                    finish_reason,
+                    ..
                 } => {
                     let mut out = Vec::new();
+                    if let Some(reasoning) = reasoning_content
+                        && !reasoning.is_empty()
+                    {
+                        out.push(HarnessUiDelta::ThinkingChunk {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            chunk: reasoning,
+                        });
+                    }
                     if !content.is_empty() {
                         out.push(HarnessUiDelta::MarkdownChunk {
                             thread_id: thread_id.to_owned(),
@@ -531,13 +567,38 @@ pub fn translate_server_frame_with_baseline(
                             tokens_out: usage.output_tokens,
                         });
                     }
-                    out.push(HarnessUiDelta::TurnComplete {
-                        thread_id: thread_id.to_owned(),
-                        turn_id: turn_id.to_owned(),
-                        tokens_in: usage.input_tokens,
-                        cached_tokens: usage.cached_tokens,
-                        is_historical,
-                    });
+                    for tc in &tool_calls {
+                        let kind = classify_tool_kind(&tc.name);
+                        let target = extract_bridge_tool_target(kind, &tc.arguments);
+                        out.push(HarnessUiDelta::ToolUpdate {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            entry: WorkLogEntry {
+                                id: tc.call_id.as_str().to_owned(),
+                                kind,
+                                title: tc.name.clone(),
+                                target,
+                                status: ToolStatus::Running,
+                                duration_ms: 0,
+                                summary: format!("Running {}...", tc.name),
+                                detail_output: tc.arguments.to_string(),
+                                expanded: false,
+                                diff_stats: None,
+                                delegated_agent: None,
+                            },
+                        });
+                    }
+                    if tool_calls.is_empty()
+                        && !matches!(finish_reason, qioqio_core::FinishReason::ToolCalls)
+                    {
+                        out.push(HarnessUiDelta::TurnComplete {
+                            thread_id: thread_id.to_owned(),
+                            turn_id: turn_id.to_owned(),
+                            tokens_in: usage.input_tokens,
+                            cached_tokens: usage.cached_tokens,
+                            is_historical,
+                        });
+                    }
                     out
                 }
                 EventPayload::ExternalAgentOutput {

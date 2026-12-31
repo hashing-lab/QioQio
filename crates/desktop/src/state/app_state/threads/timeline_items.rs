@@ -721,6 +721,11 @@ impl DesktopStore {
             }
             let _ = self.db.replace_thread_timeline(&tid, items);
         }
+        if card_id.starts_with("hitl-")
+            && let Some(bridge) = &self.active_harness_bridge
+        {
+            let _ = bridge.resolve_hitl(card_id, approve, None);
+        }
         if approve {
             self.set_active_thread_work_mode_only(WorkMode::Act);
             self.set_active_status(SessionStatus::Completed);
@@ -751,6 +756,9 @@ impl DesktopStore {
         forked.archived = false;
         forked.archived_at_ms = 0;
         forked.unread = false;
+        forked.synced_event_head_id = None;
+        forked.pending_compaction_request_id = None;
+        forked.resume_pending = false;
         forked.updated_at = local_hhmm_now();
         let now_ms = Utc::now().timestamp_millis();
         forked.created_at_ms = now_ms;

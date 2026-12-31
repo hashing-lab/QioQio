@@ -131,11 +131,7 @@ impl AppState {
     /// Toggles staging for a diff file: executes real `git add` / `git reset` on local repos
     /// and refreshes the live Git snapshot; falls back to in-memory toggle for demo presets.
     pub fn toggle_diff_file_staged_live(&mut self, file_id: String, cx: &mut Context<Self>) {
-        let maybe_real = self
-            .store
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path))
-            .filter(|d| detect_git_branch(d).is_some());
+        let maybe_real = self.store.active_git_action_workdir();
         let maybe_file = self
             .store
             .active_diffs()
@@ -204,14 +200,11 @@ impl AppState {
             cx.notify();
             return;
         }
-        let maybe_real = self
-            .store
-            .active_project()
-            .and_then(|p| resolve_existing_dir(&p.root_path))
-            .filter(|d| detect_git_branch(d).is_some());
+        let maybe_real = self.store.active_git_action_workdir();
 
         let Some(dir) = maybe_real else {
             self.store.git_modal_open = false;
+            self.store.pending_clear_git_commit_input = true;
             self.store.push_toast(
                 ToastLevel::Success,
                 tr(locale, "Committed (demo preset)", "已提交（演示预设）"),
@@ -236,6 +229,7 @@ impl AppState {
                     match result {
                         Ok(sha) => {
                             this.store.git_modal_open = false;
+                            this.store.pending_clear_git_commit_input = true;
                             this.store.push_toast(
                                 ToastLevel::Success,
                                 match loc {

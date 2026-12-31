@@ -242,6 +242,7 @@ pub(super) fn with_shell_actions(
             this.app_state.update(cx, |s, cx| {
                 s.store.toggle_right_dock(RightDockTab::Diff);
                 if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::Diff {
+                    s.store.primary_mode = PrimaryMode::Workspace;
                     s.refresh_live_git_diff(cx);
                 }
                 cx.notify();
@@ -257,6 +258,7 @@ pub(super) fn with_shell_actions(
             this.app_state.update(cx, |s, cx| {
                 s.store.toggle_terminal_drawer();
                 if s.store.terminal_open {
+                    s.store.primary_mode = PrimaryMode::Workspace;
                     s.ensure_active_terminal_pty(cx);
                 }
                 cx.notify();
@@ -266,6 +268,10 @@ pub(super) fn with_shell_actions(
             this.app_state.update(cx, |s, cx| {
                 s.store.dev_mock_mode = true;
                 s.store.toggle_right_dock(RightDockTab::DevPanel);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::DevPanel {
+                    s.store.primary_mode = PrimaryMode::Workspace;
+                    s.store.refresh_db_stats();
+                }
                 cx.notify();
             });
         }))
@@ -617,6 +623,8 @@ pub(super) fn with_shell_actions(
                 s.store.speech_popover_open = false;
                 s.store.add_provider_open = false;
                 s.store.editing_provider_id = None;
+                s.store.add_provider_error = None;
+                s.store.provider_modal_test_result = None;
                 s.store.credential_scan_modal_open = false;
                 s.store.delete_confirm_modal = None;
                 s.store.assets.pending_large_import = None;
@@ -937,9 +945,31 @@ pub(super) fn with_shell_actions(
                 }
             }
         }))
-        .on_action(|_: &CloseWindow, window, _| {
-            window.remove_window();
-        })
+        .on_action(cx.listener(|this, _: &CloseWindow, window, cx| {
+            let behavior = this.app_state.read(cx).store.config.close_behavior;
+            match behavior {
+                crate::infra::config::WindowCloseBehavior::HideToBackground => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        cx.hide();
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        this.app_state.update(cx, |s, _| {
+                            s.store.flush_all_active_timelines_to_db();
+                        });
+                        window.remove_window();
+                    }
+                }
+                crate::infra::config::WindowCloseBehavior::Quit => {
+                    this.app_state.update(cx, |s, _| {
+                        s.store.flush_all_active_timelines_to_db();
+                    });
+                    window.remove_window();
+                    cx.quit();
+                }
+            }
+        }))
         .on_action(|_: &MinimizeWindow, window, _| {
             window.minimize_window();
         })

@@ -150,60 +150,74 @@ impl AppState {
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             while let Some(msg) = rx.recv().await {
-                let alive = weak.update(cx, |this, cx| match msg {
-                    DownloadMsg::Progress(progress) => {
-                        if this.store.speech_download_cancel.is_some() {
+                let alive = weak.update(cx, |this, cx| {
+                    let is_current_download = this
+                        .store
+                        .speech_download_cancel
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cancel));
+                    if !is_current_download {
+                        return;
+                    }
+                    match msg {
+                        DownloadMsg::Progress(progress) => {
                             this.store.speech_download = Some(progress);
                             cx.notify();
                         }
-                    }
-                    DownloadMsg::Done(Ok(())) => {
-                        this.store.speech_download_cancel = None;
-                        this.store.speech_download = None;
-                        this.store.config.speech.model = model;
-                        this.store.speech_recognizer.invalidate_cache();
-                        this.store.speech_model_revision =
-                            this.store.speech_model_revision.wrapping_add(1);
-                        this.store.sync_speech_settings();
-                        this.store.speech_popover_open = false;
-                        this.store.push_toast(
-                            ToastLevel::Success,
-                            match locale {
-                                Locale::EnUs => {
-                                    format!("{} ready — click the mic to speak", model.short_badge())
-                                }
-                                Locale::ZhCn => {
-                                    format!("{} 已就绪，点击麦克风即可开始说话", model.short_badge())
-                                }
-                            },
-                            None,
-                        );
-                        cx.notify();
-                    }
-                    DownloadMsg::Done(Err(err)) => {
-                        let was_cancelled = cancel.load(Ordering::Relaxed);
-                        this.store.speech_download_cancel = None;
-                        if was_cancelled {
+                        DownloadMsg::Done(Ok(())) => {
+                            this.store.speech_download_cancel = None;
                             this.store.speech_download = None;
-                        } else {
-                            this.store.speech_download = Some(SpeechDownloadProgress {
-                                model,
-                                bytes_downloaded: 0,
-                                total_bytes: None,
-                                phase: SpeechDownloadPhase::Failed,
-                                error: Some(err.clone()),
-                            });
+                            this.store.config.speech.model = model;
+                            this.store.speech_recognizer.invalidate_cache();
+                            this.store.speech_model_revision =
+                                this.store.speech_model_revision.wrapping_add(1);
+                            this.store.sync_speech_settings();
+                            this.store.speech_popover_open = false;
                             this.store.push_toast(
-                                ToastLevel::Error,
-                                tr(
-                                    locale,
-                                    "Speech model download failed",
-                                    "语音模型下载失败",
-                                ),
-                                Some(err),
+                                ToastLevel::Success,
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!(
+                                            "{} ready — click the mic to speak",
+                                            model.short_badge()
+                                        )
+                                    }
+                                    Locale::ZhCn => {
+                                        format!(
+                                            "{} 已就绪，点击麦克风即可开始说话",
+                                            model.short_badge()
+                                        )
+                                    }
+                                },
+                                None,
                             );
+                            cx.notify();
                         }
-                        cx.notify();
+                        DownloadMsg::Done(Err(err)) => {
+                            let was_cancelled = cancel.load(Ordering::Relaxed);
+                            this.store.speech_download_cancel = None;
+                            if was_cancelled {
+                                this.store.speech_download = None;
+                            } else {
+                                this.store.speech_download = Some(SpeechDownloadProgress {
+                                    model,
+                                    bytes_downloaded: 0,
+                                    total_bytes: None,
+                                    phase: SpeechDownloadPhase::Failed,
+                                    error: Some(err.clone()),
+                                });
+                                this.store.push_toast(
+                                    ToastLevel::Error,
+                                    tr(
+                                        locale,
+                                        "Speech model download failed",
+                                        "语音模型下载失败",
+                                    ),
+                                    Some(err),
+                                );
+                            }
+                            cx.notify();
+                        }
                     }
                 });
                 if alive.is_err() {

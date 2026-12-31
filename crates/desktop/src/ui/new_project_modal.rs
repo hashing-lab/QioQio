@@ -51,6 +51,53 @@ pub fn render_new_project_modal(
         })
         .detach();
     });
+    let name_for_enter = name_input.clone();
+    let st_enter = app_state.clone();
+    let was_open_enter = was_open.clone();
+    let _enter_sub = window.use_keyed_state("new-proj-name-enter-sub", cx, move |window, cx| {
+        window.subscribe(
+            &name_for_enter,
+            cx,
+            move |inp, ev: &gpui_kit::component::input::InputEvent, _, cx| {
+                match ev {
+                    gpui_kit::component::input::InputEvent::Change => {
+                        st_enter.update(cx, |_, cx| cx.notify());
+                    }
+                    gpui_kit::component::input::InputEvent::PressEnter { .. } => {
+                        let typed_name = inp.read(cx).value().to_string();
+                        let (folder, rhost) = {
+                            let m = &st_enter.read(cx).store.new_project_modal;
+                            (m.source_folder.clone(), m.remote_host.clone())
+                        };
+                        if typed_name.trim().is_empty() && folder.is_none() {
+                            return;
+                        }
+                        let mut created = false;
+                        st_enter.update(cx, |s, cx| {
+                            match s.store.create_project_from_modal(
+                                &typed_name,
+                                folder.as_deref(),
+                                rhost.as_deref(),
+                            ) {
+                                Ok(_) => {
+                                    created = true;
+                                    s.refresh_live_git_diff(cx);
+                                }
+                                Err(err) => {
+                                    s.store.new_project_modal.error = Some(err);
+                                }
+                            }
+                            cx.notify();
+                        });
+                        if created {
+                            was_open_enter.update(cx, |v, _| *v = false);
+                        }
+                    }
+                    _ => {}
+                }
+            },
+        )
+    });
     if !*was_open.read(cx) {
         name_input.update(cx, |i, cx| {
             i.set_value("", window, cx);

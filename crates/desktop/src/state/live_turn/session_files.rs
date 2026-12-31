@@ -241,25 +241,22 @@ pub struct BlackboardEntrySummary {
     pub preview: String,
 }
 
-/// Reads real blackboard entries from `<session_dir>/blackboard.jsonl` or `<workdir>/.qioqio/blackboard.jsonl`.
+/// Reads real blackboard entries from `<session_dir>/blackboard.{sqlite,jsonl}` or
+/// `<workdir>/.qioqio/blackboard.{sqlite,jsonl}` (matching `resolve_existing_blackboard_store`).
 #[must_use]
 pub fn load_workspace_blackboard_entries(
     workdir: Option<&Path>,
     session_dir: Option<&Path>,
 ) -> Vec<BlackboardEntrySummary> {
-    let mut candidates = Vec::new();
-    if let Some(sd) = session_dir {
-        candidates.push(sd.join("blackboard.jsonl"));
-    }
-    if let Some(wd) = workdir {
-        candidates.push(wd.join(".qioqio").join("blackboard.jsonl"));
-        candidates.push(wd.join(".qioqio").join("blackboard").join("entries.jsonl"));
-    }
-    let Some(raw) = candidates
-        .into_iter()
-        .find(|p| p.is_file())
-        .and_then(|p| std::fs::read_to_string(p).ok())
+    let Some((backend, path)) =
+        crate::state::blackboard::resolve_existing_blackboard_store(workdir, session_dir)
     else {
+        return Vec::new();
+    };
+    if backend == crate::state::blackboard::BlackboardBackendKind::SqliteWal {
+        return load_sqlite_blackboard_summaries(&path);
+    }
+    let Some(raw) = std::fs::read_to_string(&path).ok() else {
         return Vec::new();
     };
     let mut by_key: std::collections::BTreeMap<String, BlackboardEntrySummary> =
@@ -319,6 +316,67 @@ pub fn load_workspace_blackboard_entries(
         );
     }
     by_key.into_values().collect()
+}
+
+fn load_sqlite_blackboard_summaries(path: &Path) -> Vec<BlackboardEntrySummary> {
+    let Ok(conn) = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(150));
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT key, layer, kind, value_json, author FROM bb_entries ORDER BY layer_rank ASC, updated_at_micros DESC, key ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+            row.get::<_, String>(3)?,
+            row.get::<_, String>(4)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows.flatten() {
+        let (key, layer, kind_str, value_json, author) = row;
+        if key.trim().is_empty() {
+            continue;
+        }
+        let kind = serde_json::from_str::<qioqio_core::BlackboardEntryKind>(&kind_str)
+            .or_else(|_| {
+                serde_json::from_value::<qioqio_core::BlackboardEntryKind>(Value::String(
+                    kind_str.clone(),
+                ))
+            })
+            .ok();
+        let content_raw = match serde_json::from_str::<Value>(&value_json) {
+            Ok(Value::String(s)) => s,
+            Ok(other) => other.to_string(),
+            Err(_) => value_json,
+        };
+        out.push(BlackboardEntrySummary {
+            key,
+            owner: if author.trim().is_empty() {
+                "shared".to_owned()
+            } else {
+                author
+            },
+            status: if layer.trim().is_empty() {
+                "active".to_owned()
+            } else {
+                layer
+            },
+            kind,
+            preview: truncate_preview(&content_raw, 80),
+        });
+    }
+    out
 }
 
 /// Snapshot parsed from `qioqio-harness doctor --json`.

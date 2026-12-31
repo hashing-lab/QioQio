@@ -19,13 +19,6 @@ pub const DAEMON_LAUNCHD_LABEL: &str = "com.qioqio.daemon";
 
 static LOCAL_RECOVERY_MUTEX: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CloseBehavior {
-    #[default]
-    Hide,
-    Quit,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonRestartResult {
@@ -1002,7 +995,7 @@ pub fn find_tool_binary(bin: &str) -> Option<PathBuf> {
     None
 }
 
-/// Probes local availability of QioQio Native and all 5 ACP coding agent backends.
+/// Probes local availability of QioQio Native and all ACP coding agent backends.
 #[must_use]
 pub fn probe_local_acp_backends() -> Vec<AcpBackendStatus> {
     let has_npx = find_tool_binary("npx").is_some();
@@ -1279,10 +1272,14 @@ mod tests {
             AgentBackend::from_alias("zcode-acp-server"),
             Some(AgentBackend::AcpZcode)
         );
+        assert_eq!(
+            AgentBackend::from_alias("codebuddy"),
+            Some(AgentBackend::AcpCodeBuddy)
+        );
         assert_eq!(AgentBackend::from_alias("pi-acp"), Some(AgentBackend::AcpPi));
         assert_eq!(AgentBackend::AcpAntigravity.command_summary(), "agy acp");
         assert_eq!(AgentBackend::AcpZcode.primary_binary(), "zcode-acp-server");
-        assert_eq!(probe_local_acp_backends().len(), 6);
+        assert_eq!(probe_local_acp_backends().len(), AgentBackend::ALL.len());
     }
 
     #[test]

@@ -624,7 +624,7 @@ pub const MODULE_OPTIONS: &[ModuleOptionSpec] = &[
     },
 ];
 
-/// Authoritative catalog of all 13 hot-pluggable Harness modules (`M01`–`M13`).
+/// Authoritative catalog of all 18 hot-pluggable Harness modules (`M01`–`M18`).
 /// Kept in 1:1 parity with `qioqio_profiles::KNOWN_PLUGIN_IDS` (verified by unit tests).
 pub const HOT_PLUG_MODULES: &[ModuleSpec] = &[
     ModuleSpec {

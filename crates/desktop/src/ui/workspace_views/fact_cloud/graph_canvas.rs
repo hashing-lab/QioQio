@@ -116,8 +116,16 @@ pub(super) fn render_relation_graph_canvas(
     };
 
     let all_edges = &snap.edges;
+    let vault_edges: Vec<&RelationEdge> = all_edges
+        .iter()
+        .filter(|e| {
+            fc.selected_vault
+                .as_deref()
+                .is_none_or(|v| e.vault == v)
+        })
+        .collect();
     let rel_filter = fc.graph_relation_filter.clone();
-    let mut rel_kinds: Vec<String> = all_edges
+    let mut rel_kinds: Vec<String> = vault_edges
         .iter()
         .map(|e| e.relation_kind.as_str().to_owned())
         .collect::<BTreeSet<_>>()
@@ -125,14 +133,9 @@ pub(super) fn render_relation_graph_canvas(
         .collect();
     rel_kinds.sort();
 
-    let visible_edges: Vec<RelationEdge> = all_edges
+    let visible_edges: Vec<RelationEdge> = vault_edges
         .iter()
         .filter(|e| {
-            if let Some(v) = fc.selected_vault.as_deref()
-                && e.vault != v
-            {
-                return false;
-            }
             if let Some(rf) = rel_filter.as_deref()
                 && e.relation_kind.as_str() != rf
             {
@@ -140,7 +143,7 @@ pub(super) fn render_relation_graph_canvas(
             }
             true
         })
-        .cloned()
+        .map(|e| (*e).clone())
         .collect();
 
     let pan = fc.graph_pan;
@@ -276,7 +279,7 @@ pub(super) fn render_relation_graph_canvas(
                                 format!(
                                     "{} ({})",
                                     tr(locale, "All edges", "全部关系"),
-                                    all_edges.len()
+                                    vault_edges.len()
                                 ),
                                 ControlTone::Ghost,
                                 ControlSize::Compact,

@@ -991,6 +991,7 @@ impl AppState {
             if self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
                 && let Some(bridge) = self.store.active_harness_bridge.clone()
             {
+                bridge.set_active_turn_id(turn_id.clone());
                 if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
                     self.finish_tracked_schedule_turn(
                         &thread_id,

@@ -418,7 +418,6 @@ fn build_asset_context_menu(
 
 fn build_assets_batch_context_menu(
     app_state: &Entity<AppState>,
-    scope: AssetScope,
     records: &[AssetRecord],
     locale: Locale,
 ) -> ContextMenuBuilder {
@@ -445,16 +444,20 @@ fn build_assets_batch_context_menu(
         },
     );
 
-    let next_scope = match scope {
+    let same_scope = records
+        .first()
+        .map(|f| f.scope)
+        .filter(|&sc| records.iter().all(|r| r.scope == sc));
+    let next_scope = same_scope.and_then(|sc| match sc {
         AssetScope::Session => Some(AssetScope::Project),
         AssetScope::Project => Some(AssetScope::Global),
         AssetScope::Global => None,
-    };
+    });
     let promotable_count = records
         .iter()
         .filter(|r| r.sensitivity != Sensitivity::Secret)
         .count();
-    if let Some(target_scope) = next_scope
+    if let (Some(source_scope), Some(target_scope)) = (same_scope, next_scope)
         && promotable_count > 0
     {
         let ids_promote = ids.clone();
@@ -475,7 +478,7 @@ fn build_assets_batch_context_menu(
             move |_, cx| {
                 let ids = ids_promote.clone();
                 st_promote.update(cx, |s, cx| {
-                    let _ = s.store.promote_assets_batch(scope, &ids, target_scope);
+                    let _ = s.store.promote_assets_batch(source_scope, &ids, target_scope);
                     cx.notify();
                 });
             },
@@ -519,6 +522,29 @@ fn build_assets_batch_context_menu(
             });
         },
     )
+}
+
+pub(super) fn open_asset_row_context_menu(
+    app_state: &Entity<AppState>,
+    rec: &AssetRecord,
+    local_path: Option<PathBuf>,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let menu = {
+        let store = &app_state.read(cx).store;
+        if store.is_asset_multi_select_active()
+            && store.assets.selected_asset_ids.contains(&rec.id)
+        {
+            let targets = store.selected_visible_assets();
+            build_assets_batch_context_menu(app_state, &targets, locale)
+        } else {
+            build_asset_context_menu(app_state, rec, local_path, locale)
+        }
+    };
+    open_context_menu(app_state, position, menu, window, cx);
 }
 
 pub(super) fn render_select_checkbox_pub(
@@ -774,18 +800,15 @@ fn render_asset_card(
         })
         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
-            let menu = {
-                let store = &st_ctx.read(cx).store;
-                if store.is_asset_multi_select_active()
-                    && store.assets.selected_asset_ids.contains(&rec_ctx.id)
-                {
-                    let targets = store.selected_visible_assets();
-                    build_assets_batch_context_menu(&st_ctx, store.assets.scope, &targets, locale)
-                } else {
-                    build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale)
-                }
-            };
-            open_context_menu(&st_ctx, ev.position, menu, window, cx);
+            open_asset_row_context_menu(
+                &st_ctx,
+                &rec_ctx,
+                path_ctx.clone(),
+                ev.position,
+                locale,
+                window,
+                cx,
+            );
         })
         // Visual 16:10 Cover Image for Image assets
         .when(is_cover_image, |col| {
@@ -1046,18 +1069,15 @@ fn render_asset_list_row(
         })
         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
             cx.stop_propagation();
-            let menu = {
-                let store = &st_ctx.read(cx).store;
-                if store.is_asset_multi_select_active()
-                    && store.assets.selected_asset_ids.contains(&rec_ctx.id)
-                {
-                    let targets = store.selected_visible_assets();
-                    build_assets_batch_context_menu(&st_ctx, store.assets.scope, &targets, locale)
-                } else {
-                    build_asset_context_menu(&st_ctx, &rec_ctx, path_ctx.clone(), locale)
-                }
-            };
-            open_context_menu(&st_ctx, ev.position, menu, window, cx);
+            open_asset_row_context_menu(
+                &st_ctx,
+                &rec_ctx,
+                path_ctx.clone(),
+                ev.position,
+                locale,
+                window,
+                cx,
+            );
         })
         .when(show_checkbox, |row| {
             row.child(render_asset_select_checkbox(

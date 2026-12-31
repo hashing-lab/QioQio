@@ -307,24 +307,16 @@ impl DesktopStore {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
-            for item in items {
+            for item in items.iter_mut() {
                 if let TimelineItem::ErrorBanner { id, dismissed, .. } = item
                     && id == banner_id
                 {
                     *dismissed = true;
                 }
             }
+            let _ = self.db.replace_thread_timeline(&tid, items);
         }
         self.set_active_status(SessionStatus::Idle);
-    }
-
-    pub fn restore_checkpoint(&mut self, turn_index: usize, git_ref: &str) {
-        self.diff_scope = DiffScope::Checkpoint(turn_index);
-        self.push_toast(
-            ToastLevel::Info,
-            format!("Restored checkpoint #{turn_index}"),
-            Some(format!("Mock worktree reset to {git_ref}")),
-        );
     }
 
     pub fn toggle_diff_file_staged(&mut self, file_id: &str) {

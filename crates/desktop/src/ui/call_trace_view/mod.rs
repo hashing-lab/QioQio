@@ -353,7 +353,10 @@ fn call_trace_json_dispatch(app_state: &Entity<AppState>) -> JsonViewerDispatch 
                 }
                 JsonViewerAction::ToggleString(k) => s.store.toggle_call_trace_json_string(k),
                 JsonViewerAction::ToggleSmartRaw(cid) => s.store.toggle_call_trace_smart_raw(cid),
-                JsonViewerAction::NotifyCopied { .. } => {}
+                JsonViewerAction::NotifyCopied { title, detail } => {
+                    s.store
+                        .push_toast(crate::domain::ToastLevel::Info, title, detail);
+                }
             }
             cx.notify();
         });

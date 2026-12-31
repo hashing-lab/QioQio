@@ -134,7 +134,7 @@ impl AppState {
                 approve,
                 reply,
             } => {
-                let res = self.execute_remote_resolve_plan(&thread_id, &card_id, approve);
+                let res = self.execute_remote_resolve_plan(&thread_id, &card_id, approve, cx);
                 let _ = reply.send(res);
             }
             DesktopRemoteCommand::RewindThread {
@@ -211,16 +211,14 @@ impl AppState {
                 let _ = reply.send(res);
             }
             DesktopRemoteCommand::UpsertSchedule { schedule, reply } => {
-                let res = self.execute_remote_upsert_schedule(schedule, cx);
-                let _ = reply.send(res);
+                self.execute_remote_upsert_schedule(schedule, reply, cx);
             }
             DesktopRemoteCommand::ScheduleAction {
                 schedule_id,
                 action,
                 reply,
             } => {
-                let res = self.execute_remote_schedule_action(&schedule_id, action, cx);
-                let _ = reply.send(res);
+                self.execute_remote_schedule_action(&schedule_id, action, reply, cx);
             }
             DesktopRemoteCommand::ToggleModule {
                 module_id,
@@ -420,18 +418,22 @@ impl AppState {
             RemoteApprovalDecision::AllowSession => ApprovalDecision::AllowSession,
             RemoteApprovalDecision::Deny => ApprovalDecision::Deny,
         };
-        if card_id.starts_with("local-hitl-") {
+        if self.store.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
             self.store.resolve_local_approval(card_id, mapped);
             return Ok(());
         }
         if let Some(items) = self.store.timelines.get_mut(thread_id) {
-            for item in items {
+            for item in items.iter_mut() {
                 if let TimelineItem::ApprovalCard { id, resolution, .. } = item
                     && id == card_id
                 {
                     *resolution = Some(mapped);
                 }
             }
+            let _ = self.store.db.replace_thread_timeline(thread_id, items);
         }
         if self.store.active_thread_id.as_deref() == Some(thread_id)
             && let Some(bridge) = &self.store.active_harness_bridge
@@ -479,19 +481,51 @@ impl AppState {
                 }
             }
         }
-        if card_id.starts_with("local-hitl-") {
+        if self.store.local_approvals.contains_key(card_id)
+            || card_id.starts_with("local-hitl-")
+            || card_id.starts_with("room-hitl-")
+        {
             self.store
                 .submit_local_answer(card_id, Some(custom_note.as_str()));
             return Ok(());
         }
+        let mut daemon_answer: Option<String> = None;
         if let Some(items) = self.store.timelines.get_mut(thread_id) {
             for item in items.iter_mut() {
-                if let TimelineItem::AskUserCard { id, submitted, .. } = item
+                if let TimelineItem::AskUserCard {
+                    id,
+                    options,
+                    selected_ids: cur_sel,
+                    custom_note: cur_note,
+                    submitted,
+                    ..
+                } = item
                     && id == card_id
                 {
+                    let selected_labels: Vec<String> = options
+                        .iter()
+                        .filter(|opt| cur_sel.iter().any(|sel| sel == &opt.id))
+                        .map(|opt| opt.label.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    daemon_answer = match (selected_labels.is_empty(), cur_note.trim().is_empty()) {
+                        (false, false) => {
+                            Some(format!("{} — {}", selected_labels.join(", "), cur_note.trim()))
+                        }
+                        (false, true) => Some(selected_labels.join(", ")),
+                        (true, false) => Some(cur_note.trim().to_owned()),
+                        (true, true) => None,
+                    };
                     *submitted = true;
                 }
             }
+            let _ = self.store.db.replace_thread_timeline(thread_id, items);
+        }
+        if card_id.starts_with("hitl-")
+            && self.store.active_thread_id.as_deref() == Some(thread_id)
+            && let Some(bridge) = &self.store.active_harness_bridge
+        {
+            let _ = bridge.resolve_hitl(card_id, true, daemon_answer);
         }
         self.set_thread_status_by_id(thread_id, SessionStatus::Completed);
         Ok(())
@@ -871,7 +905,29 @@ impl AppState {
         thread_id: &str,
         card_id: &str,
         approve: bool,
+        cx: &mut Context<Self>,
     ) -> DaemonResult<()> {
+        let Some(items) = self.store.timelines.get(thread_id) else {
+            return Err(DaemonError::InvalidTarget(format!(
+                "thread '{thread_id}' not found"
+            )));
+        };
+        let is_schedule_proposal = items.iter().any(|item| {
+            matches!(item, TimelineItem::ScheduleProposalCard { id, .. } if id == card_id)
+        });
+        if is_schedule_proposal {
+            if approve {
+                self.confirm_schedule_proposal_for_thread_live(
+                    thread_id.to_owned(),
+                    card_id.to_owned(),
+                    cx,
+                );
+            } else {
+                self.store
+                    .cancel_schedule_proposal_for_thread(thread_id, card_id);
+            }
+            return Ok(());
+        }
         let Some(items) = self.store.timelines.get_mut(thread_id) else {
             return Err(DaemonError::InvalidTarget(format!(
                 "thread '{thread_id}' not found"
@@ -899,6 +955,13 @@ impl AppState {
             return Err(DaemonError::InvalidTarget(format!(
                 "plan card '{card_id}' not found in thread '{thread_id}'"
             )));
+        }
+        let _ = self.store.db.replace_thread_timeline(thread_id, items);
+        if card_id.starts_with("hitl-")
+            && self.store.active_thread_id.as_deref() == Some(thread_id)
+            && let Some(bridge) = &self.store.active_harness_bridge
+        {
+            let _ = bridge.resolve_hitl(card_id, approve, None);
         }
         if approve {
             self.set_thread_work_mode_by_id(thread_id, WorkMode::Act);

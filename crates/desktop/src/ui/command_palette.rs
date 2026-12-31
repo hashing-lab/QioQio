@@ -831,6 +831,9 @@ fn execute_quick_search_action(
                 s.store.close_quick_search();
                 s.store.primary_mode = PrimaryMode::Workspace;
                 s.store.toggle_right_dock(RightDockTab::FactCloud);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::FactCloud {
+                    s.refresh_fact_cloud_live(cx);
+                }
                 cx.notify();
             });
         }
@@ -901,6 +904,9 @@ fn execute_quick_search_action(
                 s.store.close_quick_search();
                 s.store.primary_mode = PrimaryMode::Workspace;
                 s.store.toggle_right_dock(RightDockTab::Blackboard);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::Blackboard {
+                    s.refresh_local_blackboard(cx);
+                }
                 cx.notify();
             });
         }
@@ -909,6 +915,9 @@ fn execute_quick_search_action(
                 s.store.close_quick_search();
                 s.store.primary_mode = PrimaryMode::Workspace;
                 s.store.toggle_right_dock(RightDockTab::SessionTree);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::SessionTree {
+                    s.refresh_local_blackboard(cx);
+                }
                 cx.notify();
             });
         }
@@ -939,7 +948,11 @@ fn execute_quick_search_action(
         QuickSearchAction::ToggleDevPanel => {
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
+                s.store.primary_mode = PrimaryMode::Workspace;
                 s.store.toggle_right_dock(RightDockTab::DevPanel);
+                if s.store.right_dock_open && s.store.right_dock_tab == RightDockTab::DevPanel {
+                    s.store.refresh_db_stats();
+                }
                 cx.notify();
             });
         }

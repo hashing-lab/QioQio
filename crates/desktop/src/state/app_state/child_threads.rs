@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use super::child_transcript::{
     ExternalChildStatus, ExternalChildTranscript, entry_belongs_to_agent,
-    load_external_child_transcript,
+    load_external_child_transcript_in_dir,
 };
 use super::*;
 use qioqio_daemon::local_session::{ChildDelivery, ChildTranscriptKind};
@@ -408,7 +408,7 @@ impl DesktopStore {
         {
             return;
         }
-        let child = self.children.threads.entry(key).or_default();
+        let child = self.children.threads.entry(key.clone()).or_default();
         if child.status.closed() || child.session_id.as_ref().is_some_and(|prior| prior != &id) {
             return;
         }
@@ -418,6 +418,7 @@ impl DesktopStore {
         } else {
             ChildStatus::ReadOnly
         };
+        self.persist_child_view(&key);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -475,7 +476,13 @@ impl DesktopStore {
                 })
             })
             .unwrap_or_default();
-        let loaded = load_external_child_transcript(&key.parent, &entry, &turn_work_log);
+        let parent_session_dir = self.thread_session_dir(&key.parent);
+        let loaded = load_external_child_transcript_in_dir(
+            &key.parent,
+            Some(&parent_session_dir),
+            &entry,
+            &turn_work_log,
+        );
         let child = self.children.threads.entry(key.clone()).or_default();
         if child.external == loaded {
             return false;

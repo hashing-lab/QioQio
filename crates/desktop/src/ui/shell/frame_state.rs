@@ -898,9 +898,33 @@ impl DesktopShell {
                 .focus_handle(cx)
                 .focus(window, cx);
         }
+        let clear_git_commit = self.app_state.update(cx, |s, _| {
+            std::mem::take(&mut s.store.pending_clear_git_commit_input)
+        });
+        if clear_git_commit {
+            self.commit_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        let current_reset_gen = self.app_state.read(cx).store.config_reset_gen;
+        let last_reset_gen = window.use_keyed_state("shell-config-reset-gen", cx, |_, _| 0u64);
+        if *last_reset_gen.read(cx) != current_reset_gen {
+            last_reset_gen.update(cx, |v, _| *v = current_reset_gen);
+            let (relay_url, browser_path) = {
+                let cfg = &self.app_state.read(cx).store.config;
+                (
+                    cfg.remote_hub.effective_relay_url(),
+                    cfg.web_viewer.custom_browser_path.clone().unwrap_or_default(),
+                )
+            };
+            self.remote_relay_url_input
+                .update(cx, |i, cx| i.set_value(relay_url, window, cx));
+            self.web_custom_browser_path_input
+                .update(cx, |i, cx| i.set_value(browser_path, window, cx));
+        }
         let locale_changed = self.last_applied_locale != Some(active_locale);
         if locale_changed {
             self.last_applied_locale = Some(active_locale);
+            cx.set_menus(crate::build_app_menus_for_locale(active_locale));
             self.apply_locale_placeholders(active_locale, window, cx);
             if let Some(page) = &mut self.child_page {
                 page.sync_locale(active_locale, window, cx);
@@ -1487,6 +1511,12 @@ impl DesktopShell {
 
         let total = rt_events.len() + wk_events.len();
         if total > 0 {
+            for ev in &wk_events {
+                if let crate::domain::WebBackendEvent::Navigated { tab_id, url, .. } = ev {
+                    self.web_wk_navigated_urls
+                        .insert(tab_id.clone(), url.clone());
+                }
+            }
             self.app_state.update(cx, |s, cx| {
                 for ev in rt_events {
                     s.store.handle_web_backend_event(ev);
@@ -1573,6 +1603,16 @@ impl DesktopShell {
         }
 
         if crate::infra::web_viewer_macos::WkWebViewHost::is_supported() {
+            if effective_backend != crate::domain::WebBackendKind::WkWebView
+                && !self.web_wk_navigated_urls.is_empty()
+            {
+                let stale_ids: Vec<String> =
+                    self.web_wk_navigated_urls.keys().cloned().collect();
+                for id in stale_ids {
+                    self.wk_webview_host.close_tab(&id);
+                }
+                self.web_wk_navigated_urls.clear();
+            }
             let show_wk = effective_backend == crate::domain::WebBackendKind::WkWebView
                 && dock_showing_web
                 && !occluded

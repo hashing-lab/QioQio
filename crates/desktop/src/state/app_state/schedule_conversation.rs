@@ -513,12 +513,17 @@ impl DesktopStore {
         }
     }
 
-    /// Cancels a pending [`ScheduleProposalCard`] and exits guided schedule mode on the thread.
+    /// Cancels a pending [`ScheduleProposalCard`] on the active thread.
     pub fn cancel_schedule_proposal(&mut self, card_id: &str) {
         let Some(tid) = self.active_thread_id.clone() else {
             return;
         };
-        if let Some(items) = self.timelines.get_mut(&tid)
+        self.cancel_schedule_proposal_for_thread(&tid, card_id);
+    }
+
+    /// Cancels a pending [`ScheduleProposalCard`] on a specific thread and exits guided schedule mode.
+    pub fn cancel_schedule_proposal_for_thread(&mut self, tid: &str, card_id: &str) {
+        if let Some(items) = self.timelines.get_mut(tid)
             && let Some(TimelineItem::ScheduleProposalCard {
                 status,
                 tweaks_expanded,
@@ -529,9 +534,9 @@ impl DesktopStore {
             *status = ScheduleProposalStatus::Cancelled;
             *tweaks_expanded = false;
             *error = None;
-            let _ = self.db.replace_thread_timeline(&tid, items);
+            let _ = self.db.replace_thread_timeline(tid, items);
         }
-        self.schedule_guided_threads.remove(&tid);
+        self.schedule_guided_threads.remove(tid);
     }
 
     /// Transfers a [`ScheduleProposalCard`]'s draft into the full advanced Schedule Editor form.
@@ -755,13 +760,23 @@ impl AppState {
         .detach();
     }
 
-    /// Confirms and activates a pending [`TimelineItem::ScheduleProposalCard`], binding the
-    /// schedule to the current thread (when `reuse_current_thread == true`), removing the locked
-    /// guided Composer tag, and persisting via `create_schedule_live`.
+    /// Confirms and activates a pending [`TimelineItem::ScheduleProposalCard`] on the active thread.
     pub fn confirm_schedule_proposal_live(&mut self, card_id: String, cx: &mut Context<Self>) {
         let Some(tid) = self.store.active_thread_id.clone() else {
             return;
         };
+        self.confirm_schedule_proposal_for_thread_live(tid, card_id, cx);
+    }
+
+    /// Confirms and activates a pending [`TimelineItem::ScheduleProposalCard`] on a specific thread,
+    /// binding the schedule to that thread (when `reuse_current_thread == true`), removing the locked
+    /// guided Composer tag, and persisting via `create_schedule_live`.
+    pub fn confirm_schedule_proposal_for_thread_live(
+        &mut self,
+        tid: String,
+        card_id: String,
+        cx: &mut Context<Self>,
+    ) {
         let draft_opt = self.store.timelines.get(&tid).and_then(|items| {
             items.iter().find_map(|item| match item {
                 TimelineItem::ScheduleProposalCard {
@@ -795,19 +810,23 @@ impl AppState {
             }
         };
 
-        let active_proj = self.store.active_project().cloned();
-        let project_id = active_proj
+        let target_thread = self.store.threads.iter().find(|t| t.id == tid).cloned();
+        let target_proj = target_thread
+            .as_ref()
+            .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
+            .or_else(|| self.store.active_project())
+            .cloned();
+        let project_id = target_proj
             .as_ref()
             .map(|p| p.id.clone())
             .unwrap_or_default();
-        let project_root = active_proj
+        let project_root = target_proj
             .as_ref()
             .map(|p| p.root_path.clone())
             .filter(|s| !s.is_empty());
 
-        let active_thread = self.store.threads.iter().find(|t| t.id == tid).cloned();
         let (thread_id_for_sched, session_mode) = if draft.reuse_current_thread
-            && active_thread
+            && target_thread
                 .as_ref()
                 .is_some_and(|t| !t.archived && !t.is_multi_agent_room())
         {
@@ -816,12 +835,12 @@ impl AppState {
             (None, Some(ScheduleSessionMode::NewThreadEachRun))
         };
 
-        let model = active_thread
+        let model = target_thread
             .as_ref()
             .map(|t| t.model_id.clone())
             .filter(|m| !m.trim().is_empty());
-        let profile = active_thread.as_ref().and_then(|t| t.scenario_id.clone());
-        let executor = active_thread
+        let profile = target_thread.as_ref().and_then(|t| t.scenario_id.clone());
+        let executor = target_thread
             .as_ref()
             .and_then(|t| t.agent_backend.executor_flag().map(str::to_owned));
 

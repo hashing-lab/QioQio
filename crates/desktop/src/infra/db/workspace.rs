@@ -34,6 +34,9 @@ impl DesktopDb {
         let tx = conn.transaction()?;
         let surviving_web_tabs = super::web_tabs::read_all_web_tab_rows(&tx)?;
         let surviving_live_views = super::live_views::read_all_live_view_rows(&tx)?;
+        let surviving_thread_tasks = super::planning_records::read_all_thread_task_rows(&tx)?;
+        let surviving_thread_milestones =
+            super::planning_records::read_all_thread_milestone_rows(&tx)?;
 
         tx.execute("DELETE FROM diff_files", [])?;
         tx.execute("DELETE FROM timeline_items", [])?;
@@ -154,6 +157,16 @@ impl DesktopDb {
         for row in surviving_live_views {
             if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
                 super::live_views::insert_live_view_row(&tx, &row)?;
+            }
+        }
+        for row in surviving_thread_tasks {
+            if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
+                super::planning_records::insert_thread_task_row(&tx, &row)?;
+            }
+        }
+        for row in surviving_thread_milestones {
+            if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
+                super::planning_records::insert_thread_milestone_row(&tx, &row)?;
             }
         }
         tx.commit()?;
@@ -448,6 +461,7 @@ impl DesktopDb {
                 module_overrides_json, module_option_overrides_json, scenario_id, room_config_json, title_source, synced_event_head_id, resume_pending
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
              ON CONFLICT(id) DO UPDATE SET
+                project_id = excluded.project_id,
                 title = excluded.title,
                 title_source = excluded.title_source,
                 pinned = excluded.pinned,

@@ -219,7 +219,7 @@ impl DesktopCatalog for EnUsCatalog {
             UiText::DiffStage => "Stage",
             UiText::DevQuickMockToggleLabel => "Show quick mock chips on empty chat",
             UiText::DevQuickMockToggleDesc => "Display fast-iteration mock scenario chips below the empty composer.",
-            UiText::DevPresetsTitle => "Scenario presets (10)",
+            UiText::DevPresetsTitle => "Scenario presets (11)",
             UiText::DevLoadShowcase => "Load mock showcase",
             UiText::DevResetClean => "Reset to clean",
             UiText::AcpAgentsTitle => "ACP coding agents",

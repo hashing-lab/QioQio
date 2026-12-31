@@ -248,9 +248,24 @@ impl DesktopRemoteBridge {
                         }
                     }
                     RemoteTimelineItem::AskUserCard {
-                        submitted: false, ..
+                        id,
+                        question,
+                        submitted: false,
+                        ..
                     } => {
                         pending_approval_count += 1;
+                        if !thread.archived {
+                            next_pending_approvals.push(RemotePendingApprovalSummary {
+                                thread_id: thread.id.clone(),
+                                thread_title: thread.title.clone(),
+                                card_id: id.clone(),
+                                high_risk: false,
+                                tool_name: "ask_user".to_owned(),
+                                target: String::new(),
+                                reason: question.clone(),
+                                supports_session: false,
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -441,6 +456,15 @@ impl DesktopRemoteBridge {
         guard.schedule_runs = next_schedule_runs;
         guard.settings_overview = next_settings_overview;
         guard.catalog = next_catalog;
+        guard
+            .thread_hashes
+            .retain(|id, _| next_snapshots.contains_key(id));
+        guard
+            .thread_revisions
+            .retain(|id, _| next_snapshots.contains_key(id));
+        guard
+            .pending_approval_counts
+            .retain(|id, _| next_snapshots.contains_key(id));
         guard.threads = next_threads;
         guard.snapshots = next_snapshots;
         guard.pending_approvals = next_pending_approvals;

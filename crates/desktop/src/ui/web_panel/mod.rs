@@ -180,6 +180,7 @@ fn render_web_viewport(
         WebLoadStatus::StaticFallback => {
             if let Some(doc) = &tab.static_document {
                 return render_static_reader_view(
+                    inputs.shell,
                     inputs.app_state,
                     &tab_id,
                     doc,
@@ -206,6 +207,7 @@ fn render_web_viewport(
                 && inputs.effective_backend == WebBackendKind::StaticReader
             {
                 return render_static_reader_view(
+                    inputs.shell,
                     inputs.app_state,
                     &tab_id,
                     doc,
@@ -393,6 +395,7 @@ fn render_missing_browser_card(
                                     if let Some(tab) = s.store.web_tabs.get_mut(&id_static) {
                                         tab.is_loading = true;
                                         tab.load_status = WebLoadStatus::Loading;
+                                        tab.active_backend = Some(WebBackendKind::StaticReader);
                                     }
                                     s.store.web_runtime.send(WebViewerCommand::LoadStaticReader {
                                         tab_id: id_static.clone(),
@@ -426,6 +429,7 @@ fn render_missing_browser_card(
 }
 
 fn render_static_reader_view(
+    shell: &Entity<DesktopShell>,
     app_state: &Entity<AppState>,
     tab_id: &str,
     doc: &crate::domain::StaticWebDocument,
@@ -434,7 +438,7 @@ fn render_static_reader_view(
 ) -> impl IntoElement {
     let st_ext = app_state.clone();
     let id_ext = tab_id.to_owned();
-    let st_retry = app_state.clone();
+    let sh_retry = shell.clone();
     let id_retry = tab_id.to_owned();
     let url_retry = doc.url.clone();
 
@@ -449,10 +453,9 @@ fn render_static_reader_view(
                 ControlSize::Compact,
                 palette,
             )
-            .on_click(move |_, _, cx| {
-                st_retry.update(cx, |s, cx| {
-                    let _ = s.store.navigate_web_tab(&id_retry, &url_retry);
-                    cx.notify();
+            .on_click(move |_, window, cx| {
+                sh_retry.update(cx, |sh, cx| {
+                    sh.web_navigate_active(&id_retry, &url_retry, window, cx);
                 });
             }),
         )
@@ -584,6 +587,7 @@ fn render_error_card(
                                     if let Some(tab) = s.store.web_tabs.get_mut(&id_static) {
                                         tab.is_loading = true;
                                         tab.load_status = WebLoadStatus::Loading;
+                                        tab.active_backend = Some(WebBackendKind::StaticReader);
                                     }
                                     s.store.web_runtime.send(WebViewerCommand::LoadStaticReader {
                                         tab_id: id_static.clone(),

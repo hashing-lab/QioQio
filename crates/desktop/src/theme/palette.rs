@@ -962,15 +962,6 @@ fn ansi_index_color(idx: u8) -> Hsla {
     rgb(ansi_index_rgb(idx)).into()
 }
 
-/// Updates `gpui-kit`'s global `Theme` font sizes to match the configured UI font size.
-pub fn apply_ui_font_size(font_size_ui: f32, cx: &mut App) {
-    let fonts = UiTypography::from_ui_font_size(font_size_ui);
-    Theme::update(cx, |theme| {
-        theme.font_size = fonts.body;
-        theme.mono_font_size = fonts.code;
-    });
-}
-
 /// Synchronizes UI font size, monospace code font size & family, and resolved UI font family.
 pub fn apply_typography_to_gpui_theme(
     font_size_ui: f32,

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use gpui_kit::Context;
+use uuid::Uuid;
 use qioqio_contract::{
     CreateScheduleRequest, ScheduleRunRecord, ScheduleTrigger, ScheduleWorkMode, ScheduledTask,
     UpdateScheduleRequest,
@@ -207,13 +208,17 @@ impl AppState {
     pub(super) fn execute_remote_upsert_schedule(
         &mut self,
         req: RemoteUpsertScheduleRequest,
+        reply: tokio::sync::oneshot::Sender<
+            DaemonResult<(Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>)>,
+        >,
         cx: &mut Context<Self>,
-    ) -> DaemonResult<(Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>)> {
+    ) {
         let prompt = req.prompt.trim().to_owned();
         if prompt.is_empty() {
-            return Err(DaemonError::InvalidTarget(
+            let _ = reply.send(Err(DaemonError::InvalidTarget(
                 "schedule prompt must not be empty".to_owned(),
-            ));
+            )));
+            return;
         }
         let title = if req.title.trim().is_empty() {
             prompt.chars().take(40).collect()
@@ -227,8 +232,14 @@ impl AppState {
         };
         let now_ms = Utc::now().timestamp_millis();
         let tz = local_tz_offset_secs();
-        let trigger = DesktopStore::parse_draft_trigger(trigger_kind, &req.trigger_expr, now_ms, tz)
-            .map_err(DaemonError::InvalidTarget)?;
+        let trigger =
+            match DesktopStore::parse_draft_trigger(trigger_kind, &req.trigger_expr, now_ms, tz) {
+                Ok(t) => t,
+                Err(err) => {
+                    let _ = reply.send(Err(DaemonError::InvalidTarget(err)));
+                    return;
+                }
+            };
         let work_mode = parse_schedule_work_mode(req.work_mode.as_deref());
 
         let target_thread = req
@@ -256,6 +267,7 @@ impl AppState {
             .as_deref()
             .map(|tid| self.store.thread_session_dir(tid).display().to_string());
 
+        let online_gateway = self.store.http_client.gateway_config().is_some();
         if let Some(existing_id) = req.id.filter(|s| !s.trim().is_empty()) {
             let upd = UpdateScheduleRequest {
                 title: Some(title),
@@ -270,10 +282,50 @@ impl AppState {
                 session_dir: Some(session_dir),
                 ..UpdateScheduleRequest::default()
             };
+            if online_gateway {
+                let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let id_req = existing_id.clone();
+                let upd_req = upd.clone();
+                rt.spawn(async move {
+                    let _ = tx.send(client.update_schedule(&id_req, &upd_req).await);
+                });
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = rx.await;
+                    let mut reply = Some(reply);
+                    let _ = weak.update(cx, |this, cx| {
+                        let out = match res {
+                            Ok(Ok(updated)) => {
+                                this.store.cache_authoritative_schedule(updated);
+                                if let Some(ref hub) = this.store.desktop_remote_hub {
+                                    hub.bridge.sync_from_store(&this.store);
+                                }
+                                Ok(project_schedules_snapshot(&this.store))
+                            }
+                            Ok(Err(err)) => Err(DaemonError::Backend(err.to_string())),
+                            Err(_) => Err(DaemonError::Backend(
+                                "schedule update channel dropped".to_owned(),
+                            )),
+                        };
+                        cx.notify();
+                        if let Some(tx) = reply.take() {
+                            let _ = tx.send(out);
+                        }
+                    });
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(DaemonError::Backend(
+                            "desktop actor unavailable".to_owned(),
+                        )));
+                    }
+                })
+                .detach();
+                return;
+            }
             self.update_schedule_live(existing_id, upd, cx);
         } else {
             let create_req = CreateScheduleRequest {
-                id: None,
+                id: Some(format!("sched-{}", Uuid::new_v4())),
                 project_id,
                 project_root,
                 thread_id: req.thread_id,
@@ -291,11 +343,51 @@ impl AppState {
                     .filter(|m| !m.trim().is_empty()),
                 provider: None,
                 profile: target_thread.and_then(|t| t.scenario_id.clone()),
-                executor: target_thread.and_then(|t| t.agent_backend.executor_flag().map(str::to_owned)),
+                executor: target_thread
+                    .and_then(|t| t.agent_backend.executor_flag().map(str::to_owned)),
                 max_retries: 0,
                 retry_backoff_secs: None,
                 webhook_url: None,
             };
+            if online_gateway {
+                let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let req_clone = create_req.clone();
+                rt.spawn(async move {
+                    let _ = tx.send(client.create_schedule(&req_clone).await);
+                });
+                let weak = cx.entity().downgrade();
+                cx.spawn(async move |_, cx| {
+                    let res = rx.await;
+                    let mut reply = Some(reply);
+                    let _ = weak.update(cx, |this, cx| {
+                        let out = match res {
+                            Ok(Ok(created)) => {
+                                this.store.cache_authoritative_schedule(created);
+                                if let Some(ref hub) = this.store.desktop_remote_hub {
+                                    hub.bridge.sync_from_store(&this.store);
+                                }
+                                Ok(project_schedules_snapshot(&this.store))
+                            }
+                            Ok(Err(err)) => Err(DaemonError::Backend(err.to_string())),
+                            Err(_) => Err(DaemonError::Backend(
+                                "schedule create channel dropped".to_owned(),
+                            )),
+                        };
+                        cx.notify();
+                        if let Some(tx) = reply.take() {
+                            let _ = tx.send(out);
+                        }
+                    });
+                    if let Some(tx) = reply {
+                        let _ = tx.send(Err(DaemonError::Backend(
+                            "desktop actor unavailable".to_owned(),
+                        )));
+                    }
+                })
+                .detach();
+                return;
+            }
             self.create_schedule_live(create_req, cx);
         }
 
@@ -303,19 +395,157 @@ impl AppState {
             hub.bridge.sync_from_store(&self.store);
         }
         cx.notify();
-        Ok(project_schedules_snapshot(&self.store))
+        let _ = reply.send(Ok(project_schedules_snapshot(&self.store)));
     }
 
     pub(super) fn execute_remote_schedule_action(
         &mut self,
         schedule_id: &str,
         action: RemoteScheduleAction,
+        reply: tokio::sync::oneshot::Sender<
+            DaemonResult<(Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>)>,
+        >,
         cx: &mut Context<Self>,
-    ) -> DaemonResult<(Vec<RemoteScheduleItem>, Vec<RemoteScheduleRunItem>)> {
-        if !self.store.scheduled_tasks.iter().any(|s| s.id == schedule_id) {
-            return Err(DaemonError::InvalidTarget(format!(
+    ) {
+        let Some(current_enabled) = self
+            .store
+            .scheduled_tasks
+            .iter()
+            .find(|s| s.id == schedule_id)
+            .map(|s| s.enabled)
+        else {
+            let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
                 "schedule '{schedule_id}' not found"
-            )));
+            ))));
+            return;
+        };
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
+            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+            let target = schedule_id.to_owned();
+            let weak = cx.entity().downgrade();
+            match action {
+                RemoteScheduleAction::ToggleEnabled => {
+                    let upd = UpdateScheduleRequest {
+                        enabled: Some(!current_enabled),
+                        ..UpdateScheduleRequest::default()
+                    };
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    rt.spawn(async move {
+                        let _ = tx.send(client.update_schedule(&target, &upd).await);
+                    });
+                    cx.spawn(async move |_, cx| {
+                        let res = rx.await;
+                        let mut reply = Some(reply);
+                        let _ = weak.update(cx, |this, cx| {
+                            let out = match res {
+                                Ok(Ok(updated)) => {
+                                    this.store.cache_authoritative_schedule(updated);
+                                    if let Some(ref hub) = this.store.desktop_remote_hub {
+                                        hub.bridge.sync_from_store(&this.store);
+                                    }
+                                    Ok(project_schedules_snapshot(&this.store))
+                                }
+                                Ok(Err(err)) => Err(DaemonError::Backend(err.to_string())),
+                                Err(_) => Err(DaemonError::Backend(
+                                    "schedule toggle channel dropped".to_owned(),
+                                )),
+                            };
+                            cx.notify();
+                            if let Some(tx) = reply.take() {
+                                let _ = tx.send(out);
+                            }
+                        });
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(DaemonError::Backend(
+                                "desktop actor unavailable".to_owned(),
+                            )));
+                        }
+                    })
+                    .detach();
+                    return;
+                }
+                RemoteScheduleAction::Delete => {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    let target_del = target.clone();
+                    rt.spawn(async move {
+                        let _ = tx.send(client.delete_schedule(&target_del).await);
+                    });
+                    cx.spawn(async move |_, cx| {
+                        let res = rx.await;
+                        let mut reply = Some(reply);
+                        let _ = weak.update(cx, |this, cx| {
+                            let out = match res {
+                                Ok(Ok(())) => {
+                                    this.store.remove_local_schedule(&target);
+                                    if let Some(ref hub) = this.store.desktop_remote_hub {
+                                        hub.bridge.sync_from_store(&this.store);
+                                    }
+                                    Ok(project_schedules_snapshot(&this.store))
+                                }
+                                Ok(Err(err)) => Err(DaemonError::Backend(err.to_string())),
+                                Err(_) => Err(DaemonError::Backend(
+                                    "schedule delete channel dropped".to_owned(),
+                                )),
+                            };
+                            cx.notify();
+                            if let Some(tx) = reply.take() {
+                                let _ = tx.send(out);
+                            }
+                        });
+                        if let Some(tx) = reply {
+                            let _ = tx.send(Err(DaemonError::Backend(
+                                "desktop actor unavailable".to_owned(),
+                            )));
+                        }
+                    })
+                    .detach();
+                    return;
+                }
+                RemoteScheduleAction::RunNow => {
+                    if let Some(sched_client) =
+                        self.store.http_client.for_schedule_endpoint(&endpoint)
+                    {
+                        let (tx, rx) = tokio::sync::oneshot::channel();
+                        rt.spawn(async move {
+                            let _ = tx.send(sched_client.run_schedule_now(&target).await);
+                        });
+                        cx.spawn(async move |_, cx| {
+                            let res = rx.await;
+                            let mut reply = Some(reply);
+                            let _ = weak.update(cx, |this, cx| {
+                                let out = match res {
+                                    Ok(Ok((triggered, dispatched_by))) => {
+                                        this.store.cache_authoritative_schedule(triggered.clone());
+                                        if dispatched_by == "desktop" {
+                                            this.dispatch_claimed_schedule(triggered, cx);
+                                        }
+                                        if let Some(ref hub) = this.store.desktop_remote_hub {
+                                            hub.bridge.sync_from_store(&this.store);
+                                        }
+                                        Ok(project_schedules_snapshot(&this.store))
+                                    }
+                                    Ok(Err(err)) => Err(DaemonError::Backend(err.to_string())),
+                                    Err(_) => Err(DaemonError::Backend(
+                                        "schedule run channel dropped".to_owned(),
+                                    )),
+                                };
+                                cx.notify();
+                                if let Some(tx) = reply.take() {
+                                    let _ = tx.send(out);
+                                }
+                            });
+                            if let Some(tx) = reply {
+                                let _ = tx.send(Err(DaemonError::Backend(
+                                    "desktop actor unavailable".to_owned(),
+                                )));
+                            }
+                        })
+                        .detach();
+                        return;
+                    }
+                }
+            }
         }
         match action {
             RemoteScheduleAction::ToggleEnabled => {
@@ -332,7 +562,7 @@ impl AppState {
             hub.bridge.sync_from_store(&self.store);
         }
         cx.notify();
-        Ok(project_schedules_snapshot(&self.store))
+        let _ = reply.send(Ok(project_schedules_snapshot(&self.store)));
     }
 
     pub(super) fn execute_remote_toggle_module(

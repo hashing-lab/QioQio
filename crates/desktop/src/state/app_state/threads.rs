@@ -32,12 +32,18 @@ impl DesktopStore {
     }
 
     pub fn select_thread(&mut self, thread_id: &str) {
+        self.select_thread_inner(thread_id, true);
+    }
+
+    fn select_thread_inner(&mut self, thread_id: &str, record_history: bool) {
         if self.threads.iter().any(|t| t.id == thread_id) {
             self.review_line = None;
             self.switch_composer_thread(Some(thread_id.to_string()));
             self.primary_mode = PrimaryMode::Workspace;
             self.page_nav_stack.clear();
-            if self.nav_history.get(self.nav_index).map(String::as_str) != Some(thread_id) {
+            if record_history
+                && self.nav_history.get(self.nav_index).map(String::as_str) != Some(thread_id)
+            {
                 if self.nav_index + 1 < self.nav_history.len() {
                     self.nav_history.truncate(self.nav_index + 1);
                 }
@@ -48,7 +54,7 @@ impl DesktopStore {
                 t.unread = false;
                 let _ = self.db.upsert_thread(t);
             }
-            if !self.config.use_in_memory_db {
+            if !self.config.use_in_memory_db && self.workspace_storage_error.is_none() {
                 self.reconcile_thread_projection_from_runtime(thread_id);
                 self.sync_cli_todos_if_empty(thread_id);
                 self.sync_session_live_views_if_changed(thread_id);
@@ -338,12 +344,7 @@ impl DesktopStore {
         if self.nav_index > 0 {
             self.nav_index -= 1;
             if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
-                self.primary_mode = PrimaryMode::Workspace;
-                self.switch_composer_thread(Some(id.clone()));
-                self.active_agent_backend = self.thread_agent_backend(&id);
-                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
-                self.sync_terminal_cwd_to_active_project();
-                self.refresh_local_skills();
+                self.select_thread_inner(&id, false);
             }
         }
     }
@@ -352,12 +353,7 @@ impl DesktopStore {
         if self.nav_index + 1 < self.nav_history.len() {
             self.nav_index += 1;
             if let Some(id) = self.nav_history.get(self.nav_index).cloned() {
-                self.primary_mode = PrimaryMode::Workspace;
-                self.switch_composer_thread(Some(id.clone()));
-                self.active_agent_backend = self.thread_agent_backend(&id);
-                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
-                self.sync_terminal_cwd_to_active_project();
-                self.refresh_local_skills();
+                self.select_thread_inner(&id, false);
             }
         }
     }
@@ -422,18 +418,6 @@ impl DesktopStore {
 
         let _ = self.db.seed_snapshot(&self.current_snapshot());
         self.refresh_db_stats();
-    }
-
-    pub fn toggle_onboarding_agent(&mut self, agent_name: &str) {
-        if let Some(pos) = self
-            .onboarding_enabled_agents
-            .iter()
-            .position(|a| a == agent_name)
-        {
-            self.onboarding_enabled_agents.remove(pos);
-        } else {
-            self.onboarding_enabled_agents.push(agent_name.to_string());
-        }
     }
 
     pub(super) fn is_default_draft_title(title: &str) -> bool {
@@ -930,25 +914,6 @@ impl DesktopStore {
         let _ = self.db.delete_project(project_id);
         self.refresh_db_stats();
         Ok(())
-    }
-
-    pub fn add_mock_project(&mut self) {
-        let idx = self.projects.len() + 1;
-        let id = format!("proj-custom-{idx}");
-        let name = format!("service-repo-{idx}");
-        self.projects.push(Project {
-            id: id.clone(),
-            name: name.clone(),
-            root_path: format!("~/workspace/{name}"),
-            default_branch: "main".into(),
-            git_remote: "origin/main".into(),
-            collapsed: false,
-            module_overrides: Default::default(),
-            module_option_overrides: Default::default(),
-            remote_host_id: None,
-        });
-        let _ = self.db.seed_snapshot(&self.current_snapshot());
-        self.refresh_db_stats();
     }
 
     pub(super) fn update_active_thread(&mut self, f: impl FnOnce(&mut Thread)) {

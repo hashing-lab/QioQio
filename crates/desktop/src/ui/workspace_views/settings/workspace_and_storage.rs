@@ -106,12 +106,34 @@ pub(super) fn render_settings_git_worktrees_tab(
         .map(|(_, lbl)| lbl.clone())
         .unwrap_or_else(|| cfg.default_model_id.clone());
 
+    let cfg_reset_gen = store.config_reset_gen;
     let wt_prefix_init = cfg.worktree_prefix.clone();
-    let wt_prefix_in = window.use_keyed_state("set-ws-wt-prefix-in", cx, |window, cx| {
-        let mut s = InputState::new(window, cx).placeholder("qioqio/");
-        s.set_value(wt_prefix_init, window, cx);
-        s
-    });
+    let wt_prefix_in = window.use_keyed_state(
+        ("set-ws-wt-prefix-in", cfg_reset_gen),
+        cx,
+        |window, cx| {
+            let mut s = InputState::new(window, cx).placeholder("qioqio/");
+            s.set_value(wt_prefix_init, window, cx);
+            s
+        },
+    );
+    let wt_prefix_sub_in = wt_prefix_in.clone();
+    let st_wt_prefix_change = app_state.clone();
+    let _wt_prefix_sub = window.use_keyed_state(
+        ("set-ws-wt-prefix-sub", cfg_reset_gen),
+        cx,
+        move |window, cx| {
+            window.subscribe(
+                &wt_prefix_sub_in,
+                cx,
+                move |_, ev: &gpui_kit::component::input::InputEvent, _, cx| {
+                    if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                        st_wt_prefix_change.update(cx, |_, cx| cx.notify());
+                    }
+                },
+            )
+        },
+    );
     let wt_prefix_val = wt_prefix_in.read(cx).value().trim().to_owned();
     let wt_prefix_dirty = !wt_prefix_val.is_empty() && wt_prefix_val != cfg.worktree_prefix;
 

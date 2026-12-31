@@ -392,7 +392,7 @@ impl DesktopDb {
             Self::record_audit(
                 &conn,
                 "MIGRATE",
-                "Migrated schema to v22 (live_views persistence)",
+                &format!("Migrated schema to v{SCHEMA_VERSION}"),
             );
         }
         Ok(())

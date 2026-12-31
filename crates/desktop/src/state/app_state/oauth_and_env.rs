@@ -1186,6 +1186,10 @@ impl AppState {
             while let Some(delta) = delta_rx.recv().await {
                 let disconnected = matches!(delta, HarnessUiDelta::Disconnected { .. });
                 let schedule_updated = matches!(delta, HarnessUiDelta::ScheduleUpdated { .. });
+                let compact_settled_tid = match &delta {
+                    HarnessUiDelta::CompactionRecorded { thread_id, .. } => Some(thread_id.clone()),
+                    _ => None,
+                };
                 let compact_settled = match &delta {
                     HarnessUiDelta::CompactionRecorded { .. } => true,
                     HarnessUiDelta::Notice { kind, .. } => {
@@ -1210,10 +1214,12 @@ impl AppState {
                     if disconnected {
                         this.store.active_harness_bridge = None;
                     } else if (compact_settled || live_turn_done)
-                        && let Some(tid) = this.store.active_thread_id.clone()
-                        && let Some(next_prompt) = this.store.pop_next_queued_message(&tid)
+                        && let Some(target_tid) = live_turn_done_tid
+                            .clone()
+                            .or_else(|| compact_settled_tid.clone())
+                            .or_else(|| this.store.active_thread_id.clone())
+                        && this.drain_next_queued_for_thread(&target_tid, cx)
                     {
-                        this.submit_prompt_and_stream(next_prompt, cx);
                         return;
                     } else if let Some(done_tid) = live_turn_done_tid {
                         this.schedule_next_step_suggestion(&done_tid, cx);

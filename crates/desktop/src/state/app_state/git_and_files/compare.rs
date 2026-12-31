@@ -47,7 +47,13 @@ impl AppState {
             cx.notify();
             return;
         };
-        let Some(harness_bin) = find_qioqio_harness_bin() else {
+        let Some(harness_bin) = self
+            .store
+            .resolved_harness_bin_override
+            .clone()
+            .filter(|p| p.is_file())
+            .or_else(find_qioqio_harness_bin)
+        else {
             let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Error,
@@ -164,8 +170,7 @@ impl AppState {
             };
             let turn_model_id = thread.model_id.clone();
             let race_scenario_id = thread.scenario_id.clone();
-            let _ = self.store.db.upsert_thread(&thread);
-            self.store.threads.insert(0, thread);
+            self.store.threads.insert(0, thread.clone());
             self.store.thread_backends.insert(tid.clone(), backend);
             let turn_id = format!("turn-{}", Uuid::new_v4());
             let items = vec![
@@ -178,7 +183,7 @@ impl AppState {
                 },
                 TimelineItem::AssistantTurn {
                     id: turn_id.clone(),
-                    model_id: turn_model_id,
+                    model_id: turn_model_id.clone(),
                     agent_backend: Some(backend),
                     participant: None,
                     task_worktree_id: None,
@@ -195,6 +200,7 @@ impl AppState {
                     duration_ms: 0,
                 },
             ];
+            let _ = self.store.db.commit_thread_and_timeline(&thread, &items);
             self.store
                 .active_turn_timings
                 .insert(turn_id.clone(), ActiveTurnTiming::start_now());
@@ -203,23 +209,33 @@ impl AppState {
                 self.store.select_thread(&tid);
             }
 
-            let session_dir = DesktopConfig::desktop_home_dir()
-                .join("sessions")
-                .join(&tid);
+            let session_dir = self.store.thread_session_dir(&tid);
             let adaptive_plugins = self.store.config.adaptive_plugin_routing;
             let (race_provider, race_model_id, race_effort, mut race_env) =
                 if backend == AgentBackend::Native {
-                    let raw_m = self.store.config.default_model_id.clone();
-                    let route = self.store.resolve_native_harness_route(&raw_m);
+                    let route = self.store.resolve_native_harness_route(&turn_model_id);
                     let eff = supported_reasoning_efforts(
                         backend,
-                        route.model_id.as_deref().unwrap_or(&raw_m),
+                        route.model_id.as_deref().unwrap_or(&turn_model_id),
                         &[],
                     )
                     .map(|s| s.default.as_cli_arg().to_owned());
                     (route.provider, route.model_id, eff, route.extra_env)
                 } else {
-                    (None, None, None, Vec::new())
+                    let route = self.store.resolve_acp_harness_route(backend, &turn_model_id);
+                    let acp_opts = self
+                        .store
+                        .acp_config_options
+                        .get(&backend)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    let eff = supported_reasoning_efforts(
+                        backend,
+                        route.model_id.as_deref().unwrap_or(&turn_model_id),
+                        acp_opts,
+                    )
+                    .map(|s| s.default.as_cli_arg().to_owned());
+                    (None, route.model_id, eff, route.extra_env)
                 };
             race_env.extend(self.store.live_turn_env_overrides.iter().cloned());
             let race_project = self.store.active_project();
@@ -236,13 +252,13 @@ impl AppState {
                 .materialize_thread_module_overlay(&tid)
                 .into_iter()
                 .collect();
-            let (_handle, mut rx) = spawn_live_harness_turn(
+            let (handle, mut rx) = spawn_live_harness_turn(
                 &self.store.runtime,
                 LiveTurnRequest {
                     harness_bin: harness_bin.clone(),
                     workdir: created_wt,
-                    thread_id: tid,
-                    turn_id,
+                    thread_id: tid.clone(),
+                    turn_id: turn_id.clone(),
                     prompt: prompt.clone(),
                     client_msg_id: None,
                     provider: race_provider,
@@ -258,15 +274,22 @@ impl AppState {
                     remote_ssh: None,
                 },
             );
+            self.store.local_sessions.insert(tid.clone(), handle);
+            let tid_for_loop = tid.clone();
+            let turn_id_for_loop = turn_id;
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 while let Some(ev) = rx.recv().await {
                     let is_complete = matches!(ev, LiveTurnEvent::TurnComplete { .. });
                     let schedule_updated = matches!(ev, LiveTurnEvent::ScheduleUpdated { .. });
+                    let live_view_updated = matches!(ev, LiveTurnEvent::LiveViewUpdated { .. });
                     let ok = weak.update(cx, |this, cx| {
                         this.store.apply_live_turn_event(ev);
                         if schedule_updated {
                             this.refresh_schedules_from_daemon(cx);
+                        }
+                        if live_view_updated {
+                            this.probe_active_thread_live_views(false, cx);
                         }
                         if is_complete {
                             this.refresh_live_git_diff(cx);
@@ -277,6 +300,11 @@ impl AppState {
                         break;
                     }
                 }
+                let _ = weak.update(cx, |this, cx| {
+                    this.store
+                        .finish_local_session(&tid_for_loop, &turn_id_for_loop);
+                    cx.notify();
+                });
             })
             .detach();
         }

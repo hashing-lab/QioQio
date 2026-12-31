@@ -146,7 +146,38 @@ impl DesktopStore {
                 }
                 "/clear" => {
                     if let Some(tid) = self.active_thread_id.clone() {
-                        self.timelines.insert(tid, Vec::new());
+                        if self.compaction_in_flight.as_deref() == Some(tid.as_str()) {
+                            return None;
+                        }
+                        if self
+                            .threads
+                            .iter()
+                            .find(|t| t.id == tid)
+                            .is_some_and(|t| t.status.is_active_work())
+                        {
+                            self.stop_thread_quietly(&tid);
+                        }
+                        self.timelines.insert(tid.clone(), Vec::new());
+                        self.local_approvals.retain(|_, (t, _)| t != &tid);
+                        self.local_session_status.remove(&tid);
+                        self.thread_context_breakdown.remove(&tid);
+                        self.invalidate_composer_suggestion(&tid);
+                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                            t.status = SessionStatus::Idle;
+                            t.synced_event_head_id = None;
+                            t.pending_compaction_request_id = None;
+                            t.resume_pending = false;
+                            t.context_used_tokens = 0;
+                            t.last_input_tokens = None;
+                            t.last_turn_input_tokens = None;
+                            t.active_context_tokens_est = None;
+                            t.updated_at = local_hhmm_now();
+                            t.last_activity_ms = Utc::now().timestamp_millis();
+                            let _ = self.db.commit_thread_and_timeline(t, &[]);
+                        } else {
+                            let _ = self.db.replace_thread_timeline(&tid, &[]);
+                        }
+                        self.refresh_db_stats();
                     }
                     return None;
                 }
@@ -571,6 +602,9 @@ impl DesktopStore {
             }
             t.status = SessionStatus::Streaming;
             t.resume_pending = false;
+            if self.active_thread_id.as_deref() != Some(thread_id) {
+                t.unread = true;
+            }
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
             if let Err(err) =

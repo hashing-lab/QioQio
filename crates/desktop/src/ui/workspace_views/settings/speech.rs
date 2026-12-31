@@ -281,29 +281,104 @@ pub(super) fn render_speech_settings_section(
                     },
                 )),
         )
-        // Row 3: Local models header
-        .child(
-            v_flex()
+        // Row 3: Local models header + custom model directory picker
+        .child({
+            let has_custom_dir = cfg.custom_model_dir.is_some();
+            let st_pick_dir = app_state.clone();
+            let st_reset_dir = app_state.clone();
+            h_flex()
                 .w_full()
                 .min_w_0()
                 .pt_2p5()
                 .pb_1p5()
-                .gap_0p5()
+                .gap_3()
+                .justify_between()
+                .items_center()
                 .child(
-                    div()
-                        .text_size(palette.fs(13.5))
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .child(tr(locale, "Local offline models", "本地离线模型")),
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(locale, "Local offline models", "本地离线模型")),
+                        )
+                        .child(
+                            div()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .truncate()
+                                .child(dir_hint),
+                        ),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(dir_hint),
-                ),
-        );
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            action_button(
+                                "speech-settings-pick-dir",
+                                tr(locale, "Folder…", "更改目录…"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .disabled(is_downloading)
+                            .on_click(move |_, _, cx| {
+                                let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+                                    files: false,
+                                    directories: true,
+                                    multiple: false,
+                                    prompt: Some(
+                                        tr(
+                                            locale,
+                                            "Select speech models directory",
+                                            "选择语音模型存放目录",
+                                        )
+                                        .into(),
+                                    ),
+                                });
+                                let weak = st_pick_dir.downgrade();
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(paths))) = rx.await
+                                        && let Some(dir) = paths.into_iter().next()
+                                    {
+                                        SPEECH_DISK_GEN.fetch_add(1, Ordering::Relaxed);
+                                        let dir_str = dir.display().to_string();
+                                        let _ = weak.update(cx, |s, cx| {
+                                            s.store.set_speech_custom_model_dir(Some(dir_str));
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }),
+                        )
+                        .when(has_custom_dir, |row| {
+                            row.child(
+                                action_button(
+                                    "speech-settings-reset-dir",
+                                    tr(locale, "Reset", "恢复默认"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .disabled(is_downloading)
+                                .on_click(move |_, _, cx| {
+                                    SPEECH_DISK_GEN.fetch_add(1, Ordering::Relaxed);
+                                    st_reset_dir.update(cx, |s, cx| {
+                                        s.store.set_speech_custom_model_dir(None);
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                        }),
+                )
+        });
 
     if let Some(ref dl) = download
         && is_downloading

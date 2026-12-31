@@ -212,13 +212,26 @@ pub fn render_integrations_view_with_inputs(
                                                                 )),
                                                         )
                                                     })
-                                                    .children(pairs.into_iter().map(|sess| {
+                                                    .children({
+                                                        let pending_pair_focus =
+                                                            store.pending_extension_pair_id.clone();
+                                                        pairs.into_iter().map(move |sess| {
+                                                        let is_link_match =
+                                                            pending_pair_focus.as_deref()
+                                                                == Some(sess.pair_id.as_str());
                                                         let pid_ok = sess.pair_id.clone();
                                                         let pid_no = sess.pair_id.clone();
                                                         let st_ok = app_state.clone();
                                                         let st_no = app_state.clone();
                                                         h_flex()
                                                             .py_3()
+                                                            .when(is_link_match, |row| {
+                                                                row.px_3()
+                                                                    .rounded_md()
+                                                                    .bg(palette.accent_soft)
+                                                                    .border_1()
+                                                                    .border_color(palette.accent)
+                                                            })
                                                             .justify_between()
                                                             .items_center()
                                                             .border_b_1()
@@ -227,14 +240,36 @@ pub fn render_integrations_view_with_inputs(
                                                                 v_flex()
                                                                     .gap_0p5()
                                                                     .child(
-                                                                        div()
-                                                                            .text_size(palette.fs(13.5))
-                                                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                                            .text_color(palette.text_primary)
+                                                                        h_flex()
+                                                                            .items_center()
+                                                                            .gap_2()
                                                                             .child(
-                                                                                sess.extension_name
-                                                                                    .unwrap_or_else(|| sess.extension_id.clone()),
-                                                                            ),
+                                                                                div()
+                                                                                    .text_size(palette.fs(13.5))
+                                                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                                                    .text_color(palette.text_primary)
+                                                                                    .child(
+                                                                                        sess.extension_name
+                                                                                            .unwrap_or_else(|| sess.extension_id.clone()),
+                                                                                    ),
+                                                                            )
+                                                                            .when(is_link_match, |row| {
+                                                                                row.child(
+                                                                                    div()
+                                                                                        .px_1p5()
+                                                                                        .py_0p5()
+                                                                                        .rounded_sm()
+                                                                                        .bg(palette.accent)
+                                                                                        .text_size(palette.fonts.micro)
+                                                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                                                        .text_color(palette.bg_canvas)
+                                                                                        .child(tr(
+                                                                                            int_locale,
+                                                                                            "Matched link",
+                                                                                            "当前链接",
+                                                                                        )),
+                                                                                )
+                                                                            }),
                                                                     )
                                                                     .child(
                                                                         div()
@@ -289,7 +324,7 @@ pub fn render_integrations_view_with_inputs(
                                                                         }),
                                                                     ),
                                                             )
-                                                    })),
+                                                    })}),
                                             )
                                         })
                                 })

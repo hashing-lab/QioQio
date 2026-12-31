@@ -110,6 +110,22 @@ impl DesktopStore {
     }
 
     pub fn toggle_workspace_strategy(&mut self) {
+        let is_currently_local = self
+            .active_thread()
+            .is_some_and(|t| matches!(t.workspace_strategy, WorkspaceStrategy::Local));
+        if is_currently_local && !self.config.use_in_memory_db && !self.dev_mock_mode {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(
+                    locale,
+                    "Worktree mode requires a local Git repository",
+                    "Worktree 模式需要本地 Git 仓库",
+                ),
+                None,
+            );
+            return;
+        }
         let prefix = self.config.worktree_prefix.clone();
         self.update_active_thread(|t| {
             t.workspace_strategy = match &t.workspace_strategy {

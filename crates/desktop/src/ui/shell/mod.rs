@@ -396,6 +396,25 @@ impl DesktopShell {
         }
     }
 
+    pub(crate) fn web_set_zoom(&mut self, tab_id: &str, zoom: f64, cx: &mut Context<Self>) {
+        let clamped = (zoom * 100.0).round().clamp(50.0, 200.0) / 100.0;
+        let effective = self
+            .app_state
+            .read(cx)
+            .store
+            .web_runtime
+            .effective_backend_kind();
+        self.app_state.update(cx, |s, cx| {
+            s.store.set_web_zoom(tab_id, clamped);
+            cx.notify();
+        });
+        if crate::infra::web_viewer_macos::WkWebViewHost::is_supported()
+            && effective == crate::domain::WebBackendKind::WkWebView
+        {
+            let _ = self.wk_webview_host.set_zoom(tab_id, clamped);
+        }
+    }
+
     pub(crate) fn web_reload_or_stop(&mut self, tab_id: &str, cx: &mut Context<Self>) {
         let (is_loading, is_static, url, effective) = {
             let store = &self.app_state.read(cx).store;
@@ -422,6 +441,7 @@ impl DesktopShell {
                 if let Some(tab) = s.store.web_tabs.get_mut(tab_id) {
                     tab.is_loading = true;
                     tab.load_status = crate::domain::WebLoadStatus::Loading;
+                    tab.active_backend = Some(crate::domain::WebBackendKind::StaticReader);
                 }
                 s.store
                     .web_runtime

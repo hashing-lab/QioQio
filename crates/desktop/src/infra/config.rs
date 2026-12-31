@@ -821,7 +821,7 @@ impl DesktopConfig {
         if let Ok(home) = std::env::var("QIOQIO_HOME")
             && !home.trim().is_empty()
         {
-            return PathBuf::from(home).join("desktop");
+            return expand_tilde_path(home.trim()).join("desktop");
         }
         if let Ok(home) = std::env::var("HOME")
             && !home.trim().is_empty()

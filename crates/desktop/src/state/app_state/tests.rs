@@ -478,6 +478,12 @@ fn reasoning_effort_support_respects_model_and_acp_capabilities() {
         supported_reasoning_efforts(AgentBackend::Native, "glm-5.3", &[])
             .expect("glm-5.3")
             .levels,
+        vec![ReasoningEffort::Low, ReasoningEffort::High, ReasoningEffort::Max]
+    );
+    assert_eq!(
+        supported_reasoning_efforts(AgentBackend::Native, "glm-4.5", &[])
+            .expect("glm-4.5")
+            .levels,
         vec![ReasoningEffort::Low, ReasoningEffort::High]
     );
     assert!(supported_reasoning_efforts(AgentBackend::Native, "deepseek-chat", &[]).is_none());
@@ -3527,4 +3533,80 @@ fn thinking_delta_streams_incrementally_across_multiple_bursts_without_losing_he
     assert!(thinking_texts[0].starts_with("Step 1: chunk-0"));
     assert!(thinking_texts[0].ends_with("chunk-39"));
     assert_eq!(thinking_texts[1], "Burst 2 done");
+}
+
+#[test]
+fn fork_thread_resets_session_head_and_clear_persists_empty_timeline() {
+    let mut store = test_store();
+    store.apply_preset(PresetId::IdleWorkspace);
+    let tid = store.active_thread_id.clone().expect("active thread");
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.synced_event_head_id = Some("ev-head-999".into());
+        t.pending_compaction_request_id = Some("req-comp-1".into());
+        t.resume_pending = true;
+    }
+    let item_id = store.timelines[&tid][0].id().to_owned();
+    let forked_id = store.fork_thread_at_item(&item_id).expect("forked thread");
+    let forked = store
+        .threads
+        .iter()
+        .find(|t| t.id == forked_id)
+        .expect("forked thread present");
+    assert_eq!(forked.synced_event_head_id, None);
+    assert_eq!(forked.pending_compaction_request_id, None);
+    assert!(!forked.resume_pending);
+
+    // `/clear` on the forked thread must persist an empty timeline to SQLite.
+    store.select_thread(&forked_id);
+    store.submit_composer_text("/clear");
+    assert!(store.timelines[&forked_id].is_empty());
+    let persisted = store.db.load_workspace().expect("load").expect("non-empty");
+    assert!(
+        persisted
+            .timelines
+            .get(&forked_id)
+            .is_none_or(Vec::is_empty),
+        "/clear must persist empty timeline to SQLite"
+    );
+}
+
+#[test]
+fn active_git_action_workdir_prefers_selected_task_worktree_and_web_zoom_clamps() {
+    let mut store = test_store();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let main_dir = dir.path().join("main");
+    let wt_dir = dir.path().join("wt-task-1");
+    std::fs::create_dir_all(&main_dir).expect("mkdir main");
+    std::fs::create_dir_all(&wt_dir).expect("mkdir wt");
+    for repo in [&main_dir, &wt_dir] {
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(repo)
+                .status()
+                .expect("git init")
+                .success()
+        );
+    }
+
+    let pid = store.projects[0].id.clone();
+    store.projects[0].root_path = main_dir.display().to_string();
+    let tid = store.create_thread(Some(pid), Some("Room WT check".into()));
+    store.select_thread(&tid);
+    store.diff_scope = DiffScope::TaskWorktree {
+        task_id: "task-wt-1".into(),
+        branch: "room/task-wt-1".into(),
+        path: wt_dir.display().to_string(),
+    };
+    assert_eq!(store.active_git_action_workdir(), Some(wt_dir));
+
+    store.diff_scope = DiffScope::Uncommitted;
+    assert_eq!(store.active_git_action_workdir(), Some(main_dir));
+
+    // Web zoom clamps cleanly into 0.5..=2.0 and persists to SQLite.
+    let tab_id = store.create_blank_web_tab();
+    store.set_web_zoom(&tab_id, 3.5);
+    assert!((store.web_tabs[&tab_id].zoom_factor - 2.0).abs() < 1e-6);
+    store.set_web_zoom(&tab_id, 0.1);
+    assert!((store.web_tabs[&tab_id].zoom_factor - 0.5).abs() < 1e-6);
 }

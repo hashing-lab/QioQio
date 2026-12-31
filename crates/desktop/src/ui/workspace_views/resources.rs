@@ -240,13 +240,13 @@ pub fn render_resources_view(
                                                         .disabled(gw_disconnected)
                                                         .on_click(move |_, _, cx| {
                                                                 let raw = dry_in_run.read(cx).value().to_string();
-                                                                let model = if raw.trim().is_empty() {
-                                                                    "claude-sonnet-4-5".to_owned()
+                                                                let target = if raw.trim().is_empty() {
+                                                                    "api.anthropic.com".to_owned()
                                                                 } else {
                                                                     raw.trim().to_owned()
                                                                 };
                                                                 st_dry_run.update(cx, |s, cx| {
-                                                                    s.run_gateway_dry_run(model, cx);
+                                                                    s.run_gateway_dry_run(target, cx);
                                                                 });
                                                             }),
                                                     ),

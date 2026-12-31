@@ -740,7 +740,6 @@ pub struct DesktopStore {
     pub git_modal_open: bool,
     pub onboarding_open: bool,
     pub onboarding_agents_expanded: bool,
-    pub onboarding_enabled_agents: Vec<String>,
     pub onboarding_import_projects: bool,
     pub model_picker_open: bool,
     pub context_popover_open: bool,
@@ -848,6 +847,13 @@ pub struct DesktopStore {
     pub last_http_probe: Option<ProbeResponse>,
     pub last_http_error: Option<String>,
     pub last_db_stats: DbStats,
+    /// Set to `true` after a live Git commit succeeds so `DesktopShell` clears `commit_input`.
+    pub pending_clear_git_commit_input: bool,
+    /// Deep-link `pairId` received from `qioqio://extension/login?pairId=<id>` so Extensions UI
+    /// highlights the matching pending browser pairing entry until decided.
+    pub pending_extension_pair_id: Option<String>,
+    /// Incremented whenever Desktop preferences are reset to defaults so cached UI inputs resync.
+    pub config_reset_gen: u64,
 
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
@@ -1074,6 +1080,8 @@ pub use assets::{
 pub use auto_title::{ThreadRenameState, ThreadRenameSurface};
 pub use blackboard::{BlackboardActivation, BlackboardUiState};
 pub use call_trace::{ThreadCopyTargets, TraceInspectorState};
+mod capabilities_sync;
+mod gateway_helpers;
 pub use capabilities_ops::{
     ACP_TARGET_AGENT_OPTIONS, CapabilitiesUiState, CapabilityScopeFilter, McpAddModalState,
     McpAddTab, McpProbeState, SkillAddModalState, SkillAddTab,

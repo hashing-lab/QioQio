@@ -4,7 +4,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div, px,
+    App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
 use crate::domain::{WebLifecycleState, WebLoadStatus, WebTabState};
@@ -111,8 +112,16 @@ pub(super) fn render_web_toolbar(
 
     let pal = *palette;
     let is_incognito = tab.incognito;
+    let zoom_factor = tab.zoom_factor;
+    let zoom_pct = (zoom_factor * 100.0).round() as i32;
     let sh_more_incog = shell.clone();
     let id_more_incog = tab_id.clone();
+    let sh_zoom_out = shell.clone();
+    let id_zoom_out = tab_id.clone();
+    let sh_zoom_reset = shell.clone();
+    let id_zoom_reset = tab_id.clone();
+    let sh_zoom_in = shell.clone();
+    let id_zoom_in = tab_id.clone();
     let st_more_quote = app_state.clone();
     let id_more_quote = tab_id.clone();
     let sh_more_shot = shell.clone();
@@ -146,6 +155,12 @@ pub(super) fn render_web_toolbar(
 
             let sh_i = sh_more_incog.clone();
             let id_i = id_more_incog.clone();
+            let sh_z_out = sh_zoom_out.clone();
+            let id_z_out = id_zoom_out.clone();
+            let sh_z_rst = sh_zoom_reset.clone();
+            let id_z_rst = id_zoom_reset.clone();
+            let sh_z_in = sh_zoom_in.clone();
+            let id_z_in = id_zoom_in.clone();
             let st_q = st_more_quote.clone();
             let id_q = id_more_quote.clone();
             let sh_s = sh_more_shot.clone();
@@ -190,6 +205,75 @@ pub(super) fn render_web_toolbar(
                     pop_incog.update(cx, |p, cx| p.dismiss(window, cx));
                 },
             ))
+            .child(
+                h_flex()
+                    .w_full()
+                    .px_2()
+                    .py_1()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(pal.fonts.xs)
+                            .text_color(pal.text_secondary)
+                            .child(tr(locale, "Zoom", "缩放")),
+                    )
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                icon_button(
+                                    "web-more-zoom-out",
+                                    LucideIcon::Minus,
+                                    ControlSize::Compact,
+                                    &pal,
+                                )
+                                .disabled(zoom_factor <= 0.51)
+                                .on_click(move |_, _, cx| {
+                                    let id = id_z_out.clone();
+                                    sh_z_out.update(cx, |sh, cx| {
+                                        sh.web_set_zoom(&id, zoom_factor - 0.1, cx);
+                                    });
+                                }),
+                            )
+                            .child(
+                                div()
+                                    .id("web-more-zoom-reset")
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(pal.bg_row_hover))
+                                    .font_family(pal.mono_font_family)
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_primary)
+                                    .child(format!("{zoom_pct}%"))
+                                    .on_click(move |_, _, cx| {
+                                        let id = id_z_rst.clone();
+                                        sh_z_rst.update(cx, |sh, cx| {
+                                            sh.web_set_zoom(&id, 1.0, cx);
+                                        });
+                                    }),
+                            )
+                            .child(
+                                icon_button(
+                                    "web-more-zoom-in",
+                                    LucideIcon::Plus,
+                                    ControlSize::Compact,
+                                    &pal,
+                                )
+                                .disabled(zoom_factor >= 1.99)
+                                .on_click(move |_, _, cx| {
+                                    let id = id_z_in.clone();
+                                    sh_z_in.update(cx, |sh, cx| {
+                                        sh.web_set_zoom(&id, zoom_factor + 0.1, cx);
+                                    });
+                                }),
+                            ),
+                    ),
+            )
             .child(bubble_divider(&pal))
             .when(has_url, |menu| {
                 menu.child(bubble_menu_row(

@@ -30,7 +30,8 @@ if [[ "${1:-}" == "--all" || "${2:-}" == "--all" ]]; then
     echo "==> [Extra] Clippy (-D warnings) + full qioqio-desktop test suite"
     cargo clippy --no-deps -p qioqio-desktop --all-targets -- -D warnings
     cargo build --locked -p qioqio-cli --bin qioqio-harness
-    QIOQIO_REQUIRE_REAL_HARNESS_E2E=1 QIOQIO_HARNESS_BIN="${CARGO_TARGET_DIR:-$ROOT_DIR/target}/debug/qioqio-harness" \
+    RESOLVED_TARGET_DIR="${CARGO_TARGET_DIR:-$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')}"
+    QIOQIO_REQUIRE_REAL_HARNESS_E2E=1 QIOQIO_HARNESS_BIN="${RESOLVED_TARGET_DIR}/debug/qioqio-harness" \
         cargo test --locked -p qioqio-desktop --lib --test live_workspace_e2e --test qioqiod_wiring --test ui_interactions --test ui_blackboard --test ui_assets --test ui_multi_agent_room --test persistence_regressions
 fi
 

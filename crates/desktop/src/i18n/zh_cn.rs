@@ -219,7 +219,7 @@ impl DesktopCatalog for ZhCnCatalog {
             UiText::DiffStage => "暂存",
             UiText::DevQuickMockToggleLabel => "空对话页显示快捷模拟标签",
             UiText::DevQuickMockToggleDesc => "在新建空对话页面底部显示快速验证场景预设标签。",
-            UiText::DevPresetsTitle => "模拟场景预设 (10)",
+            UiText::DevPresetsTitle => "模拟场景预设 (11)",
             UiText::DevLoadShowcase => "加载完整演示数据",
             UiText::DevResetClean => "重置为空白状态",
             UiText::AcpAgentsTitle => "ACP 编程 Agent",

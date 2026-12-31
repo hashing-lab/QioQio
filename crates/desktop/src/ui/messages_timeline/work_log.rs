@@ -1421,6 +1421,7 @@ fn render_tool_step_row(
                                     )
                                 })
                                 .when(entry.diff_stats.is_some(), |bar| {
+                                    let diff_target = strip_path_line_suffix(&entry.target).to_owned();
                                     bar.child(
                                         action_button(
                                             ElementId::Name(
@@ -1433,9 +1434,27 @@ fn render_tool_step_row(
                                         )
                                         .icon(Icon::new(LucideIcon::FileDiff))
                                         .on_click(move |_, _, cx| {
+                                            let target_hint = diff_target.clone();
                                             st_diff.update(cx, |s, cx| {
-                                                s.store.right_dock_open = true;
-                                                s.store.right_dock_tab = RightDockTab::Diff;
+                                                s.store.diff_scope = DiffScope::Uncommitted;
+                                                if !target_hint.is_empty()
+                                                    && let Some(tid) = s.store.active_thread_id.as_deref()
+                                                    && let Some(files) = s.store.diffs.get(tid)
+                                                    && let Some(matched) = files.iter().find(|f| {
+                                                        f.path == target_hint
+                                                            || target_hint.ends_with(&f.path)
+                                                            || f.path.ends_with(&target_hint)
+                                                    })
+                                                {
+                                                    s.store.selected_diff_file_id =
+                                                        Some(matched.id.clone());
+                                                }
+                                                s.store.activate_dock_item(
+                                                    crate::state::app_state::right_tabs::DockItem::Tool(
+                                                        RightDockTab::Diff,
+                                                    ),
+                                                );
+                                                s.refresh_live_git_diff(cx);
                                                 cx.notify();
                                             });
                                         }),

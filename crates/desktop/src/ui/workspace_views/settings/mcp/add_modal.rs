@@ -234,8 +234,20 @@ pub fn render_mcp_add_modal(
                 return;
             }
             st_scope.update(cx, |s, cx| {
+                let existing_names: std::collections::HashSet<String> = s
+                    .store
+                    .capabilities_ui
+                    .mcp_catalog
+                    .servers
+                    .iter()
+                    .filter(|srv| srv.scope == Some(sc))
+                    .map(|srv| srv.config.name.clone())
+                    .collect();
                 if let Some(m) = s.store.capabilities_ui.mcp_add_modal.as_mut() {
                     m.scope = sc;
+                    for cand in &mut m.json_candidates {
+                        cand.already_exists = existing_names.contains(&cand.record.name);
+                    }
                 }
                 cx.notify();
             });

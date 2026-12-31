@@ -4,6 +4,28 @@ use crate::i18n::tr;
 
 use super::super::*;
 
+/// Resolves the target `AssistantTurn` index in `items` for a daemon delta:
+/// prefers exact `id == turn_id`, falling back to the latest streaming `AssistantTurn`
+/// so multi-turn follow-ups or reconnects never drop streaming deltas on a mismatched ID.
+fn resolve_daemon_assistant_turn_idx(items: &[TimelineItem], turn_id: &str) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, item)| match item {
+            TimelineItem::AssistantTurn { id, .. } if id == turn_id => Some(idx),
+            _ => None,
+        })
+        .or_else(|| {
+            items.iter().enumerate().rev().find_map(|(idx, item)| match item {
+                TimelineItem::AssistantTurn {
+                    is_streaming: true, ..
+                } => Some(idx),
+                _ => None,
+            })
+        })
+}
+
 impl DesktopStore {
     fn merge_deferred_daemon_status(
         target: &mut DeferredDaemonStatus,
@@ -266,9 +288,18 @@ impl DesktopStore {
                 turn_id,
                 chunk,
             } => {
+                let effective_turn_id = self
+                    .timelines
+                    .get(&thread_id)
+                    .and_then(|items| resolve_daemon_assistant_turn_idx(items, &turn_id))
+                    .and_then(|idx| match &self.timelines.get(&thread_id)?[idx] {
+                        TimelineItem::AssistantTurn { id, .. } => Some(id.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or(turn_id);
                 self.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
                     thread_id,
-                    turn_id,
+                    turn_id: effective_turn_id,
                     delta: chunk,
                 });
             }
@@ -282,8 +313,8 @@ impl DesktopStore {
                 let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
                     let mut should_auto_collapse = false;
-                    for (idx, item) in items.iter_mut().enumerate().rev() {
-                        if let TimelineItem::AssistantTurn {
+                    if let Some(idx) = resolve_daemon_assistant_turn_idx(items, &turn_id)
+                        && let TimelineItem::AssistantTurn {
                             id,
                             thinking,
                             work_log,
@@ -292,38 +323,36 @@ impl DesktopStore {
                             segments,
                             tokens_out: turn_tokens,
                             ..
-                        } = item
-                            && *id == turn_id
-                        {
-                            first_markdown_chunk = markdown.trim().is_empty();
-                            let had_active_thinking = thinking
-                                .as_ref()
-                                .is_some_and(|tb| tb.is_active)
-                                || segments.iter().any(|s| {
-                                    matches!(s, TurnSegment::Thinking(tb) if tb.is_active)
-                                });
-                            let starting_new_md_seg =
-                                !matches!(segments.last(), Some(TurnSegment::Markdown { .. }));
-                            let prev_md_seg_empty = matches!(
-                                segments.last(),
-                                Some(TurnSegment::Markdown { text, .. }) if text.trim().is_empty()
-                            );
-                            let think_ms = self
-                                .active_turn_timings
-                                .get_mut(&turn_id)
-                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
-                            collapse_active_thinking(thinking, segments, think_ms);
-                            collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
-                            markdown.push_str(&chunk);
-                            append_markdown_segment(segments, &chunk);
-                            *turn_tokens += tokens_out.max((chunk.len() / 4) as u64);
-                            should_auto_collapse = first_markdown_chunk
-                                || had_active_thinking
-                                || starting_new_md_seg
-                                || prev_md_seg_empty;
-                            dirty_indices.push(idx);
-                            break;
-                        }
+                        } = &mut items[idx]
+                    {
+                        let timing_id = id.clone();
+                        first_markdown_chunk = markdown.trim().is_empty();
+                        let had_active_thinking = thinking
+                            .as_ref()
+                            .is_some_and(|tb| tb.is_active)
+                            || segments.iter().any(|s| {
+                                matches!(s, TurnSegment::Thinking(tb) if tb.is_active)
+                            });
+                        let starting_new_md_seg =
+                            !matches!(segments.last(), Some(TurnSegment::Markdown { .. }));
+                        let prev_md_seg_empty = matches!(
+                            segments.last(),
+                            Some(TurnSegment::Markdown { text, .. }) if text.trim().is_empty()
+                        );
+                        let think_ms = self
+                            .active_turn_timings
+                            .get_mut(&timing_id)
+                            .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                        collapse_active_thinking(thinking, segments, think_ms);
+                        collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
+                        markdown.push_str(&chunk);
+                        append_markdown_segment(segments, &chunk);
+                        *turn_tokens += tokens_out.max((chunk.len() / 4) as u64);
+                        should_auto_collapse = first_markdown_chunk
+                            || had_active_thinking
+                            || starting_new_md_seg
+                            || prev_md_seg_empty;
+                        dirty_indices.push(idx);
                     }
                     if should_auto_collapse {
                         dirty_indices.extend(auto_collapse_aged_thinking(
@@ -373,25 +402,23 @@ impl DesktopStore {
                 }
                 let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for (idx, item) in items.iter_mut().enumerate().rev() {
-                        if let TimelineItem::AssistantTurn {
+                    if let Some(idx) = resolve_daemon_assistant_turn_idx(items, &turn_id)
+                        && let TimelineItem::AssistantTurn {
                             id,
                             thinking,
                             work_log,
                             segments,
                             ..
-                        } = item
-                            && *id == turn_id
-                        {
-                            let think_ms = self
-                                .active_turn_timings
-                                .get_mut(&turn_id)
-                                .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
-                            collapse_active_thinking(thinking, segments, think_ms);
-                            upsert_work_log_and_segment(work_log, segments, entry);
-                            dirty_indices.push(idx);
-                            break;
-                        }
+                        } = &mut items[idx]
+                    {
+                        let timing_id = id.clone();
+                        let think_ms = self
+                            .active_turn_timings
+                            .get_mut(&timing_id)
+                            .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
+                        collapse_active_thinking(thinking, segments, think_ms);
+                        upsert_work_log_and_segment(work_log, segments, entry);
+                        dirty_indices.push(idx);
                     }
                     dirty_indices.extend(auto_collapse_aged_thinking(
                         items,
@@ -573,8 +600,8 @@ impl DesktopStore {
                 }
                 let mut matched_turn = false;
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
-                        if let TimelineItem::AssistantTurn {
+                    if let Some(idx) = resolve_daemon_assistant_turn_idx(items, &turn_id)
+                        && let TimelineItem::AssistantTurn {
                             id,
                             is_streaming,
                             thinking,
@@ -585,27 +612,25 @@ impl DesktopStore {
                             cached_tokens: t_cached,
                             duration_ms,
                             ..
-                        } = item
-                            && *id == turn_id
-                        {
-                            matched_turn = true;
-                            *is_streaming = false;
-                            if let Some(mut timing) = self.active_turn_timings.remove(&turn_id) {
-                                if *duration_ms == 0 {
-                                    *duration_ms = timing.elapsed_ms();
-                                }
-                                let think_ms = timing.finish_thinking_ms();
-                                collapse_active_thinking(thinking, segments, Some(think_ms));
+                        } = &mut items[idx]
+                    {
+                        let timing_id = id.clone();
+                        matched_turn = true;
+                        *is_streaming = false;
+                        if let Some(mut timing) = self.active_turn_timings.remove(&timing_id) {
+                            if *duration_ms == 0 {
+                                *duration_ms = timing.elapsed_ms();
                             }
-                            if tokens_in > 0 {
-                                *t_in = tokens_in;
-                            }
-                            if cached_tokens > 0 {
-                                *t_cached = cached_tokens;
-                            }
-                            finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
-                            break;
+                            let think_ms = timing.finish_thinking_ms();
+                            collapse_active_thinking(thinking, segments, Some(think_ms));
                         }
+                        if tokens_in > 0 {
+                            *t_in = tokens_in;
+                        }
+                        if cached_tokens > 0 {
+                            *t_cached = cached_tokens;
+                        }
+                        finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
                     }
                     auto_collapse_aged_thinking(
                         items,

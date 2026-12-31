@@ -2,7 +2,7 @@
 //! are separated into private modules; callers still use `DesktopDb`.
 
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
@@ -131,19 +131,6 @@ impl DesktopDb {
             diff_files: diff_files as usize,
             recent_queries,
         })
-    }
-
-    /// Async Tokio wrapper using `spawn_blocking` for background persistence.
-    pub async fn open_or_fallback(path: PathBuf, in_memory: bool) -> Result<Self> {
-        tokio::task::spawn_blocking(move || {
-            if in_memory {
-                Self::open_in_memory()
-            } else {
-                Self::open_file(&path).or_else(|_| Self::open_in_memory())
-            }
-        })
-        .await
-        .context("tokio spawn_blocking panicked")?
     }
 
     #[cfg(test)]

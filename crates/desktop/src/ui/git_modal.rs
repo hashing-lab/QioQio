@@ -26,18 +26,25 @@ pub fn render_git_modal(
         cx.subscribe_in(
             commit_input,
             window,
-            move |_, inp, ev: &InputEvent, window, cx| {
+            move |_, inp, ev: &InputEvent, _window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    st_enter.update(cx, |_, cx| cx.notify());
+                    return;
+                }
                 if !matches!(ev, InputEvent::PressEnter { shift: false, .. }) {
                     return;
                 }
-                if !st_enter.read(cx).store.git_modal_open {
+                let (open, locked) = {
+                    let s = &st_enter.read(cx).store;
+                    (s.git_modal_open, s.is_active_thread_workspace_locked())
+                };
+                if !open || locked {
                     return;
                 }
                 let msg = inp.read(cx).value().trim().to_owned();
                 if msg.is_empty() {
                     return;
                 }
-                inp.update(cx, |i, cx| i.set_value("", window, cx));
                 st_enter.update(cx, |s, cx| {
                     s.commit_active_project_live(msg, cx);
                 });
@@ -485,13 +492,12 @@ pub fn render_git_modal(
                                 ControlSize::Default,
                                 palette,
                             )
-                            .disabled(!can_commit)
-                            .on_click(move |_, window, cx| {
+                            .disabled(!can_commit || workspace_locked)
+                            .on_click(move |_, _, cx| {
                                 let msg = inp_commit.read(cx).value().trim().to_owned();
                                 if msg.is_empty() {
                                     return;
                                 }
-                                inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
                                 st_commit.update(cx, |s, cx| {
                                     s.commit_active_project_live(msg, cx);
                                 });

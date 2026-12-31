@@ -2254,6 +2254,11 @@ pub fn render_delete_confirm_modal(
                                                 DeleteConfirmTarget::ResetConfig => {
                                                     s.store.config = Default::default();
                                                     s.store.save_config();
+                                                    s.store.config.language.resolve().sync_gpui_kit();
+                                                    s.store.sync_speech_settings();
+                                                    s.store.sync_web_viewer_settings();
+                                                    s.store.config_reset_gen =
+                                                        s.store.config_reset_gen.wrapping_add(1);
                                                     reset_resolved = Some(
                                                         s.store
                                                             .config

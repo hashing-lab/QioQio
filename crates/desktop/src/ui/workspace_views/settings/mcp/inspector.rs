@@ -310,7 +310,7 @@ pub(super) fn render_mcp_inspector(
             let is_testing = matches!(probe_state, Some(McpProbeState::Testing));
 
             let sec_key_input = item.scope.map(|_| {
-                window.use_keyed_state(
+                let inp = window.use_keyed_state(
                     ElementId::Name(
                         format!("mcp-sec-key-{}-{secret_gen}", item.config.name).into(),
                     ),
@@ -324,10 +324,30 @@ pub(super) fn render_mcp_inspector(
                             },
                         )
                     },
-                )
+                );
+                let inp_sub = inp.clone();
+                let st_sub = app_state.clone();
+                let _sub = window.use_keyed_state(
+                    ElementId::Name(
+                        format!("mcp-sec-key-sub-{}-{secret_gen}", item.config.name).into(),
+                    ),
+                    cx,
+                    move |window, cx| {
+                        window.subscribe(
+                            &inp_sub,
+                            cx,
+                            move |_, ev: &gpui_kit::component::input::InputEvent, _, cx| {
+                                if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                                    st_sub.update(cx, |_, cx| cx.notify());
+                                }
+                            },
+                        )
+                    },
+                );
+                inp
             });
             let sec_val_input = item.scope.map(|_| {
-                window.use_keyed_state(
+                let inp = window.use_keyed_state(
                     ElementId::Name(
                         format!("mcp-sec-val-{}-{secret_gen}", item.config.name).into(),
                     ),
@@ -341,7 +361,27 @@ pub(super) fn render_mcp_inspector(
                                 "凭据值（仅本机私有存储）",
                             ))
                     },
-                )
+                );
+                let inp_sub = inp.clone();
+                let st_sub = app_state.clone();
+                let _sub = window.use_keyed_state(
+                    ElementId::Name(
+                        format!("mcp-sec-val-sub-{}-{secret_gen}", item.config.name).into(),
+                    ),
+                    cx,
+                    move |window, cx| {
+                        window.subscribe(
+                            &inp_sub,
+                            cx,
+                            move |_, ev: &gpui_kit::component::input::InputEvent, _, cx| {
+                                if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                                    st_sub.update(cx, |_, cx| cx.notify());
+                                }
+                            },
+                        )
+                    },
+                );
+                inp
             });
 
             let is_confirming_del = confirm_delete

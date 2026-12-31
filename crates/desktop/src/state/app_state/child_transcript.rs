@@ -109,9 +109,22 @@ pub(crate) fn extract_output_file(detail: &str) -> Option<PathBuf> {
 }
 
 /// Loads a read-only conversation & thinking transcript for an external (ACP) subagent entry.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub(crate) fn load_external_child_transcript(
     parent_thread_id: &str,
+    entry: &WorkLogEntry,
+    turn_work_log: &[WorkLogEntry],
+) -> Option<ExternalChildTranscript> {
+    load_external_child_transcript_in_dir(parent_thread_id, None, entry, turn_work_log)
+}
+
+/// Loads a read-only conversation & thinking transcript using the caller-resolved parent
+/// session directory (honoring custom config paths and sanitized schedule thread directories).
+#[must_use]
+pub(crate) fn load_external_child_transcript_in_dir(
+    parent_thread_id: &str,
+    parent_session_dir: Option<&Path>,
     entry: &WorkLogEntry,
     turn_work_log: &[WorkLogEntry],
 ) -> Option<ExternalChildTranscript> {
@@ -142,7 +155,9 @@ pub(crate) fn load_external_child_transcript(
     //    + any streamed `tool_subagent_<agentId>_*` entries in the parent turn `work_log`
     //    + plain `output_file` text if present.
     let mut events = Vec::new();
-    if let Some(prompt) = load_prompt_from_parent_events(parent_thread_id, &entry.id) {
+    if let Some(prompt) =
+        load_prompt_from_parent_events(parent_thread_id, parent_session_dir, &entry.id)
+    {
         events.push(ChildEvent::Prompt { text: prompt });
     }
     if let Some(ref aid) = agent_id {
@@ -618,14 +633,22 @@ fn load_jsonl_subagent_transcript(
     })
 }
 
-fn load_prompt_from_parent_events(parent_thread_id: &str, call_id: &str) -> Option<String> {
+fn load_prompt_from_parent_events(
+    parent_thread_id: &str,
+    parent_session_dir: Option<&Path>,
+    call_id: &str,
+) -> Option<String> {
     if parent_thread_id.trim().is_empty() || call_id.trim().is_empty() {
         return None;
     }
-    let path = DesktopConfig::desktop_home_dir()
-        .join("sessions")
-        .join(parent_thread_id)
-        .join("events.jsonl");
+    let path = parent_session_dir
+        .map(|d| d.join("events.jsonl"))
+        .unwrap_or_else(|| {
+            DesktopConfig::desktop_home_dir()
+                .join("sessions")
+                .join(parent_thread_id)
+                .join("events.jsonl")
+        });
     let meta = fs::metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
         return None;

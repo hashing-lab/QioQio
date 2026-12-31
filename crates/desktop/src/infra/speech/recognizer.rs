@@ -68,7 +68,7 @@ enum LoadedSherpaEngine {
 
 struct CachedSherpaEngine {
     key: CachedEngineKey,
-    engine: LoadedSherpaEngine,
+    engine: Arc<LoadedSherpaEngine>,
 }
 
 /// Unified `SpeechRecognizer` owned by `SpeechState` in `DesktopShell`.
@@ -316,23 +316,34 @@ fn run_sherpa_worker(
         language,
     };
 
-    let mut guard = match cache.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let engine: Arc<LoadedSherpaEngine> = {
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
 
-    let needs_load = guard.as_ref().is_none_or(|cached| cached.key != key);
-    if needs_load {
-        match build_sherpa_engine(&resolved, language) {
-            Ok(engine) => {
-                *guard = Some(CachedSherpaEngine { key, engine });
-            }
-            Err(err) => {
-                let _ = evt_tx.send(WorkerEvent::Error(format!("{err:#}")));
-                return;
+        let needs_load = guard.as_ref().is_none_or(|cached| cached.key != key);
+        if needs_load {
+            match build_sherpa_engine(&resolved, language) {
+                Ok(built) => {
+                    *guard = Some(CachedSherpaEngine {
+                        key,
+                        engine: Arc::new(built),
+                    });
+                }
+                Err(err) => {
+                    let _ = evt_tx.send(WorkerEvent::Error(format!("{err:#}")));
+                    return;
+                }
             }
         }
-    }
+
+        let Some(cached) = guard.as_ref() else {
+            let _ = evt_tx.send(WorkerEvent::Error("speech recognizer cache empty".to_owned()));
+            return;
+        };
+        Arc::clone(&cached.engine)
+    };
 
     if cancelled.load(Ordering::Relaxed) {
         return;
@@ -340,12 +351,7 @@ fn run_sherpa_worker(
 
     let _ = evt_tx.send(WorkerEvent::Ready);
 
-    let Some(cached) = guard.as_ref() else {
-        let _ = evt_tx.send(WorkerEvent::Error("speech recognizer cache empty".to_owned()));
-        return;
-    };
-
-    match &cached.engine {
+    match engine.as_ref() {
         LoadedSherpaEngine::Online(recognizer) => {
             run_online_loop(recognizer, &cmd_rx, &evt_tx, &cancelled);
         }

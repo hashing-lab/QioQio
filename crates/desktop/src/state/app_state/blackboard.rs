@@ -199,11 +199,16 @@ impl DesktopStore {
 
     /// Opens the Blackboard right-dock tab (clearing unread count & refreshing snapshot).
     pub fn open_blackboard_panel(&mut self) {
+        self.primary_mode = super::PrimaryMode::Workspace;
         self.diff_review_expanded = false;
         self.fact_cloud_expanded = false;
         self.research_expanded = false;
+        self.web_expanded = false;
+        self.child_review_expanded = false;
+        self.set_file_preview_expanded(false);
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::Blackboard;
+        self.remember_dock_item(super::right_tabs::DockItem::Tool(RightDockTab::Blackboard));
         self.blackboard_ui.clear_unread();
         self.blackboard_ui.invalidate();
     }

@@ -108,7 +108,7 @@ impl DesktopShell {
             ))
         });
         let dry_run_model_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("claude-sonnet-4-5"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("api.anthropic.com"));
         let remote_ws_url_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -473,6 +473,17 @@ impl DesktopShell {
                         s.store.settings_search_query = val;
                         cx.notify();
                     });
+                }
+            },
+        ));
+
+        let st_remote_ws = app_state.clone();
+        subs.push(cx.subscribe_in(
+            &remote_ws_url_input,
+            window,
+            move |_, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    st_remote_ws.update(cx, |_, cx| cx.notify());
                 }
             },
         ));

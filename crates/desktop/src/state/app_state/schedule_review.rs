@@ -48,11 +48,11 @@ impl DesktopStore {
             .find(|item| !matches!(item, TimelineItem::UserMessage { .. }))
             .and_then(|item| {
                 let TimelineItem::CheckpointMarker { id, turn_index, .. } = item else { return None };
-                self.diffs.get(thread_id)?.iter().any(|file| file.checkpoint_turn == Some(*turn_index))
-                    .then(|| (id.clone(), *turn_index))
+                Some((id.clone(), *turn_index))
             });
-        let root = (self.active_thread_id.as_deref() == Some(thread_id))
-            .then(|| self.active_workdir()).flatten().and_then(|path| path.canonicalize().ok());
+        let root = self
+            .workdir_for_thread(thread_id)
+            .and_then(|path| path.canonicalize().ok());
         let mut artifacts = Vec::new();
         if let Some(root) = &root {
             for entry in work_log.iter().filter(|entry| entry.kind == ToolKind::Write && entry.status == ToolStatus::Success) {
@@ -99,10 +99,18 @@ impl DesktopStore {
         } else if let Some((marker, turn)) = link.checkpoint
             && self.active_timeline().iter().any(|item| matches!(item,
                 TimelineItem::CheckpointMarker { id, turn_index, .. } if *id == marker && *turn_index == turn))
-            && let Some(file) = self.active_diffs().iter().find(|file| file.checkpoint_turn == Some(turn))
         {
-            self.selected_diff_file_id = Some(file.id.clone());
-            self.diff_scope = DiffScope::Checkpoint(turn);
+            if let Some(file) = self
+                .active_diffs()
+                .iter()
+                .find(|file| file.checkpoint_turn == Some(turn))
+            {
+                self.selected_diff_file_id = Some(file.id.clone());
+                self.diff_scope = DiffScope::Checkpoint(turn);
+            } else {
+                self.selected_diff_file_id = self.active_diffs().first().map(|f| f.id.clone());
+                self.diff_scope = DiffScope::Uncommitted;
+            }
             self.right_dock_open = true;
             self.right_dock_tab = RightDockTab::Diff;
         }
