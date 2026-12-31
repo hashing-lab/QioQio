@@ -639,7 +639,8 @@ impl HarnessTelemetryCollector {
             let mut user_asst = 0u64;
             let mut tool_io = 0u64;
             let mut msg_count = 0usize;
-            for msg in &req.messages {
+            let last_real_user = qioqio_core::last_real_user_message_index(&req.messages);
+            for (idx, msg) in req.messages.iter().enumerate() {
                 if msg.role == Role::System
                     && (msg.content.starts_with("[Available Skills]")
                         || msg.content.starts_with("[Project Navigation Map")
@@ -658,7 +659,9 @@ impl HarnessTelemetryCollector {
                         user_asst = user_asst
                             .saturating_add(estimate_text_tokens(&msg.content))
                             .saturating_add(1);
-                        if let Some(rc) = &msg.reasoning_content {
+                        if (last_real_user.is_none_or(|u| idx >= u) || msg.has_thought_signature())
+                            && let Some(rc) = &msg.reasoning_content
+                        {
                             user_asst = user_asst.saturating_add(estimate_text_tokens(rc));
                         }
                         for tc in &msg.tool_calls {
@@ -689,10 +692,19 @@ impl HarnessTelemetryCollector {
             .rposition(|ev| matches!(ev.payload, EventPayload::CompactionCheckpoint { .. }))
             .unwrap_or(0);
 
+        let active_slice = &lineage[start_idx..];
+        let last_real_user_ev = active_slice.iter().rposition(|ev| match &ev.payload {
+            EventPayload::UserInput { .. } => true,
+            EventPayload::SteeringInject { source, .. } => {
+                !qioqio_core::is_plugin_context_source(source)
+            }
+            _ => false,
+        });
+
         let mut user_asst = 0u64;
         let mut tool_io = 0u64;
         let mut msg_count = 0usize;
-        for ev in &lineage[start_idx..] {
+        for (rel_idx, ev) in active_slice.iter().enumerate() {
             match &ev.payload {
                 EventPayload::CompactionCheckpoint {
                     summary,
@@ -727,7 +739,9 @@ impl HarnessTelemetryCollector {
                     user_asst = user_asst
                         .saturating_add(estimate_text_tokens(content))
                         .saturating_add(1);
-                    if let Some(rc) = reasoning_content {
+                    if last_real_user_ev.is_none_or(|u| rel_idx >= u)
+                        && let Some(rc) = reasoning_content
+                    {
                         user_asst = user_asst.saturating_add(estimate_text_tokens(rc));
                     }
                     for tc in tool_calls {

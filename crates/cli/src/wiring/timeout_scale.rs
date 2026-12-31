@@ -138,6 +138,36 @@ pub(crate) fn effective_reasoning_phase_guard_config() -> qioqio_llm::ReasoningP
     cfg
 }
 
+/// Resolves interactive-session `ReasoningPhaseGuardConfig`: keeps healthy reasoning unbounded
+/// unless explicitly overridden via environment variables or profile `model_overrides`, while
+/// enabling structural repetition & 4-gram novelty-collapse salvage by default.
+pub(crate) fn effective_interactive_reasoning_phase_guard_config()
+-> qioqio_llm::ReasoningPhaseGuardConfig {
+    let mut cfg = qioqio_llm::ReasoningPhaseGuardConfig::lightweight_repetition_guard();
+    if let Ok(raw) = std::env::var(REASONING_PHASE_GUARD_ENV)
+        && matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        )
+    {
+        cfg.enabled = false;
+        return cfg;
+    }
+    if let Some(secs) = env_u64_allow_zero(PROBE_MAX_REASONING_SECS_ENV) {
+        cfg.probe.max_reasoning_secs = secs;
+    }
+    if let Some(secs) = env_u64_allow_zero(FOCUS_MAX_REASONING_SECS_ENV) {
+        cfg.focus.max_reasoning_secs = secs;
+    }
+    if let Some(chars) = env_usize_allow_zero(PROBE_MAX_REASONING_CHARS_ENV) {
+        cfg.probe.max_reasoning_chars = chars;
+    }
+    if let Some(chars) = env_usize_allow_zero(FOCUS_MAX_REASONING_CHARS_ENV) {
+        cfg.focus.max_reasoning_chars = chars;
+    }
+    cfg
+}
+
 /// Resolves an optional provider-level minimum `ReasoningEffort` floor from
 /// `QIOQIO_MIN_REASONING_EFFORT` (`low|medium|high|max`).
 pub(crate) fn parse_min_reasoning_effort(raw: Option<&str>) -> Option<qioqio_core::ReasoningEffort> {

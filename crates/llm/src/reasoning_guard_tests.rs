@@ -864,3 +864,126 @@ async fn effort_downshift_arms_on_long_turn_downshifts_next_and_clears_on_concis
     );
     assert_eq!(guard.metrics().effort_downshifted_count(), 1);
 }
+
+#[tokio::test]
+async fn lightweight_repetition_guard_allows_long_healthy_reasoning_and_aborts_novelty_collapse() {
+    // 1. Healthy diverse reasoning > 18,000 chars must NOT be interrupted by lightweight guard.
+    let subjects = [
+        "scheduler", "allocator", "parser", "serializer", "dispatcher", "verifier", "compactor",
+        "transport", "cache", "registry", "planner", "executor", "watcher", "indexer", "scanner",
+        "router", "session", "ledger", "snapshot", "manifest",
+    ];
+    let verbs = [
+        "validates", "propagates", "reconciles", "normalizes", "isolates", "aggregates",
+        "preserves", "decouples", "coordinates", "evaluates", "persists", "resolves",
+        "guarantees", "balances", "partitions", "synchronizes",
+    ];
+    let objects = [
+        "immutable prefixes across restart boundaries",
+        "atomic transaction logs during concurrent replay",
+        "ephemeral buffers before downstream flush",
+        "ordered event lineages after tree rollbacks",
+        "bounded streaming previews without dropping chunks",
+        "typed configuration overlays from user profiles",
+        "strict schema invariants under partial failures",
+        "canonical tool descriptors across adapter hops",
+        "clean cancellation signals through nested tasks",
+        "deterministic backoff windows during transient outages",
+        "workspace ownership locks across daemon handoffs",
+        "structured audit records for replay verification",
+        "compact context summaries preserving pinned rules",
+    ];
+    let mut healthy_chunks = Vec::new();
+    let mut total_healthy_chars = 0usize;
+    let mut idx = 0usize;
+    while total_healthy_chars < 19_000 {
+        let s = subjects[idx % subjects.len()];
+        let v = verbs[(idx / subjects.len() + idx * 3) % verbs.len()];
+        let o = objects[(idx * 5 + idx / 7) % objects.len()];
+        let extra = subjects[(idx * 7 + 3) % subjects.len()];
+        let line = format!(
+            "Examining how the {s} component {v} {o} while interacting with {extra} state.\n"
+        );
+        total_healthy_chars += line.len();
+        healthy_chunks.push(LlmStreamChunk::ReasoningDelta(line));
+        idx += 1;
+    }
+    healthy_chunks.push(LlmStreamChunk::TextDelta("healthy answer".to_owned()));
+    healthy_chunks.push(LlmStreamChunk::Done(text_response("healthy answer", "test-model")));
+
+    let healthy_inner = Arc::new(ScriptedStreamProvider::new(
+        vec![healthy_chunks],
+        Duration::ZERO,
+    ));
+    let mut cfg = ReasoningPhaseGuardConfig::lightweight_repetition_guard();
+    cfg.salvage_settle_delay_ms = 0;
+    let healthy_guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&healthy_inner) as Arc<dyn LlmProvider>,
+        cfg.clone(),
+    );
+    let mut s = healthy_guard
+        .stream(sample_request(ReasoningEffort::High))
+        .await
+        .unwrap();
+    let mut final_text = String::new();
+    while let Some(item) = s.recv().await {
+        if let LlmStreamChunk::Done(resp) = item.unwrap() {
+            final_text = resp.content;
+        }
+    }
+    assert_eq!(final_text, "healthy answer");
+    assert_eq!(
+        healthy_guard.salvaged_count(),
+        0,
+        "lightweight guard must never cut off long diverse healthy reasoning"
+    );
+
+    // 2. Sustained prose repetition collapse must abort early, emit Reset, and salvage cleanly.
+    let mut looping_chunks = vec![LlmStreamChunk::ReasoningDelta(
+        "OPENING_ANCHOR: inspect target module layout carefully.\n".to_owned(),
+    )];
+    // Feed varied opening lines so warmup completes, then repeat a paragraph loop so S4 trips.
+    let loop_para = "Actually, let me reconsider whether to run the full sweep or wait longer. \
+        Maybe I should wait another minute and check again before calling any tool.\n";
+    for _ in 0..60 {
+        looping_chunks.push(LlmStreamChunk::ReasoningDelta(loop_para.to_owned()));
+    }
+    looping_chunks.push(LlmStreamChunk::Done(text_response("never reached", "test-model")));
+
+    let salvage_chunks = vec![
+        LlmStreamChunk::TextDelta("salvaged concise answer".to_owned()),
+        LlmStreamChunk::Done(text_response("salvaged concise answer", "test-model")),
+    ];
+    let loop_inner = Arc::new(ScriptedStreamProvider::new(
+        vec![looping_chunks, salvage_chunks],
+        Duration::ZERO,
+    ));
+    let loop_guard = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&loop_inner) as Arc<dyn LlmProvider>,
+        cfg,
+    );
+    let mut s2 = loop_guard
+        .stream(sample_request(ReasoningEffort::High))
+        .await
+        .unwrap();
+    let mut saw_reset = false;
+    let mut salvaged_text = String::new();
+    while let Some(item) = s2.recv().await {
+        match item.unwrap() {
+            LlmStreamChunk::Reset { .. } => saw_reset = true,
+            LlmStreamChunk::Done(resp) => salvaged_text = resp.content,
+            _ => {}
+        }
+    }
+    assert!(saw_reset, "must emit Reset before forwarding salvage retry chunks");
+    assert_eq!(salvaged_text, "salvaged concise answer");
+    assert_eq!(loop_guard.salvaged_count(), 1);
+    let calls = loop_inner.recorded_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].reasoning_effort, Some(ReasoningEffort::Minimal));
+    let nudge = &calls[1].messages.last().unwrap().content;
+    assert!(
+        nudge.contains("OPENING_ANCHOR"),
+        "salvage excerpt must preserve opening anchor: {nudge}"
+    );
+}

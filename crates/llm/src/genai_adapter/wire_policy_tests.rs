@@ -1165,3 +1165,81 @@ async fn wire_salvage_force_tool_use_emits_required_and_skips_when_anthropic_thi
     .await;
     assert!(!built_anth.sent_tool_choice_required);
 }
+
+#[test]
+fn openai_wire_strips_prior_turn_unsigned_reasoning_while_preserving_current_turn() {
+    use super::request_map::map_messages_for_openai;
+    use qioqio_core::{Role, ToolCallId, ToolCallSpec};
+    use serde_json::json;
+
+    let prior_asst = ChatMessage {
+        role: Role::Assistant,
+        content: "prior reply".to_owned(),
+        tool_call_id: None,
+        tool_name: None,
+        tool_calls: vec![ToolCallSpec {
+            call_id: ToolCallId::from("c_old"),
+            name: "read".to_owned(),
+            arguments: json!({"path": "old.txt"}),
+            opaque_state: None,
+        }],
+        reasoning_content: Some("OLD_LOOP_REASONING ".repeat(500)),
+        opaque_state: Some(json!({
+            "genai_v": 1,
+            "parts": [
+                {"ReasoningContent": "OLD_OPAQUE_REASONING"},
+                {"Text": "prior reply"},
+                {
+                    "ToolCall": {
+                        "call_id": "c_old",
+                        "fn_name": "read",
+                        "fn_arguments": {"path": "old.txt"}
+                    }
+                }
+            ],
+            "response_id": "chatcmpl_old"
+        })),
+    };
+    let current_asst = ChatMessage {
+        role: Role::Assistant,
+        content: String::new(),
+        tool_call_id: None,
+        tool_name: None,
+        tool_calls: vec![ToolCallSpec {
+            call_id: ToolCallId::from("c_cur"),
+            name: "read".to_owned(),
+            arguments: json!({"path": "new.txt"}),
+            opaque_state: None,
+        }],
+        reasoning_content: Some("CURRENT_TURN_INTERLEAVED_REASONING".to_owned()),
+        opaque_state: None,
+    };
+
+    let msgs = vec![
+        ChatMessage::user("turn 1"),
+        prior_asst,
+        ChatMessage::tool_result(ToolCallId::from("c_old"), "read", "old contents"),
+        ChatMessage::user("turn 2"),
+        current_asst,
+        ChatMessage::tool_result(ToolCallId::from("c_cur"), "read", "new contents"),
+        ChatMessage::persisted_plugin_context("cli_introspection", "synthetic note"),
+    ];
+
+    let mapped = map_messages_for_openai(&msgs);
+    // [User(turn 1), Asst(prior), Tool(old), User(turn 2), Asst(current), Tool(new + plugin_context)]
+    assert_eq!(mapped.len(), 6);
+    assert!(
+        mapped[1].content.joined_reasoning_content().is_none(),
+        "prior completed user turn must strip unsigned reasoning_content on OpenAI wire"
+    );
+    assert_eq!(
+        mapped[1].content.joined_texts().as_deref(),
+        Some("prior reply"),
+        "prior turn substantive content must remain intact"
+    );
+    assert_eq!(
+        mapped[4].content.joined_reasoning_content().as_deref(),
+        Some("CURRENT_TURN_INTERLEAVED_REASONING"),
+        "current user turn must preserve intra-turn reasoning_content even with trailing plugin_context"
+    );
+}

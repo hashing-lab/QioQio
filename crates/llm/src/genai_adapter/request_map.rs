@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use qioqio_core::{
     CacheMode, ChatMessage, LlmRequest, ReasoningEffort, Role, ToolCallSpec, ToolSpec,
-    canonicalize_json_value,
+    canonicalize_json_value, last_real_user_message_index,
 };
 
 use super::OPAQUE_STATE_VERSION;
@@ -167,19 +167,28 @@ fn to_genai_tool_response(msg: &ChatMessage) -> ToolResponse {
 }
 
 fn to_genai_message(msg: &ChatMessage) -> GenaiMessage {
-    to_genai_message_inner(msg, false)
+    to_genai_message_inner(msg, false, true)
+}
+
+fn to_genai_message_for_openai(msg: &ChatMessage, include_unsigned_reasoning: bool) -> GenaiMessage {
+    to_genai_message_inner(msg, false, include_unsigned_reasoning)
 }
 
 fn to_genai_message_for_anthropic(msg: &ChatMessage) -> GenaiMessage {
-    to_genai_message_inner(msg, true)
+    to_genai_message_inner(msg, true, true)
 }
 
-fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) -> GenaiMessage {
+fn to_genai_message_inner(
+    msg: &ChatMessage,
+    strip_unpaired_signatures: bool,
+    include_unsigned_reasoning: bool,
+) -> GenaiMessage {
     match msg.role {
         Role::System => GenaiMessage::system(msg.content.clone()),
         Role::User => GenaiMessage::user(msg.content.clone()),
         Role::Tool => GenaiMessage::from(to_genai_tool_response(msg)),
         Role::Assistant => {
+            let allow_reasoning = include_unsigned_reasoning || msg.has_thought_signature();
             if let Some(opaque) = &msg.opaque_state
                 && opaque.get("genai_v").and_then(Value::as_u64) == Some(OPAQUE_STATE_VERSION)
                 && let Some(parts_val) = opaque.get("parts")
@@ -191,6 +200,9 @@ fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) ->
                         tc.fn_name = encode_wire_tool_name(&tc.fn_name);
                     }
                 }
+                if !allow_reasoning {
+                    parts.retain(|part| !matches!(part, ContentPart::ReasoningContent(_)));
+                }
                 let parts = if strip_unpaired_signatures {
                     sanitize_anthropic_assistant_parts(parts)
                 } else {
@@ -201,10 +213,11 @@ fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) ->
                 }
             }
 
-            let has_reasoning = msg
-                .reasoning_content
-                .as_deref()
-                .is_some_and(|r| !r.is_empty());
+            let has_reasoning = allow_reasoning
+                && msg
+                    .reasoning_content
+                    .as_deref()
+                    .is_some_and(|r| !r.is_empty());
             let include_sigs = !strip_unpaired_signatures || has_reasoning;
 
             let turn_sigs = if include_sigs {
@@ -220,7 +233,7 @@ fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) ->
 
             if !turn_sigs.is_empty()
                 && msg.content.is_empty()
-                && msg.reasoning_content.is_none()
+                && !has_reasoning
                 && !tool_calls.is_empty()
             {
                 return GenaiMessage::assistant_tool_calls_with_thoughts(tool_calls, turn_sigs);
@@ -230,7 +243,8 @@ fn to_genai_message_inner(msg: &ChatMessage, strip_unpaired_signatures: bool) ->
                 .into_iter()
                 .map(ContentPart::ThoughtSignature)
                 .collect();
-            if let Some(reasoning) = &msg.reasoning_content
+            if allow_reasoning
+                && let Some(reasoning) = &msg.reasoning_content
                 && !reasoning.is_empty()
             {
                 parts.push(ContentPart::ReasoningContent(reasoning.clone()));
@@ -433,7 +447,8 @@ pub(super) fn is_tool_choice_required_unsupported_error(err: &genai::Error) -> b
 pub(super) fn map_messages_for_openai(messages: &[ChatMessage]) -> Vec<GenaiMessage> {
     let mut out = Vec::with_capacity(messages.len());
     let mut pending_tool: Option<ToolResponse> = None;
-    for msg in messages {
+    let last_real_user_idx = last_real_user_message_index(messages);
+    for (idx, msg) in messages.iter().enumerate() {
         // Coalesce append-only `plugin_context` notes emitted immediately after `Role::Tool`
         // onto that trailing `ToolResponse` content. This preserves both strict append-only
         // SWA KV-cache prefix immutability AND OpenAI/DeepSeek V3.2 interleaved thinking
@@ -455,6 +470,13 @@ pub(super) fn map_messages_for_openai(messages: &[ChatMessage]) -> Vec<GenaiMess
         }
         if msg.role == Role::Tool {
             pending_tool = Some(to_genai_tool_response(msg));
+        } else if msg.role == Role::Assistant {
+            // Preserve intra-turn `reasoning_content` (after the latest genuine user turn)
+            // for providers such as DeepSeek V3.2 / Kimi-K2 interleaved thinking-with-tools,
+            // while stripping unsigned `reasoning_content` from prior completed user turns so
+            // historical reasoning never bloats or poisons subsequent turns.
+            let include_unsigned_reasoning = last_real_user_idx.is_none_or(|u| idx >= u);
+            out.push(to_genai_message_for_openai(msg, include_unsigned_reasoning));
         } else {
             out.push(to_genai_message(msg));
         }

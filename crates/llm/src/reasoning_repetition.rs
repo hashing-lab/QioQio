@@ -23,6 +23,8 @@ pub const DEFAULT_REPETITION_MIN_NUMERIC_SEGMENTS: usize = 12;
 pub const DEFAULT_REPETITION_MAX_UNIQUE_RATIO_PCT: u8 = 35;
 
 const MIN_SEGMENT_CHARS: usize = 10;
+const MIN_PROSE_SKELETON_CHARS: usize = 12;
+const MAX_PROSE_UNIQUE_RATIO_PCT: usize = 25;
 const INLINE_COMMA_SPLIT_THRESHOLD: usize = 120;
 const MAX_PENDING_SEGMENT_CHARS: usize = 512;
 const MAX_SKELETON_CHARS: usize = 96;
@@ -281,28 +283,45 @@ impl ReasoningRepetitionDetector {
     }
 
     fn is_repetitive(&self) -> bool {
-        let mut counts: HashMap<&str, usize> = HashMap::new();
+        let mut numeric_counts: HashMap<&str, usize> = HashMap::new();
+        let mut prose_counts: HashMap<&str, usize> = HashMap::new();
         let mut numeric_total = 0usize;
+        let mut prose_total = 0usize;
         for (skel, has_num) in &self.window {
-            if !*has_num {
-                continue;
+            if *has_num {
+                numeric_total += 1;
+                let c = numeric_counts.entry(skel.as_str()).or_insert(0);
+                *c += 1;
+                if *c >= self.config.min_single_skeleton_repeats {
+                    return true;
+                }
             }
-            numeric_total += 1;
-            let c = counts.entry(skel.as_str()).or_insert(0);
-            *c += 1;
-            if *c >= self.config.min_single_skeleton_repeats {
-                return true;
+            if skel.chars().count() >= MIN_PROSE_SKELETON_CHARS {
+                prose_total += 1;
+                let c = prose_counts.entry(skel.as_str()).or_insert(0);
+                *c += 1;
+                if *c >= self.config.min_single_skeleton_repeats {
+                    return true;
+                }
             }
         }
-        if self.window.len() >= self.config.window_segments
-            && numeric_total >= self.config.min_numeric_segments_for_ratio
-            && self.config.max_unique_ratio_pct > 0
+        if self.window.len() >= self.config.window_segments && self.config.max_unique_ratio_pct > 0
         {
-            let unique = counts.len();
-            if unique.saturating_mul(100)
-                <= numeric_total.saturating_mul(usize::from(self.config.max_unique_ratio_pct))
-            {
-                return true;
+            if numeric_total >= self.config.min_numeric_segments_for_ratio {
+                let unique = numeric_counts.len();
+                if unique.saturating_mul(100)
+                    <= numeric_total.saturating_mul(usize::from(self.config.max_unique_ratio_pct))
+                {
+                    return true;
+                }
+            }
+            if prose_total >= self.config.min_numeric_segments_for_ratio {
+                let unique = prose_counts.len();
+                let prose_cap =
+                    MAX_PROSE_UNIQUE_RATIO_PCT.min(usize::from(self.config.max_unique_ratio_pct));
+                if unique.saturating_mul(100) <= prose_total.saturating_mul(prose_cap) {
+                    return true;
+                }
             }
         }
         false
@@ -405,5 +424,27 @@ mod tests {
             total += line.len();
             assert!(!det.push(&line, total));
         }
+    }
+
+    #[test]
+    fn repetitive_pure_prose_loops_without_digits_trigger_early_stop() {
+        let mut det = ReasoningRepetitionDetector::new(RepetitionDetectorConfig {
+            warmup_chars: 100,
+            ..RepetitionDetectorConfig::default()
+        });
+        let mut total = 0usize;
+        let mut fired = false;
+        for _ in 0..12 {
+            let chunk = "Actually, let me reconsider the plan carefully.\nMaking the tool call now.\n";
+            total += chunk.len();
+            if det.push(chunk, total) {
+                fired = true;
+                break;
+            }
+        }
+        assert!(
+            fired,
+            "pure-prose repetition collapse without numeric tokens must trigger early stop"
+        );
     }
 }

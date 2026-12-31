@@ -183,6 +183,30 @@ pub(crate) fn resolve_effective_default_role(
     }
 }
 
+fn wrap_interactive_reasoning_guard(
+    raw_llm: Arc<dyn qioqio_core::LlmProvider>,
+    profile: &ProfileConfig,
+    role_name: &str,
+    mock_script: Option<&Arc<ScriptedMockLlm>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+) -> Arc<dyn qioqio_core::LlmProvider> {
+    if mock_script.is_some() {
+        return raw_llm;
+    }
+    let guard_cfg =
+        crate::wiring::model_override::effective_interactive_reasoning_guard_config_for_profile(
+            profile,
+        );
+    if !guard_cfg.enabled {
+        return raw_llm;
+    }
+    let mut guarded = qioqio_llm::ReasoningPhaseGuardProvider::new(raw_llm, guard_cfg);
+    if let Some(trace) = llm_trace {
+        guarded = guarded.with_salvage_sink(trace.salvage_sink(role_name.to_owned()));
+    }
+    Arc::new(guarded)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_role_executors_with_guards(
     profile: &ProfileConfig,
@@ -236,8 +260,15 @@ pub(crate) fn build_role_executors_with_guards(
                     ) else {
                         continue;
                     };
-                    let traced = crate::policy::TracingLlmProvider::wrap_optional(
+                    let guarded = wrap_interactive_reasoning_guard(
                         built,
+                        profile,
+                        &role_name,
+                        mock_script,
+                        llm_trace,
+                    );
+                    let traced = crate::policy::TracingLlmProvider::wrap_optional(
+                        guarded,
                         role_name.clone(),
                         llm_trace,
                     );
@@ -396,7 +427,18 @@ fn build_native_role_executor(rt: &TurnRuntime, role: &str) -> Result<Arc<dyn Ag
             Arc::clone(cached)
         } else {
             let raw = build_llm_for_role(&rt.profile, role, rt.mock_script.as_ref())?;
-            crate::policy::TracingLlmProvider::wrap(raw, role.to_owned(), Arc::clone(&rt.llm_trace))
+            let guarded = wrap_interactive_reasoning_guard(
+                raw,
+                &rt.profile,
+                role,
+                rt.mock_script.as_ref(),
+                Some(&rt.llm_trace),
+            );
+            crate::policy::TracingLlmProvider::wrap(
+                guarded,
+                role.to_owned(),
+                Arc::clone(&rt.llm_trace),
+            )
         };
         if let (Some(plugins), Some(tool_registry)) =
             (&rt.base_ctx.plugin_manager, &rt.base_ctx.tool_registry)

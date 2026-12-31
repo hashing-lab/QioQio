@@ -125,6 +125,11 @@ pub struct SpinDetectorConfig {
     /// trips in `Enforce` mode (used when async supervision is disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backtrack_churn_max_cap_chars: Option<usize>,
+    /// Optional independent operating mode for S4 (`NoveltySaturation`). When `None`, inherits
+    /// [`Self::mode`] so interactive sessions can enforce S4 novelty-collapse protection without
+    /// enabling S1/S2/S5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub novelty_saturation_mode: Option<SpinDetectorMode>,
 }
 
 fn default_backtrack_per_kchars_min() -> f32 {
@@ -148,6 +153,7 @@ impl Default for SpinDetectorConfig {
             backtrack_per_kchars_min: DEFAULT_SPIN_BACKTRACK_PER_KCHARS_MIN,
             backtrack_churn_mode: None,
             backtrack_churn_max_cap_chars: None,
+            novelty_saturation_mode: None,
         }
     }
 }
@@ -157,7 +163,8 @@ impl SpinDetectorConfig {
         match kind {
             SpinSignalKind::SymbolicDensity => self.symbolic_density_mode.unwrap_or(self.mode),
             SpinSignalKind::BacktrackChurn => self.backtrack_churn_mode.unwrap_or(self.mode),
-            SpinSignalKind::ContextEcho | SpinSignalKind::NoveltySaturation => self.mode,
+            SpinSignalKind::NoveltySaturation => self.novelty_saturation_mode.unwrap_or(self.mode),
+            SpinSignalKind::ContextEcho => self.mode,
         }
     }
 
@@ -168,6 +175,9 @@ impl SpinDetectorConfig {
                 .is_some_and(|m| m != SpinDetectorMode::Off)
             || self
                 .backtrack_churn_mode
+                .is_some_and(|m| m != SpinDetectorMode::Off)
+            || self
+                .novelty_saturation_mode
                 .is_some_and(|m| m != SpinDetectorMode::Off);
         any_mode_on && self.window_chars > 0
     }
@@ -226,6 +236,8 @@ pub struct SpinDetectorOverride {
     pub backtrack_churn_mode: Option<SpinDetectorMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backtrack_churn_max_cap_chars: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub novelty_saturation_mode: Option<SpinDetectorMode>,
 }
 
 impl SpinDetectorOverride {
@@ -271,6 +283,9 @@ impl SpinDetectorOverride {
         }
         if let Some(v) = self.backtrack_churn_max_cap_chars {
             cfg.backtrack_churn_max_cap_chars = Some(v);
+        }
+        if let Some(v) = self.novelty_saturation_mode {
+            cfg.novelty_saturation_mode = Some(v);
         }
     }
 }

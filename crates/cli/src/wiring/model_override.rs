@@ -21,7 +21,10 @@ use qioqio_profiles::{
 };
 
 use super::llm_chain::{resolve_env_llm_chain, resolve_supervisor_env_llm_chain};
-use super::timeout_scale::{effective_reasoning_phase_guard_config, scale_u64, timeout_scale};
+use super::timeout_scale::{
+    effective_interactive_reasoning_phase_guard_config, effective_reasoning_phase_guard_config,
+    scale_u64, timeout_scale,
+};
 
 fn map_gateway_mode(mode: GatewayThinkingMode) -> AnthropicEffortRelayMode {
     match mode {
@@ -73,6 +76,7 @@ fn map_spin_override(spec: &SpinDetectorOverrideSpec) -> SpinDetectorOverride {
         backtrack_per_kchars_min: spec.backtrack_per_kchars_min.map(f32::from),
         backtrack_churn_mode: spec.backtrack_churn_mode.map(map_spin_mode),
         backtrack_churn_max_cap_chars: spec.backtrack_churn_max_cap_chars,
+        novelty_saturation_mode: None,
     }
 }
 
@@ -355,13 +359,11 @@ pub(crate) fn effective_reasoning_phase_guard_config_for_profile(
     effective_reasoning_phase_guard_config_for_profile_with_prohibitions(profile, &[])
 }
 
-/// Same as [`effective_reasoning_phase_guard_config_for_profile`] while attaching skill-declared
-/// `prohibitions.on_reasoning_guard` entries (falling back to the generic default when empty).
-pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+fn apply_profile_reasoning_guard_overrides(
+    cfg: &mut ReasoningPhaseGuardConfig,
     profile: &ProfileConfig,
     prohibitions: &[String],
-) -> ReasoningPhaseGuardConfig {
-    let mut cfg = effective_reasoning_phase_guard_config();
+) {
     cfg.prohibitions = prohibitions.to_vec();
     if let Some(sup_chain) = resolve_supervisor_env_llm_chain() {
         cfg.supervisor.model = Some(sup_chain.primary().model.clone());
@@ -413,6 +415,27 @@ pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitio
             })
         })
         .collect();
+}
+
+/// Same as [`effective_reasoning_phase_guard_config_for_profile`] while attaching skill-declared
+/// `prohibitions.on_reasoning_guard` entries (falling back to the generic default when empty).
+pub(crate) fn effective_reasoning_phase_guard_config_for_profile_with_prohibitions(
+    profile: &ProfileConfig,
+    prohibitions: &[String],
+) -> ReasoningPhaseGuardConfig {
+    let mut cfg = effective_reasoning_phase_guard_config();
+    apply_profile_reasoning_guard_overrides(&mut cfg, profile, prohibitions);
+    cfg
+}
+
+/// Builds interactive-session [`ReasoningPhaseGuardConfig`]: leaves normal deep thinking
+/// unbounded by default while guarding against repetitive reasoning collapse, and still layering
+/// explicit profile `model_overrides.reasoning_guard` rules when present.
+pub(crate) fn effective_interactive_reasoning_guard_config_for_profile(
+    profile: &ProfileConfig,
+) -> ReasoningPhaseGuardConfig {
+    let mut cfg = effective_interactive_reasoning_phase_guard_config();
+    apply_profile_reasoning_guard_overrides(&mut cfg, profile, &[]);
     cfg
 }
 

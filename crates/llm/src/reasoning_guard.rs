@@ -254,6 +254,46 @@ impl ReasoningPhaseGuardConfig {
         }
     }
 
+    /// Lightweight guard for interactive sessions: leaves healthy reasoning completely unbounded
+    /// (`probe` and `focus` char/sec limits are `0`), while still aborting & salvaging sustained
+    /// repetitive reasoning loops (structural skeleton repetition or 4-gram novelty collapse) and
+    /// capping any salvage retry at `DEFAULT_WRAPUP_MAX_REASONING_CHARS`.
+    pub fn lightweight_repetition_guard() -> Self {
+        Self {
+            enabled: true,
+            probe: ReasoningPhaseLimits {
+                max_reasoning_chars: 0,
+                max_reasoning_secs: 0,
+            },
+            focus: ReasoningPhaseLimits {
+                max_reasoning_chars: 0,
+                max_reasoning_secs: 0,
+            },
+            wrapup: ReasoningPhaseLimits {
+                max_reasoning_chars: DEFAULT_WRAPUP_MAX_REASONING_CHARS,
+                max_reasoning_secs: 0,
+            },
+            synthesizer: None,
+            salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
+            salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
+            salvage_settle_delay_ms: default_salvage_settle_delay_ms(),
+            repetition: RepetitionDetectorConfig::default(),
+            spin: SpinDetectorConfig {
+                mode: crate::reasoning_spin::SpinDetectorMode::Off,
+                warmup_chars: 4_000,
+                consecutive_windows: 3,
+                novelty_ratio_min: 0.25,
+                min_cap_chars: 4_000,
+                novelty_saturation_mode: Some(crate::reasoning_spin::SpinDetectorMode::Enforce),
+                ..SpinDetectorConfig::default()
+            },
+            supervisor: ReasoningSupervisorConfig::default(),
+            effort_downshift: EffortDownshiftConfig::default(),
+            prohibitions: Vec::new(),
+            model_overrides: Vec::new(),
+        }
+    }
+
     pub fn limits_for(&self, tier: ReasoningGuardTier) -> ReasoningPhaseLimits {
         match tier {
             ReasoningGuardTier::Probe => self.probe,
@@ -607,10 +647,12 @@ fn build_salvage_request(
     let mut req = original.clone();
     req.reasoning_effort = Some(ReasoningEffort::Minimal);
     let is_wrapup = tier == ReasoningGuardTier::WrapUp || original.effective_tools().is_empty();
-    let action_directive = if is_wrapup {
+    let action_directive = if tier == ReasoningGuardTier::WrapUp {
         "Stop deliberating immediately and emit ONLY the required final structured JSON response now."
+    } else if is_wrapup {
+        "Stop deliberating immediately and emit your concise final answer now."
     } else {
-        "Stop deliberating immediately and emit your next concrete tool/script call (or final structured JSON verdict if ready) right now. Keep internal reasoning ultra-brief (<= 3 lines)."
+        "Stop deliberating immediately and emit your next concrete tool/script call (or final answer if ready) right now. Keep internal reasoning ultra-brief (<= 3 lines)."
     };
     let reason_summary = match (reason, spin_signal) {
         (SalvageTrigger::RepetitiveSimulation, _) => {
@@ -1445,6 +1487,19 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                     aborted_reasoning: captured_reasoning,
                     salvage_excerpt: excerpt.clone(),
                 });
+            }
+            if acc.total_chars() > 0
+                && tx
+                    .send(Ok(LlmStreamChunk::Reset {
+                        reason: format!(
+                            "Aborting runaway reasoning ({}); issuing concise retry",
+                            reason.as_str()
+                        ),
+                    }))
+                    .await
+                    .is_err()
+            {
+                return;
             }
             let salvage_req = build_salvage_request(
                 &request,
