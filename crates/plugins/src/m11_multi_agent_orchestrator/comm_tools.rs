@@ -15,7 +15,9 @@ use super::comm::{
     SubagentCommHub, SubagentLifecycleEventKind, SubagentMessageKind, SubagentStatus,
     WaitSubagentResult,
 };
-use super::types::{RoomDispatcherSlot, RoomMemberDispatcher};
+use super::types::{
+    RoomDispatcherSlot, RoomMemberDispatcher, RoomMemberMemoryAction, RoomMemberMemoryRequest,
+};
 
 /// Upper bound on `wait_subagent(timeout_secs=...)` to let leaders sleep cleanly through
 /// long-running background work while still waking immediately on completions or messages.
@@ -457,5 +459,173 @@ impl Tool for WaitSubagentTool {
                 "omitted_historical_subagents",
                 json!(res.omitted_historical_subagents),
             ))
+    }
+}
+
+/// Room Lead tool to inspect, compact, rewrite, clear, or open a fresh session for a named
+/// persistent Multi-Agent Room member (works across both Native and external ACP members).
+pub(crate) struct ManageRoomMemberMemoryTool {
+    pub(crate) room_dispatcher: Option<Arc<dyn RoomMemberDispatcher>>,
+    pub(crate) room_dispatcher_slot: Option<RoomDispatcherSlot>,
+}
+
+/// Constructs the `manage_room_member_memory` tool bound to a live [`RoomMemberDispatcher`].
+pub fn new_manage_room_member_memory_tool(
+    room_dispatcher: Option<Arc<dyn RoomMemberDispatcher>>,
+    room_dispatcher_slot: Option<RoomDispatcherSlot>,
+) -> Arc<dyn Tool> {
+    Arc::new(ManageRoomMemberMemoryTool {
+        room_dispatcher,
+        room_dispatcher_slot,
+    })
+}
+
+impl ManageRoomMemberMemoryTool {
+    fn active_room_dispatcher(&self) -> Option<Arc<dyn RoomMemberDispatcher>> {
+        self.room_dispatcher_slot
+            .as_ref()
+            .and_then(|slot| slot.read().ok().and_then(|g| g.clone()))
+            .or_else(|| self.room_dispatcher.clone())
+    }
+}
+
+#[async_trait]
+impl Tool for ManageRoomMemberMemoryTool {
+    fn spec(&self) -> ToolSpec {
+        let mut s = BTreeMap::new();
+        s.insert("type".to_owned(), json!("object"));
+        s.insert(
+            "properties".to_owned(),
+            json!({
+                "action": {
+                    "type": "string",
+                    "enum": ["inspect", "compact", "rewrite", "clear", "new_session"],
+                    "description": "Memory/session operation: 'inspect' reads current message count, estimated tokens, and recent previews; 'compact' compresses older history into a checkpoint while optionally keeping recent turns; 'rewrite' replaces the member's active memory with curated 'memory' text; 'clear' resets active context to empty (preserving audit log) and drops warm runtime state; 'new_session' archives the old member session directory and starts a brand-new isolated session (optionally seeded with 'memory')."
+                },
+                "force": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true and the target member is currently running a turn, cancel its active turn before applying a mutating action. Defaults to false (fails closed while busy)."
+                },
+                "keep_recent": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Optional number of trailing active messages to preserve during 'compact' (default 4) or 'rewrite' (default 0)."
+                },
+                "member": {
+                    "type": "string",
+                    "description": "Target non-lead room member handle (e.g. 'reviewer', '@coder') or member ID."
+                },
+                "memory": {
+                    "type": "string",
+                    "description": "Required for action='rewrite'; optional custom summary for action='compact' or initial briefing for action='new_session'."
+                },
+                "replay_room_history": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, resets the member's room delta watermark to 0 so historical public room messages replay on its next turn. Defaults to false (advances watermark to latest seq for a clean start)."
+                },
+                "target_tokens": {
+                    "type": "integer",
+                    "minimum": 256,
+                    "description": "Optional target token budget hint when action='compact'."
+                }
+            }),
+        );
+        s.insert("required".to_owned(), json!(["member", "action"]));
+        ToolSpec::new(
+            "manage_room_member_memory",
+            "Room Lead control to inspect, compact, rewrite, clear, or open a fresh session for a named room member (Native or ACP).",
+            s,
+        )
+        .with_read_only(false)
+        .with_tags(vec![
+            "subagent".to_owned(),
+            "room".to_owned(),
+            "memory".to_owned(),
+        ])
+    }
+
+    fn is_concurrency_safe(&self) -> bool {
+        false
+    }
+
+    async fn execute(&self, args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        let member = args
+            .get("member")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                CoreError::tool(
+                    "manage_room_member_memory",
+                    "missing required string 'member'",
+                )
+            })?;
+        let action_raw = args
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                CoreError::tool(
+                    "manage_room_member_memory",
+                    "missing required string 'action'",
+                )
+            })?;
+        let action = RoomMemberMemoryAction::parse(action_raw).ok_or_else(|| {
+            CoreError::tool(
+                "manage_room_member_memory",
+                format!(
+                    "unsupported action '{action_raw}' (expected one of: inspect, compact, rewrite, clear, new_session)"
+                ),
+            )
+        })?;
+        let memory = args
+            .get("memory")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if action == RoomMemberMemoryAction::Rewrite && memory.is_none() {
+            return Err(CoreError::tool(
+                "manage_room_member_memory",
+                "action='rewrite' requires non-empty string 'memory'",
+            ));
+        }
+        let keep_recent = args
+            .get("keep_recent")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok());
+        let target_tokens = args
+            .get("target_tokens")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok());
+        let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+        let replay_room_history = args
+            .get("replay_room_history")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let disp = self.active_room_dispatcher().ok_or_else(|| {
+            CoreError::tool(
+                "manage_room_member_memory",
+                "manage_room_member_memory is only available to the Lead inside an active Multi-Agent Room",
+            )
+        })?;
+        let req = RoomMemberMemoryRequest {
+            action,
+            memory,
+            keep_recent,
+            target_tokens,
+            force,
+            replay_room_history,
+        };
+        let outcome = disp.manage_member_memory(member, &req).await?;
+        Ok(ToolOutput::ok(serde_json::to_string_pretty(&outcome)?)
+            .with_metadata("member_id", json!(outcome.member_id))
+            .with_metadata("handle", json!(outcome.handle))
+            .with_metadata("action", json!(outcome.action.as_str()))
+            .with_metadata("applied", json!(outcome.applied))
+            .with_metadata("before_messages", json!(outcome.before_messages))
+            .with_metadata("after_messages", json!(outcome.after_messages)))
     }
 }

@@ -19,17 +19,20 @@ use tokio::sync::Notify;
 use super::comm::SubagentStatus;
 use super::types::{
     MultiAgentOrchestratorConfig, NativeSubagentRuntime, OrchestratorRuntimeOptions,
-    RoomMemberDispatcher,
+    RoomMemberDispatcher, RoomMemberMemoryAction, RoomMemberMemoryOutcome,
+    RoomMemberMemoryRequest,
 };
 use super::MultiAgentOrchestratorPlugin;
 
 type DispatchedRecord = (String, String, SubagentIsolation);
 type SteerRecord = (String, Option<String>, bool);
+type MemoryRecord = (String, RoomMemberMemoryRequest);
 
 struct MockRoomDispatcher {
     members: Vec<String>,
     dispatched: Arc<Mutex<Vec<DispatchedRecord>>>,
     steered: Arc<Mutex<Vec<SteerRecord>>>,
+    memory_ops: Arc<Mutex<Vec<MemoryRecord>>>,
     gate_started: Option<Arc<Notify>>,
     gate_release: Option<Arc<Notify>>,
 }
@@ -40,6 +43,7 @@ impl MockRoomDispatcher {
             members: members.iter().map(|s| (*s).to_owned()).collect(),
             dispatched: Arc::new(Mutex::new(Vec::new())),
             steered: Arc::new(Mutex::new(Vec::new())),
+            memory_ops: Arc::new(Mutex::new(Vec::new())),
             gate_started: None,
             gate_release: None,
         }
@@ -111,6 +115,50 @@ impl RoomMemberDispatcher for MockRoomDispatcher {
             .unwrap()
             .push((handle.to_owned(), message.map(str::to_owned), cancel));
         Ok(true)
+    }
+
+    async fn manage_member_memory(
+        &self,
+        handle: &str,
+        req: &RoomMemberMemoryRequest,
+    ) -> CoreResult<RoomMemberMemoryOutcome> {
+        let norm = handle.trim().trim_start_matches('@');
+        if !self.has_member(norm) {
+            return Err(qioqio_core::CoreError::NotFound(format!(
+                "member '@{norm}' not found"
+            )));
+        }
+        self.memory_ops
+            .lock()
+            .unwrap()
+            .push((norm.to_owned(), req.clone()));
+        Ok(RoomMemberMemoryOutcome {
+            member_id: format!("m-{norm}"),
+            handle: norm.to_owned(),
+            executor: "native".to_owned(),
+            action: req.action,
+            applied: true,
+            runtime_active: false,
+            is_busy: false,
+            before_messages: 6,
+            after_messages: match req.action {
+                RoomMemberMemoryAction::Inspect => 6,
+                RoomMemberMemoryAction::Clear => 0,
+                RoomMemberMemoryAction::NewSession => usize::from(req.memory.is_some()),
+                RoomMemberMemoryAction::Rewrite => 1 + req.keep_recent.unwrap_or(0),
+                RoomMemberMemoryAction::Compact => 1 + req.keep_recent.unwrap_or(4),
+            },
+            before_estimated_tokens: 900,
+            after_estimated_tokens: 120,
+            last_seen_seq: if req.replay_room_history { 0 } else { 10 },
+            room_latest_seq: 10,
+            checkpoint_event_id: Some("ev-ckpt-1".to_owned()),
+            archived_session_dir: (req.action == RoomMemberMemoryAction::NewSession)
+                .then(|| "/tmp/archived".to_owned()),
+            summary: req.memory.clone(),
+            recent_messages: Vec::new(),
+            note: None,
+        })
     }
 }
 
@@ -431,7 +479,105 @@ async fn spawn_subagent_spec_unchanged_without_room_dispatcher_and_before_model_
         messages[0].content, "STATIC_PREFIX",
         "before_model must NEVER mutate static system prefix"
     );
-    assert!(messages[1].content.contains("<room_members>"));
-    assert!(messages[1].content.contains("@coder"));
-    assert!(messages[1].content.contains("@reviewer"));
+    let room_msg = messages
+        .iter()
+        .skip(1)
+        .find(|m| m.content.contains("<room_members>"))
+        .expect("expected dynamic <room_members> message after static system prefix");
+    assert!(room_msg.content.contains("@coder"));
+    assert!(room_msg.content.contains("@reviewer"));
+    assert!(room_msg.content.contains("manage_room_member_memory"));
+}
+
+#[tokio::test]
+async fn manage_room_member_memory_tool_is_lead_only_and_validates_all_actions() {
+    let ws = TempDir::new().unwrap();
+
+    // Without room_dispatcher, `manage_room_member_memory` must NOT be exposed at all.
+    let plugin_no_room = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(OrchestratorRuntimeOptions::default().with_expose_spawn_subagent_tool(true));
+    assert!(
+        !plugin_no_room
+            .tools()
+            .iter()
+            .any(|t| t.spec().name == "manage_room_member_memory"),
+        "manage_room_member_memory must not mount outside a Room Lead"
+    );
+
+    // With room_dispatcher, `manage_room_member_memory` is mounted and routes all 5 actions.
+    let dispatcher = Arc::new(MockRoomDispatcher::new(&["coder", "reviewer"]));
+    let plugin = MultiAgentOrchestratorPlugin::new(
+        MultiAgentOrchestratorConfig::default(),
+        Arc::new(ExecutorRegistry::new()),
+        None,
+    )
+    .with_runtime_options(
+        OrchestratorRuntimeOptions::default()
+            .with_expose_spawn_subagent_tool(true)
+            .with_room_dispatcher(dispatcher.clone()),
+    );
+    let mem_tool = plugin
+        .tools()
+        .into_iter()
+        .find(|t| t.spec().name == "manage_room_member_memory")
+        .expect("manage_room_member_memory tool mounted for Room Lead");
+    let tctx = ToolContext::new(SessionId::new(), AgentId::from_string("lead"), ws.path().to_path_buf());
+
+    // `rewrite` without `memory` must fail validation.
+    assert!(
+        mem_tool
+            .execute(json!({"member": "coder", "action": "rewrite"}), &tctx)
+            .await
+            .is_err()
+    );
+    // Unknown action must fail validation.
+    assert!(
+        mem_tool
+            .execute(json!({"member": "coder", "action": "delete_all"}), &tctx)
+            .await
+            .is_err()
+    );
+
+    for (args, expected_action) in [
+        (
+            json!({"member": "@coder", "action": "inspect"}),
+            RoomMemberMemoryAction::Inspect,
+        ),
+        (
+            json!({"member": "coder", "action": "compact", "keep_recent": 2, "target_tokens": 1024}),
+            RoomMemberMemoryAction::Compact,
+        ),
+        (
+            json!({"member": "coder", "action": "rewrite", "memory": "Focus strictly on parser tests.", "keep_recent": 1}),
+            RoomMemberMemoryAction::Rewrite,
+        ),
+        (
+            json!({"member": "reviewer", "action": "clear", "force": true}),
+            RoomMemberMemoryAction::Clear,
+        ),
+        (
+            json!({"member": "reviewer", "action": "new_session", "memory": "Fresh review brief"}),
+            RoomMemberMemoryAction::NewSession,
+        ),
+    ] {
+        let out = mem_tool.execute(args, &tctx).await.expect("memory op");
+        assert!(!out.is_error);
+        let parsed: RoomMemberMemoryOutcome =
+            serde_json::from_str(&out.content).expect("outcome json");
+        assert_eq!(parsed.action, expected_action);
+        assert!(parsed.applied);
+    }
+
+    let recorded = dispatcher.memory_ops.lock().unwrap();
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(recorded[0].0, "coder");
+    assert_eq!(recorded[0].1.action, RoomMemberMemoryAction::Inspect);
+    assert_eq!(recorded[2].1.memory.as_deref(), Some("Focus strictly on parser tests."));
+    assert!(recorded[3].1.force);
+    assert_eq!(recorded[4].1.action, RoomMemberMemoryAction::NewSession);
+    assert_eq!(recorded[4].1.memory.as_deref(), Some("Fresh review brief"));
 }

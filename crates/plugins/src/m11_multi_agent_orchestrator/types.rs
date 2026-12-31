@@ -183,9 +183,100 @@ pub trait AcpSubagentDelegate: Send + Sync {
     ) -> CoreResult<SubagentOutcome>;
 }
 
-/// Optional dual-tier bridge allowing M11's Lead orchestrator to dispatch and steer
-/// persistent named Multi-Agent Room members via the existing `spawn_subagent` /
-/// `steer_subagent` / `wait_subagent` tools without introducing duplicate tool specs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoomMemberMemoryAction {
+    #[default]
+    Inspect,
+    Compact,
+    Rewrite,
+    Clear,
+    NewSession,
+}
+
+impl RoomMemberMemoryAction {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "inspect" | "read" | "status" => Some(Self::Inspect),
+            "compact" | "compress" => Some(Self::Compact),
+            "rewrite" | "edit" | "modify" | "replace" | "set" => Some(Self::Rewrite),
+            "clear" | "wipe" | "reset" => Some(Self::Clear),
+            "new_session" | "fresh_session" | "restart" => Some(Self::NewSession),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Inspect => "inspect",
+            Self::Compact => "compact",
+            Self::Rewrite => "rewrite",
+            Self::Clear => "clear",
+            Self::NewSession => "new_session",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMemberMemoryRequest {
+    pub action: RoomMemberMemoryAction,
+    /// Curated replacement memory (`rewrite`), optional custom compaction summary (`compact`),
+    /// or optional seed briefing (`new_session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
+    /// Optional number of trailing active messages to retain during `compact` or `rewrite`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_recent: Option<usize>,
+    /// Optional target token budget hint for `compact`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tokens: Option<usize>,
+    /// When `true` and the target member is currently running a turn, cancel its active turn
+    /// before mutating its memory/session. Default `false` fails closed when busy.
+    #[serde(default)]
+    pub force: bool,
+    /// When `true`, reset the member's room feed watermark to `0` so older public `<room_delta>`
+    /// entries replay on its next turn. Default `false` advances the watermark to latest seq.
+    #[serde(default)]
+    pub replay_room_history: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMemberMemoryEntryPreview {
+    pub index: usize,
+    pub role: String,
+    pub preview: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoomMemberMemoryOutcome {
+    pub member_id: String,
+    pub handle: String,
+    pub executor: String,
+    pub action: RoomMemberMemoryAction,
+    pub applied: bool,
+    pub runtime_active: bool,
+    pub is_busy: bool,
+    pub before_messages: usize,
+    pub after_messages: usize,
+    pub before_estimated_tokens: u64,
+    pub after_estimated_tokens: u64,
+    pub last_seen_seq: u64,
+    pub room_latest_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_event_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_session_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_messages: Vec<RoomMemberMemoryEntryPreview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Optional dual-tier bridge allowing M11's Lead orchestrator to dispatch, steer, and manage
+/// persistent named Multi-Agent Room members via `spawn_subagent` / `steer_subagent` /
+/// `wait_subagent` / `manage_room_member_memory`.
 #[async_trait]
 pub trait RoomMemberDispatcher: Send + Sync {
     fn has_member(&self, handle_or_role: &str) -> bool;
@@ -201,6 +292,15 @@ pub trait RoomMemberDispatcher: Send + Sync {
         message: Option<&str>,
         cancel: bool,
     ) -> CoreResult<bool>;
+    async fn manage_member_memory(
+        &self,
+        handle: &str,
+        _req: &RoomMemberMemoryRequest,
+    ) -> CoreResult<RoomMemberMemoryOutcome> {
+        Err(qioqio_core::CoreError::InvalidState(format!(
+            "member memory management is not supported for '@{handle}'"
+        )))
+    }
 }
 
 pub(crate) type RoomDispatcherSlot = Arc<RwLock<Option<Arc<dyn RoomMemberDispatcher>>>>;

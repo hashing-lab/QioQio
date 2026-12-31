@@ -115,13 +115,16 @@ pub use slice_layout::{
     EXECUTION_DISCIPLINE_COPY, FOCUS_SECTION_HEADER, MISSION_CONTEXT_SPILL_FILENAME,
     REFERENCE_SECTION_HEADER,
 };
+pub use comm_tools::new_manage_room_member_memory_tool;
 pub use types::{
     AcpSubagentDelegate, CapabilityFilterSnapshot, CtfCandidateDeliverable, CtfDeliverableVerifier,
     CtfVerificationOutcome, DEFAULT_MAX_ACTIVE_BRANCHES_PER_GROUP, DEFAULT_MAX_FRONTIER_SLOTS,
     MultiAgentOrchestratorConfig, NativeSubagentRuntime, OrchestrationRequest, OrchestrationResult,
     OrchestrationTopology, OrchestratorRuntimeOptions, PLUGIN_ID, RoomMemberDispatcher,
-    RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig, SubagentMuxTemplate,
-    SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord, anonymize_debate_positions, anonymize_text,
+    RoomMemberMemoryAction, RoomMemberMemoryEntryPreview, RoomMemberMemoryOutcome,
+    RoomMemberMemoryRequest, RosterExecutionRequest, RosterExecutionResult, SliceLayoutConfig,
+    SubagentMuxTemplate, SubtaskSpec, TeamRosterPreset, WorkerOutcomeRecord,
+    anonymize_debate_positions, anonymize_text,
 };
 
 use types::RoomDispatcherSlot;
@@ -394,12 +397,18 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
             ));
             list.push(Arc::new(SteerSubagentTool {
                 comm_hub: Arc::clone(&self.comm_hub),
-                room_dispatcher: active_room_dispatcher,
+                room_dispatcher: active_room_dispatcher.clone(),
                 room_dispatcher_slot: Some(Arc::clone(&self.room_dispatcher_slot)),
             }));
             list.push(Arc::new(WaitSubagentTool {
                 comm_hub: Arc::clone(&self.comm_hub),
             }));
+            if active_room_dispatcher.is_some() {
+                list.push(new_manage_room_member_memory_tool(
+                    active_room_dispatcher,
+                    Some(Arc::clone(&self.room_dispatcher_slot)),
+                ));
+            }
         }
         if self.runtime_options.enable_frontier_pump {
             list.push(Arc::new(PumpFrontierWaveTool {
@@ -444,6 +453,7 @@ impl HarnessPlugin for MultiAgentOrchestratorPlugin {
                     "<room_members>\n{trimmed}\n\
 Writing `@<handle>` in plain text does NOT wake up a room member — always invoke named room members via `spawn_subagent(roster_role=\"<handle>\", background=true, isolation=\"shared\"|\"worktree\", task=...)`.\n\
 Wait on completions via `wait_subagent(wait_any=true)` and steer or cancel via `steer_subagent(target=\"<handle>\", ...)`.\n\
+Inspect, compact, rewrite, clear, or open a fresh session for a member via `manage_room_member_memory(member=\"<handle>\", action=\"inspect\"|\"compact\"|\"rewrite\"|\"clear\"|\"new_session\", ...)`.\n\
 Omit `roster_role` (or use an unnamed role) for private ephemeral subagents.\n\
 </room_members>"
                 );
