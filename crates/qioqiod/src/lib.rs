@@ -323,25 +323,38 @@ impl StdioDaemonProcessBackend {
         stdin.flush().await.map_err(HarnessDaemonError::Io)?;
 
         let mut reader = BufReader::new(stdout);
-        let welcome_line = read_ndjson_line(&mut reader, qioqio_daemon::MAX_FRAME_BYTES)
-            .await?
-            .ok_or(HarnessDaemonError::TransportClosed)?;
-        let welcome = decode_server_frame(&welcome_line)?;
-        let (session_id, status_snapshot) = match welcome {
-            ServerFrame::Welcome {
-                session_id,
-                status_snapshot,
-                ..
-            } => (session_id, status_snapshot),
-            ServerFrame::Error { code, message } => {
-                return Err(UnifiedDaemonError::Recovery(format!(
-                    "child handshake failed ({code}): {message}"
-                )));
-            }
-            other => {
-                return Err(UnifiedDaemonError::Recovery(format!(
-                    "unexpected child handshake frame: {other:?}"
-                )));
+        let handshake_res: Result<(SessionId, SessionStatusSnapshot), UnifiedDaemonError> =
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                read_ndjson_line(&mut reader, qioqio_daemon::MAX_FRAME_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(Some(welcome_line))) => match decode_server_frame(&welcome_line)? {
+                    ServerFrame::Welcome {
+                        session_id,
+                        status_snapshot,
+                        ..
+                    } => Ok((session_id, status_snapshot)),
+                    ServerFrame::Error { code, message } => Err(UnifiedDaemonError::Recovery(
+                        format!("child handshake failed ({code}): {message}"),
+                    )),
+                    other => Err(UnifiedDaemonError::Recovery(format!(
+                        "unexpected child handshake frame: {other:?}"
+                    ))),
+                },
+                Ok(Ok(None)) => Err(HarnessDaemonError::TransportClosed.into()),
+                Ok(Err(err)) => Err(err.into()),
+                Err(_) => Err(UnifiedDaemonError::Recovery(
+                    "child handshake timed out after 15s".to_owned(),
+                )),
+            };
+        let (session_id, status_snapshot) = match handshake_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(err);
             }
         };
 
@@ -367,15 +380,26 @@ impl StdioDaemonProcessBackend {
             reader_task: Mutex::new(None),
         });
 
-        let loop_backend = Arc::clone(&backend);
+        // Hold a Weak reference in reader_task so `StdioDaemonProcessBackend` never leaks via an
+        // Arc cycle; on EOF/exit drain all pending RPC waiters so callers fail fast.
+        let weak_backend = Arc::downgrade(&backend);
         let join = tokio::spawn(async move {
             while let Ok(Some(line)) =
                 read_ndjson_line(&mut reader, qioqio_daemon::MAX_FRAME_BYTES).await
             {
+                let Some(loop_backend) = weak_backend.upgrade() else {
+                    break;
+                };
                 let Ok(frame) = decode_server_frame(&line) else {
                     continue;
                 };
                 loop_backend.handle_server_frame(frame, &notify_tx).await;
+            }
+            if let Some(loop_backend) = weak_backend.upgrade() {
+                let mut waiters = loop_backend.waiters.lock().await;
+                while let Some(entry) = waiters.pop_front() {
+                    let _ = entry.tx.send(Err(HarnessDaemonError::TransportClosed));
+                }
             }
         });
         *backend.reader_task.lock().await = Some(join);
@@ -671,6 +695,16 @@ impl DaemonSessionBackend for StdioDaemonProcessBackend {
 
     fn event_log_path(&self) -> Option<PathBuf> {
         Some(self.events_log_path.clone())
+    }
+}
+
+impl Drop for StdioDaemonProcessBackend {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.reader_task.try_lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
     }
 }
 

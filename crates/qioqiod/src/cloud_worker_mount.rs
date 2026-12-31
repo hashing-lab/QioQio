@@ -636,9 +636,9 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
             );
         }
 
-        // Complete NDJSON Hello/Welcome handshake before launching the unit's turn.
+        // Complete NDJSON Hello/Welcome handshake before launching the unit's turn (bounded to 30s).
         let mut reader = BufReader::new(stdout_raw);
-        let handshake_res: DaemonResult<()> = async {
+        let handshake_res: DaemonResult<()> = tokio::time::timeout(Duration::from_secs(30), async {
             send_client_frame(
                 &stdin_arc,
                 &ClientFrame::Hello {
@@ -687,12 +687,16 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                 .await;
             }
             Ok(())
-        }
-        .await;
+        })
+        .await
+        .unwrap_or_else(|_| Err(DaemonError::Timeout("unit handshake timed out after 30s".to_owned())));
 
         if let Err(err) = handshake_res {
             if let Ok(mut guard) = self.active_children.lock() {
                 guard.remove(&ctx.unit.unit_id);
+            }
+            if let Some(handle) = stderr_task {
+                handle.abort();
             }
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -703,6 +707,7 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
         let mut tokens_used: u64 = 0;
         let mut last_daemon_error: Option<String> = None;
         let mut was_paused = false;
+        let mut pause_channel_closed = false;
         let mut release_lock_deadline: Option<Instant> = None;
 
         loop {
@@ -738,8 +743,9 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                         Err(_) => break,
                     }
                 }
-                changed = pause_rx.changed() => {
+                changed = pause_rx.changed(), if !pause_channel_closed => {
                     if changed.is_err() {
+                        pause_channel_closed = true;
                         continue;
                     }
                     let ps = pause_rx.borrow_and_update().clone();
