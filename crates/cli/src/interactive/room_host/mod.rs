@@ -7,6 +7,7 @@ mod dispatch;
 mod feed;
 mod member;
 mod member_acp;
+mod member_memory;
 mod member_native;
 mod rewind;
 mod stream;
@@ -226,7 +227,7 @@ impl RoomShared {
         }
         if spec.is_lead {
             lines.push(
-                "Coordination: As the Room Lead, you can delegate tasks to named members via `spawn_subagent(role=\"<handle>\", task=\"...\", isolation=\"shared\"|\"worktree\")`, coordinate via `@<handle>` mentions, and share structured state on the room blackboard (`bb_*`)."
+                "Coordination: As the Room Lead, you can delegate tasks to named members via `spawn_subagent(role=\"<handle>\", task=\"...\", isolation=\"shared\"|\"worktree\")`, manage any member's memory/session via `manage_room_member_memory(member=\"<handle>\", action=\"inspect\"|\"compact\"|\"rewrite\"|\"clear\"|\"new_session\", ...)`, coordinate via `@<handle>` mentions, and share structured state on the room blackboard (`bb_*`)."
                     .to_owned(),
             );
         } else {

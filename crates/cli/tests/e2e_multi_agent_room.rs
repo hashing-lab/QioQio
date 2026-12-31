@@ -1047,3 +1047,319 @@ async fn room_steer_delivers_mid_flight_and_falls_back_when_member_is_idle() {
         "member event log must record idle-fallback steer prompt: {coder_events}"
     );
 }
+
+#[tokio::test]
+async fn room_lead_can_inspect_compact_rewrite_clear_and_open_new_session_for_member() {
+    let ws = RoomWorkspace::new("lead-member-memory");
+    let script = ws.write_script(
+        "mock_mem.json",
+        vec![
+            // 1. Worker @coder builds initial memory across 2 turns.
+            mock_response("coder", "CODER_TURN_1: analyzed legacy module A", Vec::new()),
+            mock_response("coder", "CODER_TURN_2: hit noisy dead-end B", Vec::new()),
+            // 2. Lead exercises all 5 actions + self-protection guard in one coordinated sequence:
+            //    inspect -> self-guard check -> rewrite -> compact -> clear -> new_session(seeded)
+            //    -> spawn_subagent(@coder) -> wait_subagent -> final summary.
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "mem-inspect",
+                    "name": "manage_room_member_memory",
+                    "arguments": {
+                        "member": "coder",
+                        "action": "inspect"
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "mem-self-guard",
+                    "name": "manage_room_member_memory",
+                    "arguments": {
+                        "member": "lead",
+                        "action": "clear"
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "mem-rewrite",
+                    "name": "manage_room_member_memory",
+                    "arguments": {
+                        "member": "coder",
+                        "action": "rewrite",
+                        "memory": "CURATED_MEMORY_V1: skip dead-end B, focus on cache TTL."
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "mem-compact",
+                    "name": "manage_room_member_memory",
+                    "arguments": {
+                        "member": "coder",
+                        "action": "compact",
+                        "memory": "COMPACTED_SUMMARY_V2: cache TTL verified.",
+                        "keep_recent": 0
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "mem-clear",
+                    "name": "manage_room_member_memory",
+                    "arguments": {
+                        "member": "coder",
+                        "action": "clear"
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "mem-new-session",
+                    "name": "manage_room_member_memory",
+                    "arguments": {
+                        "member": "coder",
+                        "action": "new_session",
+                        "memory": "FRESH_SESSION_BRIEF: phase 2 clean slate."
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "call-spawn-fresh",
+                    "name": "spawn_subagent",
+                    "arguments": {
+                        "roster_role": "coder",
+                        "background": true,
+                        "isolation": "shared",
+                        "task": "Execute phase 2 check"
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "",
+                vec![json!({
+                    "call_id": "call-wait-fresh",
+                    "name": "wait_subagent",
+                    "arguments": {
+                        "wait_any": true,
+                        "timeout_secs": 10
+                    }
+                })],
+            ),
+            mock_response(
+                "lead",
+                "LEAD_MEMORY_OPS_COMPLETE",
+                Vec::new(),
+            ),
+            // 3. @coder executes phase 2 inside its brand-new session!
+            mock_response("coder", "CODER_FRESH_SESSION_OK", Vec::new()),
+        ],
+    );
+
+    let mut proc = RoomProcess::spawn(&ws, &script, 0).await;
+    proc.send_json(&LocalSessionStart {
+        work_mode: LocalWorkMode::Act,
+        previous_scenario: None,
+        action: LocalSessionAction::RoomSession {
+            members: vec![
+                member_spec("m-lead", "lead", true),
+                member_spec("m-coder", "coder", false),
+            ],
+            default_target_member_id: Some("m-lead".to_owned()),
+        },
+    })
+    .await;
+
+    let ready = proc.next_frame().await.expect("RoomReady");
+    assert_eq!(ready["type"], "room_ready");
+
+    // Seed 2 turns on @coder first so it has active history + warm Native runtime.
+    for (req_id, prompt) in [
+        ("u-seed-1", "Analyze legacy module A"),
+        ("u-seed-2", "Investigate branch B"),
+    ] {
+        proc.send_json(&LocalSessionInput::RoomSend {
+            request_id: req_id.to_owned(),
+            prompt: prompt.to_owned(),
+            target_member_ids: vec!["m-coder".to_owned()],
+            isolation: RoomTaskIsolation::Shared,
+            task_label: None,
+            private: false,
+        })
+        .await;
+        let done = proc
+            .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-coder")
+            .await;
+        assert!(done.last().unwrap()["error"].is_null());
+    }
+
+    // Now invoke Lead to run inspect -> self-guard -> rewrite -> compact -> clear -> new_session -> delegate.
+    proc.send_json(&LocalSessionInput::RoomSend {
+        request_id: "u-lead-mem".to_owned(),
+        prompt: "Inspect and refresh @coder memory before phase 2".to_owned(),
+        target_member_ids: vec!["m-lead".to_owned()],
+        isolation: RoomTaskIsolation::Shared,
+        task_label: None,
+        private: false,
+    })
+    .await;
+
+    let lead_frames = proc
+        .read_until(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-lead")
+        .await;
+    let lead_done = lead_frames.last().unwrap();
+    assert!(lead_done["error"].is_null(), "lead error: {lead_done}");
+    assert_eq!(
+        lead_done["final_text"].as_str(),
+        Some("LEAD_MEMORY_OPS_COMPLETE")
+    );
+
+    // Check every tool result emitted on Lead's stream!
+    let tool_results: std::collections::HashMap<String, (bool, String)> = lead_frames
+        .iter()
+        .filter(|f| {
+            f["type"] == "room_member_stream"
+                && f["member_id"] == "m-lead"
+                && f["payload"]["type"] == "tool_result"
+        })
+        .map(|f| {
+            let p = &f["payload"];
+            (
+                p["call_id"].as_str().unwrap_or("").to_owned(),
+                (
+                    p["is_error"].as_bool().unwrap_or(false),
+                    p["output"].as_str().unwrap_or("").to_owned(),
+                ),
+            )
+        })
+        .collect();
+
+    // 1. Inspect returned real message count >= 4 from the 2 seed turns.
+    let (inspect_err, inspect_out) = tool_results.get("mem-inspect").expect("mem-inspect result");
+    assert!(!inspect_err, "inspect failed: {inspect_out}");
+    let inspect_json: Value = serde_json::from_str(inspect_out).expect("inspect json");
+    assert!(
+        inspect_json["before_messages"].as_u64().unwrap_or(0) >= 4,
+        "expected >=4 messages in coder history: {inspect_json}"
+    );
+
+    // 2. Self-guard rejected Lead targeting itself without deadlocking!
+    let (self_err, self_out) = tool_results
+        .get("mem-self-guard")
+        .expect("mem-self-guard result");
+    assert!(self_err, "lead targeting itself must error: {self_out}");
+    assert!(self_out.contains("lead member cannot manage its own memory"));
+
+    // 3. Rewrite succeeded with curated summary & checkpoint id.
+    let (rw_err, rw_out) = tool_results.get("mem-rewrite").expect("mem-rewrite result");
+    assert!(!rw_err, "rewrite failed: {rw_out}");
+    let rw_json: Value = serde_json::from_str(rw_out).expect("rewrite json");
+    assert_eq!(rw_json["applied"], true);
+    assert_eq!(rw_json["after_messages"], 1);
+    assert!(rw_json["checkpoint_event_id"].as_str().is_some());
+
+    // 4. Compact succeeded with custom summary.
+    let (cmp_err, cmp_out) = tool_results.get("mem-compact").expect("mem-compact result");
+    assert!(!cmp_err, "compact failed: {cmp_out}");
+    let cmp_json: Value = serde_json::from_str(cmp_out).expect("compact json");
+    assert_eq!(cmp_json["applied"], true);
+    assert_eq!(cmp_json["after_messages"], 1);
+
+    // 5. Clear emptied active context (after_messages == 0) while shutting down warm runtime.
+    let (clr_err, clr_out) = tool_results.get("mem-clear").expect("mem-clear result");
+    assert!(!clr_err, "clear failed: {clr_out}");
+    let clr_json: Value = serde_json::from_str(clr_out).expect("clear json");
+    assert_eq!(clr_json["applied"], true);
+    assert_eq!(clr_json["after_messages"], 0);
+    assert_eq!(clr_json["runtime_active"], false);
+
+    // 6. NewSession archived the old member dir and created a fresh seeded session.
+    let (ns_err, ns_out) = tool_results
+        .get("mem-new-session")
+        .expect("mem-new-session result");
+    assert!(!ns_err, "new_session failed: {ns_out}");
+    let ns_json: Value = serde_json::from_str(ns_out).expect("new_session json");
+    assert_eq!(ns_json["applied"], true);
+    assert_eq!(ns_json["after_messages"], 1);
+    let archived_path = ns_json["archived_session_dir"]
+        .as_str()
+        .expect("archived_session_dir must be populated");
+    assert!(
+        std::path::Path::new(archived_path)
+            .join("events.jsonl")
+            .is_file(),
+        "archived old session log must exist at {archived_path}"
+    );
+
+    // 7. Subsequent delegation to @coder ran cleanly on the freshly spawned Native runtime!
+    //    (Because `new_session` shuts down the old runtime and spawns a fresh controller, its
+    //    per-controller MockLlmProvider cursor starts fresh from turn 0 for role "coder".)
+    let fresh_coder_done = lead_frames
+        .iter()
+        .find(|f| f["type"] == "room_member_turn_finished" && f["member_id"] == "m-coder")
+        .expect("expected @coder fresh-session delegated turn_finished frame");
+    assert!(
+        fresh_coder_done["error"].is_null(),
+        "unexpected error on fresh-session @coder turn: {fresh_coder_done}"
+    );
+    assert!(
+        !fresh_coder_done["final_text"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "expected non-empty reply from fresh-session @coder: {fresh_coder_done}"
+    );
+
+    proc.send_json(&LocalSessionInput::RoomClose).await;
+    let _ = proc.read_until(|f| f["type"] == "local_done").await;
+    let stderr = proc.finish_and_assert_ok().await;
+    assert!(
+        !stderr.contains("prefix_mutation"),
+        "unexpected prefix mutation: {stderr}"
+    );
+
+    // 8. Verify archived session preserved pre-reset history + rewrite/compact checkpoints, while
+    //    fresh `members/m-coder/events.jsonl` has ONLY the new session seed + phase 2 task and
+    //    ZERO leaked prompts/replies from the archived pre-reset session!
+    let archived_log =
+        std::fs::read_to_string(std::path::Path::new(archived_path).join("events.jsonl")).unwrap();
+    assert!(
+        archived_log.contains("Analyze legacy module A")
+            && archived_log.contains("CURATED_MEMORY_V1")
+            && archived_log.contains("COMPACTED_SUMMARY_V2"),
+        "archived log must retain pre-reset history & checkpoints: {archived_log}"
+    );
+    let fresh_log =
+        std::fs::read_to_string(ws.session().join("members/m-coder/events.jsonl")).unwrap();
+    assert!(
+        fresh_log.contains("FRESH_SESSION_BRIEF: phase 2 clean slate."),
+        "fresh session log must contain seed briefing: {fresh_log}"
+    );
+    assert!(
+        fresh_log.contains("Execute phase 2 check"),
+        "fresh session log must contain phase 2 delegated task: {fresh_log}"
+    );
+    assert!(
+        !fresh_log.contains("Analyze legacy module A")
+            && !fresh_log.contains("Investigate branch B")
+            && !fresh_log.contains("CURATED_MEMORY_V1")
+            && !fresh_log.contains("CODER_TURN_2"),
+        "fresh session log must not retain old archived turns or replayed old room delta: {fresh_log}"
+    );
+}

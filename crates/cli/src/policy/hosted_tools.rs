@@ -124,6 +124,7 @@ impl HostedTools {
                         | "live_view"
                         | "spawn_subagent"
                         | "steer_subagent"
+                        | "manage_room_member_memory"
                 )
             {
                 return false;

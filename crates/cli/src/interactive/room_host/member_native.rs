@@ -14,6 +14,7 @@ use qioqio_daemon::local_session::{
 };
 use qioqio_plugins::m11_multi_agent_orchestrator::{
     PLUGIN_ID as M11_PLUGIN_ID, RoomMemberDispatcher, TeamRosterPreset,
+    new_manage_room_member_memory_tool,
 };
 use qioqio_profiles::{BlackboardBackend, ProfileConfig};
 use qioqio_tools::SpawnSubagentTool;
@@ -447,6 +448,11 @@ impl ControllerBackendHook for RoomLeadBackendHook {
                     .with_room_isolation(true)
                     .with_budget_controls(opts.expose_subagent_budget_controls);
                 let _ = reg.register_for_plugin(M11_PLUGIN_ID, Arc::new(tool));
+                reg.unregister("manage_room_member_memory");
+                let _ = reg.register_for_plugin(
+                    M11_PLUGIN_ID,
+                    new_manage_room_member_memory_tool(Some(Arc::clone(&self.dispatcher)), None),
+                );
             }
         }
         self.inner.bind_live_runtime(binding);

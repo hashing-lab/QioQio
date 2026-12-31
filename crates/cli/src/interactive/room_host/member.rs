@@ -141,6 +141,13 @@ impl MemberSlot {
         std::mem::take(&mut guard.pending_steers)
     }
 
+    pub(super) fn is_turn_in_flight(&self) -> bool {
+        self.steer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .turn_in_flight
+    }
+
     pub(super) fn take_pending_steers(&self) -> Vec<PendingSteer> {
         let mut guard = self
             .steer_state
@@ -413,7 +420,8 @@ pub(super) async fn reset_slot_state(shared: &Arc<RoomShared>, slot: &Arc<Member
     if member_dir.exists() {
         let _ = fs::remove_dir_all(&member_dir);
     }
-    slot.last_seen_seq.store(0, Ordering::SeqCst);
+    let latest_seq = shared.feed.lock().await.latest_seq();
+    slot.last_seen_seq.store(latest_seq, Ordering::SeqCst);
     shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
         member_id: spec.id,
         handle: spec.handle,

@@ -152,6 +152,7 @@ pub fn effective_role_visible_tools(
                         "wait_subagent",
                         "orchestrate_team",
                         "list_available_executors",
+                        "manage_room_member_memory",
                     ] {
                         set.insert(tool.to_owned());
                     }

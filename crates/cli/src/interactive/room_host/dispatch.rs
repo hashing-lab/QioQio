@@ -9,7 +9,9 @@ use qioqio_core::{CoreError, CoreResult};
 use qioqio_daemon::local_session::{
     LocalSessionOutput, RoomFeedKind, RoomMemberSpec, RoomMemberState, RoomTaskIsolation,
 };
-use qioqio_plugins::m11_multi_agent_orchestrator::RoomMemberDispatcher;
+use qioqio_plugins::m11_multi_agent_orchestrator::{
+    RoomMemberDispatcher, RoomMemberMemoryOutcome, RoomMemberMemoryRequest,
+};
 use qioqio_tools::{SubagentIsolation, SubagentOutcome, SubagentRequest};
 use tokio::task::JoinHandle;
 
@@ -304,6 +306,14 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
                 .map_err(|e| CoreError::InvalidState(e.to_string()));
         }
         Ok(false)
+    }
+
+    async fn manage_member_memory(
+        &self,
+        handle: &str,
+        req: &RoomMemberMemoryRequest,
+    ) -> CoreResult<RoomMemberMemoryOutcome> {
+        super::member_memory::manage_room_member_memory_slot(&self.shared, handle, req).await
     }
 }
 

@@ -318,6 +318,16 @@ pub fn summarize_tool_target(tool_name: &str, args: &serde_json::Value) -> Strin
         "apply_patch" => first_patch_file(arg_str("patch"))
             .map(|f| format!("patch {f}"))
             .unwrap_or_default(),
+        "manage_room_member_memory" => {
+            let member = arg_str("member").trim_start_matches('@');
+            let action = arg_str("action");
+            match (member.is_empty(), action.is_empty()) {
+                (false, false) => format!("@{member} · {action}"),
+                (false, true) => format!("@{member}"),
+                (true, false) => action.to_owned(),
+                (true, true) => String::new(),
+            }
+        }
         _ => extract_nested_tool_target(args),
     }
 }
