@@ -191,23 +191,23 @@ impl MultiSessionManager {
         summaries
     }
 
-    /// Unregisters `session_id` and triggers graceful host shutdown so ownership is released.
+    /// Unregisters `session_id` and triggers graceful host + backend shutdown so ownership is released.
     pub async fn remove_session(&self, session_id: &SessionId) -> Option<Arc<DaemonSessionHost>> {
         let removed = self.sessions.write().await.remove(session_id);
         if let Some(host) = &removed {
-            host.trigger_shutdown();
+            host.shutdown().await;
         }
         removed
     }
 
-    /// Triggers graceful shutdown on every hosted session and clears the registry.
+    /// Triggers graceful host + backend shutdown on every hosted session and clears the registry.
     pub async fn shutdown_all(&self) {
         let drained: Vec<Arc<DaemonSessionHost>> = {
             let mut guard = self.sessions.write().await;
             guard.drain().map(|(_, host)| host).collect()
         };
         for host in drained {
-            host.trigger_shutdown();
+            host.shutdown().await;
         }
     }
 

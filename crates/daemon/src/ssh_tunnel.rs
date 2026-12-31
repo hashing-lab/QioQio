@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use url::Url;
 
@@ -162,11 +162,16 @@ impl SshTunnelProcess {
     /// Spawns `ssh` with `-T -o BatchMode=yes` and piped stdin/stdout.
     pub fn spawn(target: &SshTarget, config: &SshTunnelConfig) -> DaemonResult<Self> {
         let args = build_ssh_args(target, config);
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
         let mut cmd = Command::new(&config.ssh_binary);
         cmd.args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(if rt_handle.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .kill_on_drop(true);
 
         let mut child = cmd.spawn().map_err(|e| {
@@ -187,6 +192,17 @@ impl SshTunnelProcess {
             .stdout
             .take()
             .ok_or_else(|| DaemonError::Backend("ssh child missing piped stdout".to_owned()))?;
+        // Drain stderr continuously so verbose remote logs/warnings never fill the 64 KiB OS pipe
+        // buffer and deadlock the SSH stdio tunnel.
+        if let (Some(handle), Some(stderr)) = (rt_handle, child.stderr.take()) {
+            let dest = target.destination();
+            handle.spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    tracing::debug!(ssh_target = %dest, stream = "stderr", "{line}");
+                }
+            });
+        }
 
         Ok(Self {
             child,

@@ -355,17 +355,18 @@ impl MissionScheduler {
         let epoch = unit.epoch;
         let done_signal = Arc::clone(&done_notify);
 
-        let join = tokio::spawn(async move {
-            let res = executor.run_unit(ctx, pause_rx).await;
-            scheduler.finish_unit_execution(&mission_id, &unit_id, res).await;
-            done_signal.notify_waiters();
-        });
-
         {
+            // Spawn inside the synchronous `active_units` lock so a fast-finishing unit cannot
+            // call `finish_unit_execution -> active_units.remove` before `insert` completes.
             let mut active = self
                 .active_units
                 .lock()
                 .map_err(|_| DaemonError::Backend("active_units mutex poisoned".to_owned()))?;
+            let join = tokio::spawn(async move {
+                let res = executor.run_unit(ctx, pause_rx).await;
+                scheduler.finish_unit_execution(&mission_id, &unit_id, res).await;
+                done_signal.notify_waiters();
+            });
             active.insert(
                 unit.unit_id.clone(),
                 ActiveUnitHandle {

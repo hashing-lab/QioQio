@@ -243,8 +243,8 @@ pub fn truncate_room_feed_file(
         fs::create_dir_all(parent)
             .map_err(|e| format!("create room feed dir '{}': {e}", parent.display()))?;
     }
-    let tmp_path = feed_path.with_extension("jsonl.tmp");
-    {
+    let tmp_path = feed_path.with_extension(format!("jsonl.tmp.{}", std::process::id()));
+    let write_res: Result<(), String> = (|| {
         let mut tmp = fs::File::create(&tmp_path)
             .map_err(|e| format!("create temp room feed '{}': {e}", tmp_path.display()))?;
         for entry in &kept {
@@ -255,26 +255,41 @@ pub fn truncate_room_feed_file(
         }
         tmp.sync_all()
             .map_err(|e| format!("fsync temp room feed: {e}"))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    fs::rename(&tmp_path, feed_path)
-        .map_err(|e| format!("atomic replace '{}': {e}", feed_path.display()))?;
+    if let Err(err) = fs::rename(&tmp_path, feed_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("atomic replace '{}': {err}", feed_path.display()));
+    }
     Ok((new_latest_seq, target_ts))
 }
 
 /// Offline room rewind used when no live Room Host process is running for `session_dir`:
-/// atomically truncates `room_feed.jsonl` and rewinds every affected member's `events.jsonl.head`.
+/// acquires exclusive locks on all member logs first (fail-closed before mutating any file),
+/// then atomically truncates `room_feed.jsonl` and rewinds every affected member's `.head`.
 pub async fn rewind_room_session_offline(
     session_dir: &Path,
     target_seq: u64,
 ) -> Result<(u64, Vec<String>), String> {
     let feed_path = session_dir.join("room_feed.jsonl");
-    let (new_latest_seq, target_ts) = if feed_path.is_file() {
-        truncate_room_feed_file(&feed_path, target_seq)?
+    let target_ts = if feed_path.is_file() {
+        read_room_feed_entries(&feed_path)
+            .into_iter()
+            .find(|e| e.seq >= target_seq)
+            .and_then(|e| DateTime::parse_from_rfc3339(&e.timestamp).ok())
+            .map(|dt| dt.with_timezone(&Utc))
     } else {
-        (0, None)
+        None
     };
 
-    let mut rewound_members = Vec::new();
+    // Phase 1: acquire all member exclusive locks and compute plans BEFORE truncating room_feed.jsonl
+    // so an ownership conflict on any active member fails closed with zero split-brain mutation.
+    let mut locked_members: Vec<(String, std::path::PathBuf, JsonlTreeEventLog, MemberRollbackPlan)> =
+        Vec::new();
     let members_dir = session_dir.join("members");
     if members_dir.is_dir() {
         let entries = fs::read_dir(&members_dir)
@@ -304,15 +319,31 @@ pub async fn rewind_room_session_offline(
                     .map_err(|e| format!("read member lineage '{}': {e}", log_path.display()))?,
                 None => Vec::new(),
             };
-            if let MemberRollbackPlan::RollbackTo(target_head) =
-                compute_member_rollback_plan(&lineage, target_seq, target_ts)
-            {
-                log.set_head(target_head)
-                    .await
-                    .map_err(|e| format!("set member head '{}': {e}", log_path.display()))?;
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    rewound_members.push(name.to_owned());
-                }
+            let plan = compute_member_rollback_plan(&lineage, target_seq, target_ts);
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            locked_members.push((name, log_path, log, plan));
+        }
+    }
+
+    // Phase 2: atomically truncate room_feed.jsonl and commit member head updates while all locks are held.
+    let new_latest_seq = if feed_path.is_file() {
+        truncate_room_feed_file(&feed_path, target_seq)?.0
+    } else {
+        0
+    };
+
+    let mut rewound_members = Vec::new();
+    for (name, log_path, log, plan) in locked_members {
+        if let MemberRollbackPlan::RollbackTo(target_head) = plan {
+            log.set_head(target_head)
+                .await
+                .map_err(|e| format!("set member head '{}': {e}", log_path.display()))?;
+            if !name.is_empty() {
+                rewound_members.push(name);
             }
         }
     }
@@ -532,5 +563,60 @@ mod tests {
 
         let log_b_after = JsonlTreeEventLog::open_read_only(m_b_dir.join("events.jsonl")).unwrap();
         assert_eq!(log_b_after.head().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn offline_room_rewind_fails_closed_without_truncating_feed_when_member_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let feed_path = dir.path().join("room_feed.jsonl");
+        let entries = vec![
+            RoomFeedEntry {
+                seq: 1,
+                kind: RoomFeedKind::User,
+                member_id: None,
+                handle: None,
+                target_handles: vec!["a".into()],
+                text: "msg 1".into(),
+                timestamp: Utc::now().to_rfc3339(),
+                task_worktree: None,
+                request_id: Some("req-1".into()),
+            },
+            RoomFeedEntry {
+                seq: 2,
+                kind: RoomFeedKind::User,
+                member_id: None,
+                handle: None,
+                target_handles: vec!["a".into()],
+                text: "msg 2".into(),
+                timestamp: Utc::now().to_rfc3339(),
+                task_worktree: None,
+                request_id: Some("req-2".into()),
+            },
+        ];
+        {
+            let mut f = fs::File::create(&feed_path).unwrap();
+            for e in &entries {
+                serde_json::to_writer(&mut f, e).unwrap();
+                writeln!(f).unwrap();
+            }
+        }
+
+        let m_a_dir = dir.path().join("members").join("m-a");
+        fs::create_dir_all(&m_a_dir).unwrap();
+        let held_lock = JsonlTreeEventLog::open_exclusive(
+            m_a_dir.join("events.jsonl"),
+            SessionOwnerInfo::current("live-room-owner", None),
+        )
+        .unwrap();
+        let u1 = make_user_ev(None, "msg 1", None, Some(1));
+        held_lock.append(u1).await.unwrap();
+
+        let err = rewind_room_session_offline(dir.path(), 2)
+            .await
+            .expect_err("must fail closed while member exclusive lock is held");
+        assert!(err.contains("lock member log"), "unexpected error: {err}");
+        // room_feed.jsonl must remain completely untouched when locking fails.
+        assert_eq!(read_room_feed_entries(&feed_path).len(), 2);
+        drop(held_lock);
     }
 }

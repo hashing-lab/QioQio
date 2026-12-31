@@ -345,6 +345,13 @@ impl DaemonSessionHost {
         let _ = self.shutdown_tx.send(true);
     }
 
+    /// Gracefully shuts down the underlying session backend and stops all attached loops.
+    pub async fn shutdown(&self) {
+        let _guard = self.write_lock.lock().await;
+        let _ = self.backend.shutdown().await;
+        self.trigger_shutdown();
+    }
+
     pub(crate) fn verify_auth(&self, provided: Option<&str>) -> bool {
         match &self.config.auth_token {
             None => true,
