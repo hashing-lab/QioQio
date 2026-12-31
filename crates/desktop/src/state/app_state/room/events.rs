@@ -61,12 +61,21 @@ impl DesktopStore {
                 .iter()
                 .find(|t| t.id == thread_id)
                 .map(|t| {
-                    t.room_config
+                    let member = t
+                        .room_config
                         .as_ref()
-                        .and_then(|c| c.participant(&member_id))
+                        .and_then(|c| c.participant(&member_id));
+                    let b = member.map(|m| m.backend).unwrap_or(t.agent_backend);
+                    member
                         .and_then(|m| m.model_id.clone())
                         .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| t.model_id.clone())
+                        .unwrap_or_else(|| {
+                            if b == t.agent_backend {
+                                t.model_id.clone()
+                            } else {
+                                String::new()
+                            }
+                        })
                 })
                 .unwrap_or_else(|| self.config.default_model_id.clone());
             let view = self
@@ -125,7 +134,13 @@ impl DesktopStore {
                 let m = member
                     .and_then(|m| m.model_id.clone())
                     .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| t.model_id.clone());
+                    .unwrap_or_else(|| {
+                        if b == t.agent_backend {
+                            t.model_id.clone()
+                        } else {
+                            String::new()
+                        }
+                    });
                 (b, m)
             })
             .unwrap_or_else(|| (self.active_agent_backend, self.config.default_model_id.clone()));
@@ -323,6 +338,18 @@ impl DesktopStore {
 
         if let Some(items) = self.timelines.get_mut(thread_id) {
             let mut finished_turn_idx: Option<usize> = None;
+            let mut drop_empty_steer_continuation: Option<usize> = None;
+            let pre_steer_prefix = format!("{turn_id}-pre-steer-");
+            let pre_steer_already_has_final = error.is_none()
+                && items.iter().any(|it| {
+                    matches!(
+                        it,
+                        TimelineItem::AssistantTurn { id, markdown, .. }
+                            if id.starts_with(&pre_steer_prefix)
+                                && (final_text.trim().is_empty()
+                                    || markdown.trim().ends_with(final_text.trim()))
+                    )
+                });
             for (idx, item) in items.iter_mut().enumerate().rev() {
                 if let TimelineItem::AssistantTurn {
                     id,
@@ -340,6 +367,14 @@ impl DesktopStore {
                 } = item
                     && *id == turn_id
                 {
+                    let is_empty_continuation = thinking.is_none()
+                        && work_log.is_empty()
+                        && markdown.trim().is_empty()
+                        && segments.is_empty();
+                    if is_empty_continuation && pre_steer_already_has_final {
+                        drop_empty_steer_continuation = Some(idx);
+                        break;
+                    }
                     finished_turn_idx = Some(idx);
                     *is_streaming = false;
                     if let Some(ref mut tm) = timing {
@@ -385,6 +420,11 @@ impl DesktopStore {
                     }
                     break;
                 }
+            }
+            if let Some(idx) = drop_empty_steer_continuation {
+                items.remove(idx);
+            } else if let Some(fi) = finished_turn_idx {
+                finished_turn_idx = Some(relocate_finished_room_turn_before_streaming(items, fi));
             }
             if let Some(ref err_msg) = error {
                 let (error_kind, title, enriched_detail) = classify_live_turn_error(err_msg);
@@ -804,5 +844,46 @@ impl DesktopStore {
         }
         self.refresh_room_aggregate_status(thread_id);
     }
+}
 
+/// Relocates a newly finished Room `AssistantTurn` before any earlier still-streaming
+/// `AssistantTurn` within the same timeline wave (bounded by the nearest preceding
+/// `UserMessage`, `ContextCompaction`, or `SessionHandoff`).
+///
+/// Prevents a faster sibling or delegated sub-member (e.g. `@antigravity` finishing a
+/// `spawn_subagent` call while Lead `@qioqio` continues running) from remaining pinned at the
+/// bottom of the timeline underneath an earlier turn that is still actively streaming.
+fn relocate_finished_room_turn_before_streaming(
+    items: &mut Vec<TimelineItem>,
+    finished_idx: usize,
+) -> usize {
+    if finished_idx == 0 || finished_idx >= items.len() {
+        return finished_idx;
+    }
+    let wave_start = items[..finished_idx]
+        .iter()
+        .rposition(|item| {
+            matches!(
+                item,
+                TimelineItem::UserMessage { .. }
+                    | TimelineItem::ContextCompaction { .. }
+                    | TimelineItem::SessionHandoff { .. }
+            )
+        })
+        .map_or(0, |pos| pos + 1);
+    let Some(first_streaming_rel) = items[wave_start..finished_idx].iter().position(|item| {
+        matches!(
+            item,
+            TimelineItem::AssistantTurn {
+                is_streaming: true,
+                ..
+            }
+        )
+    }) else {
+        return finished_idx;
+    };
+    let dest = wave_start + first_streaming_rel;
+    let finished_turn = items.remove(finished_idx);
+    items.insert(dest, finished_turn);
+    dest
 }

@@ -286,6 +286,16 @@ impl LiveTurnHandle {
     }
 
     pub fn steer_room_member(&self, member_id: &str, prompt: &str) -> bool {
+        self.steer_room_member_ex(member_id, prompt, None, false)
+    }
+
+    pub fn steer_room_member_ex(
+        &self,
+        member_id: &str,
+        prompt: &str,
+        request_id: Option<String>,
+        private: bool,
+    ) -> bool {
         let trimmed = prompt.trim();
         !trimmed.is_empty()
             && self.is_room
@@ -294,6 +304,8 @@ impl LiveTurnHandle {
                 .send(LocalSessionInput::RoomSteer {
                     member_id: member_id.to_owned(),
                     prompt: trimmed.to_owned(),
+                    request_id,
+                    private,
                 })
                 .is_ok()
     }

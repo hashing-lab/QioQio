@@ -44,14 +44,19 @@ pub fn resolve_room_busy_steer_target(
         return None;
     }
     let targets = cfg.selected_targets();
-    if targets.len() == 1 {
-        let target = targets[0];
-        let busy = store
+    if targets.is_empty() {
+        return None;
+    }
+    let all_busy = targets.iter().all(|target| {
+        store
             .room_member_view(thread_id, &target.id)
-            .is_some_and(MemberRuntimeView::is_active_work);
-        if busy {
-            return Some(target.handle.clone());
+            .is_some_and(MemberRuntimeView::is_active_work)
+    });
+    if all_busy {
+        if targets.len() == 1 {
+            return Some(targets[0].handle.clone());
         }
+        return Some("all".to_owned());
     }
     None
 }

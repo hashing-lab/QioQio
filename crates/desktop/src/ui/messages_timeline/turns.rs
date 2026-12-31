@@ -2359,7 +2359,13 @@ fn render_assistant_turn_inner(
             let elapsed_label = (duration_ms >= 100)
                 .then(|| format!("{:.1}s", duration_ms as f64 / 1000.0));
             let model_clean = model_id.trim();
-            let model_display = if model_clean.is_empty() {
+            let external_acp_default = (model_clean.is_empty())
+                .then_some(agent_backend)
+                .flatten()
+                .filter(|b| *b != AgentBackend::Native);
+            let model_display = if let Some(b) = external_acp_default {
+                b.short_label().to_owned()
+            } else if model_clean.is_empty() {
                 tr(locale, "Default model", "默认模型").to_owned()
             } else {
                 crate::ui::composer::clean_model_display_label("", model_clean)
@@ -2397,7 +2403,16 @@ fn render_assistant_turn_inner(
                             .tooltip(move |window, cx| {
                                 Tooltip::new(meta_tooltip.clone()).build(window, cx)
                             })
-                            .child(if model_clean.is_empty() {
+                            .child(if let Some(b) = external_acp_default {
+                                div()
+                                    .flex_shrink_0()
+                                    .child(crate::ui::brand_icons::render_agent_runtime_icon(
+                                        b,
+                                        palette.icon(12.0),
+                                        palette,
+                                    ))
+                                    .into_any_element()
+                            } else if model_clean.is_empty() {
                                 div()
                                     .flex_shrink_0()
                                     .child(

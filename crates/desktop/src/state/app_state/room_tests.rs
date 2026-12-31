@@ -329,7 +329,8 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
     });
 
     // 1. Selected busy @coder routes as non-blocking RoomSteer even when text mentions @reviewer
-    //    (inline `@handle` in text never hijacks routing away from the selected target).
+    //    (inline `@handle` in text never hijacks routing away from the selected target), AND
+    //    immediately appends the sent UserMessage to the timeline so the user sees what they sent.
     store
         .set_default_room_target(&tid, Some("member-coder"))
         .expect("select busy @coder");
@@ -338,12 +339,33 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
         .expect("steer plan");
     assert_eq!(plan1, RoomDispatchPlan::Dispatched);
     let msg1 = wire_rx.try_recv().expect("wire steer frame");
-    assert_eq!(
-        msg1,
+    let steer_req_id = match msg1 {
         LocalSessionInput::RoomSteer {
-            member_id: "member-coder".into(),
-            prompt: "Ask @reviewer to check, and use cargo nextest instead".into(),
+            member_id,
+            prompt,
+            request_id,
+            private,
+        } => {
+            assert_eq!(member_id, "member-coder");
+            assert_eq!(
+                prompt,
+                "Ask @reviewer to check, and use cargo nextest instead"
+            );
+            assert!(!private);
+            request_id.expect("public steer carries UserMessage id as request_id")
         }
+        other => panic!("expected RoomSteer, got {other:?}"),
+    };
+    let tl_after_steer = store.timelines.get(&tid).expect("timeline after steer");
+    assert!(
+        matches!(
+            tl_after_steer.last(),
+            Some(TimelineItem::UserMessage { id, text, target_member_handles, .. })
+                if id == &steer_req_id
+                    && text == "Ask @reviewer to check, and use cargo nextest instead"
+                    && target_member_handles == &vec!["coder".to_owned()]
+        ),
+        "expected visible UserMessage in timeline after steer, got {tl_after_steer:?}"
     );
 
     // 2. Switching recipient selector to idle @reviewer while @coder is busy NEVER blocks —
@@ -383,8 +405,8 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
             if target_member_handles == &vec!["reviewer".to_owned()]
     ));
 
-    // 2b. Explicitly selecting `@all` in the recipient selector broadcasts to all currently idle
-    //     members (both `@coder` and `@reviewer` are active, so `@lead` receives the send unblocked).
+    // 2b. Explicitly selecting `@all` in the recipient selector broadcasts to idle members via
+    //     RoomSend AND steers busy members via RoomSteer with the same request_id so nobody is dropped.
     store
         .set_default_room_target(&tid, Some(ROOM_TARGET_ALL))
         .expect("select @all");
@@ -393,14 +415,36 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
         .expect("broadcast plan");
     assert_eq!(plan_all, RoomDispatchPlan::Dispatched);
     let msg_all = wire_rx.try_recv().expect("wire broadcast frame");
-    match msg_all {
+    let all_req_id = match msg_all {
         LocalSessionInput::RoomSend {
-            target_member_ids, ..
+            request_id,
+            target_member_ids,
+            ..
         } => {
             assert_eq!(target_member_ids, vec!["member-lead"]);
+            request_id
         }
         other => panic!("expected RoomSend for @all, got {other:?}"),
+    };
+    let mut steered_members = Vec::new();
+    while let Ok(frame) = wire_rx.try_recv() {
+        match frame {
+            LocalSessionInput::RoomSteer {
+                member_id,
+                prompt,
+                request_id,
+                private,
+            } => {
+                assert_eq!(prompt, "Status sync across the team");
+                assert_eq!(request_id.as_deref(), Some(all_req_id.as_str()));
+                assert!(!private);
+                steered_members.push(member_id);
+            }
+            other => panic!("expected RoomSteer for busy @all sibling, got {other:?}"),
+        }
     }
+    steered_members.sort();
+    assert_eq!(steered_members, vec!["member-coder", "member-reviewer"]);
 
     // 3. Adding a new member syncs `RoomUpsertMember` to the live Room Host immediately.
     let extra = store
@@ -414,6 +458,111 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
         msg3,
         LocalSessionInput::RoomUpsertMember { member } if member.id == extra.id && member.executor == "acp:pi_agent"
     ));
+}
+
+#[test]
+fn room_steer_splits_streaming_turn_chronologically_and_dedups_raced_finish() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Chronological steer".into()));
+    store
+        .apply_team_preset(&tid, "dev-squad")
+        .expect("apply dev-squad");
+    let (handle, mut wire_rx) = LiveTurnHandle::for_test_room("room-host-chrono");
+    store.local_sessions.insert(tid.clone(), handle);
+    store
+        .set_default_room_target(&tid, Some("member-coder"))
+        .expect("select @coder");
+
+    // Start a live turn for @coder and stream initial text before steering.
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-chrono".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "turn-coder-1".into(),
+            request_id: "u-init".into(),
+            task_worktree: None,
+            private: false,
+        },
+    });
+    store.apply_live_turn_event(LiveTurnEvent::MarkdownChunk {
+        thread_id: tid.clone(),
+        turn_id: "turn-coder-1".into(),
+        chunk: "Working on initial plan...".into(),
+    });
+
+    // 1. Mid-flight steer archives the pre-steer turn above the new UserMessage and places a
+    //    streaming continuation with `turn-coder-1` below it so post-steer output stays chronological.
+    let plan = store
+        .prepare_room_message(&tid, "Only update the cache module")
+        .expect("steer plan");
+    assert_eq!(plan, RoomDispatchPlan::Dispatched);
+    assert!(matches!(
+        wire_rx.try_recv(),
+        Ok(LocalSessionInput::RoomSteer { member_id, .. }) if member_id == "member-coder"
+    ));
+
+    let tl = store.timelines.get(&tid).expect("timeline");
+    assert_eq!(tl.len(), 3, "expected [pre-steer, UserMessage, continuation], got {tl:?}");
+    assert!(matches!(
+        &tl[0],
+        TimelineItem::AssistantTurn { id, is_streaming: false, markdown, .. }
+            if id.starts_with("turn-coder-1-pre-steer-") && markdown == "Working on initial plan..."
+    ));
+    assert!(matches!(
+        &tl[1],
+        TimelineItem::UserMessage { text, target_member_handles, .. }
+            if text == "Only update the cache module" && target_member_handles == &vec!["coder".to_owned()]
+    ));
+    assert!(matches!(
+        &tl[2],
+        TimelineItem::AssistantTurn { id, is_streaming: true, markdown, .. }
+            if id == "turn-coder-1" && markdown.is_empty()
+    ));
+
+    // 2. A rapid second steer relocates the empty continuation below the second UserMessage
+    //    without leaving an empty ghost turn between the two user bubbles.
+    let plan2 = store
+        .prepare_room_message(&tid, "Also keep existing tests green")
+        .expect("second steer plan");
+    assert_eq!(plan2, RoomDispatchPlan::Dispatched);
+    let _ = wire_rx.try_recv().expect("second RoomSteer");
+    let tl2 = store.timelines.get(&tid).expect("timeline after second steer");
+    assert_eq!(tl2.len(), 4);
+    assert!(matches!(
+        &tl2[2],
+        TimelineItem::UserMessage { text, .. } if text == "Also keep existing tests green"
+    ));
+    assert!(matches!(
+        &tl2[3],
+        TimelineItem::AssistantTurn { id, is_streaming: true, .. } if id == "turn-coder-1"
+    ));
+
+    // 3. If the old turn finished with the already-rendered pre-steer text (race with idle
+    //    fallback), the empty continuation placeholder is dropped instead of duplicating text.
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-chrono".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "turn-coder-1".into(),
+            final_text: "Working on initial plan...".into(),
+            tokens_in: 10,
+            tokens_out: 5,
+            error: None,
+            task_worktree: None,
+            private: false,
+        },
+    });
+    let tl3 = store.timelines.get(&tid).expect("timeline after raced finish");
+    assert_eq!(
+        tl3.len(),
+        3,
+        "empty continuation should be removed on duplicate pre-steer finish, got {tl3:?}"
+    );
+    assert!(matches!(&tl3[2], TimelineItem::UserMessage { .. }));
 }
 
 #[test]
@@ -830,4 +979,186 @@ fn colliding_legacy_turn_id_never_hijacks_completed_historical_turn() {
         }
         other => panic!("expected new AssistantTurn at pos 3, got {other:?}"),
     }
+}
+
+#[test]
+fn faster_room_member_relocates_above_still_streaming_sibling_and_keeps_acp_model_clean() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Concurrent ordering".into()));
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid) {
+        t.model_id = "qwen4-35b-a3b-custom-uncensored".into();
+        t.agent_backend = AgentBackend::Native;
+    }
+    store.apply_team_preset(&tid, "dev-squad").expect("preset");
+    // Ensure @reviewer is an external ACP member with no explicit model override (default model).
+    if let Some(t) = store.threads.iter_mut().find(|t| t.id == tid)
+        && let Some(cfg) = t.room_config.as_mut()
+        && let Some(rev) = cfg.participants.iter_mut().find(|p| p.id == "member-reviewer")
+    {
+        rev.backend = AgentBackend::AcpAntigravity;
+        rev.model_id = None;
+    }
+    let (handle, _rx) = LiveTurnHandle::for_test_room("room-host-order");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    store
+        .timelines
+        .entry(tid.clone())
+        .or_default()
+        .push(TimelineItem::UserMessage {
+            id: "u-order-1".into(),
+            text: "继续".into(),
+            chips: Vec::new(),
+            timestamp: "13:49".into(),
+            target_member_handles: vec!["lead".into()],
+        });
+
+    // 1. Lead starts streaming first (pos 1).
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-order".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-lead".into(),
+            handle: "lead".into(),
+            turn_id: "turn-lead-1".into(),
+            request_id: "u-order-1".into(),
+            task_worktree: None,
+            private: false,
+        },
+    });
+    store.apply_live_turn_event(
+        decode_room_member_stream(
+            &tid,
+            "turn-lead-1",
+            &json!({"type": "text_delta", "delta": "Delegating to @reviewer..."}),
+        )
+        .unwrap(),
+    );
+
+    // 2. Delegated ACP member @reviewer starts while @lead is still streaming (pos 2).
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-order".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-reviewer".into(),
+            handle: "reviewer".into(),
+            turn_id: "turn-rev-1".into(),
+            request_id: "lead-dispatch-1".into(),
+            task_worktree: None,
+            private: false,
+        },
+    });
+    // Also start @coder (pos 3) to verify multi-member completion ordering.
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-order".into(),
+        output: LocalSessionOutput::RoomMemberTurnStarted {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "turn-coder-1".into(),
+            request_id: "lead-dispatch-2".into(),
+            task_worktree: None,
+            private: false,
+        },
+    });
+
+    // 3. @reviewer finishes FIRST while @lead and @coder are still streaming -> @reviewer MUST
+    //    relocate before @lead instead of remaining pinned at the bottom!
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-order".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-reviewer".into(),
+            handle: "reviewer".into(),
+            turn_id: "turn-rev-1".into(),
+            final_text: "Blocked by safety filter".into(),
+            tokens_in: 10,
+            tokens_out: 10,
+            error: Some("filtered".into()),
+            task_worktree: None,
+            private: false,
+        },
+    });
+
+    let tl1 = store.timelines.get(&tid).expect("timeline after rev finish");
+    assert_eq!(tl1.len(), 5, "expected [User, @rev, ErrorBanner, @lead, @coder], got {tl1:?}");
+    assert!(matches!(
+        &tl1[1],
+        TimelineItem::AssistantTurn {
+            id,
+            is_streaming: false,
+            agent_backend: Some(AgentBackend::AcpAntigravity),
+            model_id,
+            ..
+        } if id == "turn-rev-1" && model_id.is_empty()
+    ));
+    assert!(matches!(&tl1[2], TimelineItem::ErrorBanner { title, .. } if title.contains("@reviewer")));
+    assert!(matches!(
+        &tl1[3],
+        TimelineItem::AssistantTurn { id, is_streaming: true, .. } if id == "turn-lead-1"
+    ));
+    assert!(matches!(
+        &tl1[4],
+        TimelineItem::AssistantTurn { id, is_streaming: true, .. } if id == "turn-coder-1"
+    ));
+
+    // 4. @coder finishes SECOND while @lead is still streaming -> @coder moves right before @lead
+    //    (after @reviewer + its ErrorBanner).
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-order".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-coder".into(),
+            handle: "coder".into(),
+            turn_id: "turn-coder-1".into(),
+            final_text: "Coder finished second".into(),
+            tokens_in: 20,
+            tokens_out: 15,
+            error: None,
+            task_worktree: None,
+            private: false,
+        },
+    });
+
+    let tl2 = store.timelines.get(&tid).expect("timeline after coder finish");
+    assert!(matches!(
+        &tl2[3],
+        TimelineItem::AssistantTurn { id, is_streaming: false, .. } if id == "turn-coder-1"
+    ));
+    assert!(matches!(
+        &tl2[4],
+        TimelineItem::AssistantTurn { id, is_streaming: true, .. } if id == "turn-lead-1"
+    ));
+
+    // 5. @lead streams final output at the bottom and finishes LAST.
+    store.apply_live_turn_event(
+        decode_room_member_stream(
+            &tid,
+            "turn-lead-1",
+            &json!({"type": "text_delta", "delta": "\n\nFinal diagnosis complete."}),
+        )
+        .unwrap(),
+    );
+    store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
+        thread_id: tid.clone(),
+        turn_id: "room-host-order".into(),
+        output: LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: "member-lead".into(),
+            handle: "lead".into(),
+            turn_id: "turn-lead-1".into(),
+            final_text: "Delegating to @reviewer...\n\nFinal diagnosis complete.".into(),
+            tokens_in: 100,
+            tokens_out: 50,
+            error: None,
+            task_worktree: None,
+            private: false,
+        },
+    });
+
+    let tl3 = store.timelines.get(&tid).expect("final timeline");
+    assert!(matches!(
+        &tl3[4],
+        TimelineItem::AssistantTurn { id, is_streaming: false, markdown, .. }
+            if id == "turn-lead-1" && markdown.contains("Final diagnosis complete.")
+    ));
 }

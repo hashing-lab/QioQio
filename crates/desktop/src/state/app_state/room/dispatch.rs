@@ -23,10 +23,11 @@ impl DesktopStore {
         if prompt.is_empty() {
             return false;
         }
+        let steer_id = format!("steer-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let sent = self
             .local_sessions
             .get(thread_id)
-            .is_some_and(|h| h.steer_room_member(member_id, &prompt));
+            .is_some_and(|h| h.steer_room_member_ex(member_id, &prompt, Some(steer_id.clone()), true));
         if sent {
             let view = self
                 .room_member_runtime
@@ -34,7 +35,8 @@ impl DesktopStore {
                 .or_default();
             view.draft_steer.clear();
             view.private_turns.push(MemberPrivateTurn {
-                id: format!("steer-{}", &Uuid::new_v4().simple().to_string()[..8]),
+                id: steer_id.clone(),
+                request_id: steer_id,
                 user_prompt: prompt,
                 is_steer_note: true,
                 timestamp: local_hhmm_now(),
@@ -172,78 +174,69 @@ impl DesktopStore {
                     .is_some_and(MemberRuntimeView::is_active_work)
         };
 
-        // Single busy target -> non-blocking mid-flight RoomSteer.
-        if target_ids.len() == 1 && is_member_busy(&target_ids[0]) {
-            let chips = std::mem::take(&mut self.composer_chips);
-            let prompt_for_agent = format!("{}{}", format_context_chip_header(&chips), text);
-            let target_id = &target_ids[0];
-            if self
-                .local_sessions
-                .get(thread_id)
-                .is_some_and(|h| h.steer_room_member(target_id, &prompt_for_agent))
-            {
-                return Some(RoomDispatchPlan::Dispatched);
-            }
-            self.composer_chips = chips;
-        }
-
-        // Partition into idle vs busy targets so busy siblings never block idle targets.
+        // Partition into idle vs busy targets so busy siblings never block idle targets,
+        // while ALL selected targets receive the message (idle via `RoomSend`, busy via `RoomSteer`).
+        let mut all_target_ids = Vec::with_capacity(target_ids.len());
+        let mut all_target_handles = Vec::with_capacity(target_handles.len());
         let mut idle_ids = Vec::new();
-        let mut idle_handles = Vec::new();
         let mut busy_targets = Vec::new();
         for (mid, handle) in target_ids.into_iter().zip(target_handles) {
+            all_target_ids.push(mid.clone());
+            all_target_handles.push(handle.clone());
             if is_member_busy(&mid) {
                 busy_targets.push((mid, handle));
             } else {
                 idle_ids.push(mid);
-                idle_handles.push(handle);
             }
-        }
-
-        // All explicitly targeted members are busy -> non-blocking steer to each busy target.
-        if idle_ids.is_empty() && !busy_targets.is_empty() {
-            let chips = std::mem::take(&mut self.composer_chips);
-            let prompt_for_agent = format!("{}{}", format_context_chip_header(&chips), text);
-            let mut steered = Vec::new();
-            if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room) {
-                for (mid, h_name) in &busy_targets {
-                    if handle.steer_room_member(mid, &prompt_for_agent) {
-                        steered.push(format!("@{h_name}"));
-                    }
-                }
-            }
-            if !steered.is_empty() {
-                return Some(RoomDispatchPlan::Dispatched);
-            }
-            self.composer_chips = chips;
-            return None;
         }
 
         let chips = std::mem::take(&mut self.composer_chips);
         let retry_chips = chips.clone();
         let prompt_for_agent = format!("{}{}", format_context_chip_header(&chips), text);
-        let isolation = std::mem::replace(&mut self.room_next_isolation, RoomTaskIsolation::Shared);
+        let prev_isolation = self.room_next_isolation;
+        let will_send_new_turn = !idle_ids.is_empty() || !has_live_host;
+        let isolation = if will_send_new_turn {
+            std::mem::replace(&mut self.room_next_isolation, RoomTaskIsolation::Shared)
+        } else {
+            RoomTaskIsolation::Shared
+        };
         let task_label = (isolation == RoomTaskIsolation::Worktree)
             .then(|| task_label_slug(text))
             .flatten();
 
-        if isolation == RoomTaskIsolation::Shared
+        if will_send_new_turn
+            && isolation == RoomTaskIsolation::Shared
             && self.remote_ssh_target_for_thread(thread_id).is_none()
             && let Some(wd) = self.workdir_for_thread(thread_id)
         {
             self.maybe_insert_auto_checkpoint(thread_id, &wd, 0);
         }
 
+        let busy_active_turn_ids: Vec<String> = busy_targets
+            .iter()
+            .filter_map(|(mid, _)| {
+                self.room_member_runtime
+                    .get(&(thread_id.to_owned(), mid.clone()))
+                    .and_then(|v| v.active_turn_id.clone())
+            })
+            .collect();
+
         let msg_id = format!("u-{}", &Uuid::new_v4().to_string()[..8]);
-        let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
-        let previous_len = timeline.len();
-        timeline.push(TimelineItem::UserMessage {
+        let user_msg = TimelineItem::UserMessage {
             id: msg_id.clone(),
             text: text.to_owned(),
             chips,
             timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            target_member_handles: idle_handles,
-        });
+            target_member_handles: all_target_handles,
+        };
+        let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
+        let previous_len = timeline.len();
+        let previous_timeline = (!busy_active_turn_ids.is_empty()).then(|| timeline.clone());
+        split_steered_turns_and_append_user_message(
+            timeline,
+            &busy_active_turn_ids,
+            user_msg,
+        );
 
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
@@ -260,9 +253,13 @@ impl DesktopStore {
             t.last_activity_ms = Utc::now().timestamp_millis();
             if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
                 *t = previous_thread;
-                timeline.truncate(previous_len);
+                if let Some(prev) = previous_timeline {
+                    *timeline = prev;
+                } else {
+                    timeline.truncate(previous_len);
+                }
                 self.composer_chips = retry_chips;
-                self.room_next_isolation = isolation;
+                self.room_next_isolation = prev_isolation;
                 self.push_toast(
                     ToastLevel::Error,
                     "Message not sent: could not save the turn",
@@ -271,9 +268,13 @@ impl DesktopStore {
                 return None;
             }
         } else {
-            timeline.truncate(previous_len);
+            if let Some(prev) = previous_timeline {
+                *timeline = prev;
+            } else {
+                timeline.truncate(previous_len);
+            }
             self.composer_chips = retry_chips;
-            self.room_next_isolation = isolation;
+            self.room_next_isolation = prev_isolation;
             return None;
         }
 
@@ -281,37 +282,63 @@ impl DesktopStore {
             self.pending_scroll_to_bottom = true;
             self.timeline_scrolled_up = false;
         }
-        // Reuse `msg_id` as `RoomSend.request_id` so `room_feed.jsonl` entries anchor 1:1 to
-        // `TimelineItem::UserMessage::id` without adding schema fields.
+        // Reuse `msg_id` as `RoomSend.request_id` / `RoomSteer.request_id` so `room_feed.jsonl`
+        // entries anchor 1:1 to `TimelineItem::UserMessage::id` without adding schema fields.
         let request_id = msg_id;
 
-        if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room)
-            && handle.send_room_message(
-                request_id.clone(),
-                prompt_for_agent.clone(),
-                idle_ids.clone(),
-                isolation,
-                task_label.clone(),
-            )
-        {
-            for mid in &idle_ids {
-                let view = self
-                    .room_member_runtime
-                    .entry((thread_id.to_owned(), mid.clone()))
-                    .or_default();
-                if view.state == RoomMemberState::Idle {
-                    view.state = RoomMemberState::Thinking;
+        if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room) {
+            let mut failed_targets = Vec::new();
+            if !idle_ids.is_empty() {
+                if handle.send_room_message(
+                    request_id.clone(),
+                    prompt_for_agent.clone(),
+                    idle_ids.clone(),
+                    isolation,
+                    task_label.clone(),
+                ) {
+                    for mid in &idle_ids {
+                        let view = self
+                            .room_member_runtime
+                            .entry((thread_id.to_owned(), mid.clone()))
+                            .or_default();
+                        if view.state == RoomMemberState::Idle {
+                            view.state = RoomMemberState::Thinking;
+                        }
+                    }
+                } else {
+                    failed_targets.extend(idle_ids.iter().cloned());
                 }
             }
-            self.refresh_room_aggregate_status(thread_id);
-            return Some(RoomDispatchPlan::Dispatched);
+            for (mid, _) in &busy_targets {
+                if !handle.steer_room_member_ex(
+                    mid,
+                    &prompt_for_agent,
+                    Some(request_id.clone()),
+                    false,
+                ) {
+                    failed_targets.push(mid.clone());
+                }
+            }
+            if failed_targets.is_empty() {
+                self.refresh_room_aggregate_status(thread_id);
+                return Some(RoomDispatchPlan::Dispatched);
+            }
+            return Some(RoomDispatchPlan::StartHostAndSend {
+                thread_id: thread_id.to_owned(),
+                request_id,
+                prompt: prompt_for_agent,
+                target_member_ids: failed_targets,
+                isolation,
+                task_label,
+                private: false,
+            });
         }
 
         Some(RoomDispatchPlan::StartHostAndSend {
             thread_id: thread_id.to_owned(),
             request_id,
             prompt: prompt_for_agent,
-            target_member_ids: idle_ids,
+            target_member_ids: all_target_ids,
             isolation,
             task_label,
             private: false,
@@ -356,12 +383,21 @@ impl DesktopStore {
             .iter()
             .find(|t| t.id == thread_id)
             .map(|t| {
-                t.room_config
+                let member = t
+                    .room_config
                     .as_ref()
-                    .and_then(|cfg| cfg.participant(member_id))
+                    .and_then(|cfg| cfg.participant(member_id));
+                let b = member.map(|m| m.backend).unwrap_or(t.agent_backend);
+                member
                     .and_then(|p| p.model_id.clone())
                     .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| t.model_id.clone())
+                    .unwrap_or_else(|| {
+                        if b == t.agent_backend {
+                            t.model_id.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
             })
             .unwrap_or_default();
         let request_id = format!("room-dm-{}", &Uuid::new_v4().simple().to_string()[..8]);
@@ -686,5 +722,111 @@ impl AppState {
         }
         cx.notify();
     }
+}
 
+/// Inserts a public Room `UserMessage` in chronological order relative to any actively streaming
+/// `AssistantTurn`s targeted by a mid-flight `RoomSteer`:
+///
+/// - If a targeted streaming turn already has visible content (thinking, tools, or markdown), it
+///   is finalized and archived in place above the new `UserMessage` (`{turn_id}-pre-steer-*`), and
+///   a fresh streaming continuation with the original `turn_id` is placed below the `UserMessage`
+///   so all post-steer deltas stream chronologically underneath the user's steer bubble.
+/// - If a targeted streaming turn is still completely empty (e.g. just started thinking or steered
+///   twice in a row), it is relocated directly below the `UserMessage` without leaving an empty
+///   placeholder above it.
+fn split_steered_turns_and_append_user_message(
+    timeline: &mut Vec<TimelineItem>,
+    busy_active_turn_ids: &[String],
+    user_msg: TimelineItem,
+) {
+    if busy_active_turn_ids.is_empty() {
+        timeline.push(user_msg);
+        return;
+    }
+
+    let mut continuations: Vec<TimelineItem> = Vec::new();
+    for active_tid in busy_active_turn_ids {
+        let Some(pos) = timeline.iter().rposition(|item| {
+            matches!(
+                item,
+                TimelineItem::AssistantTurn {
+                    id,
+                    is_streaming: true,
+                    ..
+                } if id == active_tid
+            )
+        }) else {
+            continue;
+        };
+
+        let has_visible_content = matches!(
+            &timeline[pos],
+            TimelineItem::AssistantTurn {
+                thinking,
+                work_log,
+                markdown,
+                segments,
+                ..
+            } if thinking.as_ref().is_some_and(|tb| !tb.text.trim().is_empty())
+                || !work_log.is_empty()
+                || !markdown.trim().is_empty()
+                || !segments.is_empty()
+        );
+
+        if !has_visible_content {
+            continuations.push(timeline.remove(pos));
+            continue;
+        }
+
+        if let TimelineItem::AssistantTurn {
+            id,
+            model_id,
+            agent_backend,
+            participant,
+            task_worktree_id,
+            thinking,
+            work_log,
+            work_log_collapsed,
+            segments,
+            is_streaming,
+            ..
+        } = &mut timeline[pos]
+        {
+            let continuation = TimelineItem::AssistantTurn {
+                id: id.clone(),
+                model_id: model_id.clone(),
+                agent_backend: *agent_backend,
+                participant: participant.clone(),
+                task_worktree_id: task_worktree_id.clone(),
+                thinking: None,
+                work_log: Vec::new(),
+                work_log_collapsed: false,
+                markdown: String::new(),
+                segments: Vec::new(),
+                is_streaming: true,
+                duration_ms: 0,
+                tokens_in: 0,
+                tokens_out: 0,
+                cached_tokens: 0,
+                cost_usd: 0.0,
+            };
+            *id = format!(
+                "{active_tid}-pre-steer-{}",
+                &Uuid::new_v4().simple().to_string()[..6]
+            );
+            *is_streaming = false;
+            collapse_active_thinking(thinking, segments, None);
+            finalize_turn_segments(
+                thinking,
+                work_log,
+                work_log_collapsed,
+                segments,
+                ToolStatus::Unconfirmed,
+            );
+            continuations.push(continuation);
+        }
+    }
+
+    timeline.push(user_msg);
+    timeline.extend(continuations);
 }

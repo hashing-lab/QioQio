@@ -348,6 +348,38 @@ fn composer_room_controls_at_autocomplete_and_nonblocking_busy_steer(cx: &mut Te
         Some("coder".to_owned())
     );
 
+    // Clicking `cmp-room-steer-send` clears the composer AND immediately renders the user's sent
+    // steer message bubble in the timeline (never silently vanishing).
+    driver.click(cx, "cmp-room-steer-send");
+    assert_eq!(driver.composer_text(cx), "");
+    let steered_msg_id = driver
+        .store_read(cx, |s| {
+            s.timelines.get(&tid).and_then(|items| {
+                items.iter().rev().find_map(|item| match item {
+                    TimelineItem::UserMessage {
+                        id,
+                        text,
+                        target_member_handles,
+                        ..
+                    } if text == "Ask @reviewer to check auth changes"
+                        && target_member_handles == &vec!["coder".to_owned()] =>
+                    {
+                        Some(id.clone())
+                    }
+                    _ => None,
+                })
+            })
+        })
+        .expect("sent steer UserMessage must be visible in timeline");
+    driver.assert_visible(
+        cx,
+        gpui_kit::ElementId::Name(format!("usr-targets-{steered_msg_id}").into()),
+    );
+    driver.assert_visible(
+        cx,
+        gpui_kit::ElementId::Name(format!("usr-target-{steered_msg_id}-coder").into()),
+    );
+
     // Explicitly switching the bottom recipient selector to idle @reviewer unblocks Send
     // immediately, even while @coder is busy and mentioned in the prompt.
     driver.click(cx, "cmp-room-target-btn");
