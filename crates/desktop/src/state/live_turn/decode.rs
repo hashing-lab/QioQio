@@ -490,6 +490,7 @@ pub(super) fn tool_kind_from_name(name: &str) -> ToolKind {
         || lower.contains("delegate")
         || lower.contains("orchestrate")
         || lower.contains("swarm")
+        || lower == "manage_room_member_memory"
         || lower == "agent"
         || lower == "task"
     {
@@ -665,6 +666,16 @@ fn extract_tool_call_target(name: &str, kind: ToolKind, args: &Value) -> String 
             .unwrap_or_default()
         }
         ToolKind::SubAgent => {
+            if name == "manage_room_member_memory" {
+                let member = arg_str(args, &["member"]).map(|m| m.trim_start_matches('@'));
+                let action = arg_str(args, &["action"]);
+                return match (member, action) {
+                    (Some(m), Some(a)) => format!("@{m} · {a}").chars().take(80).collect(),
+                    (Some(m), None) => format!("@{m}").chars().take(80).collect(),
+                    (None, Some(a)) => a.chars().take(80).collect(),
+                    (None, None) => String::new(),
+                };
+            }
             let role = arg_str(
                 args,
                 &["roster_role", "role", "Role", "subagent_type", "agent", "name"],
