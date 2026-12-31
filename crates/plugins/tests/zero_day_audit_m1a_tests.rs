@@ -310,6 +310,7 @@ async fn m05_m17_compaction_fatigue_yield_and_trace_containment() {
             pinned_constraints: Vec::new(),
             messages: vec![ChatMessage::user(format!("turn {i}"))],
             target_token_budget: 2000,
+            allow_semantic_llm: true,
             compacted_summary: None,
             pruned_up_to: None,
         };

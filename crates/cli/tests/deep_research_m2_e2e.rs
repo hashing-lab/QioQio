@@ -263,6 +263,7 @@ async fn m2_50_message_compaction_plus_frontier_sweep_deliverable_report_preserv
         pinned_constraints: vec!["Cite only verified ledger URLs".to_owned()],
         messages,
         target_token_budget: 2048,
+        allow_semantic_llm: true,
         compacted_summary: None,
         pruned_up_to: None,
     };

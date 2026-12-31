@@ -107,6 +107,7 @@ compaction_target_tokens = 12000
 compaction_trigger_pct = 50
 compaction_max_tokens = 512000
 compaction_safety_reserve_tokens = 8192
+goal_anchor_mode = "sticky_first_prompt"
 
 [plugins.config.m07_deterministic_verifier]
 post_tool_commands = []

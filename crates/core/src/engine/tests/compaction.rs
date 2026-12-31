@@ -564,3 +564,170 @@ async fn run_with_initial_messages_accounts_for_history_and_compacts_without_dro
         "LLM request must retain current prompt"
     );
 }
+
+#[tokio::test]
+async fn compaction_strips_unsigned_reasoning_from_kept_tail_and_prevents_thrashing() {
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        vec![],
+    ));
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(SimpleTool {
+        name: "read".to_owned(),
+        safe: true,
+    }))
+    .unwrap();
+
+    // Step 1 produces a huge unsigned reasoning_content; steps 2..4 are normal small tool steps.
+    let huge_reasoning = "Actually, let me reconsider this branch. ".repeat(400);
+    let llm = Arc::new(ScriptedMockLlm::new(vec![
+        LlmResponse {
+            model: "mock".to_owned(),
+            content: String::new(),
+            reasoning_content: Some(huge_reasoning),
+            tool_calls: vec![ToolCallSpec::new(
+                ToolCallId::from_string("c1"),
+                "read",
+                json!({}),
+            )],
+            usage: TokenUsage::default(),
+            finish_reason: FinishReason::ToolCalls,
+            opaque_state: None,
+        },
+        tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("c2"),
+            "read",
+            json!({}),
+        )]),
+        tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("c3"),
+            "read",
+            json!({}),
+        )]),
+        text_resp("done"),
+    ]));
+
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm.clone(),
+        Arc::new(PluginManager::new(2)),
+        Arc::new(RwLock::new(reg)),
+    )
+    .with_config(EngineConfig {
+        // Large enough for normal small steps, far below the 16k-char reasoning spike.
+        compaction_token_threshold: Some(1_000),
+        compaction_keep_recent: 4,
+        ..Default::default()
+    });
+
+    let outcome = engine
+        .run(make_task("start task", BudgetLimits::default()), &make_ctx(session))
+        .await
+        .unwrap();
+    assert!(outcome.verified);
+
+    let events = log.all_events().await.unwrap();
+    let checkpoints: Vec<_> = events
+        .iter()
+        .filter_map(|ev| match &ev.payload {
+            EventPayload::CompactionCheckpoint { kept_messages, .. } => Some(kept_messages),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        checkpoints.len(),
+        1,
+        "compaction must fire once and stop thrashing once unsigned reasoning is stripped"
+    );
+    assert!(
+        checkpoints[0]
+            .iter()
+            .all(|msg| msg.reasoning_content.is_none()),
+        "kept_messages persisted in CompactionCheckpoint must strip unsigned reasoning_content"
+    );
+}
+
+#[tokio::test]
+async fn compaction_backoff_prevents_thrashing_when_indivisible_tail_exceeds_threshold() {
+    struct BigOutputTool;
+    #[async_trait]
+    impl Tool for BigOutputTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("big_read", "returns a large output", BTreeMap::new())
+        }
+        async fn execute(
+            &self,
+            _input: serde_json::Value,
+            _ctx: &ToolContext,
+        ) -> CoreResult<ToolOutput> {
+            Ok(ToolOutput::ok("X".repeat(4_000)))
+        }
+    }
+
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        vec![],
+    ));
+    let mut reg = ToolRegistry::new();
+    reg.register_builtin(Arc::new(BigOutputTool)).unwrap();
+    reg.register_builtin(Arc::new(SimpleTool {
+        name: "ping".to_owned(),
+        safe: true,
+    }))
+    .unwrap();
+
+    let llm = Arc::new(ScriptedMockLlm::new(vec![
+        tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("c_big"),
+            "big_read",
+            json!({}),
+        )]),
+        tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("c_p1"),
+            "ping",
+            json!({}),
+        )]),
+        tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string("c_p2"),
+            "ping",
+            json!({}),
+        )]),
+        text_resp("finished"),
+    ]));
+
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm,
+        Arc::new(PluginManager::new(2)),
+        Arc::new(RwLock::new(reg)),
+    )
+    .with_config(EngineConfig {
+        // Threshold is smaller than the 4000-char (~1000-token) big_read tool output, so the
+        // single indivisible [Assistant, Tool(big_read)] group alone exceeds threshold.
+        compaction_token_threshold: Some(600),
+        compaction_keep_recent: 4,
+        ..Default::default()
+    });
+
+    let outcome = engine
+        .run(make_task("inspect", BudgetLimits::default()), &make_ctx(session))
+        .await
+        .unwrap();
+    assert!(outcome.verified);
+
+    let ckpt_count = log
+        .all_events()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|ev| matches!(ev.payload, EventPayload::CompactionCheckpoint { .. }))
+        .count();
+    assert_eq!(
+        ckpt_count, 1,
+        "anti-thrashing floor must avoid re-compacting on every tiny step when indivisible tail exceeds threshold"
+    );
+}

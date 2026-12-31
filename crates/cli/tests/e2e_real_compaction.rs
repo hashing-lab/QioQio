@@ -303,7 +303,13 @@ async fn real_multiturn_native_compaction_shrinks_next_http_request_and_preserve
         "post-compaction HTTP request must carry compacted summary block: {turn4_wire}"
     );
     assert!(
-        !turn4_wire.contains("BETA_DETAIL BETA_DETAIL") && !turn4_wire.contains("ACK_BETA_RESPONSE"),
+        !turn4_wire.contains("BETA_DETAIL BETA_DETAIL")
+            && !turn4_msgs.iter().any(|m| {
+                m.get("role").and_then(Value::as_str) == Some("assistant")
+                    && m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains("ACK_BETA_RESPONSE"))
+            }),
         "compacted-away turn 2 messages must not be re-sent verbatim on the wire: {turn4_wire}"
     );
     assert!(
@@ -1053,6 +1059,12 @@ async fn daemon_owned_session_routes_standalone_compact_blocks_bypass_and_broadc
         GatedReply::immediate("DAEMON_TURN1_ACK"),
         GatedReply::immediate("DAEMON_TURN2_ACK"),
         gated_t3,
+        GatedReply::immediate(
+            "### Completed Work (Do Not Re-Run)\n- Completed DAEMON_ALPHA and DAEMON_BETA checks.\n\
+             ### Key Decisions & Rejected Paths\n- Kept minimal scenario.\n\
+             ### User Corrections & Preferences\n- None.\n\
+             ### Active / Open Work\n- Continue with the user's next turn.",
+        ),
         GatedReply::immediate("DAEMON_POST_COMPACT_ACK"),
     ])
     .await;
@@ -1223,6 +1235,15 @@ async fn daemon_owned_session_routes_standalone_compact_blocks_bypass_and_broadc
         .run_json();
     assert!(routed_out.success, "routed compact failed: {}", routed_out.stderr);
     assert_eq!(routed_val.get("compacted").and_then(Value::as_bool), Some(true));
+    let routed_summary = routed_val
+        .get("summary")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        routed_summary.contains("[Compaction Mode: hybrid_llm")
+            && routed_summary.contains("Completed DAEMON_ALPHA and DAEMON_BETA checks."),
+        "live daemon compaction must synthesize hybrid LLM handoff: {routed_summary}"
+    );
     let routed_ckpt = routed_val
         .get("checkpoint_event_id")
         .and_then(Value::as_str)

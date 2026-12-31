@@ -1,9 +1,11 @@
 #[cfg(test)]
 mod tests;
 pub mod digest;
+pub mod semantic;
 pub mod sticky_goal;
 
 pub use digest::{SpillRef, format_unified_spill_tag, parse_spill_refs};
+pub use semantic::SemanticCompactor;
 pub use sticky_goal::{
     STICKY_GOAL_AUDIT_DECISION, STICKY_GOAL_MAX_CHARS, STICKY_GOAL_TAG, current_sticky_goal,
     initial_user_goal, is_summary_message, latest_pinned_sticky_goal, latest_sticky_goal_audit,
@@ -41,6 +43,28 @@ fn default_l1_max_line_bytes() -> usize {
     DEFAULT_MAX_LINE_BYTES
 }
 
+fn default_semantic_summary_timeout_secs() -> u64 {
+    15
+}
+
+/// Strategy used by `M05` (`ContextHygienePlugin`) when building L2 compaction summaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStrategy {
+    Deterministic,
+    #[default]
+    HybridLlm,
+}
+
+/// Controls whether `M05` anchors Turn 1 verbatim across compactions or only explicit `/goal` pins.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalAnchorMode {
+    #[default]
+    ExplicitOnly,
+    StickyFirstPrompt,
+}
+
 /// Byte ceiling under which a clean, non-minified `self_bounded` on-disk read (e.g. `read`)
 /// passes through without redundant duplication into `.qioqio/spill/`.
 const SELF_BOUNDED_PASSTHROUGH_MAX_BYTES: usize = 32 * 1024;
@@ -61,6 +85,14 @@ pub struct ContextHygieneConfig {
     pub spill_dir: Option<PathBuf>,
     pub policy_constraint_patterns: Vec<String>,
     pub max_summary_chars: usize,
+    #[serde(default)]
+    pub compaction_strategy: CompactionStrategy,
+    #[serde(default)]
+    pub goal_anchor_mode: GoalAnchorMode,
+    #[serde(default = "default_semantic_summary_timeout_secs")]
+    pub semantic_summary_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_summary_model: Option<String>,
 }
 
 impl Default for ContextHygieneConfig {
@@ -77,6 +109,10 @@ impl Default for ContextHygieneConfig {
                 r"(?i)^\s*(never|must not|do not|don't|forbidden|prohibited|scope)\b".to_owned(),
             ],
             max_summary_chars: 14_000,
+            compaction_strategy: CompactionStrategy::default(),
+            goal_anchor_mode: GoalAnchorMode::default(),
+            semantic_summary_timeout_secs: default_semantic_summary_timeout_secs(),
+            semantic_summary_model: None,
         }
     }
 }
@@ -90,6 +126,7 @@ pub struct ContextHygienePlugin {
     digest_anchor_providers: Vec<Arc<dyn DigestAnchorProvider>>,
     spill_registry: Option<Arc<SpillRegistry>>,
     compaction_counter: Option<CompactionFatigueCounter>,
+    semantic_compactor: StdRwLock<Option<SemanticCompactor>>,
 }
 
 impl ContextHygienePlugin {
@@ -112,7 +149,7 @@ impl ContextHygienePlugin {
                 name: "context_hygiene".to_owned(),
                 version: "0.1.0".to_owned(),
                 durability: Durability::Capability,
-                description: "L1 tool output spill-to-disk, L2 policy-pinned compaction, and L3 state reset / tree rollback helper.".to_owned(),
+                description: "L1 tool output spill-to-disk, L2 policy-pinned hybrid compaction, and L3 state reset / tree rollback helper.".to_owned(),
             },
             config,
             live_l1_skip_tools,
@@ -121,6 +158,7 @@ impl ContextHygienePlugin {
             digest_anchor_providers: Vec::new(),
             spill_registry: None,
             compaction_counter: None,
+            semantic_compactor: StdRwLock::new(None),
         }
     }
 
@@ -145,6 +183,22 @@ impl ContextHygienePlugin {
     pub fn with_compaction_counter(mut self, counter: CompactionFatigueCounter) -> Self {
         self.compaction_counter = Some(counter);
         self
+    }
+
+    pub fn with_semantic_compactor(self, compactor: SemanticCompactor) -> Self {
+        self.set_semantic_compactor(Some(compactor));
+        self
+    }
+
+    /// Installs or clears the live `SemanticCompactor` used for `HybridLlm` compaction without
+    /// rebuilding the plugin registry.
+    pub fn set_semantic_compactor(&self, compactor: Option<SemanticCompactor>) {
+        let configured = compactor.map(|c| {
+            c.with_model_override(self.config.semantic_summary_model.as_deref())
+        });
+        if let Ok(mut guard) = self.semantic_compactor.write() {
+            *guard = configured;
+        }
     }
 
     pub fn config(&self) -> &ContextHygieneConfig {
@@ -424,10 +478,16 @@ impl HarnessPlugin for ContextHygienePlugin {
             }
         }
 
-        // Sticky top-level goal (initial prompt or explicit `/goal`): resolved here, before
-        // the summary is built, and re-asserted verbatim at the head of the summary so it is
-        // never squeezed out by the char budget applied to the body below.
-        let sticky_goal = sticky_goal::resolve_sticky_goal(ctx, compact_ctx).await;
+        // Sticky top-level goal: in `ExplicitOnly` mode (interactive multi-turn default), only
+        // explicit `/goal` pins are elevated to a global anchor so completed Turn 1 requests are
+        // never re-asserted as immutable commands. Single-mission benchmark profiles opt into
+        // `StickyFirstPrompt` to preserve Turn 1 verbatim across marathon runs.
+        let sticky_goal = sticky_goal::resolve_sticky_goal_with_mode(
+            ctx,
+            compact_ctx,
+            self.config.goal_anchor_mode,
+        )
+        .await;
         let header = sticky_goal::render_sticky_header(
             sticky_goal.as_deref(),
             &compact_ctx.pinned_constraints,
@@ -489,15 +549,63 @@ impl HarnessPlugin for ContextHygienePlugin {
             .max_summary_chars
             .min(compact_ctx.target_token_budget.saturating_mul(4))
             .max(128);
-        // Sticky header + deterministic <authoritative_state> anchor are exempt from body truncation.
-        // When the body exceeds `body_budget`, preserve BOTH the head (primary task, endpoints,
-        // workspace modified files) and the tail (most recent tool calls, spill index, latest
-        // assistant findings) rather than blindly chopping off recent progress.
         let body_budget = budget_chars
             .saturating_sub(pinned_prefix.chars().count())
             .max(128);
-        let bounded = clip_digest_preserving_tail(&raw_summary, body_budget);
-        compact_ctx.compacted_summary = Some(format!("{pinned_prefix}\n{bounded}"));
+
+        let compactor_opt = if self.config.compaction_strategy == CompactionStrategy::HybridLlm
+            && compact_ctx.allow_semantic_llm
+        {
+            self.semantic_compactor
+                .read()
+                .ok()
+                .and_then(|guard| guard.clone())
+        } else {
+            None
+        };
+
+        let body = if let Some(compactor) = compactor_opt {
+            let reference = format!("{pinned_prefix}\n{raw_summary}");
+            match semantic::synthesize_semantic_handoff(
+                &compactor,
+                &compact_ctx.messages,
+                &reference,
+                self.spill_registry.as_deref(),
+            )
+            .await
+            {
+                semantic::SemanticHandoffOutcome::Synthesized(handoff) => {
+                    let semantic_block = format!(
+                        "[Compaction Mode: hybrid_llm ({})]\n\
+                         [Semantic Handoff (Summarized Prior History — Do Not Re-Execute Completed Work)]\n\
+                         {handoff}",
+                        compactor.model()
+                    );
+                    let remaining_for_ledger = body_budget
+                        .saturating_sub(semantic_block.chars().count())
+                        .max(128);
+                    let bounded_ledger =
+                        clip_digest_preserving_tail(&raw_summary, remaining_for_ledger);
+                    format!(
+                        "{semantic_block}\n\n[Deterministic Working-Memory Ledger]\n{bounded_ledger}"
+                    )
+                }
+                semantic::SemanticHandoffOutcome::Fallback(reason) => {
+                    let bounded = clip_digest_preserving_tail(&raw_summary, body_budget);
+                    format!("[Compaction Mode: deterministic_fallback ({reason})]\n{bounded}")
+                }
+            }
+        } else {
+            let mode_tag = if !compact_ctx.allow_semantic_llm {
+                "deterministic_overflow"
+            } else {
+                "deterministic"
+            };
+            let bounded = clip_digest_preserving_tail(&raw_summary, body_budget);
+            format!("[Compaction Mode: {mode_tag}]\n{bounded}")
+        };
+
+        compact_ctx.compacted_summary = Some(format!("{pinned_prefix}\n{body}"));
         if let Some(counter) = &self.compaction_counter {
             counter.record_compaction();
         }
@@ -530,10 +638,16 @@ fn push_rebuilt_message_from_payload(payload: &EventPayload, rebuilt: &mut Vec<C
             opaque_state,
             ..
         } => {
-            let mut msg = if tool_calls.is_empty() {
-                ChatMessage::assistant(content.clone())
+            let mut clean_content = content.clone();
+            let mut clean_calls = tool_calls.clone();
+            qioqio_core::sanitize_assistant_truncation_contamination(
+                &mut clean_content,
+                &mut clean_calls,
+            );
+            let mut msg = if clean_calls.is_empty() {
+                ChatMessage::assistant(clean_content)
             } else {
-                ChatMessage::assistant_tool_calls(content.clone(), tool_calls.clone())
+                ChatMessage::assistant_tool_calls(clean_content, clean_calls)
             };
             msg.reasoning_content = reasoning_content.clone();
             msg.opaque_state = opaque_state.clone();
@@ -573,9 +687,9 @@ impl TreeRollbackHelper {
                     ..
                 } => {
                     rebuilt.clear();
-                    rebuilt.push(ChatMessage::system(format!(
-                        "Compaction summary:\n{summary}"
-                    )));
+                    rebuilt.push(ChatMessage::system(
+                        qioqio_core::format_compaction_summary_message(summary),
+                    ));
                     if !kept_messages.is_empty() {
                         rebuilt.extend(kept_messages.iter().cloned());
                     } else if let Some(pruned_idx) =

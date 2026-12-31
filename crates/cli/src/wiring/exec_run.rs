@@ -820,6 +820,7 @@ pub(super) async fn exec_run_inner(
     let assembled_asset_space = assembled.asset_space;
     let assembled_radix_control = assembled.radix_control;
     let assembled_pyrit_redteam = assembled.pyrit_redteam;
+    let assembled_context_hygiene = assembled.context_hygiene.clone();
     let assembled_mux_manager = assembled.mux_manager;
     let session_rate_limit_tracker = Arc::clone(&assembled.rate_limit_tracker);
     let frontier_worker_static_prefix = assembled.frontier_worker_static_prefix;
@@ -1069,6 +1070,17 @@ pub(super) async fn exec_run_inner(
                         {
                             m18.set_refusal_judge(judge_prov, judge_model);
                         }
+                    }
+                    if role_name == profile.scenario.default_role {
+                        super::compact_cmd::attach_m05_semantic_compactor(
+                            assembled_context_hygiene.as_ref(),
+                            &profile,
+                            &role_name,
+                            &llm,
+                            guard.as_ref(),
+                            Some(&llm_trace),
+                            mock_script.is_some(),
+                        );
                     }
                     let cfg = NativeExecutorConfig::new(format!("native-{role_name}"))
                         .with_supported_roles(vec![role_name.clone()])

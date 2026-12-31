@@ -377,6 +377,104 @@ impl ChatMessage {
     ) -> Self {
         Self::tool_result(call_id, tool_name, content)
     }
+
+    /// Returns `true` when this message carries cryptographic provider thought signatures
+    /// (e.g. Anthropic extended-thinking signatures or Gemini `thoughtSignature` tokens)
+    /// that must remain paired with its reasoning/opaque parts for wire validity.
+    pub fn has_thought_signature(&self) -> bool {
+        fn value_has_sig(val: &Value) -> bool {
+            if val
+                .get("thought_signatures")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                })
+            {
+                return true;
+            }
+            if val
+                .get("thoughtSignature")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || val
+                    .get("thought_signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                return true;
+            }
+            if let Some(parts) = val.get("parts").and_then(Value::as_array) {
+                for part in parts {
+                    if part
+                        .get("ThoughtSignature")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    {
+                        return true;
+                    }
+                    if part
+                        .get("ToolCall")
+                        .and_then(|tc| tc.get("thought_signatures"))
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| {
+                            arr.iter()
+                                .any(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+                        })
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        if self.opaque_state.as_ref().is_some_and(value_has_sig) {
+            return true;
+        }
+        self.tool_calls
+            .iter()
+            .any(|tc| tc.opaque_state.as_ref().is_some_and(value_has_sig))
+    }
+
+    /// Strips unsigned plaintext `reasoning_content` (and any unsigned `ReasoningContent` parts
+    /// inside `opaque_state.parts`) from an assistant message while leaving cryptographic
+    /// thought-signature turns untouched. Returns `true` if any reasoning payload was removed.
+    pub fn strip_unsigned_reasoning(&mut self) -> bool {
+        if self.role != Role::Assistant || self.has_thought_signature() {
+            return false;
+        }
+        let mut stripped = false;
+        if self.reasoning_content.take().is_some_and(|r| !r.is_empty()) {
+            stripped = true;
+        }
+        if let Some(Value::Object(map)) = self.opaque_state.as_mut()
+            && let Some(Value::Array(parts)) = map.get_mut("parts")
+        {
+            let before = parts.len();
+            parts.retain(|part| part.get("ReasoningContent").is_none());
+            if parts.len() != before {
+                stripped = true;
+            }
+            if parts.is_empty() {
+                map.retain(|k, v| k == "response_id" && !v.is_null());
+            }
+        }
+        if let Some(Value::Object(map)) = self.opaque_state.as_ref()
+            && (map.is_empty() || map.values().all(Value::is_null))
+        {
+            self.opaque_state = None;
+        }
+        stripped
+    }
+}
+
+/// Returns the index of the latest genuine `Role::User` message (excluding append-only
+/// `plugin_context:*` steering notes injected mid-tool-loop).
+pub fn last_real_user_message_index(messages: &[ChatMessage]) -> Option<usize> {
+    messages
+        .iter()
+        .rposition(|m| m.role == Role::User && m.plugin_context_source().is_none())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

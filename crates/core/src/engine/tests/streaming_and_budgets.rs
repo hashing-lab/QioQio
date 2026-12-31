@@ -397,6 +397,113 @@ async fn length_stop_never_dispatches_truncated_tool_calls() {
     }));
 }
 
+#[tokio::test]
+async fn truncated_tool_hint_stays_in_tool_result_without_contaminating_assistant_history() {
+    let executions = Arc::new(Mutex::new(0));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: executions.clone(),
+        }))
+        .unwrap();
+    let mut truncated = tool_resp(vec![ToolCallSpec::new(
+        ToolCallId::from_string("cut-1"),
+        "count",
+        json!({ "__qioqio_output_truncated": true }),
+    )]);
+    truncated.finish_reason = FinishReason::Length;
+    truncated.content = "[output_ceiling:truncated]\noutput_limit_tokens=1024\ntools=count\n\
+        The tool call(s) in this response were cut off by the model's per-response output limit."
+        .to_owned();
+    let llm = Arc::new(ScriptedMockLlm::new(vec![truncated, text_resp("recovered")]));
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm.clone(),
+        Arc::new(PluginManager::new(0)),
+        Arc::new(RwLock::new(tools)),
+    );
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let result = engine
+        .run(make_task("run", BudgetLimits::default()), &make_ctx(session))
+        .await
+        .unwrap();
+    assert_eq!(result.final_output, "recovered");
+    assert_eq!(*executions.lock().unwrap(), 0);
+    let second_req = &llm.requests()[1];
+    assert!(
+        second_req.messages.iter().all(|m| {
+            m.role != Role::Assistant
+                || (!m.content.contains("[output_ceiling:truncated]")
+                    && m.tool_calls
+                        .iter()
+                        .all(|tc| tc.arguments.get("__qioqio_output_truncated").is_none()))
+        }),
+        "assistant history must never retain synthetic truncation text or sentinel args: {:?}",
+        second_req.messages
+    );
+    assert!(second_req.messages.iter().any(|m| {
+        m.role == Role::Tool
+            && m.content.contains("output_limit_tokens=1024")
+            && m.content.contains("output limit")
+    }));
+}
+
+#[tokio::test]
+async fn imitated_truncated_sentinel_calls_are_blocked_and_circuit_break_after_three_steps() {
+    let executions = Arc::new(Mutex::new(0));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register_builtin(Arc::new(CountingTool {
+            name: "count".to_owned(),
+            executions: executions.clone(),
+        }))
+        .unwrap();
+    let make_imitated = |id: &str| {
+        let mut r = tool_resp(vec![ToolCallSpec::new(
+            ToolCallId::from_string(id),
+            "count",
+            json!({ "__qioqio_output_truncated": true }),
+        )]);
+        r.finish_reason = FinishReason::ToolCalls;
+        r.content = "[output_ceiling:truncated]\noutput_limit_tokens=1024\ntools=count".to_owned();
+        r
+    };
+    let llm = Arc::new(ScriptedMockLlm::new(vec![
+        make_imitated("im-1"),
+        make_imitated("im-2"),
+        make_imitated("im-3"),
+        text_resp("should never reach 4th step"),
+    ]));
+    let engine = HarnessEngine::with_default_dispatcher(
+        llm.clone(),
+        Arc::new(PluginManager::new(0)),
+        Arc::new(RwLock::new(tools)),
+    );
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let err = engine
+        .run(make_task("run", BudgetLimits::default()), &make_ctx(session))
+        .await
+        .expect_err("3 consecutive imitated truncation steps must trip circuit breaker");
+    assert!(
+        err.to_string().contains("[permanent:output_ceiling]"),
+        "expected output_ceiling circuit breaker error, got: {err}"
+    );
+    assert_eq!(*executions.lock().unwrap(), 0, "imitated sentinel tool call must never execute");
+    assert_eq!(llm.requests().len(), 3, "must stop at 3rd consecutive imitated step");
+}
+
 struct CountingTool {
     name: String,
     executions: Arc<Mutex<usize>>,

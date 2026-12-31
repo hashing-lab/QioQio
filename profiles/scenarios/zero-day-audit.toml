@@ -91,6 +91,7 @@ compaction_trigger_pct = 50
 compaction_max_tokens = 512000
 compaction_safety_reserve_tokens = 8192
 pin_safety_rules = true
+goal_anchor_mode = "sticky_first_prompt"
 
 [plugins.config.m06_sandbox_isolation]
 auto_provision = true

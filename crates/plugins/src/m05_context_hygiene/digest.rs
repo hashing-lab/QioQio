@@ -33,7 +33,11 @@ const MAX_ARG_CHARS: usize = 120;
 const MAX_RESULT_CHARS: usize = 180;
 const MAX_TOOL_LEDGER_ITEMS: usize = 28;
 const MAX_ASSISTANT_FINDINGS: usize = 10;
-const MAX_ASSISTANT_SNIPPET_CHARS: usize = 360;
+const MAX_ASSISTANT_HEAD_CHARS: usize = 180;
+const MAX_ASSISTANT_TAIL_CHARS: usize = 360;
+const MAX_USER_TURN_HEAD_CHARS: usize = 140;
+const MAX_USER_TURN_TAIL_CHARS: usize = 100;
+const MAX_COMPACTED_TURNS: usize = 8;
 const MAX_INSPECTED_FILES: usize = 16;
 const MAX_SPILL_INDEX_ITEMS: usize = 24;
 const MAX_OBSERVED_ENDPOINTS: usize = 16;
@@ -92,6 +96,24 @@ pub struct SpillRef {
 
 fn head_chars_safe(s: &str, count: usize) -> String {
     s.chars().take(count).collect()
+}
+
+pub(crate) fn clip_head_and_tail(s: &str, head_chars: usize, tail_chars: usize) -> String {
+    let total = s.chars().count();
+    if total <= head_chars.saturating_add(tail_chars).saturating_add(8) {
+        return s.to_owned();
+    }
+    let head: String = s.chars().take(head_chars).collect();
+    let skip = total.saturating_sub(tail_chars);
+    let tail: String = s.chars().skip(skip).collect();
+    format!("{head} … {tail}")
+}
+
+struct CompactedTurnRecord {
+    turn_no: usize,
+    user_request: String,
+    final_answer: Option<String>,
+    tool_calls_count: usize,
 }
 
 fn compact_ws(s: &str) -> String {
@@ -653,7 +675,9 @@ async fn build_compaction_digest_inner(
     let mut mutated_files: Vec<String> = Vec::new();
     let mut seen_mutated_files: BTreeSet<String> = BTreeSet::new();
     let mut inspected_files: BTreeMap<String, (usize, Option<u64>)> = BTreeMap::new();
-    let mut assistant_findings: Vec<String> = Vec::new();
+    let mut compacted_turns: Vec<CompactedTurnRecord> = Vec::new();
+    let mut final_assistant_answers: Vec<String> = Vec::new();
+    let mut progress_assistant_notes: Vec<String> = Vec::new();
 
     // Consecutive empty-poll fold state: (tool_name, arg_hint, count)
     let mut pending_poll: Option<(String, Option<String>, usize)> = None;
@@ -672,7 +696,29 @@ async fn build_compaction_digest_inner(
 
     for msg in messages {
         match msg.role {
+            Role::User => {
+                if msg.plugin_context_source().is_some() {
+                    continue;
+                }
+                let compact_req = compact_ws(msg.content.trim());
+                if !compact_req.is_empty() {
+                    let turn_no = compacted_turns.len() + 1;
+                    compacted_turns.push(CompactedTurnRecord {
+                        turn_no,
+                        user_request: clip_head_and_tail(
+                            &compact_req,
+                            MAX_USER_TURN_HEAD_CHARS,
+                            MAX_USER_TURN_TAIL_CHARS,
+                        ),
+                        final_answer: None,
+                        tool_calls_count: 0,
+                    });
+                }
+            }
             Role::Assistant => {
+                if let Some(turn) = compacted_turns.last_mut() {
+                    turn.tool_calls_count = turn.tool_calls_count.saturating_add(msg.tool_calls.len());
+                }
                 for tc in &msg.tool_calls {
                     let arg = extract_tool_arg_summary(tc);
                     if let Some(ref a) = arg {
@@ -722,9 +768,21 @@ async fn build_compaction_digest_inner(
                     &mut observed_endpoints,
                     &mut seen_endpoints,
                 );
-                let snippet = head_chars_safe(&compact_ws(msg.content.trim()), MAX_ASSISTANT_SNIPPET_CHARS);
-                if !snippet.is_empty() {
-                    assistant_findings.push(format!("- {snippet}"));
+                let compact_text = compact_ws(msg.content.trim());
+                if !compact_text.is_empty() {
+                    let snippet = clip_head_and_tail(
+                        &compact_text,
+                        MAX_ASSISTANT_HEAD_CHARS,
+                        MAX_ASSISTANT_TAIL_CHARS,
+                    );
+                    if msg.tool_calls.is_empty() {
+                        if let Some(turn) = compacted_turns.last_mut() {
+                            turn.final_answer = Some(snippet.clone());
+                        }
+                        final_assistant_answers.push(format!("- [Delivered] {snippet}"));
+                    } else {
+                        progress_assistant_notes.push(format!("- {snippet}"));
+                    }
                 }
             }
             Role::Tool => {
@@ -828,7 +886,7 @@ async fn build_compaction_digest_inner(
                     tool_ledger.push(line);
                 }
             }
-            Role::System | Role::User => {}
+            Role::System => {}
         }
     }
     flush_poll(&mut pending_poll, &mut tool_ledger);
@@ -862,18 +920,76 @@ async fn build_compaction_digest_inner(
         Some(kept.join("\n"))
     };
 
-    let findings_section = if assistant_findings.is_empty() {
-        "(none)".to_owned()
-    } else {
-        assistant_findings
+    // Prioritize final delivered assistant answers over mid-turn tool-prelude notes so real
+    // conclusions are never drowned out by "Let me inspect..." chatter.
+    let combined_findings: Vec<String> = if final_assistant_answers.is_empty() {
+        progress_assistant_notes
             .into_iter()
             .rev()
             .take(MAX_ASSISTANT_FINDINGS)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
+            .collect()
+    } else {
+        let kept_finals: Vec<String> = final_assistant_answers
+            .into_iter()
+            .rev()
+            .take(MAX_ASSISTANT_FINDINGS)
             .collect::<Vec<_>>()
-            .join("\n")
+            .into_iter()
+            .rev()
+            .collect();
+        let remaining_slots = MAX_ASSISTANT_FINDINGS.saturating_sub(kept_finals.len());
+        let mut out = Vec::with_capacity(kept_finals.len() + remaining_slots);
+        if remaining_slots > 0 {
+            let tail_notes: Vec<String> = progress_assistant_notes
+                .into_iter()
+                .rev()
+                .take(remaining_slots)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            out.extend(tail_notes);
+        }
+        out.extend(kept_finals);
+        out
+    };
+    let findings_section = if combined_findings.is_empty() {
+        "(none)".to_owned()
+    } else {
+        combined_findings.join("\n")
+    };
+
+    let turns_section = if compacted_turns.is_empty() {
+        None
+    } else {
+        let total = compacted_turns.len();
+        let skip = total.saturating_sub(MAX_COMPACTED_TURNS);
+        let mut lines = Vec::new();
+        if skip > 0 {
+            lines.push(format!("(earlier {skip} compacted user turns omitted)"));
+        }
+        for turn in compacted_turns.into_iter().skip(skip) {
+            if let Some(answer) = turn.final_answer {
+                lines.push(format!(
+                    "- Turn {} [Completed — DO NOT RE-RUN]: User: \"{}\" | Delivered: {}",
+                    turn.turn_no, turn.user_request, answer
+                ));
+            } else if turn.tool_calls_count > 0 {
+                lines.push(format!(
+                    "- Turn {} [Executed {} tool call(s), no final reply yet]: User: \"{}\"",
+                    turn.turn_no, turn.tool_calls_count, turn.user_request
+                ));
+            } else {
+                lines.push(format!(
+                    "- Turn {} [Prior User Turn]: \"{}\"",
+                    turn.turn_no, turn.user_request
+                ));
+            }
+        }
+        Some(lines.join("\n"))
     };
 
     let bb_section = if !include_bb_section {
@@ -884,14 +1000,23 @@ async fn build_compaction_digest_inner(
         render_blackboard_snapshot(blackboard).await
     };
 
-    let mut sections = vec![
-        format!(
-            "Compacted {} messages | Active pinned constraints: {}",
-            messages.len(),
-            pinned_count
-        ),
-        format!("[Primary Task]\n{primary_prompt}"),
-    ];
+    let mut sections = vec![format!(
+        "Compacted {} messages | Active pinned constraints: {}",
+        messages.len(),
+        pinned_count
+    )];
+    // Emit `[Primary Task]` only for standalone `build_compaction_digest*` callers; inside
+    // `M05::pre_compact` (`include_bb_section == false`), active sticky goals are already emitted
+    // once in the sticky header / `<mission_anchors>` and multi-turn sessions use
+    // `[Compacted User Turns & Completion Status]` instead of repeating Turn 1 verbatim.
+    if include_bb_section {
+        sections.push(format!("[Primary Task]\n{primary_prompt}"));
+    }
+    if let Some(turns_body) = turns_section {
+        sections.push(format!(
+            "[Compacted User Turns & Completion Status]\n{turns_body}"
+        ));
+    }
     if let Some(bb) = bb_section {
         sections.push(format!("[Blackboard Verified Facts & Frontier Progress]\n{bb}"));
     }

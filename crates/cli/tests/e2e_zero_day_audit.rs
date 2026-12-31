@@ -791,6 +791,7 @@ async fn hot_pause_cold_suspend_exact_lineage_resume_and_compaction_fatigue() {
             pinned_constraints: Vec::new(),
             messages: vec![ChatMessage::user(format!("msg {i}"))],
             target_token_budget: 2000,
+            allow_semantic_llm: true,
             compacted_summary: None,
             pruned_up_to: None,
         };

@@ -98,21 +98,31 @@ pub fn current_sticky_goal(pinned: &[String], lineage: &[EventEnvelope]) -> Opti
         .or_else(|| initial_user_goal(lineage))
 }
 
-/// Resolves the active sticky goal for a compaction.
-pub(crate) async fn resolve_sticky_goal(
+use super::GoalAnchorMode;
+
+/// Resolves the active sticky goal for a compaction under the configured [`GoalAnchorMode`].
+///
+/// - [`GoalAnchorMode::ExplicitOnly`]: honors explicit `/goal` pins, `/goal` audit events, and
+///   any `[STICKY_GOAL]` line already present in a prior compaction summary, but NEVER promotes
+///   an ordinary Turn 1 prompt into an immutable global mission.
+/// - [`GoalAnchorMode::StickyFirstPrompt`]: additionally falls back to the session's initial
+///   `UserInput` so single-mission marathon / benchmark runs never drift off objective.
+pub(crate) async fn resolve_sticky_goal_with_mode(
     ctx: &PluginContext,
     compact: &CompactContext,
+    mode: GoalAnchorMode,
 ) -> Option<String> {
     if let Some(goal) = latest_pinned_sticky_goal(&compact.pinned_constraints) {
         return Some(goal);
     }
-    if let Ok(Some(head)) = ctx.event_log.head().await
-        && let Ok(lineage) = ctx.event_log.lineage(&head).await
+    let lineage_opt = match ctx.event_log.head().await {
+        Ok(Some(head)) => ctx.event_log.lineage(&head).await.ok(),
+        _ => None,
+    };
+    if let Some(ref lineage) = lineage_opt
+        && let Some(audit_goal) = latest_sticky_goal_audit(lineage)
     {
-        let from_log = latest_sticky_goal_audit(&lineage).or_else(|| initial_user_goal(&lineage));
-        if from_log.is_some() {
-            return from_log;
-        }
+        return Some(audit_goal);
     }
     if let Some(goal) = compact.messages.iter().find_map(|m| {
         (m.role == Role::System && m.content.starts_with(SUMMARY_PREFIX))
@@ -121,12 +131,29 @@ pub(crate) async fn resolve_sticky_goal(
     }) {
         return Some(goal);
     }
+    if mode == GoalAnchorMode::ExplicitOnly {
+        return None;
+    }
+    if let Some(ref lineage) = lineage_opt
+        && let Some(first_goal) = initial_user_goal(lineage)
+    {
+        return Some(first_goal);
+    }
     compact
         .messages
         .iter()
-        .find(|m| m.role == Role::User)
+        .find(|m| m.role == Role::User && m.plugin_context_source().is_none())
         .map(|m| normalize_goal_text(&m.content))
         .filter(|g| !g.is_empty())
+}
+
+/// Resolves the active sticky goal using legacy [`GoalAnchorMode::StickyFirstPrompt`] fallback.
+#[allow(dead_code)]
+pub(crate) async fn resolve_sticky_goal(
+    ctx: &PluginContext,
+    compact: &CompactContext,
+) -> Option<String> {
+    resolve_sticky_goal_with_mode(ctx, compact, GoalAnchorMode::StickyFirstPrompt).await
 }
 
 /// Summary header: the sticky goal (and what it supersedes) above the pinned constraints.

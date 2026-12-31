@@ -14,7 +14,10 @@ use qioqio_plugins::m02_progressive_skills::{
 };
 use qioqio_plugins::m03_deferred_tools::{DeferredToolsConfig, DeferredToolsPlugin};
 use qioqio_plugins::m04_state_blackboard::{BlackboardPluginConfig, StateBlackboardPlugin};
-use qioqio_plugins::m05_context_hygiene::{ContextHygieneConfig, ContextHygienePlugin};
+use qioqio_plugins::m05_context_hygiene::{
+    CompactionStrategy as M05CompactionStrategy, ContextHygieneConfig, ContextHygienePlugin,
+    GoalAnchorMode as M05GoalAnchorMode,
+};
 use qioqio_plugins::m06_sandbox_isolation::SandboxIsolationPlugin;
 use qioqio_plugins::m07_deterministic_verifier::{
     DeterministicVerifierConfig, DeterministicVerifierOptions, DeterministicVerifierPlugin,
@@ -980,10 +983,28 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                 } else {
                     std::collections::BTreeSet::new()
                 };
+                let compaction_strategy = match m05.compaction_strategy {
+                    qioqio_profiles::CompactionStrategy::Deterministic => {
+                        M05CompactionStrategy::Deterministic
+                    }
+                    qioqio_profiles::CompactionStrategy::HybridLlm => {
+                        M05CompactionStrategy::HybridLlm
+                    }
+                };
+                let goal_anchor_mode = match m05.goal_anchor_mode {
+                    qioqio_profiles::GoalAnchorMode::ExplicitOnly => M05GoalAnchorMode::ExplicitOnly,
+                    qioqio_profiles::GoalAnchorMode::StickyFirstPrompt => {
+                        M05GoalAnchorMode::StickyFirstPrompt
+                    }
+                };
                 let mut cfg = ContextHygieneConfig {
                     l1_spill_threshold_bytes: m05.spill_threshold_bytes,
                     l1_skip_tools,
                     spill_dir: Some(spill_path),
+                    compaction_strategy,
+                    goal_anchor_mode,
+                    semantic_summary_timeout_secs: m05.semantic_summary_timeout_secs,
+                    semantic_summary_model: m05.semantic_summary_model.clone(),
                     ..ContextHygieneConfig::default()
                 };
                 if !m05.pin_safety_rules {

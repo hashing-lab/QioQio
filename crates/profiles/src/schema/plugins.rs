@@ -429,6 +429,36 @@ impl Default for M04StateBlackboardConfig {
     }
 }
 
+fn default_semantic_summary_timeout_secs() -> u64 {
+    15
+}
+
+/// Strategy used by `m05_context_hygiene` when generating L2 compaction summaries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionStrategy {
+    /// Local deterministic working-memory ledger only (zero LLM calls, millisecond latency).
+    Deterministic,
+    /// Deterministic hard-fact ledger plus a bounded structured LLM semantic handoff
+    /// (automatically fails open to `Deterministic` on timeout, error, offline mode, or overflow).
+    #[default]
+    HybridLlm,
+}
+
+/// Controls how `m05_context_hygiene` pins top-level goals across compactions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalAnchorMode {
+    /// Pin a global goal only when explicitly set via `/goal` or `[PINNED]` constraints;
+    /// multi-turn interactive sessions track chronological turn history without re-asserting
+    /// Turn 1 as an immutable active mission.
+    #[default]
+    ExplicitOnly,
+    /// Always anchor the session's initial Turn 1 prompt across compactions (intended for
+    /// single-mission marathon / benchmark runs).
+    StickyFirstPrompt,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct M05ContextHygieneConfig {
@@ -445,6 +475,14 @@ pub struct M05ContextHygieneConfig {
     #[serde(default = "default_compaction_safety_reserve_tokens")]
     pub compaction_safety_reserve_tokens: u64,
     pub pin_safety_rules: bool,
+    #[serde(default)]
+    pub compaction_strategy: CompactionStrategy,
+    #[serde(default)]
+    pub goal_anchor_mode: GoalAnchorMode,
+    #[serde(default = "default_semantic_summary_timeout_secs")]
+    pub semantic_summary_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_summary_model: Option<String>,
 }
 
 impl Default for M05ContextHygieneConfig {
@@ -459,6 +497,10 @@ impl Default for M05ContextHygieneConfig {
             compaction_max_tokens: None,
             compaction_safety_reserve_tokens: default_compaction_safety_reserve_tokens(),
             pin_safety_rules: true,
+            compaction_strategy: CompactionStrategy::default(),
+            goal_anchor_mode: GoalAnchorMode::default(),
+            semantic_summary_timeout_secs: default_semantic_summary_timeout_secs(),
+            semantic_summary_model: None,
         }
     }
 }

@@ -21,8 +21,56 @@ use crate::policy::{SafetyObservingDispatcher, StdinHitlApprover};
 use super::assembly::assemble_plugins_and_tools_with_handles;
 use super::blackboard::{open_blackboard_store, resolve_blackboard_path};
 use super::exec_run::engine_config_for_profile;
+use super::llm::build_llm_for_role_with_guard;
+use super::model_override::effective_active_model_for_role;
 use super::plugin_configs::build_sandbox_provider;
-use super::profile::{load_effective_profile_5layer, resolve_profiles_dir};
+use super::profile::{
+    apply_env_profile_defaults, load_effective_profile_5layer, resolve_profiles_dir,
+};
+
+/// SSOT helper that wires (or clears) `M05`'s `SemanticCompactor` across `exec_run`,
+/// interactive/daemon controllers, and headless `qioqio-harness compact`.
+///
+/// Always unwraps `PrefixStabilityGuard` (when present) so compaction's dedicated system prompt
+/// and tool-less request never collide with the session's locked `(static_system_prefix, tools)`
+/// baseline, and skips LLM synthesis when running against scripted mocks or `deterministic` mode.
+pub(crate) fn attach_m05_semantic_compactor(
+    m05: Option<&Arc<qioqio_plugins::m05_context_hygiene::ContextHygienePlugin>>,
+    profile: &qioqio_profiles::ProfileConfig,
+    role_name: &str,
+    llm: &Arc<dyn LlmProvider>,
+    guard: Option<&Arc<qioqio_llm::PrefixStabilityGuard>>,
+    llm_trace: Option<&Arc<crate::policy::LlmTraceSink>>,
+    is_mock: bool,
+) {
+    let Some(m05) = m05 else {
+        return;
+    };
+    let m05_cfg = &profile.plugins.config.m05_context_hygiene;
+    if is_mock
+        || m05_cfg.compaction_strategy != qioqio_profiles::CompactionStrategy::HybridLlm
+    {
+        m05.set_semantic_compactor(None);
+        return;
+    }
+    let unguarded = guard
+        .map(|g| match llm_trace {
+            Some(trace) => crate::policy::TracingLlmProvider::wrap(
+                Arc::clone(g.inner()),
+                "m05-compact",
+                Arc::clone(trace),
+            ),
+            None => Arc::clone(g.inner()),
+        })
+        .unwrap_or_else(|| Arc::clone(llm));
+    let model = effective_active_model_for_role(profile, role_name);
+    let compactor = qioqio_plugins::m05_context_hygiene::SemanticCompactor::new(
+        unguarded,
+        model,
+        m05_cfg.semantic_summary_timeout_secs,
+    );
+    m05.set_semantic_compactor(Some(compactor));
+}
 
 struct CompactOfflineLlm;
 
@@ -192,7 +240,7 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
     }
     let workspace_root = std::fs::canonicalize(&args.workdir).unwrap_or_else(|_| args.workdir.clone());
     let profiles_dir = resolve_profiles_dir(None);
-    let (loaded, _has_overlays) = load_effective_profile_5layer(
+    let (loaded, has_overlays) = load_effective_profile_5layer(
         &profiles_dir,
         &workspace_root,
         args.model_profile.as_deref(),
@@ -200,7 +248,49 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         &[],
         None,
     )?;
-    let profile = loaded.profile;
+    let mut profile = loaded.profile;
+    let explicit_provider = args
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(provider) = explicit_provider {
+        profile.model.provider = provider.to_owned();
+    }
+    let explicit_model = args
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(model) = explicit_model {
+        let old_default = profile.model.default_model.clone();
+        profile.model.default_model = model.to_owned();
+        for binding in profile.roles.values_mut() {
+            if binding.executor == qioqio_core::ExecutorKindTag::Native
+                && (binding.model.is_none()
+                    || binding.model.as_deref() == Some(old_default.as_str()))
+            {
+                binding.model = Some(model.to_owned());
+            }
+        }
+        profile.model.fallback_models.clear();
+    }
+    let _ = apply_env_profile_defaults(
+        &mut profile,
+        args.model_profile.is_some(),
+        has_overlays,
+        explicit_provider.is_some(),
+        explicit_model.is_some(),
+        false,
+        args.offline,
+    );
+    if args.offline {
+        profile
+            .plugins
+            .config
+            .m05_context_hygiene
+            .compaction_strategy = qioqio_profiles::CompactionStrategy::Deterministic;
+    }
     let default_role = profile.scenario.default_role.clone();
 
     let event_log: Arc<dyn EventLog> =
@@ -278,6 +368,35 @@ pub async fn exec_compact(args: CompactArgs) -> Result<CompactOutcome> {
         None,
         Some(&session_dir),
     )?;
+
+    if !args.offline
+        && profile
+            .plugins
+            .config
+            .m05_context_hygiene
+            .compaction_strategy
+            == qioqio_profiles::CompactionStrategy::HybridLlm
+    {
+        match build_llm_for_role_with_guard(&profile, &default_role, None) {
+            Ok((llm, guard)) => {
+                attach_m05_semantic_compactor(
+                    assembled.context_hygiene.as_ref(),
+                    &profile,
+                    &default_role,
+                    &llm,
+                    guard.as_ref(),
+                    None,
+                    false,
+                );
+            }
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    "compact: live LLM unavailable; falling back to deterministic compaction"
+                );
+            }
+        }
+    }
 
     let mut engine_config = engine_config_for_profile(&profile);
     if let Some(target) = args.target_tokens {

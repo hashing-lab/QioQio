@@ -99,6 +99,7 @@ synthesizer_primitive_threshold = 2
 compaction_message_threshold = 1000
 compaction_keep_recent = 16
 compaction_target_tokens = 8000
+goal_anchor_mode = "sticky_first_prompt"
 
 [plugins.config.m07_deterministic_verifier]
 post_tool_commands = []

@@ -84,6 +84,7 @@ compaction_keep_recent = 16
 compaction_target_tokens = 8000
 compaction_trigger_pct = 50
 compaction_safety_reserve_tokens = 8192
+goal_anchor_mode = "sticky_first_prompt"
 
 [plugins.config.m08_clean_critic]
 anonymize_author = true

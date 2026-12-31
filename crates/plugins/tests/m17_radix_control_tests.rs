@@ -2712,6 +2712,7 @@ async fn zero_compactions_before_yield_disables_clean_epoch_yield_and_mapper_str
             pinned_constraints: Vec::new(),
             messages: vec![ChatMessage::user(format!("turn {i}"))],
             target_token_budget: 2000,
+            allow_semantic_llm: true,
             compacted_summary: None,
             pruned_up_to: None,
         };

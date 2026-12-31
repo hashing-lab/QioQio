@@ -312,6 +312,18 @@ pub struct CompactArgs {
     #[arg(long)]
     pub model_profile: Option<String>,
 
+    /// Optional provider override for hybrid LLM compaction summarization
+    #[arg(long)]
+    pub provider: Option<String>,
+
+    /// Optional model override for hybrid LLM compaction summarization
+    #[arg(long)]
+    pub model: Option<String>,
+
+    /// Force deterministic offline compaction without invoking any LLM summarization call
+    #[arg(long)]
+    pub offline: bool,
+
     /// Optional one-shot target token budget for this compaction
     #[arg(long = "target-tokens")]
     pub target_tokens: Option<usize>,

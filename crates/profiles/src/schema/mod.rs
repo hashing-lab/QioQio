@@ -24,13 +24,14 @@ pub use model_roles::{
     ScenarioMetaConfig,
 };
 pub use plugins::{
-    FinalSynthesisMode, M01ExactSearchConfig, M02ProgressiveSkillsConfig, M03DeferredToolsConfig,
-    M04StateBlackboardConfig, M05ContextHygieneConfig, M06SandboxIsolationConfig,
-    M07DeterministicVerifierConfig, M08CleanCriticConfig, M09ModelRouterConfig,
-    M10SafetyGuardConfig, M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig,
-    M13OutputCompressorConfig, M14FrontierLedgerConfig, M15FactCloudConfig, M16AssetSpaceConfig,
-    M17RadixControlConfig, M18PyritRedteamConfig, PluginConfigs, PluginsConfig, RadixExtractorMode,
-    SemanticSieveConfig, SurfaceCanonicalizationMode, WebResearchToolsConfig,
+    CompactionStrategy, FinalSynthesisMode, GoalAnchorMode, M01ExactSearchConfig,
+    M02ProgressiveSkillsConfig, M03DeferredToolsConfig, M04StateBlackboardConfig,
+    M05ContextHygieneConfig, M06SandboxIsolationConfig, M07DeterministicVerifierConfig,
+    M08CleanCriticConfig, M09ModelRouterConfig, M10SafetyGuardConfig,
+    M11MultiAgentOrchestratorConfig, M12TemporaryScaffoldsConfig, M13OutputCompressorConfig,
+    M14FrontierLedgerConfig, M15FactCloudConfig, M16AssetSpaceConfig, M17RadixControlConfig,
+    M18PyritRedteamConfig, PluginConfigs, PluginsConfig, RadixExtractorMode, SemanticSieveConfig,
+    SurfaceCanonicalizationMode, WebResearchToolsConfig,
 };
 pub use safety_sandbox::{BudgetProfileConfig, SafetyConfig, SandboxConfig};
 

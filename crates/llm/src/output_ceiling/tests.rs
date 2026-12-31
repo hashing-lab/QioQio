@@ -242,6 +242,32 @@ fn context_window_errors_are_told_apart_from_output_caps() {
         rejection(400, r#"{"error":{"code":"context_length_exceeded"}}"#, Some(8)),
         Some(Rejection::ContextLength { window: None, input_tokens: None })
     );
+    // Strata / local gateway messages put prompt tokens right after "context window:" before
+    // stating the actual window; RE_WINDOW must capture the true window (32768), never prompt (32935).
+    assert_eq!(
+        rejection(
+            400,
+            "request exceeds the context window: prompt (32935 tokens) leaves no room to answer in the context (32768); requests are never truncated",
+            Some(32_768)
+        ),
+        Some(Rejection::ContextLength { window: Some(32768), input_tokens: Some(32935) })
+    );
+    assert_eq!(
+        rejection(
+            400,
+            "request exceeds the context window: the prompt (31923 tokens) leaves 837 of the 32768-token context, fewer than the 1024 an answer needs",
+            Some(32_768)
+        ),
+        Some(Rejection::ContextLength { window: Some(32768), input_tokens: Some(31923) })
+    );
+    assert_eq!(
+        rejection(
+            400,
+            "request exceeds the context window: prompt (32935 tokens)",
+            Some(32_768)
+        ),
+        Some(Rejection::ContextLength { window: None, input_tokens: Some(32935) })
+    );
 }
 
 
@@ -490,4 +516,52 @@ fn leading_number_in_rejection_body_does_not_underflow() {
         super::declared_output_bound("4096 max_tokens rejected", 8192),
         None
     );
+}
+
+#[test]
+fn stale_learned_context_window_is_cleared_when_live_response_exceeds_it() {
+    let endpoint = EndpointInfo::new("openai", Some("http://127.0.0.1:18082/v1"));
+    let ceiling = isolated(OutputCeilingPolicy::default());
+    let req = plain_request("local-qwen", &"a".repeat(160_000));
+    let initial = ceiling.plan(&req, &endpoint);
+    assert_eq!(initial.max_tokens, Some(TIER_DEFAULT_TOKENS));
+
+    // Teach a 32K context window via a 400 rejection.
+    let mut budget = super::ProbeBudget::new(2);
+    let _ = ceiling.on_rejection(
+        &initial,
+        &super::RejectionFacts {
+            http_status: Some(400),
+            text: "request exceeds the context window: prompt (32935 tokens) leaves no room to answer in the context (32768)".to_owned(),
+            truncated_tool_calls: None,
+            usage: (0, 0),
+            estimated_input_tokens: Some(32_935),
+        },
+        &mut budget,
+    );
+    let clamped = ceiling.plan(&req, &endpoint);
+    assert_eq!(clamped.context_window, Some(32_768));
+    assert_eq!(clamped.max_tokens, Some(1_024));
+
+    // Once the local server's window is raised and accepts 45K input tokens, observing the
+    // response clears the stale 32K context_window so subsequent plans stop clamping to 1024.
+    let mut live_ok = LlmResponse {
+        model: "local-qwen".to_owned(),
+        content: "ok".to_owned(),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        usage: TokenUsage {
+            input_tokens: 45_000,
+            output_tokens: 400,
+            ..TokenUsage::default()
+        },
+        finish_reason: FinishReason::Stop,
+        opaque_state: None,
+    };
+    ceiling.observe_response(&clamped, &mut live_ok);
+
+    let healed = ceiling.plan(&req, &endpoint);
+    assert_eq!(healed.context_window, None);
+    assert_eq!(healed.max_tokens, Some(TIER_DEFAULT_TOKENS));
+    assert!(!healed.clamped);
 }

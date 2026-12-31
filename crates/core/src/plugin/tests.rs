@@ -402,6 +402,7 @@ async fn pre_compact_preserves_pinned_constraints_verbatim() {
         target_token_budget: 1000,
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
 
     mgr.dispatch_pre_compact(&ctx, &mut compact_ctx)

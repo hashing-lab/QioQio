@@ -427,8 +427,42 @@ impl OutputCeiling {
         }
     }
 
+    /// Clears a cached `context_window` when a live server response succeeds with more
+    /// input (or input + output) tokens than the cached limit (e.g. after a local server is
+    /// restarted with a larger context window).
+    fn invalidate_stale_context_window(&self, plan: &CeilingPlan, resp: &LlmResponse) {
+        let observed_total = resp
+            .usage
+            .input_tokens
+            .saturating_add(resp.usage.output_tokens);
+        if observed_total == 0 {
+            return;
+        }
+        let mut cache = self.learned_cache();
+        let Some(cached_window) = cache.get(&plan.key).and_then(|e| e.context_window) else {
+            return;
+        };
+        if resp.usage.input_tokens > cached_window || observed_total > cached_window {
+            let learned_at = cache.now();
+            tracing::info!(
+                model = %plan.model,
+                cached_window,
+                observed_input = resp.usage.input_tokens,
+                observed_output = resp.usage.output_tokens,
+                "clearing stale learned context_window exceeded by live response"
+            );
+            cache.update(&plan.key, |existing| {
+                let mut entry = existing?;
+                entry.context_window = None;
+                entry.learned_at = learned_at;
+                Some(entry)
+            });
+        }
+    }
+
     /// Applies everything learned from a completed response in place.
     pub fn observe_response(&self, plan: &CeilingPlan, resp: &mut LlmResponse) {
+        self.invalidate_stale_context_window(plan, resp);
         if resp.finish_reason != FinishReason::Length {
             return;
         }

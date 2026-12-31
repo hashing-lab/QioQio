@@ -629,7 +629,9 @@ pub fn rebuild_messages_from_lineage(lineage: &[EventEnvelope], pinned_constrain
         match &env.payload {
             EventPayload::CompactionCheckpoint { summary, pruned_up_to, kept_messages, .. } => {
                 rebuilt.clear();
-                rebuilt.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
+                rebuilt.push(ChatMessage::system(
+                    qioqio_core::format_compaction_summary_message(summary),
+                ));
                 if !kept_messages.is_empty() {
                     rebuilt.extend(kept_messages.iter().cloned());
                 } else if let Some(pruned_idx) = lineage[..idx].iter().position(|e| &e.id == pruned_up_to) {
@@ -643,6 +645,14 @@ pub fn rebuild_messages_from_lineage(lineage: &[EventEnvelope], pinned_constrain
     }
     if !pinned_constraints.is_empty() && !rebuilt.is_empty() {
         rebuilt.insert(0, ChatMessage::system(format!("Pinned constraints:\n{}", pinned_constraints.join("\n"))));
+    }
+    for msg in &mut rebuilt {
+        if msg.role == Role::Assistant {
+            qioqio_core::sanitize_assistant_truncation_contamination(
+                &mut msg.content,
+                &mut msg.tool_calls,
+            );
+        }
     }
     sanitize_unpaired_tool_calls(&mut rebuilt);
     rebuilt

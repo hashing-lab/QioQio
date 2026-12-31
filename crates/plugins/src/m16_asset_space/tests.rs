@@ -1227,6 +1227,7 @@ async fn m16_turn1_catalog_compaction_anchor_per_session_isolation_and_custom_fa
         target_token_budget: 4000,
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
     m05.pre_compact(&pctx_a, &mut compact_ctx).await.unwrap();
     let summary = compact_ctx.compacted_summary.expect("compaction summary produced");

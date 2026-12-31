@@ -83,6 +83,22 @@ pub struct ModelHookContext<'a> {
     pub role: &'a str,
 }
 
+/// Canonical system message framing for a committed `CompactionCheckpoint` summary.
+///
+/// Preserves the `"Compaction summary:\n"` prefix expected by resume/rollback detectors while
+/// adding an explicit boundary cue so the model treats compacted work as already executed rather
+/// than re-running completed tasks.
+#[must_use]
+pub fn format_compaction_summary_message(summary: &str) -> String {
+    format!(
+        "Compaction summary:\n\
+         [Historical Context Before Compaction — work listed below was ALREADY executed; \
+         do NOT re-execute completed tasks, re-run finished commands, or re-read unchanged files \
+         unless the user's latest request explicitly asks to redo them.]\n\
+         {summary}"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct CompactContext {
     pub pinned_constraints: Vec<String>,
@@ -90,6 +106,9 @@ pub struct CompactContext {
     pub target_token_budget: usize,
     pub compacted_summary: Option<String>,
     pub pruned_up_to: Option<EventId>,
+    /// `false` during emergency `ReactiveOverflow` compaction so plugins stay strictly
+    /// deterministic and fast without risking a second model overflow or latency stall.
+    pub allow_semantic_llm: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

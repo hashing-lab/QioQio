@@ -80,15 +80,21 @@ fn parse_count(raw: &str) -> Option<u64> {
 static RE_SUM_GT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d[\d_,]*)\s*\+\s*(\d[\d_,]*)\s*>\s*(\d[\d_,]*)").expect("valid regex")
 });
+static RE_WINDOW_EXPLICIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"in (?:the )?context\s*\(\s*(\d[\d_,]*)\s*(?:tokens?)?\s*\)|(\d[\d_,]*)\s*-\s*token\s+context",
+    )
+    .expect("valid regex")
+});
 static RE_WINDOW: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:maximum context length|context length|context window|context limit|context size|context of|token limit)[^0-9\n]{0,40}?(\d[\d_,]*)",
+        r"(?:maximum context length|context length|context window|context limit|context size|context of|token limit)([^0-9\n]{0,40}?)(\d[\d_,]*)",
     )
     .expect("valid regex")
 });
 static RE_INPUT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?:resulted in|input length of|input of)[^0-9\n]{0,20}?(\d[\d_,]*)|(\d[\d_,]*)\s*(?:tokens?\s*)?(?:in|for) the (?:messages|prompt|input)",
+        r"(?:resulted in|input length of|input of)[^0-9\n]{0,20}?(\d[\d_,]*)|(\d[\d_,]*)\s*(?:tokens?\s*)?(?:in|for) the (?:messages|prompt|input)|(?:the\s+)?prompt\s*\(\s*(\d[\d_,]*)\s*tokens?\s*\)",
     )
     .expect("valid regex")
 });
@@ -120,13 +126,29 @@ pub fn classify_rejection(status: u16, text: &str, rejected: Option<u32>) -> Opt
             window = caps.get(3).and_then(|c| parse_count(c.as_str()));
         }
         if window.is_none() {
-            window = RE_WINDOW
-                .captures(&lower)
-                .and_then(|c| parse_count(&c[1]));
+            window = RE_WINDOW_EXPLICIT.captures(&lower).and_then(|c| {
+                [1, 2]
+                    .into_iter()
+                    .find_map(|i| c.get(i).and_then(|m| parse_count(m.as_str())))
+            });
+        }
+        if window.is_none() {
+            window = RE_WINDOW.captures_iter(&lower).find_map(|c| {
+                let gap = c.get(1).map_or("", |m| m.as_str());
+                // Never attribute a prompt/input/request count after a clause cue
+                // (e.g. "exceeds the context window: prompt (32935 tokens)") to the window size.
+                if ["prompt", "input", "message", "requested", "leaves"]
+                    .iter()
+                    .any(|bad| gap.contains(bad))
+                {
+                    return None;
+                }
+                c.get(2).and_then(|m| parse_count(m.as_str()))
+            });
         }
         if input.is_none() {
             input = RE_INPUT.captures(&lower).and_then(|c| {
-                [2, 1]
+                [3, 2, 1]
                     .into_iter()
                     .find_map(|i| c.get(i).and_then(|m| parse_count(m.as_str())))
             });

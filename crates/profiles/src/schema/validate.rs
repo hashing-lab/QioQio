@@ -77,6 +77,18 @@ impl ProfileConfig {
             ));
         }
 
+        let sem_timeout = self
+            .plugins
+            .config
+            .m05_context_hygiene
+            .semantic_summary_timeout_secs;
+        if !(1..=120).contains(&sem_timeout) {
+            return Err(ProfileError::validation(
+                "plugins.config.m05_context_hygiene.semantic_summary_timeout_secs",
+                "semantic_summary_timeout_secs must be within 1..=120",
+            ));
+        }
+
         for (idx, rule) in self.model.model_overrides.iter().enumerate() {
             if rule.model_pattern.trim().is_empty() {
                 return Err(ProfileError::validation(

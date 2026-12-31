@@ -9,11 +9,11 @@ use crate::event::{EventEnvelope, EventPayload};
 use crate::executor::{AgentRunOutcome, AgentTask, ExecutionContext, RunTermination};
 use crate::model::{
     ChatMessage, FinishReason, LlmProvider, LlmRequest, LlmResponse, LlmStreamChunk,
-    ModelStreamUpdate, Role, ToolCallSpec, ToolSpec,
+    ModelStreamUpdate, Role, ToolCallSpec, ToolSpec, last_real_user_message_index,
 };
 use crate::plugin::{
     AgentStartContext, CompactContext, HookDecision, ModelHookContext, PluginContext,
-    PluginManager, StopContext, StopVerdict,
+    PluginManager, StopContext, StopVerdict, format_compaction_summary_message,
 };
 use crate::session::{SessionState, SessionStatus, SteeringMessage};
 use crate::tool::{
@@ -21,6 +21,34 @@ use crate::tool::{
     ToolRunner,
 };
 use crate::types::{EventId, ExecutorKind, HookStage, TokenUsage, ToolCallId, fnv1a_hex};
+
+/// Metadata key propagated from `AgentTask::metadata` into `EventPayload::UserInput::metadata`
+/// so frontends can anchor a persisted `UserInput` event to its client message ID.
+pub const USER_INPUT_CLIENT_MSG_ID_KEY: &str = "client_msg_id";
+/// Metadata key propagated into `EventPayload::UserInput::metadata` for multi-agent room turns,
+/// recording the global `room_feed.jsonl` logical clock (`seq`) associated with that turn.
+pub const USER_INPUT_ROOM_FEED_SEQ_KEY: &str = "room_feed_seq";
+/// Metadata key propagated into `EventPayload::UserInput::metadata` for request correlation.
+pub const USER_INPUT_REQUEST_ID_KEY: &str = "request_id";
+
+/// Extracts typed user-input anchor keys from `task_metadata` for persistence into
+/// `EventPayload::UserInput::metadata`.
+#[must_use]
+pub fn extract_user_input_anchor_metadata(
+    task_metadata: &BTreeMap<String, serde_json::Value>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut out = BTreeMap::new();
+    for key in [
+        USER_INPUT_CLIENT_MSG_ID_KEY,
+        USER_INPUT_ROOM_FEED_SEQ_KEY,
+        USER_INPUT_REQUEST_ID_KEY,
+    ] {
+        if let Some(val) = task_metadata.get(key) {
+            out.insert(key.to_owned(), val.clone());
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -92,6 +120,41 @@ fn is_prompt_too_long_error(err: &CoreError) -> bool {
     MARKERS.iter().any(|m| lower.contains(m))
 }
 
+/// Argument sentinel written by `qioqio-llm`'s output-ceiling handler when a tool call was
+/// truncated mid-JSON so the engine never executes partial arguments.
+pub const TRUNCATED_TOOL_ARG_KEY: &str = "__qioqio_output_truncated";
+/// Synthetic prefix prepended by `qioqio-llm`'s output-ceiling handler on truncated tool turns.
+pub const OUTPUT_CEILING_TRUNCATED_PREFIX: &str = "[output_ceiling:truncated]";
+/// Maximum consecutive truncated or placeholder-imitated tool steps before aborting the loop.
+const MAX_CONSECUTIVE_TRUNCATED_TOOL_STEPS: usize = 3;
+
+/// Returns `true` when any tool call carries the synthetic truncation placeholder key.
+pub fn has_truncated_sentinel_call(calls: &[ToolCallSpec]) -> bool {
+    calls
+        .iter()
+        .any(|c| c.arguments.get(TRUNCATED_TOOL_ARG_KEY).is_some())
+}
+
+/// Scrubs synthetic `[output_ceiling:truncated]` harness hints and `__qioqio_output_truncated`
+/// placeholder arguments from an assistant message before it enters LLM conversation history,
+/// preventing models from learning to imitate truncation responses via few-shot contamination.
+pub fn sanitize_assistant_truncation_contamination(
+    content: &mut String,
+    tool_calls: &mut [ToolCallSpec],
+) {
+    if content
+        .trim_start()
+        .starts_with(OUTPUT_CEILING_TRUNCATED_PREFIX)
+    {
+        content.clear();
+    }
+    for call in tool_calls.iter_mut() {
+        if call.arguments.get(TRUNCATED_TOOL_ARG_KEY).is_some() {
+            call.arguments = serde_json::json!({});
+        }
+    }
+}
+
 /// Estimate prompt tokens without a model-specific tokenizer. The same estimate is used
 /// by the engine's compaction gate and the provider's output headroom clamp.
 pub fn estimate_input_tokens<'a>(
@@ -129,30 +192,59 @@ fn json_token_units(value: &impl serde::Serialize) -> u64 {
         .unwrap_or_default()
 }
 
+fn single_message_token_units(message: &ChatMessage, include_reasoning: bool) -> u64 {
+    let reasoning = if include_reasoning {
+        message.reasoning_content.as_deref()
+    } else {
+        None
+    };
+    let mut units = 4 + text_token_units(&message.content);
+    for text in [
+        reasoning,
+        message.tool_name.as_deref(),
+        message.tool_call_id.as_ref().map(ToolCallId::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        units += text_token_units(text);
+    }
+    for call in &message.tool_calls {
+        units += 4
+            + text_token_units(call.call_id.as_str())
+            + text_token_units(&call.name)
+            + json_token_units(&call.arguments);
+    }
+    units
+}
+
 fn message_token_units(messages: &[ChatMessage]) -> u64 {
+    let last_real_user = last_real_user_message_index(messages);
     messages
         .iter()
-        .map(|message| {
-            let mut units = 4 + text_token_units(&message.content);
-            for text in [
-                message.reasoning_content.as_deref(),
-                message.tool_name.as_deref(),
-                message.tool_call_id.as_ref().map(ToolCallId::as_str),
-            ]
-            .into_iter()
-            .flatten()
-            {
-                units += text_token_units(text);
-            }
-            for call in &message.tool_calls {
-                units += 4
-                    + text_token_units(call.call_id.as_str())
-                    + text_token_units(&call.name)
-                    + json_token_units(&call.arguments);
-            }
-            units
+        .enumerate()
+        .map(|(idx, message)| {
+            let include_reasoning =
+                last_real_user.is_none_or(|u| idx >= u) || message.has_thought_signature();
+            single_message_token_units(message, include_reasoning)
         })
         .sum()
+}
+
+/// Estimates token units of a kept compaction tail after stripping unsigned `reasoning_content`.
+fn sanitized_tail_token_units(tail: &[ChatMessage]) -> u64 {
+    tail.iter()
+        .map(|message| single_message_token_units(message, message.has_thought_signature()))
+        .sum()
+}
+
+/// Finds the next valid split index strictly after `start` (keeping at least one final atomic
+/// message/tool-result group) without orphaning `Role::Tool` or `plugin_context:*` messages.
+fn next_atomic_split_boundary(messages: &[ChatMessage], start: usize) -> Option<usize> {
+    (start.saturating_add(1)..messages.len()).find(|&idx| {
+        let msg = &messages[idx];
+        msg.role != Role::Tool && msg.plugin_context_source().is_none()
+    })
 }
 
 pub struct HarnessEngine {
@@ -315,8 +407,8 @@ impl HarnessEngine {
                         pinned.join("\n")
                     )));
                 }
-                rebuilt.push(ChatMessage::system(format!(
-                    "Compaction summary:\n{summary}"
+                rebuilt.push(ChatMessage::system(format_compaction_summary_message(
+                    summary,
                 )));
                 rebuilt.extend(kept_messages.iter().cloned());
                 *messages = rebuilt;
@@ -333,8 +425,25 @@ impl HarnessEngine {
         }
         .min(messages.len());
         let mut split_at = messages.len().saturating_sub(keep_recent);
-        while split_at > 0 && messages.get(split_at).is_some_and(|m| m.role == Role::Tool) {
+        while split_at > 0
+            && messages
+                .get(split_at)
+                .is_some_and(|m| m.role == Role::Tool || m.plugin_context_source().is_some())
+        {
             split_at -= 1;
+        }
+        // When compacting for TokenBudget, tighten the kept tail if the tail alone would leave
+        // post-compaction context near/above threshold (leaving at least the last atomic group).
+        if trigger == CompactionTrigger::TokenBudget
+            && let Some(threshold) = self.config.compaction_token_threshold
+        {
+            let tail_budget_units = threshold.saturating_mul(3);
+            while sanitized_tail_token_units(&messages[split_at..]) > tail_budget_units {
+                let Some(next) = next_atomic_split_boundary(messages, split_at) else {
+                    break;
+                };
+                split_at = next;
+            }
         }
         let is_budget_or_overflow = matches!(
             trigger,
@@ -358,10 +467,13 @@ impl HarnessEngine {
         let head_id = session.head_event().await?;
         let mut compact_ctx = CompactContext {
             pinned_constraints,
-            messages: messages.clone(),
+            // Pass ONLY the pruned prefix to `pre_compact` so `kept_messages` are never
+            // redundantly summarized alongside their verbatim copies in the tail.
+            messages: messages[..split_at].to_vec(),
             target_token_budget: self.config.compaction_target_tokens,
             compacted_summary: None,
             pruned_up_to: head_id,
+            allow_semantic_llm: !matches!(trigger, CompactionTrigger::ReactiveOverflow { .. }),
         };
 
         let (plugin_id_opt, decision) = self
@@ -395,10 +507,16 @@ impl HarnessEngine {
                 compact_ctx.pinned_constraints.join("\n")
             )));
         }
-        projected.push(ChatMessage::system(format!("Compaction summary:\n{summary}")));
-        if trigger == CompactionTrigger::TokenBudget
-            && message_token_units(&projected) >= message_token_units(&messages[..split_at])
-        {
+        projected.push(ChatMessage::system(format_compaction_summary_message(
+            &summary,
+        )));
+        let mut kept_messages = messages[split_at..].to_vec();
+        for msg in &mut kept_messages {
+            msg.strip_unsigned_reasoning();
+        }
+        let before_units = message_token_units(messages);
+        let after_units = message_token_units(&projected) + message_token_units(&kept_messages);
+        if trigger == CompactionTrigger::TokenBudget && after_units >= before_units {
             return Ok((None, false));
         }
 
@@ -406,7 +524,6 @@ impl HarnessEngine {
         let pruned_up_to = compact_ctx
             .pruned_up_to
             .unwrap_or_else(|| EventId::from_string("root"));
-        let kept_messages = messages[split_at..].to_vec();
 
         let ckpt_id = session
             .append_event(EventEnvelope::new(
@@ -417,7 +534,7 @@ impl HarnessEngine {
                     summary: summary.clone(),
                     pruned_up_to,
                     pinned_constraints_hash: pinned_hash,
-                    kept_messages,
+                    kept_messages: kept_messages.clone(),
                     request_id,
                 },
             ))
@@ -432,7 +549,7 @@ impl HarnessEngine {
             )));
         }
 
-        projected.extend(messages.split_off(split_at));
+        projected.extend(kept_messages);
         *messages = projected;
         Ok((Some(ckpt_id), false))
     }
@@ -724,7 +841,7 @@ impl HarnessEngine {
                 executor_kind.clone(),
                 EventPayload::UserInput {
                     content: task.prompt.clone(),
-                    metadata: BTreeMap::new(),
+                    metadata: extract_user_input_anchor_metadata(&task.metadata),
                 },
             ))
             .await?;
@@ -735,6 +852,8 @@ impl HarnessEngine {
         let mut last_response: Option<String> = None;
         let mut stop_retry_count: usize = 0;
         let mut reactive_overflow_attempts: usize = 0;
+        let mut consecutive_truncated_tool_steps: usize = 0;
+        let mut token_compaction_floor: Option<u64> = None;
 
         let mut tool_ctx = ToolContext::new(
             ctx.session_id.clone(),
@@ -804,14 +923,27 @@ impl HarnessEngine {
                 }
 
                 let tool_specs = self.snapshot_tool_specs()?;
-                let trigger = if self.config.compaction_token_threshold.is_some_and(|threshold| {
-                    estimate_input_tokens(
+                let trigger = if let Some(threshold) = self.config.compaction_token_threshold {
+                    let current_tokens = estimate_input_tokens(
                         &frozen_prefix,
                         &messages,
                         tool_specs.iter().filter(|tool| !tool.deferred),
-                    ) > threshold
-                }) {
-                    Some(CompactionTrigger::TokenBudget)
+                    );
+                    if current_tokens <= threshold {
+                        token_compaction_floor = None;
+                    }
+                    let effective_threshold = token_compaction_floor.unwrap_or(threshold);
+                    if current_tokens > effective_threshold {
+                        Some(CompactionTrigger::TokenBudget)
+                    } else if self
+                        .config
+                        .compaction_message_threshold
+                        .is_some_and(|msg_threshold| messages.len() > msg_threshold)
+                    {
+                        Some(CompactionTrigger::MessageCount)
+                    } else {
+                        None
+                    }
                 } else if self
                     .config
                     .compaction_message_threshold
@@ -822,7 +954,7 @@ impl HarnessEngine {
                     None
                 };
                 if let Some(trigger) = trigger {
-                    let _ = self
+                    let (ckpt_opt, _) = self
                         .compact_messages_inner(
                             plugin_ctx,
                             ctx.session.as_ref(),
@@ -831,6 +963,27 @@ impl HarnessEngine {
                             None,
                         )
                         .await?;
+                    if trigger == CompactionTrigger::TokenBudget
+                        && ckpt_opt.is_some()
+                        && let Some(threshold) = self.config.compaction_token_threshold
+                    {
+                        let post_tokens = estimate_input_tokens(
+                            &frozen_prefix,
+                            &messages,
+                            tool_specs.iter().filter(|tool| !tool.deferred),
+                        );
+                        if post_tokens > threshold {
+                            // Even after stripping unsigned reasoning and tightening the tail, the
+                            // remaining indivisible tail still exceeds `threshold`. Require
+                            // meaningful context growth before re-attempting TokenBudget compaction
+                            // so we never thrash compaction on every step (ReactiveOverflow still
+                            // handles hard provider context limits).
+                            let backoff = (threshold / 5).max(512);
+                            token_compaction_floor = Some(post_tokens.saturating_add(backoff));
+                        } else {
+                            token_compaction_floor = None;
+                        }
+                    }
                 }
 
                 let pinned = ctx.session.pinned_constraints().await;
@@ -1121,6 +1274,42 @@ impl HarnessEngine {
                     ctx.observe_model_stream(&request_id, ModelStreamUpdate::Discard);
                     return Err(CoreError::Cancelled);
                 }
+
+                let truncated_tool_turn =
+                    !resp.tool_calls.is_empty() && resp.finish_reason == FinishReason::Length;
+                let imitated_truncated_tool_turn = !resp.tool_calls.is_empty()
+                    && !truncated_tool_turn
+                    && has_truncated_sentinel_call(&resp.tool_calls);
+                let truncation_tool_feedback = if truncated_tool_turn {
+                    let msg = if resp
+                        .content
+                        .trim_start()
+                        .starts_with(OUTPUT_CEILING_TRUNCATED_PREFIX)
+                    {
+                        resp.content.trim().to_owned()
+                    } else {
+                        "Model output limit reached before tool arguments completed. Do not resend the same payload; split the work into smaller tool calls and retry.".to_owned()
+                    };
+                    sanitize_assistant_truncation_contamination(
+                        &mut resp.content,
+                        &mut resp.tool_calls,
+                    );
+                    Some(msg)
+                } else if imitated_truncated_tool_turn {
+                    sanitize_assistant_truncation_contamination(
+                        &mut resp.content,
+                        &mut resp.tool_calls,
+                    );
+                    Some(
+                        "Rejected placeholder tool call: do NOT emit '__qioqio_output_truncated' \
+                         or repeat '[output_ceiling:truncated]' text. Call the tool with real, \
+                         complete arguments or reply directly to the user."
+                            .to_owned(),
+                    )
+                } else {
+                    None
+                };
+
                 ctx.session
                     .append_event(EventEnvelope::new(
                         None,
@@ -1153,7 +1342,6 @@ impl HarnessEngine {
                     break;
                 }
 
-                let truncated = resp.finish_reason == FinishReason::Length;
                 let waves = self.partition_tool_waves(resp.tool_calls)?;
                 let mut steered = false;
                 let mut deferred_steering: Vec<SteeringMessage> = Vec::new();
@@ -1236,14 +1424,12 @@ impl HarnessEngine {
                             .await?;
                     }
 
-                    let results = if truncated {
+                    let results = if let Some(ref feedback) = truncation_tool_feedback {
                         wave.into_iter()
                             .map(|call| ToolResult {
                                 call_id: call.call_id,
                                 tool_name: call.name,
-                                output: ToolOutput::err(
-                                    "Model output limit reached before tool arguments completed",
-                                ),
+                                output: ToolOutput::err(feedback.clone()),
                                 duration_ms: 0,
                             })
                             .collect()
@@ -1273,6 +1459,23 @@ impl HarnessEngine {
                             ))
                             .await?;
                     }
+                }
+
+                if truncation_tool_feedback.is_some() {
+                    consecutive_truncated_tool_steps += 1;
+                    if consecutive_truncated_tool_steps >= MAX_CONSECUTIVE_TRUNCATED_TOOL_STEPS {
+                        let reason = if imitated_truncated_tool_turn {
+                            "model repeatedly emitted synthetic '__qioqio_output_truncated' placeholder tool calls instead of real arguments"
+                        } else {
+                            "model hit the per-response output limit on consecutive tool calls"
+                        };
+                        return Err(CoreError::Model(format!(
+                            "[permanent:output_ceiling] aborting turn after \
+                             {consecutive_truncated_tool_steps} consecutive truncated tool steps: {reason}"
+                        )));
+                    }
+                } else {
+                    consecutive_truncated_tool_steps = 0;
                 }
 
                 if !steered && !deferred_steering.is_empty() {

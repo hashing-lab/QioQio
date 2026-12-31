@@ -427,6 +427,7 @@ async fn m05_second_compaction_retains_primary_task_and_tool_context_with_m13_sp
         target_token_budget: 2000,
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
 
     plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
@@ -733,6 +734,7 @@ async fn m05_pre_compact_pins_authoritative_state_anchor_even_under_tight_budget
 
     let plugin = ContextHygienePlugin::new(ContextHygieneConfig {
         max_summary_chars: 320,
+        goal_anchor_mode: GoalAnchorMode::StickyFirstPrompt,
         ..ContextHygieneConfig::default()
     });
     let mut compact_ctx = CompactContext {
@@ -744,6 +746,7 @@ async fn m05_pre_compact_pins_authoritative_state_anchor_even_under_tight_budget
         pinned_constraints: vec!["Do not exceed scope".to_owned()],
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
 
     plugin.pre_compact(&ctx, &mut compact_ctx).await.unwrap();
@@ -799,6 +802,7 @@ async fn m05_pre_compact_preserves_long_mission_anchors_without_truncation() {
 
     let plugin = ContextHygienePlugin::new(ContextHygieneConfig {
         max_summary_chars: 320,
+        goal_anchor_mode: GoalAnchorMode::StickyFirstPrompt,
         ..ContextHygieneConfig::default()
     });
     let mut compact_ctx = CompactContext {
@@ -810,6 +814,7 @@ async fn m05_pre_compact_preserves_long_mission_anchors_without_truncation() {
         pinned_constraints: vec![],
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
 
     plugin.pre_compact(&ctx, &mut compact_ctx).await.unwrap();
@@ -1015,6 +1020,7 @@ async fn compaction_digest_tracks_workspace_modified_files_and_preserves_tail_un
         target_token_budget: 2_000,
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
     plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
     let summary = compact_ctx.compacted_summary.expect("summary");
@@ -1070,6 +1076,7 @@ async fn compaction_digest_tracks_already_inspected_files_with_counts_and_line_h
         target_token_budget: 2_000,
         compacted_summary: None,
         pruned_up_to: None,
+        allow_semantic_llm: true,
     };
     plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
     let summary = compact_ctx.compacted_summary.expect("summary");
@@ -1078,5 +1085,205 @@ async fn compaction_digest_tracks_already_inspected_files_with_counts_and_line_h
             && summary.contains("src/core/engine.rs (read 3x, up to line ~421)")
             && summary.contains("src/net/router.rs (read 1x, up to line ~81)"),
         "compaction digest must preserve already inspected files ledger:\n{summary}"
+    );
+}
+
+#[tokio::test]
+async fn explicit_only_multi_turn_tracks_completed_turns_without_repinning_turn1() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log.clone(),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let _ = session
+        .append_event(EventEnvelope::new(
+            None,
+            AgentId::from_string("a1"),
+            ExecutorKind::Native,
+            EventPayload::UserInput {
+                content: "OLD_TURN1_TASK: build widget A".to_owned(),
+                metadata: BTreeMap::new(),
+            },
+        ))
+        .await
+        .unwrap();
+    let pctx = make_plugin_ctx(dir.path(), session);
+    let plugin = ContextHygienePlugin::new(ContextHygieneConfig::default());
+
+    let long_prelude = format!(
+        "First I will check files and plan steps. {} FINAL_DELIVERY_WIDGET_A_DONE",
+        "detail ".repeat(90)
+    );
+    let msgs = vec![
+        ChatMessage::user("OLD_TURN1_TASK: build widget A"),
+        ChatMessage::assistant(long_prelude),
+        ChatMessage::user("TURN2_TASK: switch focus to parser B"),
+        ChatMessage::assistant("Parser B refactored and all 14 tests pass."),
+    ];
+    let mut compact_ctx = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: msgs,
+        target_token_budget: 3_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: true,
+    };
+    plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
+    let summary = compact_ctx.compacted_summary.expect("summary");
+
+    assert!(
+        !summary.contains("[STICKY_GOAL]"),
+        "ExplicitOnly without /goal must not re-pin Turn 1 as sticky goal:\n{summary}"
+    );
+    assert!(
+        !summary.contains("<mission_anchors immutable=\"true\">"),
+        "ExplicitOnly without /goal must not emit immutable mission_anchors:\n{summary}"
+    );
+    assert!(
+        summary.contains("[Compacted User Turns & Completion Status]")
+            && summary.contains("Turn 1 [Completed — DO NOT RE-RUN]")
+            && summary.contains("Turn 2 [Completed — DO NOT RE-RUN]")
+            && summary.contains("TURN2_TASK: switch focus to parser B")
+            && summary.contains("FINAL_DELIVERY_WIDGET_A_DONE"),
+        "multi-turn digest must preserve both user turns, completion status, and tail conclusion:\n{summary}"
+    );
+}
+
+struct StubSemanticLlm {
+    response: Result<String, String>,
+    delay_ms: u64,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for StubSemanticLlm {
+    fn provider_id(&self) -> &str {
+        "stub-semantic"
+    }
+
+    async fn complete(&self, _request: LlmRequest) -> CoreResult<LlmResponse> {
+        if self.delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
+        }
+        match &self.response {
+            Ok(text) => Ok(LlmResponse {
+                model: _request.model,
+                content: text.clone(),
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                reasoning_content: None,
+                opaque_state: None,
+            }),
+            Err(msg) => Err(qioqio_core::CoreError::Model(msg.clone())),
+        }
+    }
+}
+
+#[tokio::test]
+async fn hybrid_llm_compaction_synthesizes_handoff_and_fails_open_on_error_timeout_or_overflow() {
+    let dir = TempDir::new().unwrap();
+    let log = Arc::new(InMemoryEventLog::new());
+    let session = Arc::new(DefaultSessionState::new(
+        SessionId::new(),
+        log,
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = make_plugin_ctx(dir.path(), session);
+
+    // 1. Happy path: HybridLlm attaches 4-section semantic handoff alongside deterministic ledger.
+    let ok_llm = Arc::new(StubSemanticLlm {
+        response: Ok("### Completed Work (Do Not Re-Run)\n- Finished widget A\n\
+                      ### Key Decisions & Rejected Paths\n- Rejected approach X\n\
+                      ### User Corrections & Preferences\n- Keep API minimal\n\
+                      ### Active / Open Work\nNone — waiting for next user instruction."
+            .to_owned()),
+        delay_ms: 0,
+    });
+    let plugin = ContextHygienePlugin::new(ContextHygieneConfig::default())
+        .with_semantic_compactor(SemanticCompactor::new(ok_llm, "test-model", 5));
+    let sample_msgs = vec![
+        ChatMessage::user("Build widget A"),
+        ChatMessage::assistant("Done building widget A."),
+    ];
+    let mut ctx_ok = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: sample_msgs.clone(),
+        target_token_budget: 3_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: true,
+    };
+    plugin.pre_compact(&pctx, &mut ctx_ok).await.unwrap();
+    let sum_ok = ctx_ok.compacted_summary.expect("hybrid summary");
+    assert!(
+        sum_ok.contains("[Compaction Mode: hybrid_llm (test-model)]")
+            && sum_ok.contains("Rejected approach X")
+            && sum_ok.contains("[Deterministic Working-Memory Ledger]"),
+        "expected hybrid handoff + deterministic ledger:\n{sum_ok}"
+    );
+
+    // 2. ReactiveOverflow (`allow_semantic_llm = false`) bypasses LLM strictly for fast rescue.
+    let mut ctx_overflow = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: sample_msgs.clone(),
+        target_token_budget: 3_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: false,
+    };
+    plugin.pre_compact(&pctx, &mut ctx_overflow).await.unwrap();
+    let sum_ovf = ctx_overflow.compacted_summary.expect("overflow summary");
+    assert!(
+        sum_ovf.contains("[Compaction Mode: deterministic_overflow]")
+            && !sum_ovf.contains("Rejected approach X"),
+        "overflow must stay strictly deterministic:\n{sum_ovf}"
+    );
+
+    // 3. LLM error fails open cleanly to deterministic ledger without failing compaction.
+    let err_llm = Arc::new(StubSemanticLlm {
+        response: Err("gateway timeout".to_owned()),
+        delay_ms: 0,
+    });
+    plugin.set_semantic_compactor(Some(SemanticCompactor::new(err_llm, "test-model", 5)));
+    let mut ctx_err = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: sample_msgs.clone(),
+        target_token_budget: 3_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: true,
+    };
+    plugin.pre_compact(&pctx, &mut ctx_err).await.unwrap();
+    let sum_err = ctx_err.compacted_summary.expect("fallback summary");
+    assert!(
+        sum_err.contains("[Compaction Mode: deterministic_fallback (llm_error)]")
+            && sum_err.contains("Turn 1 [Completed — DO NOT RE-RUN]"),
+        "LLM error must fail open cleanly:\n{sum_err}"
+    );
+
+    // 4. LLM timeout fails open cleanly to deterministic ledger.
+    let slow_llm = Arc::new(StubSemanticLlm {
+        response: Ok("too slow".to_owned()),
+        delay_ms: 1_250,
+    });
+    plugin.set_semantic_compactor(Some(SemanticCompactor::new(slow_llm, "test-model", 1)));
+    let mut ctx_to = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: sample_msgs,
+        target_token_budget: 3_000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: true,
+    };
+    plugin.pre_compact(&pctx, &mut ctx_to).await.unwrap();
+    let sum_to = ctx_to.compacted_summary.expect("timeout fallback summary");
+    assert!(
+        sum_to.contains("[Compaction Mode: deterministic_fallback (timeout)]")
+            && sum_to.contains("Turn 1 [Completed — DO NOT RE-RUN]"),
+        "LLM timeout must fail open cleanly:\n{sum_to}"
     );
 }

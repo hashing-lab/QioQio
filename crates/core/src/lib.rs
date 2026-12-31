@@ -15,7 +15,12 @@ pub use blackboard::{
     BlackboardEntry, BlackboardEntryKind, BlackboardLayer, BlackboardOp, BlackboardQuery,
     BlackboardStore, InMemoryBlackboardStore, IntentClaim,
 };
-pub use engine::{EngineConfig, HarnessEngine, estimate_input_tokens};
+pub use engine::{
+    EngineConfig, HarnessEngine, OUTPUT_CEILING_TRUNCATED_PREFIX, TRUNCATED_TOOL_ARG_KEY,
+    USER_INPUT_CLIENT_MSG_ID_KEY, USER_INPUT_REQUEST_ID_KEY, USER_INPUT_ROOM_FEED_SEQ_KEY,
+    estimate_input_tokens, extract_user_input_anchor_metadata, has_truncated_sentinel_call,
+    sanitize_assistant_truncation_contamination,
+};
 pub use error::{CoreError, CoreResult};
 pub use event::{
     EventEnvelope, EventLog, EventPayload, InMemoryEventLog, JsonlTreeEventLog,
@@ -28,11 +33,12 @@ pub use model::{
     CacheHint, CacheMode, ChatMessage, FinishReason, LlmProvider, LlmRequest, LlmResponse,
     LlmStream, LlmStreamChunk, ModelStreamUpdate, PLUGIN_CONTEXT_SOURCE_PREFIX, Role,
     ToolCallSpec, ToolSpec, canonical_json_string, canonicalize_json_value, hash_static_prefix,
-    is_plugin_context_source,
+    is_plugin_context_source, last_real_user_message_index,
 };
 pub use plugin::{
     AgentStartContext, BoxFuture, CompactContext, HarnessPlugin, HookDecision, ModelCallNext,
     ModelHookContext, PluginContext, PluginManager, StopContext, StopVerdict, ToolCallNext,
+    format_compaction_summary_message,
 };
 pub use sandbox::{
     ConflictReport, ExecOutput, ExecRequest, MergeOutcome, SandboxHandle, SandboxKind,
