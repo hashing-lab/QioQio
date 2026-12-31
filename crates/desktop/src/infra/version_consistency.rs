@@ -1024,7 +1024,13 @@ pub fn relaunch_local_qioqiod_blocking(
         }
     }
 
-    // Fallback for older qioqiod processes whose `main()` remained blocked on ctrl_c after gateway shutdown.
+    // If `/health` timed out (e.g. wedged HTTP listener holding `daemon.lock`), recover the
+    // holder PID directly from `runtime/router/state/daemon.lock` so restart can clear the lock.
+    if old_pid.is_none() {
+        old_pid = read_daemon_lock_pid();
+    }
+
+    // Fallback for older or wedged qioqiod processes that did not exit cleanly after `/api/shutdown`.
     if let Some(pid) = old_pid
         && is_qioqiod_pid_alive(pid)
     {
@@ -1032,6 +1038,13 @@ pub fn relaunch_local_qioqiod_blocking(
         let deadline = Instant::now() + Duration::from_millis(2_000);
         while Instant::now() < deadline && is_qioqiod_pid_alive(pid) {
             std::thread::sleep(Duration::from_millis(100));
+        }
+        if is_qioqiod_pid_alive(pid) {
+            force_kill_verified_qioqiod_pid(pid);
+            let kill_deadline = Instant::now() + Duration::from_millis(1_000);
+            while Instant::now() < kill_deadline && is_qioqiod_pid_alive(pid) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
@@ -1106,6 +1119,40 @@ fn is_qioqiod_pid_alive(_pid: u32) -> bool {
     false
 }
 
+fn parse_daemon_lock_pid(content: &str) -> Option<u32> {
+    content.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("pid ")
+            .and_then(|rest| rest.trim().parse::<u32>().ok())
+            .filter(|&pid| pid > 0)
+    })
+}
+
+fn read_daemon_lock_pid() -> Option<u32> {
+    let mut candidates = vec![
+        qioqio_home_dir()
+            .join("runtime")
+            .join("router")
+            .join("state")
+            .join("daemon.lock"),
+    ];
+    if let Ok(app_support) = std::env::var("QIOQIO_APP_SUPPORT")
+        && !app_support.trim().is_empty()
+    {
+        candidates.push(
+            PathBuf::from(app_support.trim())
+                .join("runtime")
+                .join("router")
+                .join("state")
+                .join("daemon.lock"),
+        );
+    }
+    candidates.into_iter().find_map(|path| {
+        let content = std::fs::read_to_string(path).ok()?;
+        parse_daemon_lock_pid(&content)
+    })
+}
+
 #[cfg(unix)]
 fn terminate_verified_qioqiod_pid(pid: u32) {
     if is_qioqiod_pid_alive(pid) {
@@ -1120,6 +1167,21 @@ fn terminate_verified_qioqiod_pid(pid: u32) {
 
 #[cfg(not(unix))]
 fn terminate_verified_qioqiod_pid(_pid: u32) {}
+
+#[cfg(unix)]
+fn force_kill_verified_qioqiod_pid(pid: u32) {
+    if is_qioqiod_pid_alive(pid) {
+        let _ = Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(unix))]
+fn force_kill_verified_qioqiod_pid(_pid: u32) {}
 
 /// Rebuilds the specified workspace packages (`qioqio-cli` and/or `qioqiod`) under the profile
 /// matching the running Desktop build so on-disk binaries come back into lockstep.

@@ -10,12 +10,12 @@
 
 use std::sync::Arc;
 
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, ScrollHandle, Styled as _, Window, div, px,
@@ -34,7 +34,6 @@ mod detail;
 mod detail_request;
 mod dialogue_blocks;
 mod header;
-mod quiet_copy;
 mod rail;
 mod stream;
 
@@ -200,12 +199,13 @@ pub fn render_call_trace_view(
         .and_then(|id| filtered_items.iter().copied().find(|i| i.id() == id))
         .or_else(|| filtered_items.last().copied());
 
-    let copy_path = if trace.trace_file_path.is_file() {
-        trace.trace_file_path.display().to_string()
-    } else if trace.events_file_path.is_file() {
-        trace.events_file_path.display().to_string()
-    } else {
-        trace.trace_file_path.display().to_string()
+    let copy_path = match trace.source_kind {
+        crate::domain::TraceSourceKind::EventsFallback
+        | crate::domain::TraceSourceKind::AcpEventsOnly => {
+            trace.events_file_path.display().to_string()
+        }
+        crate::domain::TraceSourceKind::FullLlmTrace
+        | crate::domain::TraceSourceKind::Empty => trace.trace_file_path.display().to_string(),
     };
 
     let header = render_trace_header(
@@ -278,16 +278,11 @@ pub fn render_call_trace_view(
                     .items_center()
                     .justify_center()
                     .p_6()
-                    .child(
-                        div()
-                            .text_size(pal.fonts.sm)
-                            .text_color(pal.text_muted)
-                            .child(tr(
-                                locale,
-                                "No trace items match the current filter.",
-                                "当前筛选条件下没有匹配的调用记录。",
-                            )),
-                    )
+                    .child(crate::ui::controls::empty_state(tr(
+                        locale,
+                        "No trace items match the current filter.",
+                        "当前筛选条件下没有匹配的调用记录。",
+                    )))
                     .into_any_element(),
             },
         };
@@ -400,8 +395,8 @@ fn render_empty_trace_state(
                         .text_color(pal.text_primary)
                         .child(tr(
                             locale,
-                            "No call trace recorded for this session yet",
-                            "当前会话尚无持久化调用轨迹",
+                            "No call trace recorded for this conversation yet",
+                            "当前对话尚无持久化调用轨迹",
                         )),
                 )
                 .child(
@@ -410,8 +405,8 @@ fn render_empty_trace_state(
                         .text_color(pal.text_secondary)
                         .child(tr(
                             locale,
-                            "Send a live turn in this session to automatically capture redacted LLM requests, responses, tool schemas, and latencies.",
-                            "在该会话发送一轮实时对话后，系统会自动脱敏记录完整的 LLM 请求、响应、工具定义与耗时信息。",
+                            "Send a live turn in this conversation to capture redacted LLM requests, responses, tool schemas, and latencies.",
+                            "在该对话发送一轮实时消息后，系统会自动脱敏记录完整的 LLM 请求、响应、工具定义与耗时信息。",
                         )),
                 )
                 .child(
@@ -477,8 +472,8 @@ fn render_missing_inspector(locale: Locale, pal: &DesktopPalette) -> AnyElement 
         .bg(pal.bg_canvas)
         .child(crate::ui::controls::empty_state(tr(
             locale,
-            "Select a session from the sidebar and choose View call trace.",
-            "请在左侧栏右键会话并选择「查看调用轨迹」。",
+            "Select a conversation from the sidebar and choose View call trace.",
+            "请在左侧栏右键对话并选择「查看调用轨迹」。",
         )))
         .into_any_element()
 }

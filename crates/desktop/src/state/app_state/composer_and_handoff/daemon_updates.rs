@@ -279,8 +279,10 @@ impl DesktopStore {
                 tokens_out,
             } => {
                 let mut first_markdown_chunk = false;
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    let mut should_auto_collapse = false;
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
@@ -294,6 +296,18 @@ impl DesktopStore {
                             && *id == turn_id
                         {
                             first_markdown_chunk = markdown.trim().is_empty();
+                            let had_active_thinking = thinking
+                                .as_ref()
+                                .is_some_and(|tb| tb.is_active)
+                                || segments.iter().any(|s| {
+                                    matches!(s, TurnSegment::Thinking(tb) if tb.is_active)
+                                });
+                            let starting_new_md_seg =
+                                !matches!(segments.last(), Some(TurnSegment::Markdown { .. }));
+                            let prev_md_seg_empty = matches!(
+                                segments.last(),
+                                Some(TurnSegment::Markdown { text, .. }) if text.trim().is_empty()
+                            );
                             let think_ms = self
                                 .active_turn_timings
                                 .get_mut(&turn_id)
@@ -303,16 +317,27 @@ impl DesktopStore {
                             markdown.push_str(&chunk);
                             append_markdown_segment(segments, &chunk);
                             *turn_tokens += tokens_out.max((chunk.len() / 4) as u64);
+                            should_auto_collapse = first_markdown_chunk
+                                || had_active_thinking
+                                || starting_new_md_seg
+                                || prev_md_seg_empty;
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
-                    auto_collapse_aged_thinking(
-                        items,
-                        &self.user_toggled_thinking,
-                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
+                    if should_auto_collapse {
+                        dirty_indices.extend(auto_collapse_aged_thinking(
+                            items,
+                            &self.user_toggled_thinking,
+                            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                        ));
+                    }
                 }
-                self.persist_streaming_timeline(&thread_id, first_markdown_chunk);
+                self.persist_streaming_timeline(
+                    &thread_id,
+                    first_markdown_chunk,
+                    &dirty_indices,
+                );
             }
             HarnessUiDelta::ToolUpdate {
                 thread_id,
@@ -346,8 +371,9 @@ impl DesktopStore {
                         SessionStatus::Streaming
                     });
                 }
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
@@ -363,16 +389,17 @@ impl DesktopStore {
                                 .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
                             collapse_active_thinking(thinking, segments, think_ms);
                             upsert_work_log_and_segment(work_log, segments, entry);
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
-                    auto_collapse_aged_thinking(
+                    dirty_indices.extend(auto_collapse_aged_thinking(
                         items,
                         &self.user_toggled_thinking,
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
+                    ));
                 }
-                self.persist_streaming_timeline(&thread_id, true);
+                self.persist_streaming_timeline(&thread_id, true, &dirty_indices);
             }
             HarnessUiDelta::ApprovalRequested {
                 thread_id,
@@ -386,6 +413,9 @@ impl DesktopStore {
                     t.status = SessionStatus::PendingApproval;
                 }
                 let items = self.timelines.entry(thread_id.clone()).or_default();
+                let active_turn_idx = items.iter().rposition(|it| {
+                    matches!(it, TimelineItem::AssistantTurn { is_streaming: true, .. })
+                });
                 super::super::turn_projection::anchor_interaction_in_active_turn(
                     items,
                     None,
@@ -401,12 +431,16 @@ impl DesktopStore {
                     resolution: None,
                     participant: None,
                 });
-                auto_collapse_aged_thinking(
+                let mut dirty_indices = auto_collapse_aged_thinking(
                     items,
                     &self.user_toggled_thinking,
                     THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                 );
-                self.persist_streaming_timeline(&thread_id, true);
+                if let Some(idx) = active_turn_idx {
+                    dirty_indices.push(idx);
+                }
+                dirty_indices.push(items.len() - 1);
+                self.persist_streaming_timeline(&thread_id, true, &dirty_indices);
             }
             HarnessUiDelta::AskUserRequested {
                 thread_id,
@@ -420,6 +454,9 @@ impl DesktopStore {
                     t.status = SessionStatus::WaitingUserInput;
                 }
                 let items = self.timelines.entry(thread_id.clone()).or_default();
+                let active_turn_idx = items.iter().rposition(|it| {
+                    matches!(it, TimelineItem::AssistantTurn { is_streaming: true, .. })
+                });
                 super::super::turn_projection::anchor_interaction_in_active_turn(
                     items,
                     None,
@@ -453,12 +490,16 @@ impl DesktopStore {
                     submitted: false,
                     participant: None,
                 });
-                auto_collapse_aged_thinking(
+                let mut dirty_indices = auto_collapse_aged_thinking(
                     items,
                     &self.user_toggled_thinking,
                     THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
                 );
-                self.persist_streaming_timeline(&thread_id, true);
+                if let Some(idx) = active_turn_idx {
+                    dirty_indices.push(idx);
+                }
+                dirty_indices.push(items.len() - 1);
+                self.persist_streaming_timeline(&thread_id, true, &dirty_indices);
             }
             HarnessUiDelta::Notice { kind, message } => {
                 if (kind == "compact_noop" || kind == "error:compact_failed")

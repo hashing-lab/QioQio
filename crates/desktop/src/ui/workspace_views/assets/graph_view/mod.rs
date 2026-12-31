@@ -161,14 +161,11 @@ fn render_selected_edge_inspector(
                                         format!("assets-edge-state-{}", next_st.as_str()).into(),
                                     ),
                                     link_state_label(next_st, locale),
-                                    if active {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Ghost
-                                    },
+                                    ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .selected(active)
                                 .on_click(move |_, _, cx| {
                                     let id = lid.clone();
                                     st_upd.update(cx, |s, cx| {

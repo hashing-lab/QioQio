@@ -28,6 +28,7 @@ pub(super) fn render_settings_about_tab(
             h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .py_3p5()
                 .gap_3p5()
                 .items_center()
@@ -67,7 +68,7 @@ pub(super) fn render_settings_about_tab(
                                         .child(tr(
                                             locale,
                                             "Native Agent Workbench",
-                                            "原生智能体工作台",
+                                            "原生 Agent 工作台",
                                         )),
                                 ),
                         ),

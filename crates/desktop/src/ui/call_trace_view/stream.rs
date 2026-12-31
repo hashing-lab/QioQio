@@ -24,6 +24,9 @@ use crate::domain::{
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, empty_state, status_label, style_surface_card,
+};
 
 use super::dialogue_blocks::{BlockSearchHighlight, render_dialogue_block_card};
 
@@ -82,24 +85,19 @@ pub(super) fn render_conversation_stream(
             .justify_center()
             .p_6()
             .bg(pal.bg_canvas)
-            .child(
-                div()
-                    .text_size(pal.fonts.sm)
-                    .text_color(pal.text_muted)
-                    .child(if has_query && display_opts.only_matched_calls {
-                        tr(
-                            locale,
-                            "No calls matched the current search query.",
-                            "没有调用记录命中当前搜索关键词。",
-                        )
-                    } else {
-                        tr(
-                            locale,
-                            "No trace items match the current filter.",
-                            "当前筛选条件下没有匹配的调用记录。",
-                        )
-                    }),
-            )
+            .child(empty_state(if has_query && display_opts.only_matched_calls {
+                tr(
+                    locale,
+                    "No calls matched the current search query.",
+                    "没有调用记录命中当前搜索关键词。",
+                )
+            } else {
+                tr(
+                    locale,
+                    "No trace items match the current filter.",
+                    "当前筛选条件下没有匹配的调用记录。",
+                )
+            }))
             .test_support()
             .into_any_element();
     }
@@ -175,12 +173,12 @@ fn render_stream_turn_card(
     let item_hits = search_index.hits_for_item(&turn.item_id);
     let has_active_hit = active_hit.is_some_and(|h| h.item_id == turn.item_id);
 
-    let (badge_fg, badge_bg) = match turn.finish_tone {
-        FinishBadgeTone::Success => (pal.success, pal.bg_canvas),
-        FinishBadgeTone::Accent => (pal.accent, pal.accent_soft),
-        FinishBadgeTone::Warning => (pal.warning, pal.warning_soft),
-        FinishBadgeTone::Danger => (pal.danger, pal.danger_soft),
-        FinishBadgeTone::Muted => (pal.text_secondary, pal.bg_canvas),
+    let badge_fg = match turn.finish_tone {
+        FinishBadgeTone::Success => pal.success,
+        FinishBadgeTone::Accent => pal.accent,
+        FinishBadgeTone::Warning => pal.warning,
+        FinishBadgeTone::Danger => pal.danger,
+        FinishBadgeTone::Muted => pal.text_muted,
     };
 
     let border_color = if has_active_hit {
@@ -197,15 +195,24 @@ fn render_stream_turn_card(
     let seq_str = format!("{:02}", turn.seq);
     let local_hms = format_local_hms(turn.finished_at);
     let telemetry_str = if turn.is_llm_call {
-        format!(
-            "IN {}  ·  OUT {}  ·  {}  ·  {}",
-            format_comma_u64(turn.input_tokens),
-            format_comma_u64(turn.output_tokens),
-            format_duration_compact(turn.duration_ms),
-            local_hms
-        )
+        match locale {
+            Locale::ZhCn => format!(
+                "输入 {} · 输出 {} · {} · {}",
+                format_comma_u64(turn.input_tokens),
+                format_comma_u64(turn.output_tokens),
+                format_duration_compact(turn.duration_ms),
+                local_hms
+            ),
+            Locale::EnUs => format!(
+                "In {} · Out {} · {} · {}",
+                format_comma_u64(turn.input_tokens),
+                format_comma_u64(turn.output_tokens),
+                format_duration_compact(turn.duration_ms),
+                local_hms
+            ),
+        }
     } else if turn.duration_ms > 0 {
-        format!("{}  ·  {}", format_duration_compact(turn.duration_ms), local_hms)
+        format!("{} · {}", format_duration_compact(turn.duration_ms), local_hms)
     } else {
         local_hms
     };
@@ -245,19 +252,12 @@ fn render_stream_turn_card(
                         .text_color(pal.text_primary)
                         .child(role_display),
                 )
-                .child(
-                    div()
-                        .px_2()
-                        .py(px(1.5))
-                        .rounded_md()
-                        .bg(badge_bg)
-                        .border_1()
-                        .border_color(pal.border_subtle)
-                        .text_size(pal.fonts.micro)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(badge_fg)
-                        .child(turn.finish_badge(locale)),
-                )
+                .child(status_label(
+                    turn.finish_badge(locale),
+                    badge_fg,
+                    badge_fg,
+                    pal,
+                ))
                 .when(item_hits > 0, |row| {
                     row.child(
                         div()
@@ -270,6 +270,7 @@ fn render_stream_turn_card(
                             .text_color(pal.accent)
                             .child(match locale {
                                 Locale::ZhCn => format!("{item_hits} 命中"),
+                                Locale::EnUs if item_hits == 1 => "1 hit".to_owned(),
                                 Locale::EnUs => format!("{item_hits} hits"),
                             }),
                     )
@@ -288,40 +289,21 @@ fn render_stream_turn_card(
                         .child(telemetry_str),
                 )
                 .child(
-                    h_flex()
-                        .id(ElementId::Name(
-                            format!("trace-stream-raw-{}", turn.item_id).into(),
-                        ))
-                        .cursor_pointer()
-                        .items_center()
-                        .gap_1()
-                        .px_1p5()
-                        .py(px(1.5))
-                        .rounded_sm()
-                        .bg(pal.bg_surface)
-                        .border_1()
-                        .border_color(pal.border_subtle)
-                        .hover(|s| s.bg(pal.bg_row_hover))
-                        .on_click(move |_, _, cx| {
-                            let id = jump_item_id.clone();
-                            st_jump_json.update(cx, |s, cx| {
-                                s.store.jump_to_call_trace_raw_json(id);
-                                cx.notify();
-                            });
-                        })
-                        .child(
-                            Icon::new(LucideIcon::Code)
-                                .size(pal.icon(11.0))
-                                .text_color(pal.text_muted),
-                        )
-                        .child(
-                            div()
-                                .font_family(pal.mono_font_family)
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_secondary)
-                                .child("JSON"),
-                        )
-                        .test_support(),
+                    action_button(
+                        ElementId::Name(format!("trace-stream-raw-{}", turn.item_id).into()),
+                        "JSON",
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        pal,
+                    )
+                    .icon(Icon::new(LucideIcon::Code).size(pal.icon(11.5)))
+                    .on_click(move |_, _, cx| {
+                        let id = jump_item_id.clone();
+                        st_jump_json.update(cx, |s, cx| {
+                            s.store.jump_to_call_trace_raw_json(id);
+                            cx.notify();
+                        });
+                    }),
                 ),
         );
 
@@ -386,47 +368,33 @@ fn render_stream_turn_card(
                 .gap_2()
                 .when(!visible_history.is_empty(), |row| {
                     let hist_count = visible_history.len();
+                    let label = match locale {
+                        Locale::ZhCn => format!("前文历史消息 ({hist_count} 条)"),
+                        Locale::EnUs => format!("Prior history ({hist_count})"),
+                    };
                     row.child(
-                        h_flex()
-                            .id(ElementId::Name(
-                                format!("trace-hist-toggle-{}", turn.item_id).into(),
-                            ))
-                            .cursor_pointer()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .py(px(2.5))
-                            .rounded_md()
-                            .bg(pal.bg_canvas)
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .hover(|s| s.bg(pal.bg_row_hover))
-                            .on_click(move |_, _, cx| {
-                                let id = hist_call_id.clone();
-                                st_hist.update(cx, |s, cx| {
-                                    s.store.toggle_call_trace_history(id);
-                                    cx.notify();
-                                });
+                        action_button(
+                            ElementId::Name(format!("trace-hist-toggle-{}", turn.item_id).into()),
+                            label,
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            pal,
+                        )
+                        .icon(
+                            Icon::new(if show_history_body {
+                                LucideIcon::ChevronDown
+                            } else {
+                                LucideIcon::ChevronRight
                             })
-                            .child(
-                                Icon::new(if show_history_body {
-                                    LucideIcon::ChevronDown
-                                } else {
-                                    LucideIcon::ChevronRight
-                                })
-                                .size(pal.icon(11.5))
-                                .text_color(pal.text_muted),
-                            )
-                            .child(
-                                div()
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_secondary)
-                                    .child(match locale {
-                                        Locale::ZhCn => format!("前文历史消息 ({hist_count} 条)"),
-                                        Locale::EnUs => format!("Prior history ({hist_count})"),
-                                    }),
-                            )
-                            .test_support(),
+                            .size(pal.icon(11.5)),
+                        )
+                        .on_click(move |_, _, cx| {
+                            let id = hist_call_id.clone();
+                            st_hist.update(cx, |s, cx| {
+                                s.store.toggle_call_trace_history(id);
+                                cx.notify();
+                            });
+                        }),
                     )
                 })
                 .when(
@@ -436,44 +404,39 @@ fn render_stream_turn_card(
                             .system_prefix_block
                             .as_ref()
                             .map_or(0, |b| b.content.chars().count());
+                        let label = match locale {
+                            Locale::ZhCn => {
+                                format!("系统提示词（{} 字符）", format_comma_u64(chars as u64))
+                            }
+                            Locale::EnUs => {
+                                format!("System prefix ({} chars)", format_comma_u64(chars as u64))
+                            }
+                        };
                         row.child(
-                            h_flex()
-                                .id(ElementId::Name(
+                            action_button(
+                                ElementId::Name(
                                     format!("trace-stream-sys-{}", turn.item_id).into(),
-                                ))
-                                .cursor_pointer()
-                                .items_center()
-                                .gap_1()
-                                .px_2()
-                                .py(px(2.5))
-                                .rounded_md()
-                                .bg(pal.bg_canvas)
-                                .border_1()
-                                .border_color(pal.border_subtle)
-                                .hover(|s| s.bg(pal.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    let id = sys_call_id.clone();
-                                    st_sys.update(cx, |s, cx| {
-                                        s.store.toggle_call_trace_stream_sys_prefix(id);
-                                        cx.notify();
-                                    });
+                                ),
+                                label,
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                pal,
+                            )
+                            .icon(
+                                Icon::new(if sys_prefix_expanded {
+                                    LucideIcon::ChevronDown
+                                } else {
+                                    LucideIcon::ChevronRight
                                 })
-                                .child(
-                                    Icon::new(if sys_prefix_expanded {
-                                        LucideIcon::ChevronDown
-                                    } else {
-                                        LucideIcon::ChevronRight
-                                    })
-                                    .size(pal.icon(11.5))
-                                    .text_color(pal.text_muted),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_secondary)
-                                        .child(format!("System Prefix ({} chars)", format_comma_u64(chars as u64))),
-                                )
-                                .test_support(),
+                                .size(pal.icon(11.5)),
+                            )
+                            .on_click(move |_, _, cx| {
+                                let id = sys_call_id.clone();
+                                st_sys.update(cx, |s, cx| {
+                                    s.store.toggle_call_trace_stream_sys_prefix(id);
+                                    cx.notify();
+                                });
+                            }),
                         )
                     },
                 ),
@@ -587,17 +550,17 @@ fn render_stream_turn_card(
         );
     }
 
-    v_flex()
-        .id(ElementId::Name(format!("trace-turn-{}", turn.item_id).into()))
-        .w_full()
-        .min_w_0()
-        .rounded_xl()
-        .bg(pal.bg_surface)
-        .border_1()
-        .border_color(border_color)
-        .overflow_hidden()
-        .child(header_bar)
-        .child(body)
-        .test_support()
-        .into_any_element()
+    style_surface_card(
+        v_flex()
+            .id(ElementId::Name(format!("trace-turn-{}", turn.item_id).into()))
+            .w_full()
+            .min_w_0(),
+        pal,
+    )
+    .border_color(border_color)
+    .overflow_hidden()
+    .child(header_bar)
+    .child(body)
+    .test_support()
+    .into_any_element()
 }

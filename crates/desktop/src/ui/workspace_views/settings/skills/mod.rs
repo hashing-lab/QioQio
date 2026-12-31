@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use gpui_kit::FontWeight;
 use qioqio_profiles::capabilities::{
-    CapabilityScope, CapabilitySourceKind, SkillEntry, SkillUpdateStatus,
+    CapabilitySourceKind, SkillEntry, SkillUpdateStatus,
 };
 
 use super::super::*;
@@ -92,6 +92,8 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let pal = *palette;
+    let (pad_x, inspector_w, narrow_hide_empty) =
+        responsive_master_detail_metrics(window, store.sidebar_open);
 
     let query_raw = store.skills_search_query.trim().to_owned();
     let query = query_raw.to_ascii_lowercase();
@@ -203,7 +205,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
         .min_w_0()
         .min_h_0()
         .h_full()
-        .px_7()
+        .px(pad_x)
         .py_6()
         .overflow_y_scrollbar()
         .id("set-skills-master-scroll")
@@ -229,6 +231,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                 .child(
                     h_flex()
                         .flex_shrink_0()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -336,13 +339,17 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                 .when_some(skills_search, |row, search_in| {
                     row.child(
                         h_flex()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .max_w(px(300.0))
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
                                     .id("set-skills-search")
-                                    .w(px(260.0))
-                                    .min_w_0()
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .max_w(px(260.0))
                                     .child(with_input_edit_context_menu(
                                         Input::new(search_in).small().cleanable(true),
                                         search_in,
@@ -440,28 +447,41 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                                 )),
                         )
                     })
-                    .children(filtered_local.into_iter().map(|sk| {
+                    .children({
+                        let mut seen_slugs: HashSet<String> = HashSet::new();
+                        let mut seen_names: HashSet<String> = HashSet::new();
+                        filtered_local.into_iter().map(move |sk| {
                         let is_selected = active_key.as_deref() == Some(sk.key.as_str());
                         let has_update = matches!(
                             update_statuses.get(&sk.key),
                             Some(SkillUpdateStatus::UpdateAvailable { .. })
                         );
                         let row_key = sk.key.clone();
+                        let row_id = if seen_slugs.insert(sk.slug.clone()) {
+                            format!("set-skill-row-{}", sk.slug)
+                        } else {
+                            format!("set-skill-row-{}", sk.key)
+                        };
+                        let attach_id = if seen_names.insert(sk.name.clone()) {
+                            format!("int-attach-sk-{}", sk.name)
+                        } else {
+                            format!("int-attach-sk-{}", sk.key)
+                        };
                         let sk_name = sk.name.clone();
                         let sk_name_toggle = sk.name.clone();
                         let sk_path = sk.path.display().to_string();
-                        let toggle_scope = sk.scope.unwrap_or(CapabilityScope::Global);
+                        let managed_scope = sk.scope;
                         let st_select = app_state.clone();
                         let st_toggle = app_state.clone();
                         let st_attach = app_state.clone();
                         let row_bg = if is_selected {
-                            palette.accent_soft
+                            palette.bg_row_active
                         } else {
                             gpui_kit::Hsla::transparent_black()
                         };
 
                         h_flex()
-                            .id(ElementId::Name(format!("set-skill-row-{}", sk.slug).into()))
+                            .id(ElementId::Name(row_id.into()))
                             .w_full()
                             .min_w_0()
                             .px_2p5()
@@ -469,7 +489,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                             .gap_2p5()
                             .rounded_md()
                             .bg(row_bg)
-                            .hover(|s| s.bg(palette.bg_surface_elevated))
+                            .when(!is_selected, |row| row.hover(|s| s.bg(palette.bg_row_hover)))
                             .cursor_pointer()
                             .items_center()
                             .justify_between()
@@ -581,30 +601,50 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                             .child(
                                 h_flex()
                                     .id(ElementId::Name(
-                                        format!("set-skill-actions-{}", sk.slug).into(),
+                                        format!("set-skill-actions-{}", sk.key).into(),
                                     ))
                                     .flex_shrink_0()
                                     .items_center()
                                     .gap_2()
                                     .on_click(|_, _, cx| cx.stop_propagation())
-                                    .child(
-                                        Switch::new(ElementId::Name(
-                                            format!("set-skill-toggle-{}", sk.slug).into(),
+                                    .child(match managed_scope {
+                                        Some(scope) => Switch::new(ElementId::Name(
+                                            format!("set-skill-toggle-{}", sk.key).into(),
                                         ))
                                         .checked(sk.enabled)
                                         .small()
                                         .on_click(move |checked, _, cx| {
                                             let n = sk_name_toggle.clone();
                                             st_toggle.update(cx, |s, cx| {
-                                                s.toggle_skill_enabled(n, toggle_scope, *checked, cx);
+                                                s.toggle_skill_enabled(n, scope, *checked, cx);
                                             });
-                                        }),
-                                    )
+                                        })
+                                        .into_any_element(),
+                                        None => div()
+                                            .id(ElementId::Name(
+                                                format!("set-skill-ro-{}", sk.key).into(),
+                                            ))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(tr(
+                                                    locale,
+                                                    "Read-only external skill — copy into QioQio to toggle or edit.",
+                                                    "只读外部 Skill — 复制到 QioQio 后可独立开关或编辑。",
+                                                ))
+                                                .build(window, cx)
+                                            })
+                                            .child(
+                                                Switch::new(ElementId::Name(
+                                                    format!("set-skill-toggle-{}", sk.key).into(),
+                                                ))
+                                                .checked(sk.enabled)
+                                                .disabled(true)
+                                                .small(),
+                                            )
+                                            .into_any_element(),
+                                    })
                                     .child(
                                         action_button(
-                                            ElementId::Name(
-                                                format!("int-attach-sk-{}", sk.name).into(),
-                                            ),
+                                            ElementId::Name(attach_id.into()),
                                             tr(locale, "Use", "引用"),
                                             ControlTone::Ghost,
                                             ControlSize::Compact,
@@ -626,7 +666,8 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
                                     ),
                             )
                             .test_support()
-                    })),
+                        })
+                    }),
             )
             // Gateway-discovered skills section (preserving `set-gw-skill-<id>`)
             .child(
@@ -721,13 +762,17 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
             )
         });
 
-    let inspector_pane = inspector::render_skill_inspector(
-        app_state,
-        selected_entry.as_ref(),
-        palette,
-        window,
-        cx,
-    );
+    let hide_empty_inspector = narrow_hide_empty && selected_entry.is_none();
+    let inspector_pane = (!hide_empty_inspector).then(|| {
+        inspector::render_skill_inspector(
+            app_state,
+            selected_entry.as_ref(),
+            inspector_w,
+            palette,
+            window,
+            cx,
+        )
+    });
 
     h_flex()
         .flex_1()
@@ -735,6 +780,6 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_skills_tab(
         .min_h_0()
         .h_full()
         .child(master_pane)
-        .child(inspector_pane)
+        .when_some(inspector_pane, gpui_kit::ParentElement::child)
         .into_any_element()
 }

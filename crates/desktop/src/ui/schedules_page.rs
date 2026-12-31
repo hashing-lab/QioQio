@@ -73,13 +73,13 @@ pub fn render_schedules_page(
     let now_ms = Utc::now().timestamp_millis();
     let tz = local_tz_offset_secs();
 
-    let cur_trigger_text = trigger_input.read(cx).value().to_string();
-    let preview_res =
-        DesktopStore::parse_draft_trigger(draft.trigger_kind, &cur_trigger_text, now_ms, tz)
-            .map(|trig| preview_next_runs(&trig, now_ms, tz, 3));
-
     let page = store.schedule_page;
     let is_editor = page == SchedulePage::Editor;
+    let preview_res = is_editor.then(|| {
+        let cur_trigger_text = trigger_input.read(cx).value().to_string();
+        DesktopStore::parse_draft_trigger(draft.trigger_kind, &cur_trigger_text, now_ms, tz)
+            .map(|trig| preview_next_runs(&trig, now_ms, tz, 3))
+    });
     let return_to_workspace = store.schedule_editor_return_to_workspace;
     let editing = draft.editing_id.is_some();
     let advanced = store.schedule_advanced_open;
@@ -121,7 +121,7 @@ pub fn render_schedules_page(
                 .map(|t| t.display_title(locale).to_owned())
         })
         .unwrap_or_else(|| {
-            tr(locale, "Choose a conversation…", "选择已有会话…").to_owned()
+            tr(locale, "Choose a conversation…", "选择已有对话…").to_owned()
         });
     let bound_thread_titles: std::collections::HashMap<String, (String, String)> = schedules
         .iter()
@@ -225,7 +225,7 @@ pub fn render_schedules_page(
             div()
                 .text_size(palette.fonts.micro)
                 .text_color(palette.text_secondary)
-                .child(tr(locale, "Describe a schedule", "用一句话描述计划")),
+                .child(tr(locale, "Describe a schedule", "用一句话描述定时任务")),
         )
         .child(
             h_flex()
@@ -298,19 +298,19 @@ pub fn render_schedules_page(
                     div()
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_secondary)
-                        .child(tr(locale, "Conversation", "会话")),
+                        .child(tr(locale, "Conversation", "对话")),
                 )
                 .child(schedule_choices(
                     "sched-scope-seg",
                     vec![
                         SegmentedOption {
                             id: "sched-scope-dedicated".into(),
-                            label: tr(locale, "Dedicated", "专属会话").into(),
+                            label: tr(locale, "Dedicated", "专属对话").into(),
                             icon: None,
                         },
                         SegmentedOption {
                             id: "sched-scope-thread".into(),
-                            label: tr(locale, "Existing", "已有会话").into(),
+                            label: tr(locale, "Existing", "已有对话").into(),
                             icon: None,
                         },
                         SegmentedOption {
@@ -350,7 +350,7 @@ pub fn render_schedules_page(
                                 .child(tr(
                                     locale,
                                     "Keeps the same conversation across runs.",
-                                    "后续运行沿用同一会话。",
+                                    "后续运行沿用同一对话。",
                                 )),
                         )
                     },
@@ -379,7 +379,7 @@ pub fn render_schedules_page(
                                             tr(
                                                 locale,
                                                 "No single-agent conversations in this project",
-                                                "当前项目暂无可绑定的单人会话",
+                                                "当前项目暂无可绑定的单人对话",
                                             ),
                                             None,
                                             |_, _| {},
@@ -421,7 +421,7 @@ pub fn render_schedules_page(
                                     .child(tr(
                                         locale,
                                         "Single-agent conversations only",
-                                        "仅支持单人会话",
+                                        "仅支持单人对话",
                                     )),
                             ),
                     )
@@ -550,7 +550,7 @@ pub fn render_schedules_page(
                         )
                         // Live next-3-runs preview
                         .child(match preview_res {
-                            Ok(runs) if !runs.is_empty() => {
+                            Some(Ok(runs)) if !runs.is_empty() => {
                                 let formatted = runs
                                     .iter()
                                     .take(if advanced { 3 } else { 1 })
@@ -576,12 +576,12 @@ pub fn render_schedules_page(
                                     )
                                     .into_any_element()
                             }
-                            Ok(_) => div().into_any_element(),
-                            Err(err) => div()
+                            Some(Err(err)) => div()
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.danger)
                                 .child(err)
                                 .into_any_element(),
+                            _ => div().into_any_element(),
                         }),
                 ),
         )
@@ -784,9 +784,9 @@ pub fn render_schedules_page(
             action_button(
                 "sched-save-btn",
                 if draft.editing_id.is_some() {
-                    tr(locale, "Save Changes", "保存修改")
+                    tr(locale, "Save changes", "保存修改")
                 } else {
-                    tr(locale, "Create schedule", "创建计划")
+                    tr(locale, "Create schedule", "创建定时任务")
                 },
                 ControlTone::Primary,
                 ControlSize::Default,
@@ -821,7 +821,7 @@ pub fn render_schedules_page(
                     .border_color(palette.border_subtle)
                     .text_size(palette.fonts.xs)
                     .text_color(palette.text_secondary)
-                    .child(div().flex_1().min_w_0().child(tr(locale, "Plan", "计划")))
+                    .child(div().flex_1().min_w_0().child(tr(locale, "Schedule", "定时任务")))
                     .child(div().w(next_width).flex_shrink_0().child(tr(
                         locale,
                         "Next run",
@@ -851,7 +851,7 @@ pub fn render_schedules_page(
                     .child(tr(
                         locale,
                         "No schedules yet. Create one to run a task at a set time.",
-                        "还没有定时计划。可新建计划，让任务在指定时间运行。",
+                        "还没有定时任务。可新建定时任务，让任务在指定时间运行。",
                     )),
             )
         })
@@ -888,14 +888,14 @@ pub fn render_schedules_page(
             let bound_thread = bound_thread_titles.get(&sched.id).cloned();
             let session_meta = match (&bound_thread, sched.effective_session_mode()) {
                 (Some((_, th_title)), _) => match locale {
-                    Locale::ZhCn => format!("持久会话：{th_title}"),
+                    Locale::ZhCn => format!("持久对话：{th_title}"),
                     Locale::EnUs => format!("Thread: {th_title}"),
                 },
                 (None, ScheduleSessionMode::NewThreadEachRun) => {
-                    tr(locale, "New thread each run", "每次新建会话").to_owned()
+                    tr(locale, "New thread each run", "每次新建对话").to_owned()
                 }
                 (None, ScheduleSessionMode::ReuseThread) => {
-                    tr(locale, "Unbound thread", "未绑定会话").to_owned()
+                    tr(locale, "Unbound thread", "未绑定对话").to_owned()
                 }
             };
             let trig_with_session = format!("{trig_lbl} · {session_meta}");
@@ -992,7 +992,7 @@ pub fn render_schedules_page(
                                     row.child(
                                         action_button(
                                             format!("sched-row-open-thread-{menu_id}"),
-                                            tr(locale, "Open chat", "打开会话"),
+                                            tr(locale, "Open chat", "打开对话"),
                                             ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
@@ -1070,7 +1070,7 @@ pub fn render_schedules_page(
                                                 let st_open = open_thread_menu_state.clone();
                                                 menu = menu.item(
                                                     "schedule-open-thread",
-                                                    tr(locale, "Open conversation", "打开会话"),
+                                                    tr(locale, "Open conversation", "打开对话"),
                                                     None,
                                                     move |_, cx| {
                                                         st_open.update(cx, |s, cx| {
@@ -1159,7 +1159,7 @@ pub fn render_schedules_page(
                                 .child(
                                     action_button(
                                         "sched-delete-confirm",
-                                        tr(locale, "Confirm delete", "确认删除"),
+                                        tr(locale, "Delete schedule", "删除定时任务"),
                                         ControlTone::Danger,
                                         ControlSize::Compact,
                                         palette,
@@ -1184,15 +1184,15 @@ pub fn render_schedules_page(
         }))
         .test_support();
     let title = match (is_editor, editing) {
-        (true, true) => tr(locale, "Edit schedule", "编辑计划"),
-        (true, false) => tr(locale, "New schedule", "新建计划"),
+        (true, true) => tr(locale, "Edit schedule", "编辑定时任务"),
+        (true, false) => tr(locale, "New schedule", "新建定时任务"),
         (false, _) if page == SchedulePage::History => tr(locale, "Run history", "运行记录"),
-        _ => tr(locale, "Schedules", "定时计划"),
+        _ => tr(locale, "Schedules", "定时任务"),
     };
     let page_subtitle = match page {
         SchedulePage::List if plan_count > 0 => Some(match locale {
-            Locale::ZhCn => format!("{plan_count} 条计划 · {enabled_count} 条已启用"),
-            Locale::EnUs => format!("{plan_count} plans · {enabled_count} enabled"),
+            Locale::ZhCn => format!("{plan_count} 个定时任务 · {enabled_count} 个已启用"),
+            Locale::EnUs => format!("{plan_count} schedules · {enabled_count} enabled"),
         }),
         SchedulePage::Editor if editing || !draft.enabled => Some(
             if draft.enabled {
@@ -1230,7 +1230,7 @@ pub fn render_schedules_page(
                     let back_label = if return_to_workspace {
                         tr(locale, "Back", "返回对话")
                     } else {
-                        tr(locale, "Schedules", "定时计划")
+                        tr(locale, "Schedules", "定时任务")
                     };
                     row.child(
                         action_button(
@@ -1256,7 +1256,7 @@ pub fn render_schedules_page(
                         .gap_1()
                         .child(
                             div()
-                                .text_size(palette.fonts.hero)
+                                .text_size(palette.fonts.lg)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
                                 .child(title),
@@ -1349,7 +1349,7 @@ pub fn render_schedules_page(
                     .child(
                         action_button(
                             "sched-new",
-                            tr(locale, "New schedule", "新建计划"),
+                            tr(locale, "New schedule", "新建定时任务"),
                             ControlTone::Primary,
                             ControlSize::Default,
                             palette,
@@ -1424,7 +1424,7 @@ pub fn render_schedules_page(
                 vec![
                     SegmentedOption {
                         id: "schedule-list-tab".into(),
-                        label: tr(locale, "Plans", "计划").into(),
+                        label: tr(locale, "Schedules", "定时任务").into(),
                         icon: None,
                     },
                     SegmentedOption {

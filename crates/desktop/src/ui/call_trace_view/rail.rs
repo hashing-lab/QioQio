@@ -14,9 +14,10 @@ use crate::domain::{
     CallTraceFilter, CallTraceItem, LlmCallTraceEntry, SessionCallTrace, TraceSearchIndex,
     format_duration_compact, format_local_hms, format_role_label, format_trace_tokens,
 };
-use crate::i18n::Locale;
+use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
+use crate::ui::controls::{empty_state, status_label};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_sequence_rail(
@@ -98,6 +99,13 @@ pub(super) fn render_sequence_rail(
                 .overflow_y_scrollbar()
                 .p_2()
                 .gap_1p5()
+                .when(cards.is_empty(), |col| {
+                    col.child(empty_state(tr(
+                        locale,
+                        "No items match this filter.",
+                        "当前筛选条件下没有记录。",
+                    )))
+                })
                 .children(cards),
         )
         .into_any_element()
@@ -403,29 +411,22 @@ fn render_llm_sequence_card(
                     )
                 })
                 .when(call.has_error(), |row| {
-                    row.child(
-                        div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(pal.danger_soft)
-                            .text_size(pal.fonts.micro)
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .text_color(pal.danger)
-                            .child("ERR"),
-                    )
+                    row.child(status_label(
+                        tr(locale, "Error", "错误"),
+                        pal.danger,
+                        pal.danger,
+                        pal,
+                    ))
                 })
                 .when(!call.has_error() && tool_calls_len > 0, |row| {
                     row.child(
                         div()
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(pal.accent_soft)
+                            .flex_shrink_0()
                             .text_size(pal.fonts.micro)
                             .text_color(pal.accent)
                             .child(match locale {
                                 Locale::ZhCn => format!("{tool_calls_len} 工具"),
+                                Locale::EnUs if tool_calls_len == 1 => "1 tool".to_owned(),
                                 Locale::EnUs => format!("{tool_calls_len} tools"),
                             }),
                     )

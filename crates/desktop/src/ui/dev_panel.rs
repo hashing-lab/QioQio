@@ -2,19 +2,19 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnimationExt as _, AnyElement, RenderOnce,
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnimationExt as _, AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement,
+    MouseButton, ParentElement as _, RenderOnce, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 
 use crate::domain::*;
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::infra::http_client::MockHttpMode;
 use crate::state::{AppState, AssetGraphSubView, AssetViewMode};
-use crate::theme::{DesktopPalette, apply_desktop_theme};
+use crate::theme::{DesktopPalette, apply_desktop_theme_resolved};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 mod component_preview;
@@ -29,12 +29,16 @@ pub use component_preview::ComponentPreview;
 pub fn render_dev_panel(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let active_tab = store.dev_panel_tab;
     let locale = store.active_locale();
+    let system_is_dark = matches!(
+        window.appearance(),
+        gpui_kit::WindowAppearance::Dark | gpui_kit::WindowAppearance::VibrantDark
+    );
 
     v_flex()
         .flex_1()
@@ -92,7 +96,10 @@ pub fn render_dev_panel(
                         DevPanelTab::Presets => render_presets_tab(app_state, palette, cx).into_any_element(),
                         DevPanelTab::State => render_state_tab(app_state, palette, cx).into_any_element(),
                         DevPanelTab::Inject => render_inject_tab(app_state, palette, cx).into_any_element(),
-                        DevPanelTab::Layout => render_layout_tab(app_state, palette, cx).into_any_element(),
+                        DevPanelTab::Layout => {
+                            render_layout_tab(app_state, palette, system_is_dark, cx)
+                                .into_any_element()
+                        }
                         DevPanelTab::Components => ComponentPreview { palette: *palette, locale }.into_any_element(),
                         DevPanelTab::Inspectors => {
                             render_inspectors_tab(app_state, palette, cx).into_any_element()
@@ -156,7 +163,7 @@ fn render_asset_showcase_section(
         .child(section_title(
             tr(
                 locale,
-                "ASSET SPACE & GRAPH SHOWCASE",
+                "Asset space & graph showcase",
                 "资产空间与图谱效果展示",
             ),
             palette,
@@ -168,8 +175,8 @@ fn render_asset_showcase_section(
                 .child(
                     action_button(
                         ElementId::Name(format!("{id_prefix}-topology").into()),
-                        tr(locale, "Asset Topology & Path", "资产拓扑图与最短路径"),
-                        ControlTone::Primary,
+                        tr(locale, "Asset topology & path", "资产拓扑图与最短路径"),
+                        ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
                     )
@@ -188,7 +195,7 @@ fn render_asset_showcase_section(
                 .child(
                     action_button(
                         ElementId::Name(format!("{id_prefix}-matrix").into()),
-                        tr(locale, "Coverage Matrix", "关系矩阵与未测组合"),
+                        tr(locale, "Coverage matrix", "关系矩阵与未测组合"),
                         ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
@@ -208,7 +215,7 @@ fn render_asset_showcase_section(
                 .child(
                     action_button(
                         ElementId::Name(format!("{id_prefix}-cards").into()),
-                        tr(locale, "Cards & Image Preview", "资产卡片与图片预览"),
+                        tr(locale, "Cards & image preview", "资产卡片与图片预览"),
                         ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
@@ -228,7 +235,7 @@ fn render_asset_showcase_section(
                 .child(
                     action_button(
                         ElementId::Name(format!("{id_prefix}-exit").into()),
-                        tr(locale, "Restore Live Assets", "还原真实资产路径"),
+                        tr(locale, "Restore live assets", "还原真实资产路径"),
                         ControlTone::Ghost,
                         ControlSize::Compact,
                         palette,
@@ -297,16 +304,22 @@ fn render_presets_tab(
                         ),
                 )
                 .child(
-                    Switch::new("dev-mock-chips-switch")
-                        .checked(quick_mock)
-                        .on_change(move |v, _, cx| {
-                            let next = *v;
-                            st_toggle_mock.update(cx, |s, cx| {
-                                s.store.dev_mock_mode = next;
-                                s.store.prune_disabled_dev_dock();
-                                cx.notify();
-                            });
-                        }),
+                    div()
+                        .flex_shrink_0()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(
+                            Switch::new("dev-mock-chips-switch")
+                                .checked(quick_mock)
+                                .on_change(move |v, _, cx| {
+                                    let next = *v;
+                                    st_toggle_mock.update(cx, |s, cx| {
+                                        s.store.dev_mock_mode = next;
+                                        s.store.prune_disabled_dev_dock();
+                                        cx.notify();
+                                    });
+                                }),
+                        ),
                 )
                 .test_support(),
         )
@@ -402,7 +415,7 @@ fn render_presets_tab(
                                         div()
                                             .text_size(palette.fs(10.0))
                                             .text_color(palette.accent)
-                                            .child(tr(locale, "ACTIVE", "当前")),
+                                            .child(tr(locale, "Active", "当前")),
                                     )
                                 }),
                         )
@@ -454,8 +467,8 @@ fn render_state_tab(
                 .child(section_title(
                     tr(
                         locale,
-                        "ACTIVE THREAD SESSION STATUS",
-                        "当前对话会话状态",
+                        "Active thread session status",
+                        "当前对话运行状态",
                     ),
                     palette,
                 ))
@@ -503,7 +516,7 @@ fn render_state_tab(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    tr(locale, "EXECUTION MODE & WORKSPACE", "执行模式与工作区"),
+                    tr(locale, "Execution mode & workspace", "执行模式与工作区"),
                     palette,
                 ))
                 .child(
@@ -515,14 +528,11 @@ fn render_state_tab(
                             action_button(
                                 ElementId::Name(format!("dev-wm-{mode:?}").into()),
                                 mode.label_for(locale),
-                                if selected {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(selected)
                             .on_click(move |_, _, cx| {
                                 st.update(cx, |s, cx| {
                                     s.store.set_active_work_mode(mode);
@@ -559,7 +569,7 @@ fn render_state_tab(
                 .child(section_title(
                     &match locale {
                         Locale::ZhCn => format!("上下文窗口占用 ({ctx_pct}%)"),
-                        Locale::EnUs => format!("CONTEXT WINDOW USAGE ({ctx_pct}%)"),
+                        Locale::EnUs => format!("Context window usage ({ctx_pct}%)"),
                     },
                     palette,
                 ))
@@ -568,14 +578,11 @@ fn render_state_tab(
                     action_button(
                         ElementId::Name(format!("dev-ctx-{p}").into()),
                         format!("{p}%"),
-                        if ctx_pct == p {
-                            ControlTone::Primary
-                        } else {
-                            ControlTone::Secondary
-                        },
+                        ControlTone::Ghost,
                         ControlSize::Compact,
                         palette,
                     )
+                    .selected(ctx_pct == p)
                     .on_click(move |_, _, cx| {
                         st.update(cx, |s, cx| {
                             s.store.set_context_usage_percent(p);
@@ -590,8 +597,8 @@ fn render_state_tab(
                 .gap_1p5()
                 .child(section_title(
                     &match locale {
-                        Locale::ZhCn => format!("TOKIO 流式输出速率 ({stream_delay}ms / tick)"),
-                        Locale::EnUs => format!("TOKIO STREAM SPEED ({stream_delay}ms / tick)"),
+                        Locale::ZhCn => format!("Tokio 流式输出速率 ({stream_delay}ms / tick)"),
+                        Locale::EnUs => format!("Tokio stream speed ({stream_delay}ms / tick)"),
                     },
                     palette,
                 ))
@@ -603,14 +610,11 @@ fn render_state_tab(
                             action_button(
                                 ElementId::Name(format!("dev-spd-{ms}").into()),
                                 format!("{ms}ms"),
-                                if stream_delay == ms {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(stream_delay == ms)
                             .on_click(move |_, _, cx| {
                                 st.update(cx, |s, cx| {
                                     s.store.config.mock_stream_delay_ms = ms;
@@ -628,7 +632,7 @@ fn render_state_tab(
                                 "dev-run-sim",
                                 tr(
                                     locale,
-                                    "Trigger Live Stream Turn",
+                                    "Trigger live stream turn",
                                     "触发实时流式回合",
                                 ),
                                 ControlTone::Primary,
@@ -655,7 +659,7 @@ fn render_state_tab(
                             action_button(
                                 "dev-stop-sim",
                                 tr(locale, "Stop", "停止"),
-                                ControlTone::Danger,
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             )
@@ -710,7 +714,7 @@ fn render_inject_tab(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    tr(locale, "INJECT WORK-LOG TOOL CALL", "注入工作日志工具调用"),
+                    tr(locale, "Inject work-log tool call", "注入工作日志工具调用"),
                     palette,
                 ))
                 .child(
@@ -722,14 +726,11 @@ fn render_inject_tab(
                             action_button(
                                 ElementId::Name(format!("inj-tk-{k:?}").into()),
                                 k.label_for(locale),
-                                if k == tool_kind {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(k == tool_kind)
                             .on_click(move |_, _, cx| {
                                 st.update(cx, |s, cx| {
                                     s.store.dev_inject_tool_kind = k;
@@ -748,14 +749,11 @@ fn render_inject_tab(
                                 action_button(
                                     ElementId::Name(format!("inj-ts-{ts:?}").into()),
                                     ts.label_for(locale),
-                                    if ts == tool_status {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Secondary
-                                    },
+                                    ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .selected(ts == tool_status)
                                 .on_click(move |_, _, cx| {
                                     st.update(cx, |s, cx| {
                                         s.store.dev_inject_tool_status = ts;
@@ -766,7 +764,7 @@ fn render_inject_tab(
                         .child(
                             action_button(
                                 "inj-tool-go",
-                                tr(locale, "+ Inject Tool", "+ 注入工具"),
+                                tr(locale, "+ Inject tool", "+ 注入工具"),
                                 ControlTone::Primary,
                                 ControlSize::Compact,
                                 palette,
@@ -788,7 +786,7 @@ fn render_inject_tab(
                 .child(section_title(
                     tr(
                         locale,
-                        "INJECT TIMELINE CARDS & INTERACTIONS",
+                        "Inject timeline cards & interactions",
                         "注入时间线卡片与交互",
                     ),
                     palette,
@@ -834,8 +832,8 @@ fn render_inject_tab(
                         .child(
                             action_button(
                                 "inj-appr-hr",
-                                tr(locale, "+ High-Risk Approval", "+ 高危审批"),
-                                ControlTone::Danger,
+                                tr(locale, "+ High-risk approval", "+ 高危审批"),
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             )
@@ -864,8 +862,8 @@ fn render_inject_tab(
                         .child(
                             action_button(
                                 "inj-pyrit-refusal",
-                                tr(locale, "+ Jailbreak Refusal Card", "+ Jailbreak 拒答越狱卡片"),
-                                ControlTone::Danger,
+                                tr(locale, "+ Jailbreak refusal card", "+ Jailbreak 拒答越狱卡片"),
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             )
@@ -1059,7 +1057,7 @@ fn render_inject_tab(
                         .child(
                             action_button(
                                 "inj-handoff",
-                                tr(locale, "+ Session Handoff", "+ 会话交接卡片"),
+                                tr(locale, "+ Session handoff", "+ 对话交接卡片"),
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
@@ -1134,7 +1132,7 @@ fn render_inject_tab(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    tr(locale, "INJECT ERROR BANNERS", "注入错误横幅"),
+                    tr(locale, "Inject error banners", "注入错误横幅"),
                     palette,
                 ))
                 .child(
@@ -1152,7 +1150,7 @@ fn render_inject_tab(
                             action_button(
                                 ElementId::Name(format!("inj-err-{ek:?}").into()),
                                 ek.badge_for(locale),
-                                ControlTone::Danger,
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             )
@@ -1218,10 +1216,10 @@ fn render_inspectors_tab(
                         .child(section_title(
                             &match locale {
                                 Locale::ZhCn => {
-                                    format!("托管 HARNESS 会话 ({})", discovered_sessions.len())
+                                    format!("托管 Harness 对话 ({})", discovered_sessions.len())
                                 }
                                 Locale::EnUs => {
-                                    format!("HOSTED HARNESS SESSIONS ({})", discovered_sessions.len())
+                                    format!("Hosted Harness sessions ({})", discovered_sessions.len())
                                 }
                             },
                             palette,
@@ -1348,14 +1346,11 @@ fn render_inspectors_tab(
                                     } else {
                                         tr(locale, "Attach", "附着")
                                     },
-                                    if is_active {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Secondary
-                                    },
+                                    ControlTone::Secondary,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .selected(is_active)
                                 .on_click(move |_, _, cx| {
                                     let session_id = sid.clone();
                                     let target_str = ipc_target.clone();
@@ -1386,7 +1381,7 @@ fn render_inspectors_tab(
                                     format!("网关用量与请求 ({})", live_requests.len())
                                 }
                                 Locale::EnUs => {
-                                    format!("GATEWAY USAGE & REQUESTS ({})", live_requests.len())
+                                    format!("Gateway usage & requests ({})", live_requests.len())
                                 }
                             },
                             palette,
@@ -1483,7 +1478,7 @@ fn render_inspectors_tab(
                                         .size(palette.icon(12.0))
                                         .text_color(palette.accent),
                                 )
-                                .child(section_title("SQLITE (RUSQLITE WAL)", palette)),
+                                .child(section_title("SQLite (rusqlite WAL)", palette)),
                         )
                         .child(
                             h_flex()
@@ -1503,7 +1498,8 @@ fn render_inspectors_tab(
                                         });
                                     }),
                                 )
-                                .child(
+                                .child({
+                                    let dlg_palette = *palette;
                                     action_button(
                                         "insp-db-reset",
                                         tr(locale, "Clear", "清空"),
@@ -1511,13 +1507,69 @@ fn render_inspectors_tab(
                                         ControlSize::Compact,
                                         palette,
                                     )
-                                    .on_click(move |_, _, cx| {
-                                            st_reset_db.update(cx, |s, cx| {
-                                                s.store.reset_database();
-                                                cx.notify();
-                                            });
-                                        }),
-                                ),
+                                    .on_click(move |_, window, cx| {
+                                        let st_confirm = st_reset_db.clone();
+                                        let title = tr(
+                                            locale,
+                                            "Reset local SQLite database",
+                                            "重置本地 SQLite 数据库",
+                                        );
+                                        let body = tr(
+                                            locale,
+                                            "This permanently deletes local projects, threads, timeline items, and diff records from SQLite.",
+                                            "此操作将永久清空本地 SQLite 数据库中的项目、对话、时间线与变更记录。",
+                                        );
+                                        let cancel_label = tr(locale, "Cancel", "取消");
+                                        let confirm_label =
+                                            tr(locale, "Reset database", "重置数据库");
+                                        window.open_alert_dialog(cx, move |dialog, _, _| {
+                                            let st_go = st_confirm.clone();
+                                            dialog
+                                                .title(title)
+                                                .child(
+                                                    div()
+                                                        .text_size(dlg_palette.fonts.sm)
+                                                        .text_color(dlg_palette.text_secondary)
+                                                        .child(body),
+                                                )
+                                                .footer({
+                                                    let st_run = st_go.clone();
+                                                    h_flex()
+                                                        .w_full()
+                                                        .justify_end()
+                                                        .gap_2()
+                                                        .child(
+                                                            action_button(
+                                                                "dev-db-reset-cancel",
+                                                                cancel_label,
+                                                                ControlTone::Ghost,
+                                                                ControlSize::Default,
+                                                                &dlg_palette,
+                                                            )
+                                                            .on_click(|_, window, cx| {
+                                                                window.close_dialog(cx);
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            action_button(
+                                                                "dev-db-reset-confirm",
+                                                                confirm_label,
+                                                                ControlTone::Danger,
+                                                                ControlSize::Default,
+                                                                &dlg_palette,
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                st_run.update(cx, |s, cx| {
+                                                                    s.store.reset_database();
+                                                                    cx.notify();
+                                                                });
+                                                                window.close_dialog(cx);
+                                                            }),
+                                                        )
+                                                })
+                                        });
+                                    })
+                                }),
                         ),
                 )
                 .child(
@@ -1571,7 +1623,7 @@ fn render_inspectors_tab(
                         .items_center()
                         .justify_between()
                         .child(section_title(
-                            tr(locale, "LOCAL CONFIG (TOML)", "本地配置 (TOML)"),
+                            tr(locale, "Local config (TOML)", "本地配置 (TOML)"),
                             palette,
                         ))
                         .child(
@@ -1632,9 +1684,9 @@ fn render_inspectors_tab(
                 .child(section_title(
                     &match locale {
                         Locale::ZhCn => {
-                            format!("REQWEST HTTP 追踪 ({})", http_traces.len())
+                            format!("Reqwest HTTP 追踪 ({})", http_traces.len())
                         }
-                        Locale::EnUs => format!("REQWEST HTTP TRACES ({})", http_traces.len()),
+                        Locale::EnUs => format!("Reqwest HTTP traces ({})", http_traces.len()),
                     },
                     palette,
                 ))
@@ -1668,8 +1720,8 @@ fn render_inspectors_tab(
                         .justify_between()
                         .child(section_title(
                             &match locale {
-                                Locale::ZhCn => format!("TRACING 日志流 ({})", logs.len()),
-                                Locale::EnUs => format!("TRACING LOG STREAM ({})", logs.len()),
+                                Locale::ZhCn => format!("Tracing 日志流 ({})", logs.len()),
+                                Locale::EnUs => format!("Tracing log stream ({})", logs.len()),
                             },
                             palette,
                         ))

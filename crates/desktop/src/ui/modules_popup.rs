@@ -5,7 +5,7 @@ use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{
@@ -16,10 +16,19 @@ use crate::infra::service::AgentBackend;
 use crate::state::{AppState, ModulesPopupTarget};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, inline_label,
+    segmented_control, style_dialog_panel,
 };
 use crate::ui::motion;
 use crate::ui::workspace_views::render_module_row;
+
+#[derive(gpui_kit::IntoElement)]
+struct ModulesPopupModal {
+    app_state: Entity<AppState>,
+    target: ModulesPopupTarget,
+    timeline_scroll_y: f32,
+    palette: DesktopPalette,
+}
 
 /// Floating quick-config popup for Session or Project hot-pluggable modules, triggered via
 /// right-click on any thread row or project header in the left sidebar.
@@ -28,54 +37,77 @@ pub fn render_modules_popup_modal(
     target: &ModulesPopupTarget,
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
-    cx: &App,
+    _cx: &App,
 ) -> impl IntoElement {
-    let store = &app_state.read(cx).store;
-    let locale = store.active_locale();
-    let pal = *palette;
+    ModulesPopupModal {
+        app_state: app_state.clone(),
+        target: target.clone(),
+        timeline_scroll_y,
+        palette: *palette,
+    }
+}
 
-    let (scope, target_pid, target_tid, scope_badge, title, subtitle, is_external_acp, is_local_proj) =
-        match target {
-            ModulesPopupTarget::Session(tid) => {
-                let thread = store.threads.iter().find(|t| t.id == *tid);
-                let proj = thread.and_then(|t| store.projects.iter().find(|p| p.id == t.project_id));
-                let title = thread
-                    .map(|t| t.title.clone())
-                    .unwrap_or_else(|| tid.clone());
-                let proj_name = proj
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| tr(locale, "Workspace", "工作区").to_owned());
-                let is_acp = thread.is_some_and(|t| t.agent_backend != AgentBackend::Native);
-                (
-                    ModuleScope::Session,
-                    thread.map(|t| t.project_id.clone()),
-                    Some(tid.clone()),
-                    tr(locale, "Session Modules", "会话模块配置"),
-                    title,
-                    proj_name,
-                    is_acp,
-                    false,
-                )
-            }
-            ModulesPopupTarget::Project(pid) => {
-                let proj = store.projects.iter().find(|p| p.id == *pid);
-                let title = proj
-                    .map(|p| p.name.clone())
-                    .unwrap_or_else(|| pid.clone());
-                let path = proj.map(|p| p.root_path.clone()).unwrap_or_default();
-                let local_dir = store.project_has_local_dir(pid);
-                (
-                    ModuleScope::Project,
-                    Some(pid.clone()),
-                    None,
-                    tr(locale, "Project Modules", "项目模块配置"),
-                    title,
-                    path,
-                    false,
-                    local_dir,
-                )
-            }
-        };
+impl gpui_kit::RenderOnce for ModulesPopupModal {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Self {
+            app_state,
+            target,
+            timeline_scroll_y,
+            palette: pal,
+        } = self;
+        let palette = &pal;
+        let app_state = &app_state;
+        let target = &target;
+        let vp = window.viewport_size();
+        let dialog_w = (f32::from(vp.width) - 48.0).clamp(320.0, 640.0);
+        let dialog_max_h = (f32::from(vp.height) - 48.0).clamp(300.0, 620.0);
+        let scroll_max_h = (dialog_max_h - 196.0).max(160.0);
+
+        let store = &app_state.read(cx).store;
+        let locale = store.active_locale();
+
+        let (scope, target_pid, target_tid, scope_badge, title, subtitle, is_external_acp, is_local_proj) =
+            match target {
+                ModulesPopupTarget::Session(tid) => {
+                    let thread = store.threads.iter().find(|t| t.id == *tid);
+                    let proj = thread.and_then(|t| store.projects.iter().find(|p| p.id == t.project_id));
+                    let title = thread
+                        .map(|t| t.title.clone())
+                        .unwrap_or_else(|| tid.clone());
+                    let proj_name = proj
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| tr(locale, "Workspace", "工作区").to_owned());
+                    let is_acp = thread.is_some_and(|t| t.agent_backend != AgentBackend::Native);
+                    (
+                        ModuleScope::Session,
+                        thread.map(|t| t.project_id.clone()),
+                        Some(tid.clone()),
+                        tr(locale, "Thread modules", "对话模块配置"),
+                        title,
+                        proj_name,
+                        is_acp,
+                        false,
+                    )
+                }
+                ModulesPopupTarget::Project(pid) => {
+                    let proj = store.projects.iter().find(|p| p.id == *pid);
+                    let title = proj
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| pid.clone());
+                    let path = proj.map(|p| p.root_path.clone()).unwrap_or_default();
+                    let local_dir = store.project_has_local_dir(pid);
+                    (
+                        ModuleScope::Project,
+                        Some(pid.clone()),
+                        None,
+                        tr(locale, "Project modules", "项目模块配置"),
+                        title,
+                        path,
+                        false,
+                        local_dir,
+                    )
+                }
+            };
 
     let baseline = store.modules_baseline_for_context(
         scope,
@@ -150,59 +182,52 @@ pub fn render_modules_popup_modal(
             });
         })
         .child(motion::animate_modal_card(
-            v_flex()
-                .id("modules-popup-dialog")
-                .w(px(640.0))
-                .max_w(px(680.0))
-                .max_h(px(620.0))
-                .rounded_2xl()
-                .bg(pal.bg_surface)
-                .border_1()
-                .border_color(pal.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_click(|_, _, cx| cx.stop_propagation())
-                // Header
-                .child(
-                    h_flex()
-                        .px_5()
-                        .pt_4()
-                        .pb_3()
-                        .gap_3()
-                        .items_start()
-                        .justify_between()
-                        .border_b_1()
-                        .border_color(pal.border_subtle)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            h_flex()
-                                                .items_center()
-                                                .gap_1()
-                                                .px_2()
-                                                .py(px(1.5))
-                                                .rounded_full()
-                                                .bg(pal.accent_soft)
-                                                .child(
-                                                    Icon::new(scope_icon)
-                                                        .size(pal.icon(12.0))
-                                                        .text_color(pal.accent),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(pal.fonts.micro)
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(pal.accent)
-                                                        .child(scope_badge),
-                                                ),
-                                        )
+            style_dialog_panel(
+                v_flex()
+                    .id("modules-popup-dialog")
+                    .w(px(dialog_w))
+                    .max_w_full()
+                    .max_h(px(dialog_max_h))
+                    .overflow_hidden(),
+                palette,
+            )
+            .on_click(|_, _, cx| cx.stop_propagation())
+            // Header
+            .child(
+                h_flex()
+                    .px_5()
+                    .pt_4()
+                    .pb_3()
+                    .gap_3()
+                    .items_start()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(pal.border_subtle)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Icon::new(scope_icon)
+                                                    .size(pal.icon(12.0))
+                                                    .text_color(pal.text_muted),
+                                            )
+                                            .child(
+                                                inline_label(scope_badge, pal.fonts.micro, palette)
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(pal.text_muted),
+                                            ),
+                                    )
                                         .child(
                                             div()
                                                 .text_size(pal.fonts.micro)
@@ -260,7 +285,7 @@ pub fn render_modules_popup_modal(
                                         .text_color(pal.text_muted)
                                         .child(match (scope, locale) {
                                             (ModuleScope::Session, Locale::ZhCn) => format!(
-                                                "{subtitle} · 继承链：{baseline_chain_label} → 全局 ({}) → 项目 ({}) → 本会话 ({})",
+                                                "{subtitle} · 继承链：{baseline_chain_label} → 全局 ({}) → 项目 ({}) → 本对话 ({})",
                                                 fmt_delta(g_add, g_rem),
                                                 fmt_delta(p_add, p_rem),
                                                 fmt_delta(s_add, s_rem),
@@ -416,7 +441,7 @@ pub fn render_modules_popup_modal(
                         .id("modules-popup-scroll")
                         .flex_1()
                         .min_h_0()
-                        .max_h(px(430.0))
+                        .max_h(px(scroll_max_h))
                         .pl_4()
                         .pr_5()
                         .py_1()
@@ -499,4 +524,5 @@ pub fn render_modules_popup_modal(
             "anim-modules-popup-modal",
         ))
         .test_support()
+    }
 }

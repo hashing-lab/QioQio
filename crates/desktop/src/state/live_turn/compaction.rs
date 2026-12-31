@@ -35,6 +35,15 @@ impl CompactionInvokeError {
     }
 }
 
+/// Optional profile/provider/model routing forwarded to `qioqio-harness compact` so manual
+/// Desktop compaction can run Hybrid LLM semantic synthesis against the active thread's model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HarnessCompactRouting<'a> {
+    pub profile: Option<&'a str>,
+    pub provider: Option<&'a str>,
+    pub model: Option<&'a str>,
+}
+
 /// Runs authoritative `qioqio-harness compact --session-dir <dir> --json` against the active
 /// session event log without mutating historical records.
 pub fn run_harness_compact_blocking(
@@ -43,6 +52,7 @@ pub fn run_harness_compact_blocking(
     workdir: &Path,
     target_tokens: Option<usize>,
     request_id: Option<&str>,
+    routing: HarnessCompactRouting<'_>,
     extra_env: &[(String, String)],
 ) -> Result<HarnessCompactOutcome, CompactionInvokeError> {
     let mut cmd = std::process::Command::new(harness_bin);
@@ -56,6 +66,15 @@ pub fn run_harness_compact_blocking(
         .arg("--workdir")
         .arg(workdir)
         .arg("--json");
+    if let Some(profile) = routing.profile.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--profile").arg(profile);
+    }
+    if let Some(provider) = routing.provider.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--provider").arg(provider);
+    }
+    if let Some(model) = routing.model.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.arg("--model").arg(model);
+    }
     if let Some(target) = target_tokens {
         cmd.arg("--target-tokens").arg(target.to_string());
     }

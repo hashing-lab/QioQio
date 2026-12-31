@@ -1,4 +1,173 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
+
 use super::super::{details::Details, *};
+
+struct CaStatusCache {
+    manual_gen: u64,
+    expires_at: Instant,
+    status: crate::infra::service::LocalCaStatus,
+}
+
+static CA_STATUS_CACHE: OnceLock<Mutex<Option<CaStatusCache>>> = OnceLock::new();
+static CA_STATUS_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn inspect_local_ca_status_cached() -> crate::infra::service::LocalCaStatus {
+    let manual_gen = CA_STATUS_GEN.load(Ordering::Relaxed);
+    let now = Instant::now();
+    let cache = CA_STATUS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.manual_gen == manual_gen
+        && now < entry.expires_at
+    {
+        return entry.status.clone();
+    }
+    let status = crate::infra::service::inspect_local_ca_status();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CaStatusCache {
+            manual_gen,
+            expires_at: now + Duration::from_secs(3),
+            status: status.clone(),
+        });
+    }
+    status
+}
+
+struct SshHostsCache {
+    mtime: Option<SystemTime>,
+    len: u64,
+    hosts: Vec<crate::infra::ssh_config::SshConfigHostEntry>,
+}
+
+static SSH_HOSTS_CACHE: OnceLock<Mutex<Option<SshHostsCache>>> = OnceLock::new();
+
+fn discover_ssh_config_hosts_cached() -> Vec<crate::infra::ssh_config::SshConfigHostEntry> {
+    let cfg_path = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| !h.is_empty())
+        .map(|h| std::path::PathBuf::from(h).join(".ssh").join("config"));
+    let (mtime, len) = cfg_path
+        .as_deref()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map_or((None, 0), |m| (m.modified().ok(), m.len()));
+    let cache = SSH_HOSTS_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.mtime == mtime
+        && entry.len == len
+    {
+        return entry.hosts.clone();
+    }
+    let hosts = crate::infra::ssh_config::discover_ssh_config_hosts();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(SshHostsCache {
+            mtime,
+            len,
+            hosts: hosts.clone(),
+        });
+    }
+    hosts
+}
+
+fn localize_env_check_title(title: &str, locale: Locale) -> String {
+    if locale != Locale::ZhCn {
+        return title.to_owned();
+    }
+    match title {
+        "qioqio-harness Engine" => "qioqio-harness 核心引擎".to_owned(),
+        "qioqiod Unified Daemon" => "qioqiod 统一守护进程".to_owned(),
+        "Model & Agent Credentials" => "模型与 Agent 凭据".to_owned(),
+        "Model Providers & Keychain" => "模型供应商与密钥链".to_owned(),
+        "Legacy credentials.toml Migration" => "旧版 credentials.toml 迁移".to_owned(),
+        "Local Gateway Root CA" => "本地网关根证书 (CA)".to_owned(),
+        _ => title.to_owned(),
+    }
+}
+
+fn localize_env_check_detail(detail: &str, locale: Locale) -> String {
+    if locale != Locale::ZhCn {
+        return detail.to_owned();
+    }
+    if let Some(rest) = detail.strip_prefix("Found at ") {
+        return format!("已找到：{rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("Connected · ") {
+        return format!("已连接 · {rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("Installed · ") {
+        return format!("已安装 · {rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("Initialized · ") {
+        return format!("已初始化 · {rest}");
+    }
+    if let Some(rest) = detail.strip_prefix("Binary ready (")
+        && let Some((path, _)) = rest.split_once(") but daemon is not running")
+    {
+        return format!(
+            "程序已就绪（{path}），但守护进程未运行。启动后可使用网关密钥链、用量统计与多对话托管。"
+        );
+    }
+    if let Some(rest) = detail.strip_prefix("Found legacy ")
+        && let Some((path, _)) = rest.split_once(" (not yet migrated")
+    {
+        return format!("检测到旧版凭据文件 {path}（尚未迁移至系统密钥链）。");
+    }
+    if detail.contains(" not found on GUI PATH") {
+        return detail.replace(" not found on GUI PATH", " 未在 GUI PATH 中找到");
+    }
+    match detail {
+        "Not found inside QioQio.app/Contents/MacOS or on GUI PATH. Live chat turns cannot start." => {
+            "未在应用目录或 GUI PATH 中找到，实时对话将无法启动。".to_owned()
+        }
+        "qioqiod binary not found (Desktop will use local --resume harness turns, without Gateway routing/Keychain)." => {
+            "未找到 qioqiod 程序（桌面端将使用本地 --resume 引擎执行对话，暂不支持网关路由与密钥链）。".to_owned()
+        }
+        "No API key, Gateway Keychain provider, or installed ACP agent detected. Add a compliant API key or install an ACP adapter below." => {
+            "未检测到 API 密钥、网关密钥链供应商或已安装的 ACP Agent。请添加 API 密钥或安装下方 ACP 适配器。".to_owned()
+        }
+        "One-way rollback-safe import into OS Keychain available (original file is never deleted)." => {
+            "支持单向安全导入至系统密钥链（不会删除原文件）。".to_owned()
+        }
+        "Required for Diff review, Git Worktree isolation, /compare, and Checkpoints." => {
+            "用于变更审查、Git Worktree 隔离、/compare 与检查点。".to_owned()
+        }
+        "Recommended for fast M01 exact codebase search." => {
+            "推荐安装，用于 M01 高速精确代码搜索。".to_owned()
+        }
+        "Optional structural AST search tool." => "可选的结构化 AST 代码搜索工具。".to_owned(),
+        "Needed for one-click npm installation of Claude / Codex / Pi ACP adapters." => {
+            "用于通过 npm 安装 Claude / Codex / Pi 等 ACP 适配器。".to_owned()
+        }
+        "Optional — only needed if enabling HTTPS Gateway proxy interception." => {
+            "可选 — 仅在启用 HTTPS 网关代理接管时需要。".to_owned()
+        }
+        _ => detail
+            .replace(" Gateway/Keychain provider(s)", " 个网关/密钥链供应商")
+            .replace("Env API key: ", "环境变量 API 密钥：")
+            .replace("ACP ready: ", "ACP 已就绪："),
+    }
+}
+
+fn approval_tier_label(tier: crate::domain::ApprovalTier, locale: Locale) -> &'static str {
+    match tier {
+        crate::domain::ApprovalTier::Standard => tr(locale, "Standard", "常规审批"),
+        crate::domain::ApprovalTier::HighRisk => tr(locale, "High risk", "高危审批"),
+    }
+}
+
+fn gateway_approval_status_label(raw: &str, locale: Locale) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "approved" | "allowed" => tr(locale, "Approved", "已允许").to_owned(),
+        "denied" | "rejected" => tr(locale, "Denied", "已拒绝").to_owned(),
+        "pending" => tr(locale, "Pending", "待审批").to_owned(),
+        "expired" | "timeout" => tr(locale, "Expired", "已超时").to_owned(),
+        _ => raw.to_owned(),
+    }
+}
 
 pub(super) fn render_settings_environment_tab(
     app_state: &Entity<AppState>,
@@ -89,6 +258,8 @@ pub(super) fn render_settings_environment_tab(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_4()
@@ -99,7 +270,7 @@ pub(super) fn render_settings_environment_tab(
                             Some(tr(
                                 locale,
                                 "Checks local runtimes, credentials, and ACP agents.",
-                                "检测本地运行时、凭据与 ACP 智能体状态。",
+                                "检测本地运行时、凭据与 ACP Agent 状态。",
                             )),
                             palette,
                         ),
@@ -109,6 +280,7 @@ pub(super) fn render_settings_environment_tab(
                     h_flex()
                         .gap_2()
                         .flex_shrink_0()
+                        .flex_wrap()
                         .when(has_auto, |row| {
                             row.child(
                                 action_button(
@@ -149,6 +321,7 @@ pub(super) fn render_settings_environment_tab(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(running)
                             .on_click(move |_, _, cx| {
                                     st_recheck.update(cx, |s, cx| {
                                         s.refresh_env_self_check(cx);
@@ -211,13 +384,24 @@ pub(super) fn render_settings_environment_tab(
         .child(render_research_channels_env_card(app_state, palette, locale, cx))
         // Categorized live check items
         .when_some(report, |col, rep| {
-            col.children(EnvCheckCategory::ALL.into_iter().map(|cat| {
+            let mut primary_used = has_auto;
+            col.children(EnvCheckCategory::ALL.into_iter().map(move |cat| {
                 let cat_items: Vec<_> = rep
                     .items
                     .iter()
                     .filter(|i| i.category == cat)
                     .cloned()
                     .collect();
+                let mut row_primary_flags = Vec::with_capacity(cat_items.len());
+                for item in &cat_items {
+                    let grant_primary = item.fix_action.is_some()
+                        && item.severity == EnvCheckSeverity::Blocking
+                        && !primary_used;
+                    if grant_primary {
+                        primary_used = true;
+                    }
+                    row_primary_flags.push(grant_primary);
+                }
                 v_flex()
                     .gap_1()
                     .child(
@@ -228,16 +412,9 @@ pub(super) fn render_settings_environment_tab(
                             .text_color(palette.text_primary)
                             .child(cat.label_for(locale)),
                     )
-                    .children(cat_items.into_iter().map(|item| {
-                        let display_title = if locale == Locale::ZhCn {
-                            match item.title.as_str() {
-                                "Model & Agent Credentials" => "模型与智能体凭据".to_owned(),
-                                "Model Providers & Keychain" => "模型供应商与密钥库".to_owned(),
-                                _ => item.title.clone(),
-                            }
-                        } else {
-                            item.title.clone()
-                        };
+                    .children(cat_items.into_iter().zip(row_primary_flags).map(|(item, is_primary_row)| {
+                        let display_title = localize_env_check_title(&item.title, locale);
+                        let display_detail = localize_env_check_detail(&item.detail, locale);
                         let status_tone = match item.severity {
                             EnvCheckSeverity::Ready => palette.success,
                             EnvCheckSeverity::Blocking => palette.danger,
@@ -254,7 +431,7 @@ pub(super) fn render_settings_environment_tab(
                         let show_inline_reason = matches!(
                             item.severity,
                             EnvCheckSeverity::Blocking | EnvCheckSeverity::Warning
-                        ) && !item.detail.is_empty();
+                        ) && !display_detail.is_empty();
                         let is_busy = busy_id.as_deref()
                             == Some(item.id.as_str());
                         let item_id = item.id.clone();
@@ -276,6 +453,7 @@ pub(super) fn render_settings_environment_tab(
                                     .child(
                                         h_flex()
                                             .items_center()
+                                            .flex_wrap()
                                             .gap_2p5()
                                             .when(cat == EnvCheckCategory::AcpAgents, |row| {
                                                 row.child(render_brand_icon(
@@ -304,10 +482,10 @@ pub(super) fn render_settings_environment_tab(
                                                 .truncate()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(palette.text_secondary)
-                                                .child(item.detail.clone()),
+                                                .child(display_detail.clone()),
                                         )
                                     })
-                                    .when(!item.detail.is_empty() && !show_inline_reason, |col| {
+                                    .when(!display_detail.is_empty() && !show_inline_reason, |col| {
                                         col.child(Details::new(
                                             detail_id,
                                             tr(locale, "Details", "详情"),
@@ -315,7 +493,7 @@ pub(super) fn render_settings_environment_tab(
                                                 .pl_3p5()
                                                 .text_size(palette.fonts.xs)
                                                 .text_color(palette.text_muted)
-                                                .child(item.detail),
+                                                .child(display_detail),
                                             palette,
                                         ))
                                     }),
@@ -331,7 +509,9 @@ pub(super) fn render_settings_environment_tab(
                                     format!("env-fix-{}", item_id).into(),
                                 );
                                 let tone = match sev {
-                                    EnvCheckSeverity::Blocking => ControlTone::Primary,
+                                    EnvCheckSeverity::Blocking if is_primary_row => {
+                                        ControlTone::Primary
+                                    }
                                     EnvCheckSeverity::Ready => ControlTone::Ghost,
                                     _ => ControlTone::Secondary,
                                 };
@@ -487,7 +667,7 @@ pub(super) fn render_settings_gateway_tab(
             Some(tr(
                 locale,
                 "Configure per-scenario permissions and review recent approval decisions. Built-in safety guards always protect credentials and docker.sock.",
-                "管理各场景默认权限并查看本会话审批历史；核心凭据与 docker.sock 红线始终受内置安全守卫保护。",
+                "管理各场景默认权限并查看当前对话审批历史；核心凭据与 docker.sock 红线始终受内置安全守卫保护。",
             )),
             palette,
         ))
@@ -527,7 +707,7 @@ pub(super) fn render_settings_gateway_tab(
                                 .child(tr(
                                     locale,
                                     "No completed approval decisions recorded in this session.",
-                                    "本会话尚无已完成的审批记录。",
+                                    "当前对话尚无已完成的审批记录。",
                                 )),
                         )
                     },
@@ -553,7 +733,10 @@ pub(super) fn render_settings_gateway_tab(
                                         div()
                                             .text_size(palette.fs(12.0))
                                             .text_color(palette.text_muted)
-                                            .child(format!("{tier:?} · {preview}")),
+                                            .child(format!(
+                                                "{} · {preview}",
+                                                approval_tier_label(tier, locale)
+                                            )),
                                     ),
                             )
                             .child(
@@ -600,10 +783,141 @@ pub(super) fn render_settings_gateway_tab(
                             div()
                                 .text_size(palette.fs(12.0))
                                 .text_color(palette.text_secondary)
-                                .child(appr.status),
+                                .child(gateway_approval_status_label(&appr.status, locale)),
                         )
                 })),
         )
+        .into_any_element()
+}
+
+fn render_local_gateway_section(
+    app_state: &Entity<AppState>,
+    gw_disconnected: bool,
+    endpoint_url: &str,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let st_start = app_state.clone();
+    let st_restart = app_state.clone();
+    let st_refresh = app_state.clone();
+    let (dot_color, status_text) = if gw_disconnected {
+        (
+            palette.warning,
+            match locale {
+                Locale::ZhCn => format!(
+                    "未连接 · 本地网关服务未运行（{endpoint_url}），模型代理与 API 池暂不可用。"
+                ),
+                Locale::EnUs => format!(
+                    "Disconnected · Local gateway ({endpoint_url}) is not running; model proxy and API pool are paused."
+                ),
+            },
+        )
+    } else {
+        (
+            palette.success,
+            match locale {
+                Locale::ZhCn => format!("运行中 · {endpoint_url}"),
+                Locale::EnUs => format!("Running · {endpoint_url}"),
+            },
+        )
+    };
+
+    v_flex()
+        .id("set-net-gateway-section")
+        .py_3p5()
+        .gap_3()
+        .border_t_1()
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            v_flex()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(palette.fs(13.5))
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(tr(
+                                    locale,
+                                    "Local Gateway Service (qioqiod)",
+                                    "本地网关服务 (qioqiod)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(dot_color),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(palette.fs(12.0))
+                        .text_color(palette.text_muted)
+                        .child(status_text),
+                ),
+        )
+        .child(
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    action_button(
+                        "set-net-start-qioqiod",
+                        if gw_disconnected {
+                            tr(locale, "Start / Connect Gateway", "启动 / 连接网关")
+                        } else {
+                            tr(locale, "Reconnect Gateway", "重新连接网关")
+                        },
+                        if gw_disconnected {
+                            ControlTone::Primary
+                        } else {
+                            ControlTone::Secondary
+                        },
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_start.update(cx, |s, cx| {
+                            s.start_or_connect_qioqiod(cx);
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        "set-net-restart-svc",
+                        tr(locale, "Restart Gateway", "重启网关服务"),
+                        ControlTone::Secondary,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_restart.update(cx, |s, cx| {
+                            s.restart_local_daemon(cx);
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        "set-net-refresh",
+                        tr(locale, "Refresh Status", "刷新状态"),
+                        ControlTone::Ghost,
+                        ControlSize::Default,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        st_refresh.update(cx, |s, cx| {
+                            s.refresh_gateway_control(cx);
+                        });
+                    }),
+                ),
+        )
+        .test_support()
         .into_any_element()
 }
 
@@ -619,11 +933,20 @@ pub(super) fn render_settings_models_tab(
     let locale = store.active_locale();
     let cfg = store.config.clone();
     let live_status = store.live_runtime_status.clone();
-    let st_refresh = app_state.clone();
+    let endpoint_url = store
+        .http_client
+        .gateway_config()
+        .map(|ep| ep.base_url)
+        .filter(|u| !u.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "http://127.0.0.1:{}",
+                crate::infra::service::resolve_control_port()
+            )
+        });
     let st_restore = app_state.clone();
     let st_retake = app_state.clone();
     let st_offline_rec = app_state.clone();
-    let st_restart_svc = app_state.clone();
 
     let gw_disconnected = live_status.is_none();
     let proxy_summary = match &live_status {
@@ -646,8 +969,8 @@ pub(super) fn render_settings_models_tab(
         },
         None => tr(
             locale,
-            "qioqiod is not connected. Start the local background service to manage proxy and network routing.",
-            "qioqiod 未连接。请先启动本地后台服务以管理代理与网络路由。",
+            "Start the local gateway service above before managing OS-level proxy takeover.",
+            "请先启动上方本地网关服务，再管理系统代理接管。",
         ),
     };
     let remote_url_has_val = !remote_url_in.read(cx).value().trim().is_empty();
@@ -657,16 +980,22 @@ pub(super) fn render_settings_models_tab(
             tr(locale, "Network", "网络"),
             Some(tr(
                 locale,
-                "Manage local proxy takeover, root CA, outbound remote connections, and inbound remote access.",
-                "管理本地代理接管、根证书、连接远程服务与允许其他设备访问本机。",
+                "Manage the local qioqiod gateway, proxy takeover, root CA, outbound remote connections, and inbound remote access.",
+                "管理本地 qioqiod 网关服务、代理接管、根证书、连接远程服务与允许其他设备访问本机。",
             )),
+            palette,
+        ))
+        .child(render_local_gateway_section(
+            app_state,
+            gw_disconnected,
+            &endpoint_url,
+            locale,
             palette,
         ))
         .child(
             v_flex()
                 .py_3p5()
                 .gap_3()
-                .border_t_1()
                 .border_b_1()
                 .border_color(palette.border_subtle)
                 .child(
@@ -694,49 +1023,6 @@ pub(super) fn render_settings_models_tab(
                     h_flex()
                         .gap_2()
                         .flex_wrap()
-                        .child(
-                            action_button(
-                                "set-net-start-qioqiod",
-                                tr(
-                                    locale,
-                                    "Start / Connect qioqiod",
-                                    "启动 / 连接 qioqiod",
-                                ),
-                                if gw_disconnected {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .on_click({
-                                let st_start = st_restart_svc.clone();
-                                move |_, _, cx| {
-                                    st_start.update(cx, |s, cx| {
-                                        s.start_or_connect_qioqiod(cx);
-                                    });
-                                }
-                            }),
-                        )
-                        .child(
-                            action_button(
-                                "set-net-refresh",
-                                tr(
-                                    locale,
-                                    "Refresh Status",
-                                    "刷新状态",
-                                ),
-                                ControlTone::Secondary,
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                st_refresh.update(cx, |s, cx| {
-                                    s.refresh_gateway_control(cx);
-                                });
-                            }),
-                        )
                         .child(
                             action_button(
                                 "set-net-restore",
@@ -773,25 +1059,6 @@ pub(super) fn render_settings_models_tab(
                         )
                         .child(
                             action_button(
-                                "set-net-restart-svc",
-                                tr(
-                                    locale,
-                                    "Restart Service",
-                                    "重启后台服务",
-                                ),
-                                ControlTone::Ghost,
-                                ControlSize::Default,
-                                palette,
-                            )
-                            .disabled(gw_disconnected)
-                            .on_click(move |_, _, cx| {
-                                st_restart_svc.update(cx, |s, cx| {
-                                    s.restart_local_daemon(cx);
-                                });
-                            }),
-                        )
-                        .child(
-                            action_button(
                                 "set-net-offline-recovery",
                                 t(locale, UiText::SettingsOfflineRestore),
                                 ControlTone::Secondary,
@@ -809,7 +1076,7 @@ pub(super) fn render_settings_models_tab(
                 ),
         )
         .child({
-            let ca_status = crate::infra::service::inspect_local_ca_status();
+            let ca_status = inspect_local_ca_status_cached();
             let ca_path_str = ca_status.cert_path.display().to_string();
             let ca_path_copy = ca_path_str.clone();
             let st_ca_init = app_state.clone();
@@ -894,6 +1161,7 @@ pub(super) fn render_settings_models_tab(
                                 palette,
                             )
                             .on_click(move |_, _, cx| {
+                                CA_STATUS_GEN.fetch_add(1, Ordering::Relaxed);
                                 st_ca_init.update(cx, |s, cx| {
                                     s.init_local_ca(cx);
                                 });
@@ -924,7 +1192,7 @@ pub(super) fn render_settings_models_tab(
             let st_ws_conn = app_state.clone();
             let st_ws_save = app_state.clone();
             let saved_remotes = cfg.remote_daemons.clone();
-            let ssh_config_hosts = crate::infra::ssh_config::discover_ssh_config_hosts();
+            let ssh_config_hosts = discover_ssh_config_hosts_cached();
             v_flex()
                 .py_3p5()
                 .gap_3()
@@ -1001,6 +1269,9 @@ pub(super) fn render_settings_models_tab(
                 })
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .gap_3()
                         .items_end()
                         .child(
@@ -1026,7 +1297,9 @@ pub(super) fn render_settings_models_tab(
                         )
                         .child(
                             v_flex()
-                                .w(px(270.0))
+                                .flex_1()
+                                .min_w(px(200.0))
+                                .max_w(px(280.0))
                                 .gap_1()
                                 .child(
                                     div()
@@ -1039,7 +1312,7 @@ pub(super) fn render_settings_models_tab(
                                         )),
                                 )
                                 .child(with_input_edit_context_menu(
-                                    Input::new(remote_tok_in).small(),
+                                    Input::new(remote_tok_in).small().mask_toggle(),
                                     remote_tok_in,
                                     app_state,
                                 )),
@@ -1052,11 +1325,7 @@ pub(super) fn render_settings_models_tab(
                             action_button(
                                 "set-net-ws-connect",
                                 tr(locale, "Connect", "连接"),
-                                if !gw_disconnected && remote_url_has_val {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Secondary,
                                 ControlSize::Default,
                                 palette,
                             )
@@ -1140,11 +1409,11 @@ pub(super) fn render_settings_models_tab(
                                                         div()
                                                             .px_1p5()
                                                             .py_0p5()
-                                                            .rounded(px(4.0))
+                                                            .rounded(palette.controls.radius_sm)
                                                             .bg(palette.bg_surface)
                                                             .border_1()
                                                             .border_color(palette.border_subtle)
-                                                            .text_size(palette.fs(10.5))
+                                                            .text_size(palette.fonts.micro)
                                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                                             .text_color(palette.text_secondary)
                                                             .child(badge_text),
@@ -1229,6 +1498,7 @@ pub(super) fn render_settings_models_tab(
         .child(super::remote_hub_panel::render_remote_hub_settings_section(
             app_state,
             remote_relay_url_in,
+            false,
             palette,
             cx,
         ))

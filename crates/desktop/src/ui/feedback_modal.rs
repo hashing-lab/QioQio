@@ -1,6 +1,6 @@
 //! Native GPUI Feedback Modal supporting category selection, multiline description,
-//! up to 10 screenshots / local file attachments (via `+` menu: Capture Screenshot or
-//! Choose Local File), click-to-zoom lightbox previews, and local mock submission.
+//! up to 10 screenshots / local file attachments (via `+` menu: Capture screenshot or
+//! Choose local file), click-to-zoom lightbox previews, and local JSON archive saving.
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -377,13 +377,16 @@ pub fn render_feedback_modal(
     let drop_accent_soft = palette.accent_soft;
 
     let count_label = format!("{att_count} / {FEEDBACK_MAX_ATTACHMENTS}");
+    let vp = window.viewport_size();
+    let card_w = (vp.width - px(32.0)).min(px(548.0)).max(px(300.0));
+    let card_max_h = (vp.height - px(32.0)).max(px(280.0));
 
     let card = style_dialog_panel(
         v_flex()
             .id("feedback-modal-card")
             .relative()
-            .w(px(548.0))
-            .max_w(px(600.0))
+            .w(card_w)
+            .max_h(card_max_h)
             .p_5()
             .gap_4()
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -437,7 +440,7 @@ pub fn render_feedback_modal(
                             .text_size(palette.fonts.lg)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
-                            .child(tr(locale, "Send Feedback", "问题与建议反馈")),
+                            .child(tr(locale, "Feedback", "反馈")),
                     )
                     .child(
                         div()
@@ -448,7 +451,7 @@ pub fn render_feedback_modal(
                             .text_size(palette.fonts.micro)
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent)
-                            .child("Mock"),
+                            .child(tr(locale, "Local archive", "本地归档")),
                     ),
             )
             .child(
@@ -592,7 +595,7 @@ pub fn render_feedback_modal(
                                     .text_size(palette.fonts.xs)
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
-                                    .child(tr(locale, "Screenshots & Files", "附件截图")),
+                                    .child(tr(locale, "Screenshots & files", "附件截图")),
                             )
                             .child(
                                 div()
@@ -734,7 +737,7 @@ pub fn render_feedback_modal(
                                                     .text_color(palette.accent)
                                                     .into_any_element(),
                                             ),
-                                            tr(locale, "Capture Screenshot", "截取当前屏幕"),
+                                            tr(locale, "Capture screenshot", "截取当前屏幕"),
                                             Some(tr(locale, "Snap", "截屏").into()),
                                             None,
                                             false,
@@ -754,7 +757,7 @@ pub fn render_feedback_modal(
                                                     .text_color(palette.text_secondary)
                                                     .into_any_element(),
                                             ),
-                                            tr(locale, "Choose Local File…", "选择本地文件…"),
+                                            tr(locale, "Choose local file…", "选择本地文件…"),
                                             None,
                                             None,
                                             false,
@@ -865,8 +868,8 @@ pub fn render_feedback_modal(
                     .text_color(palette.text_muted)
                     .child(tr(
                         locale,
-                        "Local mock only · not uploaded to server",
-                        "当前为本地 Mock · 暂不上传服务端",
+                        "Saved to local feedback directory — not uploaded automatically",
+                        "保存到本地反馈目录，不自动上传",
                     )),
             )
             .child(
@@ -892,7 +895,7 @@ pub fn render_feedback_modal(
                     .child(
                         action_button(
                             "fb-submit",
-                            tr(locale, "Submit Feedback", "提交反馈"),
+                            tr(locale, "Save feedback", "保存反馈"),
                             ControlTone::Primary,
                             ControlSize::Default,
                             palette,

@@ -1,12 +1,56 @@
 use super::*;
 
+fn format_kpi_count(n: u64) -> String {
+    if n >= 1_000_000_000 {
+        format!("{:.2}B", n as f64 / 1_000_000_000.0)
+    } else if n >= 1_000_000 {
+        format!("{:.2}M", n as f64 / 1_000_000.0)
+    } else {
+        let digits = n.to_string();
+        let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+        for (i, ch) in digits.chars().rev().enumerate() {
+            if i > 0 && i % 3 == 0 {
+                out.push(',');
+            }
+            out.push(ch);
+        }
+        out.chars().rev().collect()
+    }
+}
+
+fn request_status_label(
+    status: qioqio_contract::api::RequestStatus,
+    locale: Locale,
+) -> &'static str {
+    use qioqio_contract::api::RequestStatus;
+    match status {
+        RequestStatus::Ok => tr(locale, "OK", "正常"),
+        RequestStatus::Error => tr(locale, "Error", "错误"),
+        RequestStatus::Streaming => tr(locale, "Streaming", "流式传输"),
+        RequestStatus::Tunnel => tr(locale, "Tunnel", "隧道"),
+    }
+}
+
+fn request_strategy_label(
+    strategy: qioqio_contract::api::RequestStrategy,
+    locale: Locale,
+) -> &'static str {
+    use qioqio_contract::api::RequestStrategy;
+    match strategy {
+        RequestStrategy::Route => tr(locale, "Routed", "网关路由"),
+        RequestStrategy::Keep => tr(locale, "Direct", "保持原路由"),
+        RequestStrategy::Passthrough => tr(locale, "Passthrough", "透传"),
+        RequestStrategy::Bypass => tr(locale, "Bypass", "直连绕过"),
+    }
+}
+
 /// Primary `Resources` surface (Providers & Accounts / Models & Routing / Usage & Traffic).
 /// Anti-AI UI: flat Master-Detail layout, hairline dividers, plain-text statuses, zero row-level Remove buttons.
 pub fn render_resources_view(
     app_state: &Entity<AppState>,
     inputs: WorkspaceViewInputs<'_>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -33,6 +77,18 @@ pub fn render_resources_view(
         .as_deref()
         .and_then(|id| live_requests.iter().find(|r| r.id == id))
         .cloned();
+    let has_right_inspector = (active_tab == ResourcesTab::Providers && selected_provider.is_some())
+        || (active_tab == ResourcesTab::Usage && selected_request.is_some());
+    let (compact_pad_x, inspector_w, _) =
+        responsive_master_detail_metrics(window, store.sidebar_open);
+    let vp_w = f32::from(window.viewport_size().width);
+    let main_pad_x = if vp_w < 1050.0 {
+        compact_pad_x
+    } else if has_right_inspector {
+        px(28.0)
+    } else {
+        px(40.0)
+    };
 
     let st_nav = app_state.clone();
     let st_dry_run = app_state.clone();
@@ -62,7 +118,7 @@ pub fn render_resources_view(
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .px_10()
+                .px(main_pad_x)
                 .py_8()
                 .overflow_y_scrollbar()
                 .id("resources-main-scroll")
@@ -155,11 +211,16 @@ pub fn render_resources_view(
                                             )
                                             .child(
                                                 h_flex()
+                                                    .w_full()
+                                                    .min_w_0()
+                                                    .flex_wrap()
                                                     .gap_2()
                                                     .items_center()
                                                     .child(
                                                         div()
-                                                            .w(px(280.0))
+                                                            .flex_1()
+                                                            .min_w(px(140.0))
+                                                            .max_w(px(280.0))
                                                             .child(with_input_edit_context_menu(
                                                                 Input::new(&dry_in)
                                                                     .small()
@@ -342,6 +403,7 @@ pub fn render_resources_view(
                                                             format!("res-rule-{}", rule.id).into(),
                                                         ))
                                                         .checked(enabled)
+                                                        .disabled(is_default)
                                                         .on_change(move |v, _, cx| {
                                                             if is_default {
                                                                 return;
@@ -423,6 +485,8 @@ pub fn render_resources_view(
                                     )
                                     // Canonical Model Catalog (from GET /api/models/catalog)
                                     .when(!live_catalog.is_empty(), |col| {
+                                        let catalog_total = live_catalog.len();
+                                        let catalog_overflow = catalog_total.saturating_sub(20);
                                         col.child(
                                             v_flex()
                                                 .pt_2()
@@ -435,12 +499,10 @@ pub fn render_resources_view(
                                                         .text_color(palette.text_primary)
                                                         .child(match locale {
                                                             Locale::ZhCn => format!(
-                                                                "网关模型目录 ({})",
-                                                                live_catalog.len()
+                                                                "网关模型目录 ({catalog_total})"
                                                             ),
                                                             Locale::EnUs => format!(
-                                                                "Gateway Model Catalog ({})",
-                                                                live_catalog.len()
+                                                                "Gateway Model Catalog ({catalog_total})"
                                                             ),
                                                         }),
                                                 )
@@ -484,7 +546,25 @@ pub fn render_resources_view(
                                                                 .text_color(palette.text_muted)
                                                                 .child(format!("{provs} · {ctx}")),
                                                         )
-                                                })),
+                                                }))
+                                                .when(catalog_overflow > 0, |list| {
+                                                    list.child(
+                                                        div()
+                                                            .py_2()
+                                                            .border_t_1()
+                                                            .border_color(palette.border_subtle)
+                                                            .text_size(palette.fonts.micro)
+                                                            .text_color(palette.text_muted)
+                                                            .child(match locale {
+                                                                Locale::ZhCn => {
+                                                                    format!("另有 {catalog_overflow} 个模型未展开")
+                                                                }
+                                                                Locale::EnUs => {
+                                                                    format!("+{catalog_overflow} more models")
+                                                                }
+                                                            }),
+                                                    )
+                                                }),
                                         )
                                     })
                                     .into_any_element()
@@ -493,10 +573,10 @@ pub fn render_resources_view(
                                 let usage_loaded = live_usage.is_some();
                                 let (reqs_s, tin_s, tout_s, errs_s) = match &live_usage {
                                     Some(r) => (
-                                        r.buckets.iter().map(|b| b.requests).sum::<u64>().to_string(),
-                                        r.buckets.iter().map(|b| b.tokens_in).sum::<u64>().to_string(),
-                                        r.buckets.iter().map(|b| b.tokens_out).sum::<u64>().to_string(),
-                                        r.buckets.iter().map(|b| b.errors).sum::<u64>().to_string(),
+                                        format_kpi_count(r.buckets.iter().map(|b| b.requests).sum()),
+                                        format_kpi_count(r.buckets.iter().map(|b| b.tokens_in).sum()),
+                                        format_kpi_count(r.buckets.iter().map(|b| b.tokens_out).sum()),
+                                        format_kpi_count(r.buckets.iter().map(|b| b.errors).sum()),
                                     ),
                                     None => ("—".into(), "—".into(), "—".into(), "—".into()),
                                 };
@@ -535,7 +615,7 @@ pub fn render_resources_view(
                                     std::collections::BTreeMap::new();
                                 for req in &live_requests {
                                     let p = if req.provider.trim().is_empty() {
-                                        "direct".to_owned()
+                                        tr(locale, "Direct", "直连").to_owned()
                                     } else {
                                         req.provider.clone()
                                     };
@@ -711,13 +791,13 @@ pub fn render_resources_view(
                                                     .actual_model
                                                     .as_deref()
                                                     .or(req.original_model.as_deref())
-                                                    .unwrap_or("unknown");
+                                                    .unwrap_or(tr(locale, "Unknown", "未知"));
                                                 let prov = if req.provider.trim().is_empty() {
-                                                    "direct"
+                                                    tr(locale, "Direct", "直连")
                                                 } else {
                                                     req.provider.as_str()
                                                 };
-                                                let status = format!("{:?}", req.status);
+                                                let status = request_status_label(req.status, locale);
                                                 let lat = req
                                                     .latency
                                                     .map(|ms| format!("{:.0} ms", ms))
@@ -753,15 +833,18 @@ pub fn render_resources_view(
                                                     })
                                                     .child(
                                                         div()
+                                                            .min_w_0()
+                                                            .truncate()
                                                             .text_size(palette.fs(13.0))
                                                             .text_color(palette.text_primary)
                                                             .child(format!("{model} · {prov}")),
                                                     )
                                                     .child(
                                                         div()
+                                                            .flex_shrink_0()
                                                             .text_size(palette.fs(12.0))
                                                             .text_color(palette.text_muted)
-                                                            .child(format!("HTTP {status} · {lat}")),
+                                                            .child(format!("{status} · {lat}")),
                                                     )
                                             })),
                                     )
@@ -778,10 +861,12 @@ pub fn render_resources_view(
                 row.child(render_provider_inspector(
                     app_state,
                     prov,
+                    &inputs,
                     &key_in,
                     key_has_input,
                     gw_disconnected,
                     test_res,
+                    inspector_w,
                     locale,
                     palette,
                 ))
@@ -793,9 +878,11 @@ pub fn render_resources_view(
                 let st_close = app_state.clone();
                 row.child(
                     v_flex()
-                        .w(px(340.0))
+                        .w(inspector_w)
                         .h_full()
+                        .min_h_0()
                         .flex_shrink_0()
+                        .overflow_hidden()
                         .bg(palette.bg_sidebar)
                         .border_l_1()
                         .border_color(palette.border_subtle)
@@ -831,8 +918,12 @@ pub fn render_resources_view(
                         )
                         .child(
                             v_flex()
+                                .flex_1()
+                                .min_h_0()
                                 .p_4()
                                 .gap_3()
+                                .overflow_y_scrollbar()
+                                .id("res-req-insp-scroll")
                                 .child(detail_kv(
                                     tr(locale, "Request ID", "请求 ID"),
                                     &req.id,
@@ -843,13 +934,13 @@ pub fn render_resources_view(
                                     req.actual_model
                                         .as_deref()
                                         .or(req.original_model.as_deref())
-                                        .unwrap_or(tr(locale, "unknown", "未知")),
+                                        .unwrap_or(tr(locale, "Unknown", "未知")),
                                     palette,
                                 ))
                                 .child(detail_kv(
                                     tr(locale, "Provider", "供应商"),
                                     if req.provider.trim().is_empty() {
-                                        tr(locale, "direct", "直连")
+                                        tr(locale, "Direct", "直连")
                                     } else {
                                         req.provider.as_str()
                                     },
@@ -857,12 +948,12 @@ pub fn render_resources_view(
                                 ))
                                 .child(detail_kv(
                                     tr(locale, "Strategy", "路由策略"),
-                                    &format!("{:?}", req.strategy),
+                                    request_strategy_label(req.strategy, locale),
                                     palette,
                                 ))
                                 .child(detail_kv(
                                     tr(locale, "Status", "状态"),
-                                    &format!("{:?}", req.status),
+                                    request_status_label(req.status, locale),
                                     palette,
                                 ))
                                 .child(detail_kv(

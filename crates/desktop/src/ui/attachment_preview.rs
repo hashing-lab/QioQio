@@ -7,7 +7,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, Entity, FocusHandle, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledImage as _, Window,
-    div, img, px, rgba,
+    div, img, px,
 };
 
 use crate::i18n::{Locale, tr};
@@ -17,7 +17,10 @@ use crate::ui::composer::attachments::{
     AttachmentPreviewData, attachment_icon_for_path, format_file_size,
     load_attachment_preview_data,
 };
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, floating_bubble_shadow, icon_button, inline_label,
+    style_dialog_panel,
+};
 use crate::ui::document_preview::DocumentPreview;
 use crate::ui::motion;
 
@@ -76,6 +79,7 @@ pub fn render_attachment_preview_modal(
         return render_pure_image_lightbox(
             app_state,
             &target.chip.label,
+            target.removable_composer_chip_id.clone(),
             restore_focus,
             path,
             &ext,
@@ -88,9 +92,20 @@ pub fn render_attachment_preview_modal(
         .into_any_element();
     }
 
-    let max_card_height = (window.viewport_size().height - px(48.0)).clamp(px(0.0), px(620.0));
-    render_file_preview_modal(app_state, target, data, palette, locale, restore_focus, max_card_height)
-        .into_any_element()
+    let vp = window.viewport_size();
+    let max_card_width = (vp.width - px(48.0)).clamp(px(320.0), px(760.0));
+    let max_card_height = (vp.height - px(48.0)).clamp(px(280.0), px(620.0));
+    render_file_preview_modal(
+        app_state,
+        target,
+        data,
+        palette,
+        locale,
+        restore_focus,
+        max_card_width,
+        max_card_height,
+    )
+    .into_any_element()
 }
 
 fn dismiss_preview(
@@ -112,6 +127,7 @@ fn dismiss_preview(
 fn render_pure_image_lightbox(
     app_state: &Entity<AppState>,
     label: &str,
+    removable_chip_id: Option<String>,
     restore_focus: Option<FocusHandle>,
     path: std::path::PathBuf,
     ext: &str,
@@ -141,11 +157,19 @@ fn render_pure_image_lightbox(
 
     let st_bg = app_state.clone();
     let st_close = app_state.clone();
+    let st_remove = app_state.clone();
     let bg_focus = restore_focus.clone();
+    let remove_focus = restore_focus.clone();
     let fb_bg = palette.bg_surface_elevated;
     let fb_fg = palette.text_muted;
     let fb_sz = palette.icon(32.0);
     let fb_label = tr(locale, "Unable to render image", "无法渲染该图片");
+    let ctrl_bg = palette.bg_surface.opacity(if palette.is_dark { 0.88 } else { 0.92 });
+    let ctrl_hover_bg = palette.bg_surface_elevated;
+    let ctrl_border = palette.border;
+    let ctrl_fg = palette.text_primary;
+    let remove_tip = tr(locale, "Remove", "移除");
+    let close_tip = tr(locale, "Close", "关闭");
 
     div()
         .id("att-preview-backdrop")
@@ -158,33 +182,74 @@ fn render_pure_image_lightbox(
         .on_click(move |_, window, cx| {
             dismiss_preview(&st_bg, bg_focus.as_ref(), window, cx);
         })
-        // Floating minimal close button in top-right corner
+        // Floating minimal top-right actions (quiet Remove when composer-attached + Close)
         .child(
-            div()
-                .id("att-preview-close")
+            h_flex()
                 .absolute()
                 .top_5()
                 .right_5()
-                .size(px(36.0))
-                .rounded_full()
-                .bg(rgba(0x181a20cc))
-                .border_1()
-                .border_color(rgba(0xffffff33))
-                .hover(|s| s.bg(rgba(0x181a20f2)))
-                .flex()
                 .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_click(move |_, window, cx| {
-                    dismiss_preview(&st_close, restore_focus.as_ref(), window, cx);
-                    cx.stop_propagation();
+                .gap_2()
+                .when_some(removable_chip_id, |row, rm_id| {
+                    row.child(
+                        div()
+                            .id("att-lightbox-remove")
+                            .size(px(36.0))
+                            .rounded_full()
+                            .bg(ctrl_bg)
+                            .border_1()
+                            .border_color(ctrl_border)
+                            .hover(move |s| s.bg(ctrl_hover_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(remove_tip).build(window, cx))
+                            .on_click(move |_, window, cx| {
+                                let id = rm_id.clone();
+                                st_remove.update(cx, |s, cx| {
+                                    s.store.remove_composer_chip(&id);
+                                    s.store.close_attachment_preview();
+                                    cx.notify();
+                                });
+                                if let Some(ref focus) = remove_focus {
+                                    focus.focus(window, cx);
+                                }
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Icon::new(LucideIcon::Trash)
+                                    .size(palette.icon(15.0))
+                                    .text_color(ctrl_fg),
+                            )
+                            .test_support(),
+                    )
                 })
                 .child(
-                    Icon::new(LucideIcon::X)
-                        .size(px(16.0))
-                        .text_color(rgba(0xffffffff)),
-                )
-                .test_support(),
+                    div()
+                        .id("att-preview-close")
+                        .size(px(36.0))
+                        .rounded_full()
+                        .bg(ctrl_bg)
+                        .border_1()
+                        .border_color(ctrl_border)
+                        .hover(move |s| s.bg(ctrl_hover_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| Tooltip::new(close_tip).build(window, cx))
+                        .on_click(move |_, window, cx| {
+                            dismiss_preview(&st_close, restore_focus.as_ref(), window, cx);
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            Icon::new(LucideIcon::X)
+                                .size(palette.icon(16.0))
+                                .text_color(ctrl_fg),
+                        )
+                        .test_support(),
+                ),
         )
         // Pure enlarged image — hover reveals all file attributes (name, dimensions, size, path)
         .child(motion::animate_modal_card(
@@ -194,7 +259,7 @@ fn render_pure_image_lightbox(
                 .h(px(disp_h))
                 .overflow_hidden()
                 .rounded_xl()
-                .shadow_lg()
+                .shadow(floating_bubble_shadow(palette))
                 .on_click(|_, _, cx| {
                     cx.stop_propagation();
                 })
@@ -236,6 +301,7 @@ fn render_pure_image_lightbox(
         ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_file_preview_modal(
     app_state: &Entity<AppState>,
     target: &AttachmentPreviewTarget,
@@ -243,6 +309,7 @@ fn render_file_preview_modal(
     palette: &DesktopPalette,
     locale: Locale,
     restore_focus: Option<FocusHandle>,
+    max_card_width: gpui_kit::Pixels,
     max_card_height: gpui_kit::Pixels,
 ) -> impl IntoElement {
     let (resolved_path_opt, meta_badge, copy_text_opt, display_path) = match &data {
@@ -318,17 +385,23 @@ fn render_file_preview_modal(
     let st_bg = app_state.clone();
     let st_close = app_state.clone();
     let bg_focus = restore_focus.clone();
+    let remove_focus = restore_focus.clone();
     let st_remove = app_state.clone();
     let removable_id = target.removable_composer_chip_id.clone();
     let copy_path_val = display_path.clone();
+    let fixed_modal_height = match &data {
+        AttachmentPreviewData::Text { .. } => Some(px(560.0).min(max_card_height)),
+        AttachmentPreviewData::Directory { .. } => Some(px(480.0).min(max_card_height)),
+        _ => None,
+    };
 
     let body: AnyElement = match data {
         AttachmentPreviewData::Text { path, ext, content, truncated, .. } => v_flex()
             .id("att-preview-code")
+            .flex_1()
             .min_h_0()
             .w_full()
             .min_w_0()
-            .h(px(440.0))
             .child(DocumentPreview {
                 dock: None,
                 dock_mode: None,
@@ -343,9 +416,9 @@ fn render_file_preview_modal(
             ..
         } => v_flex()
             .id("att-preview-dir")
+            .flex_1()
             .min_h_0()
             .w_full()
-            .h(px(360.0))
             .bg(palette.bg_surface)
             .child(
                 v_flex()
@@ -378,11 +451,10 @@ fn render_file_preview_modal(
                                 }),
                             )
                             .child(
-                                div()
-                                    .text_size(palette.fonts.sm)
-                                    .text_color(palette.text_primary)
+                                inline_label(name, palette.fonts.sm, palette)
+                                    .min_w_0()
                                     .truncate()
-                                    .child(name),
+                                    .text_color(palette.text_primary),
                             )
                     }))
                     .when(total_count > 50, |this| {
@@ -404,8 +476,10 @@ fn render_file_preview_modal(
             ext, size_bytes, ..
         } => v_flex()
             .id("att-preview-binary")
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .h(px(260.0))
+            .min_h(px(180.0))
             .p_6()
             .bg(palette.bg_surface)
             .items_center()
@@ -432,7 +506,7 @@ fn render_file_preview_modal(
                     .text_color(palette.text_primary)
                     .child(tr(
                         locale,
-                        "Binary file — inline text preview unavailable",
+                        "Binary file · inline text preview unavailable",
                         "二进制文件，暂不支持内联文本预览",
                     )),
             )
@@ -454,8 +528,10 @@ fn render_file_preview_modal(
             .into_any_element(),
         AttachmentPreviewData::Missing { .. } => v_flex()
             .id("att-preview-missing")
+            .flex_1()
+            .min_h_0()
             .w_full()
-            .h(px(220.0))
+            .min_h(px(160.0))
             .p_6()
             .bg(palette.bg_surface)
             .items_center()
@@ -494,20 +570,19 @@ fn render_file_preview_modal(
             dismiss_preview(&st_bg, bg_focus.as_ref(), window, cx);
         })
         .child(motion::animate_modal_card(
-            v_flex()
-                .id("att-preview-modal")
-                .w(px(760.0))
-                .max_w_full()
-                .max_h(max_card_height)
-                .rounded_2xl()
-                .bg(palette.bg_surface_elevated)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .overflow_hidden()
-                .on_click(|_, _, cx| {
-                    cx.stop_propagation();
-                })
+            style_dialog_panel(
+                v_flex()
+                    .id("att-preview-modal")
+                    .w(max_card_width)
+                    .max_w_full()
+                    .when_some(fixed_modal_height, gpui_kit::Styled::h)
+                    .max_h(max_card_height)
+                    .overflow_hidden(),
+                palette,
+            )
+            .on_click(|_, _, cx| {
+                cx.stop_propagation();
+            })
                 .child(
                     h_flex()
                         .flex_shrink_0()
@@ -593,17 +668,21 @@ fn render_file_preview_modal(
                                         action_button(
                                             "att-preview-remove",
                                             tr(locale, "Remove", "移除"),
-                                            ControlTone::Danger,
+                                            ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,
                                         )
                                         .icon(Icon::new(LucideIcon::Trash))
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
                                             let id = rm_id.clone();
                                             st_remove.update(cx, |s, cx| {
                                                 s.store.remove_composer_chip(&id);
+                                                s.store.close_attachment_preview();
                                                 cx.notify();
                                             });
+                                            if let Some(ref focus) = remove_focus {
+                                                focus.focus(window, cx);
+                                            }
                                         }),
                                     )
                                 })

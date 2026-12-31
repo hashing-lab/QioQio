@@ -1,5 +1,5 @@
 //! 摘要面板「实时视图」(`Live Views`) 分区：与右侧浏览器标签生命周期解耦，支持单会话多个观测地址、
-//! 在线状态指示、一键打开/收起、内联快捷添加与移除。
+//! 在线状态指示、快速打开/收起、内联快捷添加与移除。
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -77,7 +77,7 @@ pub(super) fn render_live_views_section(
     let add_btn = h_flex()
         .id("summary-live-view-add")
         .cursor_pointer()
-        .size(px(20.0))
+        .size(palette.controls.compact_h)
         .rounded_sm()
         .items_center()
         .justify_center()
@@ -113,7 +113,7 @@ pub(super) fn render_live_views_section(
             SummarySectionKind::LiveViews,
             collapsed,
             LucideIcon::Globe,
-            tr(locale, "Live Views", "实时视图"),
+            tr(locale, "Live views", "实时视图"),
             count_badge,
             Some(add_btn),
             app_state,
@@ -149,7 +149,7 @@ pub(super) fn render_live_views_section(
             } else {
                 tr(locale, "Click to open in right-dock Web panel", "点击在右侧网页视图中打开")
             };
-            let rm_tip = tr(locale, "Remove from Live Views", "从实时视图移除");
+            let rm_tip = tr(locale, "Remove from live views", "从实时视图移除");
             let action_label = if row.is_viewing {
                 tr(locale, "Viewing", "查看中")
             } else {
@@ -270,7 +270,7 @@ pub(super) fn render_live_views_section(
                                         format!("sum-live-view-remove-{}", row.id).into(),
                                     ))
                                     .cursor_pointer()
-                                    .size(px(18.0))
+                                    .size(palette.controls.compact_h)
                                     .rounded_sm()
                                     .items_center()
                                     .justify_center()

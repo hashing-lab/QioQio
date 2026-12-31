@@ -200,19 +200,39 @@ fn handle_activation_command(raw: &str, cx: &mut App) {
             if s.store.http_client.gateway_config().is_some() {
                 s.refresh_gateway_integrations(cx);
             }
+            let locale = s.store.active_locale();
             s.store.push_toast(
                 ToastLevel::Info,
-                "Extension pairing link received",
-                Some(format!("Pair ID: {}", link.pair_id)),
+                crate::i18n::tr(
+                    locale,
+                    "Extension pairing link received",
+                    "已收到浏览器扩展配对链接",
+                ),
+                Some(match locale {
+                    crate::i18n::Locale::EnUs => format!("Pair ID: {}", link.pair_id),
+                    crate::i18n::Locale::ZhCn => format!("配对 ID：{}", link.pair_id),
+                }),
             );
             cx.notify();
         });
     } else {
         app_state.update(cx, |s, cx| {
+            let locale = s.store.active_locale();
             s.store.push_toast(
                 ToastLevel::Warning,
-                "Ignored unrecognized QioQio link",
-                Some("Expected qioqio://extension/login?pairId=<id>".to_string()),
+                crate::i18n::tr(
+                    locale,
+                    "Unrecognized QioQio link ignored",
+                    "已忽略无法识别的 QioQio 链接",
+                ),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Expected format: qioqio://extension/login?pairId=<id>",
+                        "支持格式：qioqio://extension/login?pairId=<id>",
+                    )
+                    .to_owned(),
+                ),
             );
             cx.notify();
         });

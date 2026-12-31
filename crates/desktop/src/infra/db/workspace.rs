@@ -436,9 +436,8 @@ impl DesktopDb {
         Ok(())
     }
 
-    pub fn upsert_thread(&self, thread: &Thread) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute(
+    fn upsert_thread_on_conn(conn: &rusqlite::Connection, thread: &Thread) -> Result<()> {
+        let mut stmt = conn.prepare(
             "INSERT INTO threads (
                 id, project_id, title, pinned, status_json, work_mode_json,
                 workspace_strategy_json, model_id, reasoning_effort_json,
@@ -479,41 +478,67 @@ impl DesktopDb {
                 room_config_json = excluded.room_config_json,
                 synced_event_head_id = excluded.synced_event_head_id,
                 resume_pending = excluded.resume_pending",
-            params![
-                thread.id,
-                thread.project_id,
-                thread.title,
-                i32::from(thread.pinned),
-                serde_json::to_string(&thread.status)?,
-                serde_json::to_string(&thread.work_mode)?,
-                serde_json::to_string(&thread.workspace_strategy)?,
-                thread.model_id,
-                serde_json::to_string(&thread.reasoning_effort)?,
-                thread.context_used_tokens as i64,
-                thread.context_limit_tokens as i64,
-                thread.diff_added as i64,
-                thread.diff_removed as i64,
-                thread.updated_at,
-                i32::from(thread.unread),
-                serde_json::to_string(&thread.agent_backend)?,
-                thread.last_activity_ms,
-                thread.pinned_at_ms,
-                thread.last_input_tokens.map(|v| v as i64),
-                thread.last_turn_input_tokens.map(|v| v as i64),
-                thread.active_context_tokens_est.map(|v| v as i64),
-                thread.pending_compaction_request_id,
-                if thread.created_at_ms > 0 { thread.created_at_ms } else { thread.last_activity_ms },
-                i32::from(thread.archived),
-                thread.archived_at_ms,
-                serde_json::to_string(&thread.module_overrides)?,
-                serde_json::to_string(&thread.module_option_overrides)?,
-                thread.scenario_id,
-                encode_room_config(thread.room_config.as_ref())?,
-                thread.title_source.as_db_str(),
-                thread.synced_event_head_id,
-                i32::from(thread.resume_pending),
-            ],
         )?;
+        stmt.execute(params![
+            thread.id,
+            thread.project_id,
+            thread.title,
+            i32::from(thread.pinned),
+            serde_json::to_string(&thread.status)?,
+            serde_json::to_string(&thread.work_mode)?,
+            serde_json::to_string(&thread.workspace_strategy)?,
+            thread.model_id,
+            serde_json::to_string(&thread.reasoning_effort)?,
+            thread.context_used_tokens as i64,
+            thread.context_limit_tokens as i64,
+            thread.diff_added as i64,
+            thread.diff_removed as i64,
+            thread.updated_at,
+            i32::from(thread.unread),
+            serde_json::to_string(&thread.agent_backend)?,
+            thread.last_activity_ms,
+            thread.pinned_at_ms,
+            thread.last_input_tokens.map(|v| v as i64),
+            thread.last_turn_input_tokens.map(|v| v as i64),
+            thread.active_context_tokens_est.map(|v| v as i64),
+            thread.pending_compaction_request_id,
+            if thread.created_at_ms > 0 { thread.created_at_ms } else { thread.last_activity_ms },
+            i32::from(thread.archived),
+            thread.archived_at_ms,
+            serde_json::to_string(&thread.module_overrides)?,
+            serde_json::to_string(&thread.module_option_overrides)?,
+            thread.scenario_id,
+            encode_room_config(thread.room_config.as_ref())?,
+            thread.title_source.as_db_str(),
+            thread.synced_event_head_id,
+            i32::from(thread.resume_pending),
+        ])?;
+        Ok(())
+    }
+
+    fn upsert_timeline_rows_on_tx<'a>(
+        tx: &rusqlite::Transaction<'_>,
+        thread_id: &str,
+        updates: impl IntoIterator<Item = (usize, &'a TimelineItem)>,
+    ) -> Result<()> {
+        let mut stmt = tx.prepare(
+            "INSERT OR REPLACE INTO timeline_items (id, thread_id, position, payload_json)
+             VALUES (?1, ?2, ?3, ?4)",
+        )?;
+        for (pos, item) in updates {
+            stmt.execute(params![
+                format!("{thread_id}::{}", item.id()),
+                thread_id,
+                pos as i64,
+                serde_json::to_string(item)?,
+            ])?;
+        }
+        Ok(())
+    }
+
+    pub fn upsert_thread(&self, thread: &Thread) -> Result<()> {
+        let conn = self.lock_conn()?;
+        Self::upsert_thread_on_conn(&conn, thread)?;
         Self::record_audit(&conn, "UPSERT_THREAD", &thread.id);
         Ok(())
     }
@@ -538,18 +563,74 @@ impl DesktopDb {
             "DELETE FROM timeline_items WHERE thread_id = ?1",
             params![thread_id],
         )?;
-        for (pos, item) in items.iter().enumerate() {
-            tx.execute(
-                "INSERT OR REPLACE INTO timeline_items (id, thread_id, position, payload_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    format!("{thread_id}::{}", item.id()),
-                    thread_id,
-                    pos as i64,
-                    serde_json::to_string(item)?,
-                ],
+        Self::upsert_timeline_rows_on_tx(&tx, thread_id, items.iter().enumerate())?;
+        tx.commit()?;
+        Self::record_audit(&conn, "SYNC_TIMELINE", thread_id);
+        Ok(())
+    }
+
+    fn sync_timeline_rows_incremental_on_tx(
+        tx: &rusqlite::Transaction<'_>,
+        thread_id: &str,
+        items: &[TimelineItem],
+        dirty_indices: &[usize],
+    ) -> Result<()> {
+        let existing_ids: Vec<(String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, position FROM timeline_items WHERE thread_id = ?1 ORDER BY position ASC",
             )?;
+            let rows = stmt.query_map(params![thread_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let prefix_matches = existing_ids.len() <= items.len()
+            && existing_ids.iter().enumerate().all(|(pos, (db_id, db_pos))| {
+                let item_id = items[pos].id();
+                *db_pos == pos as i64
+                    && db_id.len() == thread_id.len() + 2 + item_id.len()
+                    && db_id.starts_with(thread_id)
+                    && db_id.as_bytes().get(thread_id.len()..thread_id.len() + 2) == Some(b"::")
+                    && db_id.ends_with(item_id)
+            });
+
+        if prefix_matches {
+            let mut indices: Vec<usize> = dirty_indices
+                .iter()
+                .copied()
+                .filter(|&idx| idx < items.len())
+                .collect();
+            indices.extend(existing_ids.len()..items.len());
+            indices.sort_unstable();
+            indices.dedup();
+            if !indices.is_empty() {
+                Self::upsert_timeline_rows_on_tx(
+                    tx,
+                    thread_id,
+                    indices.into_iter().map(|pos| (pos, &items[pos])),
+                )?;
+            }
+            return Ok(());
         }
+
+        tx.execute(
+            "DELETE FROM timeline_items WHERE thread_id = ?1",
+            params![thread_id],
+        )?;
+        Self::upsert_timeline_rows_on_tx(tx, thread_id, items.iter().enumerate())
+    }
+
+    /// Incrementally syncs only the mutated or newly appended timeline rows inside a single
+    /// SQLite transaction when the existing persisted prefix matches `items`, falling back
+    /// atomically to a full replacement if rows were removed, reordered, or not yet seeded.
+    pub fn sync_thread_timeline_dirty(
+        &self,
+        thread_id: &str,
+        items: &[TimelineItem],
+        dirty_indices: &[usize],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        Self::sync_timeline_rows_incremental_on_tx(&tx, thread_id, items, dirty_indices)?;
         tx.commit()?;
         Self::record_audit(&conn, "SYNC_TIMELINE", thread_id);
         Ok(())
@@ -561,98 +642,30 @@ impl DesktopDb {
     pub fn commit_thread_and_timeline(&self, thread: &Thread, items: &[TimelineItem]) -> Result<()> {
         let mut conn = self.lock_conn()?;
         let tx = conn.transaction()?;
-        tx.execute(
-            "INSERT INTO threads (
-                id, project_id, title, pinned, status_json, work_mode_json,
-                workspace_strategy_json, model_id, reasoning_effort_json,
-                context_used_tokens, context_limit_tokens, diff_added, diff_removed,
-                updated_at, unread, sort_order, agent_backend_json, last_activity_ms, pinned_at_ms,
-                last_input_tokens, last_turn_input_tokens, active_context_tokens_est,
-                pending_compaction_request_id, created_at_ms, archived, archived_at_ms,
-                module_overrides_json, module_option_overrides_json, scenario_id, room_config_json, title_source, synced_event_head_id, resume_pending
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, 0, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)
-             ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                title_source = excluded.title_source,
-                pinned = excluded.pinned,
-                status_json = excluded.status_json,
-                work_mode_json = excluded.work_mode_json,
-                workspace_strategy_json = excluded.workspace_strategy_json,
-                model_id = excluded.model_id,
-                reasoning_effort_json = excluded.reasoning_effort_json,
-                context_used_tokens = excluded.context_used_tokens,
-                context_limit_tokens = excluded.context_limit_tokens,
-                diff_added = excluded.diff_added,
-                diff_removed = excluded.diff_removed,
-                updated_at = excluded.updated_at,
-                unread = excluded.unread,
-                agent_backend_json = excluded.agent_backend_json,
-                last_activity_ms = excluded.last_activity_ms,
-                pinned_at_ms = excluded.pinned_at_ms,
-                last_input_tokens = excluded.last_input_tokens,
-                last_turn_input_tokens = excluded.last_turn_input_tokens,
-                active_context_tokens_est = excluded.active_context_tokens_est,
-                pending_compaction_request_id = excluded.pending_compaction_request_id,
-                created_at_ms = CASE WHEN threads.created_at_ms > 0 THEN threads.created_at_ms ELSE excluded.created_at_ms END,
-                archived = excluded.archived,
-                archived_at_ms = excluded.archived_at_ms,
-                module_overrides_json = excluded.module_overrides_json,
-                module_option_overrides_json = excluded.module_option_overrides_json,
-                scenario_id = excluded.scenario_id,
-                room_config_json = excluded.room_config_json,
-                synced_event_head_id = excluded.synced_event_head_id,
-                resume_pending = excluded.resume_pending",
-            params![
-                thread.id,
-                thread.project_id,
-                thread.title,
-                i32::from(thread.pinned),
-                serde_json::to_string(&thread.status)?,
-                serde_json::to_string(&thread.work_mode)?,
-                serde_json::to_string(&thread.workspace_strategy)?,
-                thread.model_id,
-                serde_json::to_string(&thread.reasoning_effort)?,
-                thread.context_used_tokens as i64,
-                thread.context_limit_tokens as i64,
-                thread.diff_added as i64,
-                thread.diff_removed as i64,
-                thread.updated_at,
-                i32::from(thread.unread),
-                serde_json::to_string(&thread.agent_backend)?,
-                thread.last_activity_ms,
-                thread.pinned_at_ms,
-                thread.last_input_tokens.map(|v| v as i64),
-                thread.last_turn_input_tokens.map(|v| v as i64),
-                thread.active_context_tokens_est.map(|v| v as i64),
-                thread.pending_compaction_request_id,
-                if thread.created_at_ms > 0 { thread.created_at_ms } else { thread.last_activity_ms },
-                i32::from(thread.archived),
-                thread.archived_at_ms,
-                serde_json::to_string(&thread.module_overrides)?,
-                serde_json::to_string(&thread.module_option_overrides)?,
-                thread.scenario_id,
-                encode_room_config(thread.room_config.as_ref())?,
-                thread.title_source.as_db_str(),
-                thread.synced_event_head_id,
-                i32::from(thread.resume_pending),
-            ],
-        )?;
+        Self::upsert_thread_on_conn(&tx, thread)?;
         tx.execute(
             "DELETE FROM timeline_items WHERE thread_id = ?1",
             params![thread.id],
         )?;
-        for (pos, item) in items.iter().enumerate() {
-            tx.execute(
-                "INSERT OR REPLACE INTO timeline_items (id, thread_id, position, payload_json)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    format!("{}::{}", thread.id, item.id()),
-                    thread.id,
-                    pos as i64,
-                    serde_json::to_string(item)?,
-                ],
-            )?;
-        }
+        Self::upsert_timeline_rows_on_tx(&tx, &thread.id, items.iter().enumerate())?;
+        tx.commit()?;
+        Self::record_audit(&conn, "COMMIT_THREAD_TIMELINE", &thread.id);
+        Ok(())
+    }
+
+    /// Atomically persists a thread metadata update alongside only the newly appended or mutated
+    /// timeline rows inside one SQLite transaction when the existing prefix matches, falling back
+    /// cleanly to a full timeline rewrite whenever rows were removed, compacted, or reordered.
+    pub fn commit_thread_and_sync_timeline_dirty(
+        &self,
+        thread: &Thread,
+        items: &[TimelineItem],
+        dirty_indices: &[usize],
+    ) -> Result<()> {
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        Self::upsert_thread_on_conn(&tx, thread)?;
+        Self::sync_timeline_rows_incremental_on_tx(&tx, &thread.id, items, dirty_indices)?;
         tx.commit()?;
         Self::record_audit(&conn, "COMMIT_THREAD_TIMELINE", &thread.id);
         Ok(())

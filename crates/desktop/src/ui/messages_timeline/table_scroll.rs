@@ -487,6 +487,7 @@ fn lookup_table_scroll_handle(
 /// - When `copy_locale` is `None`, renders only the horizontal scrollbar rail and collapses it
 ///   to zero height whenever the table fits within the viewport.
 pub(crate) fn render_markdown_table_footer(
+    scope: &str,
     table: &TableData,
     copy_locale: Option<Locale>,
     palette: &DesktopPalette,
@@ -494,17 +495,24 @@ pub(crate) fn render_markdown_table_footer(
     cx: &mut App,
 ) -> AnyElement {
     let resolved = lookup_table_scroll_handle(table, window, cx);
-    let (bar_id, scroll_handle) = match resolved {
-        Some((span_start, handle)) => (
-            ElementId::from(("table-hscroll", span_start)),
-            Some(handle),
-        ),
-        None => (ElementId::Name("table-hscroll-none".into()), None),
+    let (table_scope, scroll_handle) = match resolved {
+        Some((span_start, handle)) => (format!("{scope}-s{span_start}"), Some(handle)),
+        None => {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+
+            let mut hasher = DefaultHasher::new();
+            table.markdown.hash(&mut hasher);
+            (format!("{scope}-h{:x}", hasher.finish()), None)
+        }
     };
+    let footer_id = ElementId::Name(format!("table-footer-{table_scope}").into());
+    let bar_id = ElementId::Name(format!("table-hscroll-{table_scope}").into());
 
     if let Some(locale) = copy_locale {
         let md = table.markdown.clone();
         h_flex()
+            .id(footer_id)
             .w_full()
             .items_center()
             .gap_3()
@@ -522,28 +530,37 @@ pub(crate) fn render_markdown_table_footer(
                     .test_support(),
             )
             .child(
-                div().flex_shrink_0().child(QuietCopyButton::new(
-                    "copy-table-btn",
-                    tr(locale, "Copy table", "复制表格"),
-                    md,
-                    ControlTone::Ghost,
-                    ControlSize::Compact,
-                    palette,
-                )),
+                div().flex_shrink_0().child(
+                    QuietCopyButton::new(
+                        "copy-table-btn",
+                        tr(locale, "Copy table", "复制表格"),
+                        md,
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .with_scope(&table_scope),
+                ),
             )
             .into_any_element()
     } else {
         div()
-            .id("table-hscroll-bar")
+            .id(footer_id)
             .w_full()
             .min_w_0()
-            .child(TableHorizontalScrollbar::new(
-                bar_id,
-                scroll_handle,
-                *palette,
-                true,
-            ))
-            .test_support()
+            .child(
+                div()
+                    .id("table-hscroll-bar")
+                    .w_full()
+                    .min_w_0()
+                    .child(TableHorizontalScrollbar::new(
+                        bar_id,
+                        scroll_handle,
+                        *palette,
+                        true,
+                    ))
+                    .test_support(),
+            )
             .into_any_element()
     }
 }
@@ -624,6 +641,7 @@ mod tests {
                                                 .with(|slot| *slot.borrow_mut() = Some(handle));
                                         }
                                         render_markdown_table_footer(
+                                            "wide-table-md",
                                             table,
                                             Some(Locale::ZhCn),
                                             &pal,

@@ -1,10 +1,81 @@
 //! Local & system speech-to-text settings section mounted inside `Settings -> General`.
 
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use super::super::*;
 use crate::domain::{
     LocalSttModelId, SpeechBackendKind, SpeechDownloadPhase, SpeechLanguage,
 };
 use crate::infra::speech::{installed_model_bytes, is_model_installed, silero_vad_path};
+
+#[derive(Clone)]
+struct SpeechDiskSnapshot {
+    models_root: PathBuf,
+    downloading_key: (bool, u8),
+    manual_gen: u64,
+    expires_at: Instant,
+    has_vad: bool,
+    model_states: Vec<(LocalSttModelId, bool, u64)>,
+}
+
+static SPEECH_DISK_CACHE: OnceLock<Mutex<Option<SpeechDiskSnapshot>>> = OnceLock::new();
+static SPEECH_DISK_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn load_speech_disk_snapshot(
+    models_root: &Path,
+    is_downloading: bool,
+    phase: Option<SpeechDownloadPhase>,
+) -> (bool, Vec<(LocalSttModelId, bool, u64)>) {
+    let phase_code = match phase {
+        None => 0,
+        Some(SpeechDownloadPhase::Downloading) => 1,
+        Some(SpeechDownloadPhase::Extracting) => 2,
+        Some(SpeechDownloadPhase::Ready) => 3,
+        Some(SpeechDownloadPhase::Failed) => 4,
+    };
+    let downloading_key = (is_downloading, phase_code);
+    let manual_gen = SPEECH_DISK_GEN.load(Ordering::Relaxed);
+    let now = Instant::now();
+    let cache = SPEECH_DISK_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(snap) = guard.as_ref()
+        && snap.models_root == models_root
+        && snap.downloading_key == downloading_key
+        && snap.manual_gen == manual_gen
+        && now < snap.expires_at
+    {
+        return (snap.has_vad, snap.model_states.clone());
+    }
+
+    let has_vad = silero_vad_path(models_root).is_some();
+    let model_states: Vec<(LocalSttModelId, bool, u64)> = LocalSttModelId::ALL
+        .into_iter()
+        .map(|m| {
+            let installed = is_model_installed(models_root, m);
+            let bytes = if installed {
+                installed_model_bytes(models_root, m)
+            } else {
+                0
+            };
+            (m, installed, bytes)
+        })
+        .collect();
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(SpeechDiskSnapshot {
+            models_root: models_root.to_path_buf(),
+            downloading_key,
+            manual_gen,
+            expires_at: now + Duration::from_secs(3),
+            has_vad,
+            model_states: model_states.clone(),
+        });
+    }
+    (has_vad, model_states)
+}
 
 pub(super) fn render_speech_settings_section(
     app_state: &Entity<AppState>,
@@ -15,9 +86,14 @@ pub(super) fn render_speech_settings_section(
     let locale = store.active_locale();
     let cfg = store.config.speech.clone();
     let models_root = cfg.models_root_dir();
-    let has_vad = silero_vad_path(&models_root).is_some();
     let download = store.speech_download.clone();
     let is_downloading = store.is_speech_download_active();
+    let (has_vad, model_states) = load_speech_disk_snapshot(
+        &models_root,
+        is_downloading,
+        download.as_ref().map(|d| d.phase),
+    );
+    let system_supported = SpeechBackendKind::supports_system_on_this_platform();
 
     let backend_idx = match cfg.backend {
         SpeechBackendKind::Auto => 0,
@@ -90,23 +166,33 @@ pub(super) fn render_speech_settings_section(
                                 }),
                         ),
                 )
-                .child(segmented_control(
+                .child(segmented_control_with_disabled(
                     "speech-settings-backend-seg",
                     vec![
-                        SegmentedOption {
+                        DisabledSegmentedOption {
                             id: ElementId::Name("speech-settings-backend-auto".into()),
                             label: SpeechBackendKind::Auto.label(locale).into(),
-                            icon: None,
+                            disabled: false,
+                            tooltip: None,
                         },
-                        SegmentedOption {
+                        DisabledSegmentedOption {
                             id: ElementId::Name("speech-settings-backend-local".into()),
                             label: SpeechBackendKind::LocalSherpa.label(locale).into(),
-                            icon: None,
+                            disabled: false,
+                            tooltip: None,
                         },
-                        SegmentedOption {
+                        DisabledSegmentedOption {
                             id: ElementId::Name("speech-settings-backend-system".into()),
                             label: SpeechBackendKind::System.label(locale).into(),
-                            icon: None,
+                            disabled: !system_supported,
+                            tooltip: (!system_supported).then(|| {
+                                tr(
+                                    locale,
+                                    "System dictation is unavailable on Linux; use Auto or Local offline models.",
+                                    "Linux 平台暂不支持系统听写，请使用「自动」或本地离线模型。",
+                                )
+                                .into()
+                            }),
                         },
                     ],
                     backend_idx,
@@ -115,7 +201,8 @@ pub(super) fn render_speech_settings_section(
                     move |idx, _, cx| {
                         let next = match idx {
                             1 => SpeechBackendKind::LocalSherpa,
-                            2 => SpeechBackendKind::System,
+                            2 if system_supported => SpeechBackendKind::System,
+                            2 => return,
                             _ => SpeechBackendKind::Auto,
                         };
                         st_backend.update(cx, |s, cx| {
@@ -302,20 +389,15 @@ pub(super) fn render_speech_settings_section(
         );
     }
 
-    for (idx, model) in LocalSttModelId::ALL.into_iter().enumerate() {
-        let installed = is_model_installed(&models_root, model);
+    let total_models = model_states.len();
+    for (idx, (model, installed, bytes)) in model_states.into_iter().enumerate() {
         let selected = cfg.model == model;
-        let bytes = if installed {
-            installed_model_bytes(&models_root, model)
-        } else {
-            0
-        };
         let size_badge = if installed && bytes > 0 {
             format!("{:.0} MB", bytes as f64 / (1024.0 * 1024.0))
         } else {
             model.approx_size_label().to_owned()
         };
-        let is_last = idx + 1 == LocalSttModelId::ALL.len();
+        let is_last = idx + 1 == total_models;
         let st_use = app_state.clone();
         let st_dl = app_state.clone();
         let st_del = app_state.clone();
@@ -438,6 +520,7 @@ pub(super) fn render_speech_settings_section(
                                 "删除已下载的模型文件",
                             ))
                             .on_click(move |_, _, cx| {
+                                SPEECH_DISK_GEN.fetch_add(1, Ordering::Relaxed);
                                 st_del.update(cx, |s, cx| {
                                     s.store.delete_speech_model(model);
                                     cx.notify();

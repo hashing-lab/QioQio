@@ -80,7 +80,7 @@ pub fn render_settings_view(
             return render_settings_mcp_tab(app_state, inputs.mcp_search, palette, window, cx);
         }
         SettingsTab::Modules => {
-            return render_settings_modules_tab(app_state, inputs.modules_search, palette, cx);
+            return render_settings_modules_tab(app_state, inputs.modules_search, palette, window, cx);
         }
         _ => {}
     }
@@ -192,6 +192,7 @@ pub fn render_remote_access_view(
                 .child(remote_hub_panel::render_remote_hub_settings_section(
                     app_state,
                     remote_relay_url_in,
+                    true,
                     palette,
                     cx,
                 )),

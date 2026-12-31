@@ -18,8 +18,8 @@ use crate::state::{
 };
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, inline_label,
-    segmented_control,
+    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+    status_label,
 };
 
 mod plan_tab;
@@ -91,6 +91,8 @@ pub fn render_research_panel(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .px_3()
                 .py_2()
                 .gap_2()
@@ -121,25 +123,15 @@ pub fn render_research_panel(
                 .child(
                     h_flex()
                         .items_center()
-                        .gap_1()
+                        .gap_2()
                         .flex_shrink_0()
                         .when(tier.is_active(), |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(palette.accent_soft)
-                                    .child(
-                                        inline_label(
-                                            tier.trigger_label_for(locale),
-                                            palette.fonts.micro,
-                                            palette,
-                                        )
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.accent),
-                                    ),
-                            )
+                            row.child(status_label(
+                                tier.trigger_label_for(locale),
+                                palette.accent,
+                                palette.accent,
+                                palette,
+                            ))
                         })
                         .child(
                             icon_button(
@@ -293,10 +285,11 @@ pub fn render_challenge_notices(
         .into_any_element()
 }
 
-pub(super) fn metric_pill(
+pub(super) fn metric_cell(
     label: &str,
     value: String,
     accent: gpui_kit::Hsla,
+    leading_divider: bool,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
     v_flex()
@@ -304,10 +297,9 @@ pub(super) fn metric_pill(
         .min_w(px(72.0))
         .p_2p5()
         .gap_0p5()
-        .rounded_lg()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .when(leading_divider, |el| {
+            el.border_l_1().border_color(palette.border_subtle)
+        })
         .child(
             div()
                 .text_size(palette.fonts.micro)

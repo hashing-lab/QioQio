@@ -397,15 +397,83 @@ impl AppState {
             None
         };
 
+        let is_room = self.store.is_room_thread(thread_id);
+        let (user_ordinal, prompt_text) = self
+            .store
+            .undo_target_metadata(thread_id, target_message_id)
+            .map(|(ord, txt, _)| (ord, txt))
+            .unwrap_or((0, String::new()));
+        let session_dir = self.store.thread_session_dir(thread_id);
         let is_active = self.store.active_thread_id.as_deref() == Some(thread_id);
-        if is_active_work || self.store.is_local_session_busy(thread_id) {
-            self.store.sim_generation += 1;
-            if let Some(handle) = self.store.local_sessions.get(thread_id) {
-                handle.cancel();
+
+        if is_room {
+            let feed_path = session_dir.join("room_feed.jsonl");
+            let cached_seq = self
+                .store
+                .room_msg_feed_seqs
+                .get(&(thread_id.to_owned(), target_message_id.to_owned()))
+                .copied();
+            if let Some(target_seq) = qioqio_daemon::room_rewind::resolve_room_feed_target_seq(
+                &feed_path,
+                cached_seq,
+                Some(target_message_id),
+                user_ordinal,
+                &prompt_text,
+            ) {
+                if let Some(handle) = self
+                    .store
+                    .local_sessions
+                    .get(thread_id)
+                    .filter(|h| h.is_room)
+                {
+                    let req_id = format!(
+                        "remote-room-rw-{}",
+                        &uuid::Uuid::new_v4().simple().to_string()[..8]
+                    );
+                    if !handle.rewind_room(req_id, target_seq) {
+                        return Err(DaemonError::Backend(
+                            "room host rejected rewind command".to_owned(),
+                        ));
+                    }
+                } else {
+                    let rt = self.store.runtime.clone();
+                    rt.block_on(
+                        qioqio_daemon::room_rewind::rewind_room_session_offline(
+                            &session_dir,
+                            target_seq,
+                        ),
+                    )
+                    .map_err(|err| DaemonError::Backend(format!("room rewind failed: {err}")))?;
+                }
             }
-            if is_active && let Some(bridge) = &self.store.active_harness_bridge {
-                let _ = bridge.cancel_current_turn(None);
+        } else {
+            let had_active_local = self.store.local_sessions.contains_key(thread_id);
+            if is_active_work || self.store.is_local_session_busy(thread_id) {
+                self.store.sim_generation += 1;
+                if let Some(handle) = self.store.local_sessions.get(thread_id) {
+                    handle.cancel();
+                }
+                if is_active && let Some(bridge) = &self.store.active_harness_bridge {
+                    let _ = bridge.cancel_current_turn(None);
+                }
             }
+            let wait_timeout = if had_active_local {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_millis(500)
+            };
+            let rt = self.store.runtime.clone();
+            let dir_clone = session_dir.clone();
+            let mid_clone = target_message_id.to_owned();
+            let prompt_clone = prompt_text.clone();
+            rt.block_on(crate::state::live_turn::rollback_single_session_before_user_message(
+                &dir_clone,
+                &mid_clone,
+                user_ordinal,
+                &prompt_clone,
+                wait_timeout,
+            ))
+            .map_err(|err| DaemonError::Backend(format!("session rewind failed: {err}")))?;
         }
 
         if let Some(items) = self.store.timelines.get_mut(thread_id) {
@@ -416,6 +484,11 @@ impl AppState {
             t.status = SessionStatus::Idle;
             t.updated_at = local_hhmm_now();
             t.last_activity_ms = Utc::now().timestamp_millis();
+            if user_ordinal == 0 {
+                t.context_used_tokens = 0;
+                t.last_input_tokens = None;
+                t.last_turn_input_tokens = None;
+            }
             let timeline_slice = self
                 .store
                 .timelines
@@ -423,6 +496,9 @@ impl AppState {
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let _ = self.store.db.commit_thread_and_timeline(t, timeline_slice);
+        }
+        if !is_room && user_ordinal > 0 {
+            self.store.reconcile_thread_projection_from_runtime(thread_id);
         }
 
         if revert_files

@@ -293,7 +293,9 @@ impl DesktopStore {
         if cfg.participants.len() == before {
             return Err(format!("Member '{member_id}' not found"));
         }
-        if cfg.default_target_member_id.as_deref() == Some(member_id) {
+        if cfg.default_target_member_id.as_deref() == Some(member_id)
+            || (cfg.participants.len() <= 1 && cfg.is_broadcast_all_target())
+        {
             cfg.default_target_member_id = cfg.default_target().map(|p| p.id.clone());
         }
         self.threads[t_idx].room_config = (!cfg.participants.is_empty()).then_some(cfg);
@@ -370,12 +372,19 @@ impl DesktopStore {
         let Some(mut cfg) = self.threads[t_idx].room_config.clone() else {
             return Err("Thread is not a multi-agent room".to_owned());
         };
-        if let Some(mid) = member_id
-            && !cfg.participants.iter().any(|p| p.id == mid)
-        {
-            return Err(format!("Member '{mid}' not found"));
-        }
-        cfg.default_target_member_id = member_id.map(str::to_owned);
+        let normalized_target = match member_id {
+            Some(mid) if mid.eq_ignore_ascii_case(ROOM_TARGET_ALL) => {
+                Some(ROOM_TARGET_ALL.to_owned())
+            }
+            Some(mid) => {
+                if !cfg.participants.iter().any(|p| p.id == mid) {
+                    return Err(format!("Member '{mid}' not found"));
+                }
+                Some(mid.to_owned())
+            }
+            None => None,
+        };
+        cfg.default_target_member_id = normalized_target;
         self.threads[t_idx].room_config = Some(cfg);
         let _ = self.db.upsert_thread(&self.threads[t_idx]);
         Ok(())

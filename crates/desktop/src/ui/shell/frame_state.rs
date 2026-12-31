@@ -240,7 +240,7 @@ impl DesktopShell {
             need_bottom,
             restore_y,
             command_palette_open,
-            command_palette_query_empty,
+            command_palette_query,
             model_open,
             model_query_empty,
             ui_font_picker_target,
@@ -266,7 +266,7 @@ impl DesktopShell {
                 store.pending_scroll_to_bottom,
                 store.pending_restore_scroll_y,
                 store.command_palette_open,
-                store.command_palette_query.is_empty(),
+                store.command_palette_query.clone(),
                 store.model_picker_open,
                 store.model_picker_query.is_empty(),
                 store.ui_font_picker_target,
@@ -674,9 +674,9 @@ impl DesktopShell {
                 None
             };
             self.palette_scroll.set_offset(Default::default());
-            if command_palette_query_empty && !self.palette_input.read(cx).value().is_empty() {
+            if self.palette_input.read(cx).value().as_str() != command_palette_query.as_str() {
                 self.palette_input
-                    .update(cx, |i, cx| i.set_value("", window, cx));
+                    .update(cx, |i, cx| i.set_value(command_palette_query, window, cx));
             }
             self.palette_input
                 .read(cx)
@@ -702,6 +702,10 @@ impl DesktopShell {
             }
         }
         self.last_command_palette_open = command_palette_open;
+        let can_focus_composer = in_workspace && {
+            let store = &self.app_state.read(cx).store;
+            super::expanded_workspace_dock(store, store.file_preview_expansion()).is_none()
+        };
         if model_open && !self.last_model_picker_open {
             if model_query_empty && !self.model_search_input.read(cx).value().is_empty() {
                 self.model_search_input
@@ -711,6 +715,13 @@ impl DesktopShell {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        } else if !model_open && self.last_model_picker_open {
+            self.restore_focus_if_input_focused(
+                &self.model_search_input,
+                can_focus_composer,
+                window,
+                cx,
+            );
         }
         self.last_model_picker_open = model_open;
         if ui_font_picker_target.is_some()
@@ -724,6 +735,13 @@ impl DesktopShell {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        } else if ui_font_picker_target.is_none() && self.last_ui_font_picker_target.is_some() {
+            self.restore_focus_if_input_focused(
+                &self.ui_font_search_input,
+                can_focus_composer,
+                window,
+                cx,
+            );
         }
         self.last_ui_font_picker_target = ui_font_picker_target;
         let (
@@ -762,6 +780,13 @@ impl DesktopShell {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        } else if !proj_open_now && self.last_project_switcher_open {
+            self.restore_focus_if_input_focused(
+                &self.project_search_input,
+                can_focus_composer,
+                window,
+                cx,
+            );
         }
         self.last_project_switcher_open = proj_open_now;
         if branch_open_now && !self.last_branch_switcher_open {
@@ -773,6 +798,13 @@ impl DesktopShell {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        } else if !branch_open_now && self.last_branch_switcher_open {
+            self.restore_focus_if_input_focused(
+                &self.branch_search_input,
+                can_focus_composer,
+                window,
+                cx,
+            );
         }
         self.last_branch_switcher_open = branch_open_now;
         if branch_create_now && !self.last_branch_create_mode {
@@ -782,6 +814,21 @@ impl DesktopShell {
                 .read(cx)
                 .focus_handle(cx)
                 .focus(window, cx);
+        } else if !branch_create_now && self.last_branch_create_mode {
+            if branch_open_now && self.new_branch_input.read(cx).focus_handle(cx).is_focused(window)
+            {
+                self.branch_search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            } else {
+                self.restore_focus_if_input_focused(
+                    &self.new_branch_input,
+                    can_focus_composer,
+                    window,
+                    cx,
+                );
+            }
         }
         self.last_branch_create_mode = branch_create_now;
         if summary_qadd_now != self.last_summary_quick_add {
@@ -806,6 +853,13 @@ impl DesktopShell {
                     .read(cx)
                     .focus_handle(cx)
                     .focus(window, cx);
+            } else {
+                self.restore_focus_if_input_focused(
+                    &self.summary_quick_add_input,
+                    can_focus_composer,
+                    window,
+                    cx,
+                );
             }
             self.last_summary_quick_add = summary_qadd_now;
         }
@@ -848,6 +902,9 @@ impl DesktopShell {
         if locale_changed {
             self.last_applied_locale = Some(active_locale);
             self.apply_locale_placeholders(active_locale, window, cx);
+            if let Some(page) = &mut self.child_page {
+                page.sync_locale(active_locale, window, cx);
+            }
         }
         let (composer_ghost_active, composer_is_room) = {
             let store = &self.app_state.read(cx).store;
@@ -921,6 +978,14 @@ impl DesktopShell {
             self.composer_input.update(cx, |i, cx| {
                 i.set_placeholder(desired_ph, window, cx);
                 i.set_auto_grow(min_rows, max_rows, cx);
+            });
+        }
+        if let Some(restored_prompt) = self
+            .app_state
+            .update(cx, |s, _| s.store.pending_restored_composer_prompt.take())
+        {
+            self.composer_input.update(cx, |inp, cx| {
+                super::modals::set_textarea_and_focus_end(inp, restored_prompt, window, cx);
             });
         }
         if terminal_open_now {
@@ -1074,15 +1139,31 @@ impl DesktopShell {
         }
     }
 
+    fn restore_focus_if_input_focused(
+        &self,
+        input: &gpui_kit::Entity<gpui_kit::component::input::InputState>,
+        can_focus_composer: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if input.read(cx).focus_handle(cx).is_focused(window) {
+            if can_focus_composer {
+                self.composer_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            } else {
+                self.focus_handle.focus(window, cx);
+            }
+        }
+    }
+
     fn apply_locale_placeholders(
         &self,
         locale: Locale,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.sidebar_search_input.update(cx, |i, cx| {
-            i.set_placeholder(t(locale, UiText::SidebarSearchPlaceholder), window, cx);
-        });
         self.settings_search_input.update(cx, |i, cx| {
             i.set_placeholder(tr(locale, "Search settings...", "搜索设置…"), window, cx);
         });
@@ -1136,7 +1217,7 @@ impl DesktopShell {
                 tr(
                     locale,
                     "Paste API key (stored in OS Keychain)",
-                    "粘贴 API Key（安全存入本机密钥库）",
+                    "粘贴 API Key（安全存入本机密钥链）",
                 ),
                 window,
                 cx,
@@ -1211,6 +1292,17 @@ impl DesktopShell {
                 cx,
             );
         });
+        self.research_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Filter sources by title, host, or [n]...",
+                    "按标题、域名或 [n] 筛选来源…",
+                ),
+                window,
+                cx,
+            );
+        });
         self.model_search_input.update(cx, |i, cx| {
             i.set_placeholder(tr(locale, "Search models...", "搜索模型…"), window, cx);
         });
@@ -1221,8 +1313,8 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "Search branches or worktrees...",
-                    "搜索分支或工作树…",
+                    "Search branches or Worktrees...",
+                    "搜索分支或 Worktree…",
                 ),
                 window,
                 cx,
@@ -1281,7 +1373,40 @@ impl DesktopShell {
                 tr(
                     locale,
                     "Search in conversation...",
-                    "在当前会话中搜索…",
+                    "在当前对话中搜索…",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.fact_cloud_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Search symbols, claims, surfaces, untested gaps...",
+                    "搜索符号、声明、Surface 路径或未覆盖缺口…",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.fact_cloud_version_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Target version (drift check)",
+                    "目标版本（触发漂移预警）",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.assets_search_input.update(cx, |i, cx| {
+            i.set_placeholder(
+                tr(
+                    locale,
+                    "Search title, tags, or attr:key=value...",
+                    "搜索标题、标签，或输入 attr:key=value…",
                 ),
                 window,
                 cx,

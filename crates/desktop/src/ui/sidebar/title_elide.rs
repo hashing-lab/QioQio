@@ -47,9 +47,10 @@ fn common_prefix_em(a: &str, b: &str) -> f32 {
 }
 
 /// Estimates how many Latin-em units fit in a single sidebar thread title cell before GPUI
-/// clips it, accounting for indentation, status dot, schedule icon, and room count.
+/// clips it, accounting for indentation, unbound chat icon, status dot, schedule icon, and room count.
 pub(super) fn estimate_title_em_budget(
     indented: bool,
+    has_leading_icon: bool,
     has_status_dot: bool,
     has_schedule_icon: bool,
     is_room: bool,
@@ -57,6 +58,11 @@ pub(super) fn estimate_title_em_budget(
 ) -> f32 {
     const SIDEBAR_INNER_ROW_W: f32 = 248.0;
     let left_pad = if indented { 31.0 } else { 10.0 };
+    let leading_icon = if has_leading_icon {
+        (14.0 * palette.ui_scale) + 8.0
+    } else {
+        0.0
+    };
     let right_pad = 10.0;
     let row_gap = 6.0;
     let right_slot = if has_status_dot {
@@ -70,7 +76,14 @@ pub(super) fn estimate_title_em_budget(
         0.0
     };
     let room_slot = if is_room { 24.0 } else { 0.0 };
-    let avail_px = (SIDEBAR_INNER_ROW_W - left_pad - right_pad - row_gap - right_slot - sched_icon - room_slot)
+    let avail_px = (SIDEBAR_INNER_ROW_W
+        - left_pad
+        - leading_icon
+        - right_pad
+        - row_gap
+        - right_slot
+        - sched_icon
+        - room_slot)
         .max(64.0);
     let em_px = (f32::from(palette.fonts.sm) * 0.55).max(6.0);
     (avail_px / em_px).max(10.0)
@@ -142,9 +155,17 @@ pub(super) fn disambiguate_sibling_titles(
         .map(|th| {
             let normalized = normalize_single_line_title(th.display_title(locale), 96);
             let (is_sched, stripped) = split_schedule_prefix(&normalized);
+            let has_leading_icon = !indented && th.project_id == crate::domain::NO_PROJECT_ID;
             let has_status_dot = !matches!(th.status, SessionStatus::Idle | SessionStatus::Completed);
             let is_room = th.is_multi_agent_room() && th.room_participants().len() > 1;
-            let budget = estimate_title_em_budget(indented, has_status_dot, is_sched, is_room, palette);
+            let budget = estimate_title_em_budget(
+                indented,
+                has_leading_icon,
+                has_status_dot,
+                is_sched,
+                is_room,
+                palette,
+            );
             let base = stripped.to_owned();
             let width = str_em_width(&base);
             (th.id.as_str(), base, width, budget)

@@ -72,7 +72,7 @@ pub(super) fn render_queue_tray(
         "向运行中回合无损插入纠偏指令，不中断当前任务与子代理（Native 运行时）",
     );
     let send_btn_label = if generating {
-        tr(locale, "Interrupt & Send", "打断发送")
+        tr(locale, "Interrupt and send", "打断发送")
     } else {
         tr(locale, "Send now", "立即发送")
     };
@@ -102,6 +102,8 @@ pub(super) fn render_queue_tray(
     } else {
         palette.border.opacity(0.6)
     };
+
+    let list_max_h = 140.0 * (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
 
     v_flex()
         .id("cmp-queue-tray")
@@ -169,7 +171,7 @@ pub(super) fn render_queue_tray(
         .child(
             v_flex()
                 .id("cmp-queue-list")
-                .max_h(px(140.0))
+                .max_h(px(list_max_h))
                 .overflow_y_scrollbar()
                 .px_1p5()
                 .pb_1p5()
@@ -220,8 +222,6 @@ pub(super) fn render_queue_tray(
                                         .flex_shrink_0()
                                         .rounded_full()
                                         .bg(palette.bg_surface)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -264,8 +264,6 @@ pub(super) fn render_queue_tray(
                                             .py(px(1.0))
                                             .rounded_sm()
                                             .bg(palette.bg_surface)
-                                            .border_1()
-                                            .border_color(palette.border_subtle)
                                             .items_center()
                                             .gap_0p5()
                                             .child(
@@ -274,10 +272,12 @@ pub(super) fn render_queue_tray(
                                                     .text_color(palette.text_muted),
                                             )
                                             .child(
-                                                div()
-                                                    .text_size(palette.fonts.micro)
-                                                    .text_color(palette.text_muted)
-                                                    .child(chip_count.to_string()),
+                                                crate::ui::controls::inline_label(
+                                                    chip_count.to_string(),
+                                                    palette.fonts.micro,
+                                                    palette,
+                                                )
+                                                .text_color(palette.text_muted),
                                             ),
                                     )
                                 }),

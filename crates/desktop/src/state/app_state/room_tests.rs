@@ -328,9 +328,13 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
         },
     });
 
-    // 1. Targeting busy @coder routes as non-blocking RoomSteer (NOT RoomSend).
+    // 1. Selected busy @coder routes as non-blocking RoomSteer even when text mentions @reviewer
+    //    (inline `@handle` in text never hijacks routing away from the selected target).
+    store
+        .set_default_room_target(&tid, Some("member-coder"))
+        .expect("select busy @coder");
     let plan1 = store
-        .prepare_room_message(&tid, "@coder use cargo nextest instead")
+        .prepare_room_message(&tid, "Ask @reviewer to check, and use cargo nextest instead")
         .expect("steer plan");
     assert_eq!(plan1, RoomDispatchPlan::Dispatched);
     let msg1 = wire_rx.try_recv().expect("wire steer frame");
@@ -338,17 +342,21 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
         msg1,
         LocalSessionInput::RoomSteer {
             member_id: "member-coder".into(),
-            prompt: "@coder use cargo nextest instead".into(),
+            prompt: "Ask @reviewer to check, and use cargo nextest instead".into(),
         }
     );
 
-    // 2. Targeting idle @reviewer while @coder is busy NEVER blocks — sends RoomSend + UserMessage
-    //    and resets `room_next_isolation` back to `Shared`.
+    // 2. Switching recipient selector to idle @reviewer while @coder is busy NEVER blocks —
+    //    sends RoomSend + UserMessage to @reviewer even when prompt mentions @coder, and resets
+    //    `room_next_isolation` back to `Shared`.
+    store
+        .set_default_room_target(&tid, Some("member-reviewer"))
+        .expect("select idle @reviewer");
     store.toggle_room_next_isolation();
     assert_eq!(store.room_next_isolation, RoomTaskIsolation::Worktree);
 
     let plan2 = store
-        .prepare_room_message(&tid, "@reviewer audit token parsing")
+        .prepare_room_message(&tid, "Ask @coder to refactor token parsing")
         .expect("parallel send plan");
     assert_eq!(plan2, RoomDispatchPlan::Dispatched);
     assert_eq!(store.room_next_isolation, RoomTaskIsolation::Shared);
@@ -374,6 +382,25 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
         Some(TimelineItem::UserMessage { target_member_handles, .. })
             if target_member_handles == &vec!["reviewer".to_owned()]
     ));
+
+    // 2b. Explicitly selecting `@all` in the recipient selector broadcasts to all currently idle
+    //     members (both `@coder` and `@reviewer` are active, so `@lead` receives the send unblocked).
+    store
+        .set_default_room_target(&tid, Some(ROOM_TARGET_ALL))
+        .expect("select @all");
+    let plan_all = store
+        .prepare_room_message(&tid, "Status sync across the team")
+        .expect("broadcast plan");
+    assert_eq!(plan_all, RoomDispatchPlan::Dispatched);
+    let msg_all = wire_rx.try_recv().expect("wire broadcast frame");
+    match msg_all {
+        LocalSessionInput::RoomSend {
+            target_member_ids, ..
+        } => {
+            assert_eq!(target_member_ids, vec!["member-lead"]);
+        }
+        other => panic!("expected RoomSend for @all, got {other:?}"),
+    }
 
     // 3. Adding a new member syncs `RoomUpsertMember` to the live Room Host immediately.
     let extra = store

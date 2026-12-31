@@ -46,7 +46,7 @@ mod todo_section;
 use live_views::render_live_views_section;
 pub use outline::{HeadingBoundsMap, HeadingBoundsStore, ReplyOutline};
 pub(crate) use outline::{
-    compute_active_outline_index, extract_latest_reply_outline, outline_heading_anchor_key,
+    compute_active_outline_index, extract_latest_reply_outline_from_refs, outline_heading_anchor_key,
 };
 use scenario_row::{render_pill_scenario_chip, render_scenario_row};
 use sections::*;
@@ -185,7 +185,7 @@ pub fn build_summary_context_menu(
     let st_ref = app_state.clone();
 
     ContextMenuBuilder::new("summary-panel-menu")
-        .header(tr(locale, "Summary Panel", "摘要面板"))
+        .header(tr(locale, "Summary panel", "摘要面板"))
         .item_full(
             "sum-menu-expanded",
             SummaryPanelMode::Expanded.label_for(locale),
@@ -232,10 +232,10 @@ pub fn build_summary_context_menu(
             },
         )
         .separator()
-        .header(tr(locale, "Quick Add", "快速添加"))
+        .header(tr(locale, "Quick add", "快速添加"))
         .item(
             "sum-menu-add-task",
-            tr(locale, "Add Todo...", "新增待办…"),
+            tr(locale, "Add todo…", "新增待办…"),
             Some(LucideIcon::Plus),
             move |window, cx| {
                 st_add_task.update(cx, |s, cx| {
@@ -249,7 +249,7 @@ pub fn build_summary_context_menu(
         )
         .item(
             "sum-menu-add-milestone",
-            tr(locale, "Add Milestone...", "新增里程碑…"),
+            tr(locale, "Add milestone…", "新增里程碑…"),
             Some(LucideIcon::Milestone),
             move |window, cx| {
                 st_add_ms.update(cx, |s, cx| {
@@ -264,7 +264,7 @@ pub fn build_summary_context_menu(
         )
         .item(
             "sum-menu-add-live-view",
-            tr(locale, "Add Live View...", "新增实时视图…"),
+            tr(locale, "Add live view…", "新增实时视图…"),
             Some(LucideIcon::Globe),
             move |window, cx| {
                 st_add_live_view.update(cx, |s, cx| {
@@ -279,7 +279,7 @@ pub fn build_summary_context_menu(
         )
         .item(
             "sum-menu-manage-schedules",
-            tr(locale, "Manage Schedules...", "管理定时计划…"),
+            tr(locale, "Manage schedules…", "管理定时任务…"),
             Some(LucideIcon::CalendarClock),
             move |_, cx| {
                 st_manage.update(cx, |s, cx| {
@@ -290,10 +290,10 @@ pub fn build_summary_context_menu(
             },
         )
         .separator()
-        .header(tr(locale, "Visible Sections", "显示模块"))
+        .header(tr(locale, "Visible sections", "显示模块"))
         .item_full(
             "sum-sec-toggle-diff",
-            tr(locale, "Changes (Diff)", "变更行数"),
+            tr(locale, "Changes", "变更行数"),
             Some(LucideIcon::Diff),
             None,
             ContextMenuTone::Default,
@@ -308,7 +308,7 @@ pub fn build_summary_context_menu(
         )
         .item_full(
             "sum-sec-toggle-task",
-            tr(locale, "Current Task", "当前任务"),
+            tr(locale, "Current task", "当前任务"),
             Some(LucideIcon::Activity),
             None,
             ContextMenuTone::Default,
@@ -324,7 +324,7 @@ pub fn build_summary_context_menu(
         )
         .item_full(
             "sum-sec-toggle-mission-queue",
-            tr(locale, "Mission Queue", "任务队列"),
+            tr(locale, "Mission queue", "任务队列"),
             Some(LucideIcon::Workflow),
             None,
             ContextMenuTone::Default,
@@ -356,7 +356,7 @@ pub fn build_summary_context_menu(
         )
         .item_full(
             "sum-sec-toggle-background",
-            tr(locale, "Background Tasks", "后台任务"),
+            tr(locale, "Background tasks", "后台任务"),
             Some(LucideIcon::Terminal),
             None,
             ContextMenuTone::Default,
@@ -372,7 +372,7 @@ pub fn build_summary_context_menu(
         )
         .item_full(
             "sum-sec-toggle-live-views",
-            tr(locale, "Live Views", "实时视图"),
+            tr(locale, "Live views", "实时视图"),
             Some(LucideIcon::Globe),
             None,
             ContextMenuTone::Default,
@@ -404,7 +404,7 @@ pub fn build_summary_context_menu(
         )
         .item_full(
             "sum-sec-toggle-schedule",
-            tr(locale, "Schedules", "定时计划"),
+            tr(locale, "Schedules", "定时任务"),
             Some(LucideIcon::CalendarClock),
             None,
             ContextMenuTone::Default,
@@ -468,7 +468,7 @@ pub fn build_summary_context_menu(
         .separator()
         .item(
             "sum-menu-refresh-diff",
-            tr(locale, "Refresh Diff", "刷新变更统计"),
+            tr(locale, "Refresh changes", "刷新变更统计"),
             Some(LucideIcon::RefreshCw),
             move |_, cx| {
                 st_ref.update(cx, |s, cx| {
@@ -669,21 +669,30 @@ fn render_summary_pill(
         let id = action.id.to_owned();
         let index = action.index;
         let st_ctx = app_state.clone();
-        return action_button(
-            "thread-summary-pill",
-            label,
-            ControlTone::Secondary,
-            ControlSize::Default,
-            palette,
-        )
-        .icon(Icon::new(icon))
-        .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx))
-        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-            let menu = build_summary_context_menu(&st_ctx, configured_mode, sections, locale);
-            open_context_menu(&st_ctx, ev.position, menu, window, cx);
-            cx.stop_propagation();
-        })
-        .into_any_element();
+        return div()
+            .mt(px(-8.0))
+            .child(
+                action_button(
+                    "thread-summary-pill",
+                    label,
+                    ControlTone::Secondary,
+                    if is_narrow_auto {
+                        ControlSize::Compact
+                    } else {
+                        ControlSize::Default
+                    },
+                    palette,
+                )
+                .icon(Icon::new(icon))
+                .on_click(move |_, _, cx| jump_to_turn_action(&state, &scroll, index, &id, cx))
+                .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                    let menu =
+                        build_summary_context_menu(&st_ctx, configured_mode, sections, locale);
+                    open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
+            .into_any_element();
     }
 
     let (progress_chip, progress_all_done): (Option<String>, bool) = if snap.tasks_total > 0 {
@@ -703,20 +712,32 @@ fn render_summary_pill(
     let next_sched_chip = snap
         .next_schedule_ms
         .map(|ms| format_countdown_label(now_ms, ms, locale));
+    let pill_tip = match next_sched_chip.as_deref() {
+        Some(countdown) if is_narrow_auto => format!(
+            "{expand_tip} · {} {countdown}",
+            tr(locale, "Next schedule:", "下次定时任务：")
+        ),
+        _ => expand_tip.to_owned(),
+    };
+    let show_inline_sched = if is_narrow_auto {
+        None
+    } else {
+        next_sched_chip
+    };
 
     let pill_inner = style_workspace_floating_panel(
         h_flex()
             .id("thread-summary-pill")
             .cursor_pointer()
-            .h(px(32.0))
-            .px_3()
-            .gap_2()
+            .h(palette.controls.compact_h)
+            .when(is_narrow_auto, |el| el.px_2().gap_1p5())
+            .when(!is_narrow_auto, |el| el.px_2p5().gap_1p5())
             .items_center()
             .hover(|s| {
                 s.bg(palette.bg_row_hover)
                     .border_color(palette.border_focus.opacity(0.55))
             })
-            .tooltip(move |window, cx| Tooltip::new(expand_tip).build(window, cx))
+            .tooltip(move |window, cx| Tooltip::new(pill_tip.clone()).build(window, cx))
             .on_click(move |_, _, cx| {
                 st_click.update(cx, |s, cx| {
                     if is_narrow_auto {
@@ -739,7 +760,7 @@ fn render_summary_pill(
     .rounded_full()
     .child(
         Icon::new(LucideIcon::ListTodo)
-            .size(palette.icon(13.5))
+            .size(palette.icon(12.5))
             .text_color(if snap.is_working {
                 palette.accent
             } else {
@@ -781,7 +802,7 @@ fn render_summary_pill(
                 )
                 .child(
                     div()
-                        .max_w(px(if is_narrow_auto { 72.0 } else { 96.0 }))
+                        .max_w(px(if is_narrow_auto { 56.0 } else { 96.0 }))
                         .truncate()
                         .font_family(palette.mono_font_family)
                         .text_size(palette.fonts.micro)
@@ -833,7 +854,7 @@ fn render_summary_pill(
                     .child(label),
             )
     })
-    .when_some(next_sched_chip, |row, countdown| {
+    .when_some(show_inline_sched, |row, countdown| {
         row.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
             .child(
                 h_flex()
@@ -852,16 +873,20 @@ fn render_summary_pill(
     })
     .child(
         Icon::new(LucideIcon::ChevronDown)
-            .size(palette.icon(12.0))
+            .size(palette.icon(11.5))
             .text_color(palette.text_muted),
     )
     .test_support();
 
-    motion::animate_summary_pill_enter(
-        pill_inner,
-        ElementId::Name(format!("anim-summary-pill-{anim_gen}").into()),
-    )
-    .into_any_element()
+    // Tuck the collapsed pill cleanly near the header hairline so narrow viewports
+    // (`920px`) keep scrolled code blocks and headers unobstructed below it.
+    div()
+        .mt(px(-8.0))
+        .child(motion::animate_summary_pill_enter(
+            pill_inner,
+            ElementId::Name(format!("anim-summary-pill-{anim_gen}").into()),
+        ))
+        .into_any_element()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -892,7 +917,7 @@ fn render_summary_card(
 
     // 仅渲染真正有数据（或正在内联新增）的分区，绝不显示无数据的空占位行
     let show_diff = sections.diff && overview::has_review(snap);
-    let mut overview = overview::SummaryOverview::collect(store);
+    let mut overview = overview::SummaryOverview::collect(store, locale);
     let show_task = sections.current_task && snap.current_task.is_some() && action.is_none();
     let show_mission_queue = sections.mission_queue
         && (store.active_mission_snapshot.is_some() || !store.cloud_worker_tasks.is_empty());
@@ -1065,7 +1090,7 @@ fn render_summary_card(
                                 .text_size(palette.fonts.micro)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.accent)
-                                .child("Worktree")
+                                .child(tr(locale, "Worktree", "隔离 Worktree"))
                                 .into_any_element()
                         } else if let Some((remote_host, _)) = store.active_remote_ssh_target() {
                             div()
@@ -1343,7 +1368,7 @@ fn render_summary_card(
                         h_flex()
                             .id("summary-fold-pill")
                             .cursor_pointer()
-                            .size(px(24.0))
+                            .size(palette.controls.compact_h)
                             .rounded_md()
                             .items_center()
                             .justify_center()
@@ -1372,7 +1397,7 @@ fn render_summary_card(
                         h_flex()
                             .id("summary-more-menu")
                             .cursor_pointer()
-                            .size(px(24.0))
+                            .size(palette.controls.compact_h)
                             .rounded_md()
                             .items_center()
                             .justify_center()

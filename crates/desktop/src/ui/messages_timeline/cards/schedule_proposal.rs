@@ -19,7 +19,10 @@ use crate::i18n::{Locale, tr};
 use crate::state::app_state::schedule_conversation::trigger_kind_from_str;
 use crate::state::{AppState, DesktopStore, local_tz_offset_secs};
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label, status_label};
+use crate::ui::controls::{
+    ControlSize, ControlTone, SegmentedOption, action_button, inline_label, segmented_control,
+    status_label,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
@@ -92,16 +95,11 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
     };
 
     let session_label = if draft.reuse_current_thread {
-        tr(locale, "This thread", "当前会话")
+        tr(locale, "This thread", "当前对话")
     } else {
-        tr(locale, "New thread", "每次新建")
+        tr(locale, "New thread", "新建对话")
     };
-    let mode_label = match draft.work_mode {
-        WorkMode::Act => "Act",
-        WorkMode::Plan => "Plan",
-        WorkMode::Auto => "Auto",
-        WorkMode::FullAccess => "Full Access",
-    };
+    let mode_label = draft.work_mode.label_for(locale);
 
     let card_id_confirm = id.to_owned();
     let card_id_cancel = id.to_owned();
@@ -314,14 +312,15 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                                 action_button(
                                     ElementId::Name(format!("sched-prop-freq-{cid}-{slug}").into()),
                                     label,
-                                    if selected {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Ghost
-                                    },
+                                    ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .when(selected, |b| {
+                                    b.bg(palette.bg_row_active)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .text_color(palette.accent)
+                                })
                                 .on_click(move |_, _, cx| {
                                     let cid = cid.clone();
                                     st.update(cx, |s, cx| {
@@ -345,98 +344,108 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                                 h_flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         div()
                                             .pr_1()
                                             .text_size(palette.fonts.micro)
                                             .text_color(palette.text_muted)
-                                            .child(tr(locale, "Session", "会话")),
+                                            .child(tr(locale, "Thread", "对话")),
                                     )
                                     .child({
                                         let st = app_state.clone();
                                         let cid = cid_base.clone();
-                                        action_button(
+                                        segmented_control(
                                             ElementId::Name(
-                                                format!("sched-prop-session-reuse-{cid}").into(),
+                                                format!("sched-prop-session-seg-{cid}").into(),
                                             ),
-                                            tr(locale, "This thread", "当前会话"),
-                                            if cur_reuse {
-                                                ControlTone::Primary
-                                            } else {
-                                                ControlTone::Ghost
-                                            },
+                                            vec![
+                                                SegmentedOption {
+                                                    id: ElementId::Name(
+                                                        format!("sched-prop-session-reuse-{cid}")
+                                                            .into(),
+                                                    ),
+                                                    label: tr(
+                                                        locale,
+                                                        "This thread",
+                                                        "当前对话",
+                                                    )
+                                                    .into(),
+                                                    icon: None,
+                                                },
+                                                SegmentedOption {
+                                                    id: ElementId::Name(
+                                                        format!("sched-prop-session-new-{cid}")
+                                                            .into(),
+                                                    ),
+                                                    label: tr(
+                                                        locale,
+                                                        "New thread",
+                                                        "新建对话",
+                                                    )
+                                                    .into(),
+                                                    icon: None,
+                                                },
+                                            ],
+                                            if cur_reuse { 0 } else { 1 },
                                             ControlSize::Compact,
                                             palette,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            let cid = cid.clone();
-                                            st.update(cx, |s, cx| {
-                                                s.store.update_schedule_proposal_draft(&cid, |d| {
-                                                    d.reuse_current_thread = true;
+                                            move |idx, _, cx| {
+                                                let cid = cid.clone();
+                                                st.update(cx, |s, cx| {
+                                                    s.store.update_schedule_proposal_draft(
+                                                        &cid,
+                                                        |d| {
+                                                            d.reuse_current_thread = idx == 0;
+                                                        },
+                                                    );
+                                                    cx.notify();
                                                 });
-                                                cx.notify();
-                                            });
-                                        })
+                                            },
+                                        )
                                     })
+                                    .child(sep_dot())
                                     .child({
                                         let st = app_state.clone();
                                         let cid = cid_base.clone();
-                                        action_button(
+                                        let selected_idx = WorkMode::ALL
+                                            .iter()
+                                            .position(|&wm| wm == cur_mode)
+                                            .unwrap_or(0);
+                                        let options = WorkMode::ALL
+                                            .into_iter()
+                                            .map(|wm| SegmentedOption {
+                                                id: ElementId::Name(
+                                                    format!("sched-prop-mode-{cid}-{wm:?}").into(),
+                                                ),
+                                                label: wm.label_for(locale).into(),
+                                                icon: None,
+                                            })
+                                            .collect();
+                                        segmented_control(
                                             ElementId::Name(
-                                                format!("sched-prop-session-new-{cid}").into(),
+                                                format!("sched-prop-mode-seg-{cid}").into(),
                                             ),
-                                            tr(locale, "New thread", "每次新建"),
-                                            if !cur_reuse {
-                                                ControlTone::Primary
-                                            } else {
-                                                ControlTone::Ghost
-                                            },
+                                            options,
+                                            selected_idx,
                                             ControlSize::Compact,
                                             palette,
-                                        )
-                                        .on_click(move |_, _, cx| {
-                                            let cid = cid.clone();
-                                            st.update(cx, |s, cx| {
-                                                s.store.update_schedule_proposal_draft(&cid, |d| {
-                                                    d.reuse_current_thread = false;
-                                                });
-                                                cx.notify();
-                                            });
-                                        })
-                                    })
-                                    .child(sep_dot())
-                                    .children(WorkMode::ALL.into_iter().map(|wm| {
-                                        let st = app_state.clone();
-                                        let cid = cid_base.clone();
-                                        action_button(
-                                            ElementId::Name(
-                                                format!("sched-prop-mode-{cid}-{wm:?}").into(),
-                                            ),
-                                            match wm {
-                                                WorkMode::Act => "Act",
-                                                WorkMode::Plan => "Plan",
-                                                WorkMode::Auto => "Auto",
-                                                WorkMode::FullAccess => "Full Access",
+                                            move |idx, _, cx| {
+                                                if let Some(&wm) = WorkMode::ALL.get(idx) {
+                                                    let cid = cid.clone();
+                                                    st.update(cx, |s, cx| {
+                                                        s.store.update_schedule_proposal_draft(
+                                                            &cid,
+                                                            |d| {
+                                                                d.work_mode = wm;
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                }
                                             },
-                                            if cur_mode == wm {
-                                                ControlTone::Primary
-                                            } else {
-                                                ControlTone::Ghost
-                                            },
-                                            ControlSize::Compact,
-                                            palette,
                                         )
-                                        .on_click(move |_, _, cx| {
-                                            let cid = cid.clone();
-                                            st.update(cx, |s, cx| {
-                                                s.store.update_schedule_proposal_draft(&cid, |d| {
-                                                    d.work_mode = wm;
-                                                });
-                                                cx.notify();
-                                            });
-                                        })
-                                    })),
+                                    }),
                             )
                             .child(
                                 action_button(
@@ -505,7 +514,7 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                                 action_button(
                                     ElementId::Name(format!("sched-prop-tweak-{id}").into()),
                                     if tweaks_expanded {
-                                        tr(locale, "Done", "收起")
+                                        tr(locale, "Hide options", "收起选项")
                                     } else {
                                         tr(locale, "Adjust", "微调")
                                     },
@@ -525,7 +534,7 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                     .child(
                         action_button(
                             ElementId::Name(format!("sched-prop-confirm-{id}").into()),
-                            tr(locale, "Enable schedule", "启用计划"),
+                            tr(locale, "Enable schedule", "启用定时任务"),
                             ControlTone::Primary,
                             ControlSize::Compact,
                             palette,
@@ -572,7 +581,7 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                     .child(
                         action_button(
                             ElementId::Name(format!("sched-prop-view-{id}").into()),
-                            tr(locale, "All schedules", "全部计划"),
+                            tr(locale, "All schedules", "全部定时任务"),
                             ControlTone::Ghost,
                             ControlSize::Compact,
                             palette,

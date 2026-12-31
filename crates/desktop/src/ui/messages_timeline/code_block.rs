@@ -180,6 +180,7 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
     let pal = *palette;
     let tip_root = project_root.map(str::to_owned);
     let click_root = project_root.map(str::to_owned);
+    let tbl_scope = id.to_owned();
     let is_dark = palette.is_dark;
     BaseTextView::markdown(ElementId::Name(id.to_owned().into()), rendered)
         .selectable(true)
@@ -244,8 +245,42 @@ pub(crate) fn render_selectable_markdown_chunk_with_citations_and_paths(
             );
         })
         .table_actions(move |table: &TableData, window, cx| {
-            table_scroll::render_markdown_table_footer(table, Some(locale), &pal, window, cx)
+            table_scroll::render_markdown_table_footer(
+                &tbl_scope,
+                table,
+                Some(locale),
+                &pal,
+                window,
+                cx,
+            )
         })
+}
+
+fn markdown_rewrite_signature(
+    chunk: &str,
+    known_source_count: usize,
+    project_root: Option<&str>,
+    workspace_files: &[String],
+) -> (usize, u64) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    chunk.len().hash(&mut hasher);
+    chunk.hash(&mut hasher);
+    known_source_count.hash(&mut hasher);
+    project_root.hash(&mut hasher);
+    workspace_files.len().hash(&mut hasher);
+    if let Some(first) = workspace_files.first() {
+        first.hash(&mut hasher);
+    }
+    if let Some(mid) = workspace_files.get(workspace_files.len() / 2) {
+        mid.hash(&mut hasher);
+    }
+    if let Some(last) = workspace_files.last() {
+        last.hash(&mut hasher);
+    }
+    (chunk.len(), hasher.finish())
 }
 
 /// Timeline-aware Markdown renderer backed by a keyed `TextViewState` so `Ctrl+F` / `Cmd+F`
@@ -269,12 +304,39 @@ pub(crate) fn render_searchable_markdown_chunk(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
-    let rendered =
-        path_links::rewrite_markdown_path_links(&with_citations, project_root, workspace_files);
+    let rewrite_sig =
+        markdown_rewrite_signature(&chunk, known_source_count, project_root, workspace_files);
+    let rewrite_cache = window.use_keyed_state(
+        SharedString::from(format!("{id}/md-rewrite")),
+        cx,
+        |_, _| {
+            let with_citations =
+                crate::state::rewrite_research_citations(&chunk, known_source_count);
+            let rendered = path_links::rewrite_markdown_path_links(
+                &with_citations,
+                project_root,
+                workspace_files,
+            );
+            (rewrite_sig, SharedString::from(rendered))
+        },
+    );
+    let rendered = if rewrite_cache.read(cx).0 == rewrite_sig {
+        rewrite_cache.read(cx).1.clone()
+    } else {
+        let with_citations = crate::state::rewrite_research_citations(&chunk, known_source_count);
+        let rewritten = SharedString::from(path_links::rewrite_markdown_path_links(
+            &with_citations,
+            project_root,
+            workspace_files,
+        ));
+        rewrite_cache.update(cx, |slot, _| {
+            *slot = (rewrite_sig, rewritten.clone());
+        });
+        rewritten
+    };
     let state = thread_search::sync_text_view_search_highlights(
         id,
-        &rendered,
+        rendered.as_ref(),
         search,
         palette,
         window,
@@ -286,6 +348,7 @@ pub(crate) fn render_searchable_markdown_chunk(
     let click_root = project_root.map(str::to_owned);
     let reveal_handler =
         thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
+    let tbl_scope = id.to_owned();
     let is_dark = palette.is_dark;
     BaseTextView::new(&state)
         .selectable(true)
@@ -351,7 +414,14 @@ pub(crate) fn render_searchable_markdown_chunk(
             );
         })
         .table_actions(move |table: &TableData, window, cx| {
-            table_scroll::render_markdown_table_footer(table, Some(locale), &pal, window, cx)
+            table_scroll::render_markdown_table_footer(
+                &tbl_scope,
+                table,
+                Some(locale),
+                &pal,
+                window,
+                cx,
+            )
         })
 }
 
@@ -382,6 +452,7 @@ pub(crate) fn render_searchable_plain_markdown(
         thread_search::make_reveal_scroll_handler(app_state.clone(), scroll_handle.clone());
     let is_dark = palette.is_dark;
     let pal = *palette;
+    let tbl_scope = id.to_owned();
     BaseTextView::new(&state)
         .selectable(true)
         .style(base_markdown_text_view_style(font_size, text_color, palette))
@@ -401,7 +472,7 @@ pub(crate) fn render_searchable_plain_markdown(
         })
         .on_reveal(reveal_handler)
         .table_actions(move |table: &TableData, window, cx| {
-            table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+            table_scroll::render_markdown_table_footer(&tbl_scope, table, None, &pal, window, cx)
         })
 }
 

@@ -507,10 +507,8 @@ pub fn render_selectable_terminal_text(
         .into_any_element()
 }
 
-/// Renders a polished `CodeThemePalette` card with header badge, optional extra actions,
-/// copy button, and selectable highlighted body.
 #[allow(clippy::too_many_arguments)]
-pub fn render_code_card_with_header(
+fn render_code_card_shell(
     app_state: &Entity<AppState>,
     key: &str,
     title: Option<&str>,
@@ -518,8 +516,8 @@ pub fn render_code_card_with_header(
     code: &str,
     copy_payload: Option<String>,
     accent_left: bool,
-    show_line_numbers: bool,
     extra_header_controls: Option<AnyElement>,
+    body_el: AnyElement,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
@@ -531,7 +529,6 @@ pub fn render_code_card_with_header(
         && !key.starts_with("appearance-")
         && !key.starts_with("theme-")
         && !key.starts_with("file-preview-");
-    let _ = app_state;
     let st_save = app_state.clone();
     let ct = palette.code_theme;
     let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
@@ -661,14 +658,46 @@ pub fn render_code_card_with_header(
                 .min_w_0()
                 .px_3p5()
                 .py_3()
-                .child(if show_line_numbers {
-                    render_selectable_code_body(key, language, code, palette)
-                } else {
-                    render_selectable_code_body_compact(key, language, code, palette)
-                })
+                .child(body_el)
                 .test_support(),
         )
         .into_any_element()
+}
+
+/// Renders a polished `CodeThemePalette` card with header badge, optional extra actions,
+/// copy button, and selectable highlighted body.
+#[allow(clippy::too_many_arguments)]
+pub fn render_code_card_with_header(
+    app_state: &Entity<AppState>,
+    key: &str,
+    title: Option<&str>,
+    language: &str,
+    code: &str,
+    copy_payload: Option<String>,
+    accent_left: bool,
+    show_line_numbers: bool,
+    extra_header_controls: Option<AnyElement>,
+    palette: &DesktopPalette,
+    locale: Locale,
+) -> AnyElement {
+    let body_el = if show_line_numbers {
+        render_selectable_code_body(key, language, code, palette)
+    } else {
+        render_selectable_code_body_compact(key, language, code, palette)
+    };
+    render_code_card_shell(
+        app_state,
+        key,
+        title,
+        language,
+        code,
+        copy_payload,
+        accent_left,
+        extra_header_controls,
+        body_el,
+        palette,
+        locale,
+    )
 }
 
 /// Standard fenced code block card used by Chat Markdown.
@@ -726,7 +755,6 @@ pub(crate) fn render_treesitter_code_card_searchable(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let ct = palette.code_theme;
     let body = code.strip_suffix('\n').unwrap_or(code);
     let fenced = wrap_in_markdown_fence(body);
     let state = crate::ui::messages_timeline::thread_search::sync_text_view_search_highlights(
@@ -750,111 +778,7 @@ pub(crate) fn render_treesitter_code_card_searchable(
         Some(BaseTextView::new(&state).on_reveal(reveal_handler)),
     );
 
-    let copy_code = code.to_owned();
-    let save_code = code.to_owned();
-    let save_lang = language.to_owned();
-    let _ = app_state;
-    let st_save = app_state.clone();
-    let header_muted = ct.fg.opacity(if ct.is_dark { 0.68 } else { 0.62 });
-    let lang_badge = if language.trim().is_empty() {
-        "Text"
-    } else {
-        LanguageRegistry::display_name(language)
-    };
-
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .rounded_lg()
-        .bg(ct.bg)
-        .border_1()
-        .border_color(ct.border)
-        .overflow_hidden()
-        .child(
-            h_flex()
-                .min_h(px(32.0))
-                .px_3p5()
-                .py_1()
-                .gap_2()
-                .items_center()
-                .justify_between()
-                .bg(ct.header_bg)
-                .border_b_1()
-                .border_color(ct.border)
-                .child(
-                    h_flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_size(palette.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(header_muted)
-                                .child(lang_badge),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            h_flex()
-                                .id(ElementId::Name(format!("save-asset-code-{key}").into()))
-                                .cursor_pointer()
-                                .size(px(24.0))
-                                .items_center()
-                                .justify_center()
-                                .rounded_md()
-                                .hover(|s| s.bg(ct.fg.opacity(0.08)))
-                                .tooltip(move |window, cx| {
-                                    Tooltip::new(tr(
-                                        locale,
-                                        "Save snippet to Assets",
-                                        "保存代码片段到资产",
-                                    ))
-                                    .build(window, cx)
-                                })
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let lang = save_lang.clone();
-                                    let snippet = save_code.clone();
-                                    st_save.update(cx, |s, cx| {
-                                        let _ = s.store.save_chat_snippet_to_assets(&lang, &snippet);
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Layers)
-                                        .size(palette.icon(11.5))
-                                        .text_color(header_muted),
-                                )
-                                .test_support(),
-                        )
-                        .child(
-                            crate::ui::controls::QuietCopyIcon::new(
-                                format!("copy-code-{key}"),
-                                copy_code,
-                                t(locale, UiText::ActionCopy),
-                                palette,
-                            )
-                            .side(px(24.0))
-                            .icon_size(palette.icon(11.5))
-                            .icon_color(header_muted)
-                            .hover_bg(ct.fg.opacity(0.08)),
-                        ),
-                ),
-        )
-        .child(
-            v_flex()
-                .id(ElementId::Name(format!("code-scroll-{key}").into()))
-                .w_full()
-                .min_w_0()
-                .px_3p5()
-                .py_3()
-                .child(code_el)
-                .test_support(),
-        )
-        .into_any_element()
+    render_code_card_shell(
+        app_state, key, None, language, code, None, false, None, code_el, palette, locale,
+    )
 }

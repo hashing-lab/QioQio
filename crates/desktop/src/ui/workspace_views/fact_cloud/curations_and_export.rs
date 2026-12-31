@@ -2,6 +2,7 @@
 //! for the pure-Rust GPUI Fact Cloud Explorer.
 
 use super::super::*;
+use crate::ui::controls::empty_state;
 
 pub(super) fn render_curations_and_aliases(
     app_state: &Entity<AppState>,
@@ -29,27 +30,24 @@ pub(super) fn render_curations_and_aliases(
                 .text_color(pal.text_primary)
                 .child(format!(
                     "{} ({})",
-                    tr(locale, "Entity Aliases", "实体前缀别名"),
+                    tr(locale, "Entity aliases", "实体前缀别名"),
                     snap.aliases.len()
                 )),
         )
         .when(snap.aliases.is_empty(), |col| {
-            col.child(
-                div()
-                    .py_4()
-                    .text_size(pal.fonts.micro)
-                    .text_color(pal.text_muted)
-                    .child(tr(locale, "No aliases recorded.", "暂无前缀别名映射。")),
-            )
+            col.child(empty_state(tr(
+                locale,
+                "No aliases recorded.",
+                "暂无前缀别名映射。",
+            )))
         })
         .children(snap.aliases.iter().map(|a| {
             v_flex()
                 .w_full()
-                .p_2()
+                .py_2()
+                .px_1p5()
                 .gap_0p5()
-                .rounded_md()
-                .bg(pal.bg_canvas)
-                .border_1()
+                .border_b_1()
                 .border_color(pal.border_subtle)
                 .child(
                     div()
@@ -71,7 +69,7 @@ pub(super) fn render_curations_and_aliases(
 
     let curations_body = v_flex()
         .w_full()
-        .gap_2()
+        .gap_0p5()
         .child(
             div()
                 .pb_1p5()
@@ -82,10 +80,17 @@ pub(super) fn render_curations_and_aliases(
                 .text_color(pal.text_primary)
                 .child(format!(
                     "{} ({})",
-                    tr(locale, "Append-Only Curation Log", "不可变审计日志"),
+                    tr(locale, "Append-only curation log", "不可变审计日志"),
                     snap.curations.len()
                 )),
         )
+        .when(snap.curations.is_empty(), |col| {
+            col.child(empty_state(tr(
+                locale,
+                "No curation events yet.",
+                "暂无审计记录。",
+            )))
+        })
         .children(snap.curations.iter().map(|c| {
             let st_open = app_state.clone();
             let fid_opt = c.fact_id.clone();
@@ -93,16 +98,16 @@ pub(super) fn render_curations_and_aliases(
             let row_shell = h_flex()
                 .id(ElementId::Name(format!("fc-cur-{}", c.id).into()))
                 .w_full()
-                .p_2()
+                .py_2()
+                .px_1p5()
                 .gap_2()
                 .items_center()
-                .rounded_md()
-                .bg(pal.bg_canvas)
-                .border_1()
+                .border_b_1()
                 .border_color(pal.border_subtle)
                 .when_some(fid_opt, |row, fid| {
                     row.cursor_pointer()
-                        .hover(|s| s.border_color(pal.accent.opacity(0.6)))
+                        .rounded_sm()
+                        .hover(|s| s.bg(pal.bg_row_hover))
                         .on_click(move |_, _, cx| {
                             let id = fid.clone();
                             st_open.update(cx, |s, cx| {
@@ -259,6 +264,7 @@ pub(super) fn render_scorecard_and_export(
 
     let inc_int = fc.include_internal_export;
     let inc_priv = fc.include_private_export;
+    let is_remote = fc.remote_host.is_some();
     let dry_rep = fc.dry_run_report.clone();
     let last_exp_path = fc.last_export_path.clone();
 
@@ -269,7 +275,7 @@ pub(super) fn render_scorecard_and_export(
 
     let scorecard_body = v_flex()
         .w_full()
-        .gap_2()
+        .gap_0p5()
         .child(
             div()
                 .pb_1p5()
@@ -280,22 +286,16 @@ pub(super) fn render_scorecard_and_export(
                 .text_color(pal.text_primary)
                 .child(tr(
                     locale,
-                    "Outcome-Grounded Contributor Scorecard",
+                    "Contributor scorecard",
                     "基于复用结果的贡献者记分卡",
                 )),
         )
         .when(snap.scorecard.is_empty(), |col| {
-            col.child(
-                div()
-                    .py_4()
-                    .text_size(pal.fonts.micro)
-                    .text_color(pal.text_muted)
-                    .child(tr(
-                        locale,
-                        "No contributor metrics yet.",
-                        "暂无贡献者统计数据。",
-                    )),
-            )
+            col.child(empty_state(tr(
+                locale,
+                "No contributor metrics yet.",
+                "暂无贡献者统计数据。",
+            )))
         })
         .children(snap.scorecard.iter().map(|s| {
             let stats_txt = format!(
@@ -310,11 +310,10 @@ pub(super) fn render_scorecard_and_export(
             if compact {
                 v_flex()
                     .w_full()
-                    .p_2()
+                    .py_2()
+                    .px_1p5()
                     .gap_0p5()
-                    .rounded_md()
-                    .bg(pal.bg_canvas)
-                    .border_1()
+                    .border_b_1()
                     .border_color(pal.border_subtle)
                     .child(
                         div()
@@ -335,13 +334,12 @@ pub(super) fn render_scorecard_and_export(
             } else {
                 h_flex()
                     .w_full()
-                    .p_2()
+                    .py_2()
+                    .px_1p5()
                     .gap_2()
                     .items_center()
                     .justify_between()
-                    .rounded_md()
-                    .bg(pal.bg_canvas)
-                    .border_1()
+                    .border_b_1()
                     .border_color(pal.border_subtle)
                     .child(
                         div()
@@ -377,7 +375,7 @@ pub(super) fn render_scorecard_and_export(
                 .text_color(pal.text_primary)
                 .child(tr(
                     locale,
-                    "OpenFact Pack Export & Redaction Preview",
+                    "OpenFact pack export & redaction preview",
                     "OpenFact Pack 脱敏导出预览",
                 )),
         )
@@ -385,11 +383,19 @@ pub(super) fn render_scorecard_and_export(
             div()
                 .text_size(pal.fonts.micro)
                 .text_color(pal.text_muted)
-                .child(tr(
-                    locale,
-                    "Exports only Shareable facts by default and runs M10 + PackRedactor secret/local-path scrubbing.",
-                    "默认仅导出 Shareable 事实，并强制经过 M10 与本机路径脱敏清洗。",
-                )),
+                .child(if is_remote {
+                    tr(
+                        locale,
+                        "Pack export reads local facts.db and is disabled while connected to a remote SSH session.",
+                        "Pack 导出仅作用于本机 facts.db，连接远端 SSH 会话时已禁用，避免误导出本机数据。",
+                    )
+                } else {
+                    tr(
+                        locale,
+                        "Exports only Shareable facts by default and runs M10 + PackRedactor secret/local-path scrubbing.",
+                        "默认仅导出 Shareable 事实，并强制经过 M10 与本机路径脱敏清洗。",
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -400,18 +406,16 @@ pub(super) fn render_scorecard_and_export(
                     action_button(
                         "fc-exp-tog-int",
                         if inc_int {
-                            tr(locale, "Internal: ON", "含 Internal: 开")
+                            tr(locale, "Internal: On", "含 Internal: 开")
                         } else {
-                            tr(locale, "Internal: OFF", "含 Internal: 关")
+                            tr(locale, "Internal: Off", "含 Internal: 关")
                         },
-                        if inc_int {
-                            ControlTone::Secondary
-                        } else {
-                            ControlTone::Ghost
-                        },
+                        ControlTone::Ghost,
                         ControlSize::Compact,
                         palette,
                     )
+                    .selected(inc_int)
+                    .disabled(is_remote)
                     .on_click(move |_, _, cx| {
                         st_tog_int.update(cx, |s, cx| {
                             s.store.fact_cloud.include_internal_export =
@@ -424,18 +428,16 @@ pub(super) fn render_scorecard_and_export(
                     action_button(
                         "fc-exp-tog-priv",
                         if inc_priv {
-                            tr(locale, "Private: ON", "含 Private: 开")
+                            tr(locale, "Private: On", "含 Private: 开")
                         } else {
-                            tr(locale, "Private: OFF", "含 Private: 关")
+                            tr(locale, "Private: Off", "含 Private: 关")
                         },
-                        if inc_priv {
-                            ControlTone::Secondary
-                        } else {
-                            ControlTone::Ghost
-                        },
+                        ControlTone::Ghost,
                         ControlSize::Compact,
                         palette,
                     )
+                    .selected(inc_priv)
+                    .disabled(is_remote)
                     .on_click(move |_, _, cx| {
                         st_tog_priv.update(cx, |s, cx| {
                             s.store.fact_cloud.include_private_export =
@@ -447,11 +449,19 @@ pub(super) fn render_scorecard_and_export(
                 .child(
                     action_button(
                         "fc-exp-dry-run",
-                        tr(locale, "Run Dry-Run Preview", "执行脱敏 Dry-Run 预览"),
+                        tr(locale, "Run dry-run preview", "执行脱敏 Dry-Run 预览"),
                         ControlTone::Primary,
                         ControlSize::Compact,
                         palette,
                     )
+                    .disabled(is_remote)
+                    .when(is_remote, |btn| {
+                        btn.tooltip(tr(
+                            locale,
+                            "Unavailable for remote SSH sessions",
+                            "远端 SSH 会话暂不支持导出",
+                        ))
+                    })
                     .on_click(move |_, _, cx| {
                         st_dry_run.update(cx, |s, cx| {
                             s.store.run_fact_cloud_export(true);
@@ -467,6 +477,14 @@ pub(super) fn render_scorecard_and_export(
                         ControlSize::Compact,
                         palette,
                     )
+                    .disabled(is_remote)
+                    .when(is_remote, |btn| {
+                        btn.tooltip(tr(
+                            locale,
+                            "Unavailable for remote SSH sessions",
+                            "远端 SSH 会话暂不支持导出",
+                        ))
+                    })
                     .on_click(move |_, _, cx| {
                         st_export.update(cx, |s, cx| {
                             s.store.run_fact_cloud_export(false);
@@ -601,12 +619,11 @@ pub(super) fn render_scorecard_and_export(
 fn stat_box(label: &str, value: usize, fg: gpui_kit::Hsla, pal: &DesktopPalette) -> AnyElement {
     v_flex()
         .flex_1()
-        .p_2()
+        .py_1p5()
+        .px_2()
         .gap_0p5()
-        .rounded_md()
-        .bg(pal.bg_canvas)
-        .border_1()
-        .border_color(fg.opacity(0.32))
+        .border_l_2()
+        .border_color(fg.opacity(0.55))
         .child(
             div()
                 .text_size(pal.fonts.micro)

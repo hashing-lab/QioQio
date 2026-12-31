@@ -72,9 +72,14 @@ impl DesktopStore {
                 self.add_project_from_path(&dir);
             }
             Err(err) => {
+                let locale = self.active_locale();
                 self.push_toast(
                     ToastLevel::Error,
-                    "Failed creating Git project",
+                    crate::i18n::tr(
+                        locale,
+                        "Could not create Git project",
+                        "无法创建 Git 项目",
+                    ),
                     Some(err),
                 );
             }
@@ -87,18 +92,35 @@ impl DesktopStore {
         let trimmed_url = endpoint_url.trim().to_owned();
         if trimmed_url.starts_with("ssh://") {
             if let Err(err) = qioqio_daemon::SshTarget::parse(&trimmed_url) {
+                let locale = self.active_locale();
                 self.push_toast(
                     ToastLevel::Warning,
-                    "Invalid SSH Target",
+                    crate::i18n::tr(
+                        locale,
+                        "Check SSH target format",
+                        "请检查 SSH 目标格式",
+                    ),
                     Some(err.to_string()),
                 );
                 return false;
             }
         } else if !trimmed_url.starts_with("ws://") && !trimmed_url.starts_with("wss://") {
+            let locale = self.active_locale();
             self.push_toast(
                 ToastLevel::Warning,
-                "Invalid Remote Endpoint URL",
-                Some("Expected ssh://user@host/path, ws://..., or wss://...".into()),
+                crate::i18n::tr(
+                    locale,
+                    "Check remote endpoint URL",
+                    "请检查远端端点 URL",
+                ),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Use ssh://user@host/path, ws://..., or wss://...",
+                        "请使用 ssh://user@host/path、ws://... 或 wss://... 格式",
+                    )
+                    .to_owned(),
+                ),
             );
             return false;
         }
@@ -136,23 +158,46 @@ impl DesktopStore {
 
     /// Rewinds the active thread's persistent `JsonlTreeEventLog` head to `event_id`.
     pub fn rewind_active_thread_to_event(&mut self, event_id: &str) -> bool {
+        let Some(tid) = self.active_thread_id.clone() else {
+            return false;
+        };
+        if self.is_local_session_busy(&tid) || self.rewind_in_flight.contains(&tid) {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(
+                    locale,
+                    "Stop the active turn before switching Session Tree HEAD",
+                    "请先停止当前执行中的轮次，再切换会话树 HEAD",
+                ),
+                None,
+            );
+            return false;
+        }
         let Some(dir) = self.active_thread_session_dir() else {
             return false;
         };
         match rollback_thread_session_to(&self.runtime, &dir, event_id) {
             Ok(()) => {
-                if let Some(tid) = self.active_thread_id.clone() {
-                    self.reconcile_thread_projection_from_runtime(&tid);
-                }
+                self.reconcile_thread_projection_from_runtime(&tid);
+                let locale = self.active_locale();
                 self.push_toast(
                     ToastLevel::Success,
-                    "Session Tree Rewound",
-                    Some(format!("Head moved to event {event_id}")),
+                    crate::i18n::tr(locale, "Session tree rewound", "会话树已回退"),
+                    Some(match locale {
+                        crate::i18n::Locale::EnUs => format!("Head moved to event {event_id}"),
+                        crate::i18n::Locale::ZhCn => format!("当前节点已回退至事件 {event_id}"),
+                    }),
                 );
                 true
             }
             Err(err) => {
-                self.push_toast(ToastLevel::Error, "Session Rewind Failed", Some(err));
+                let locale = self.active_locale();
+                self.push_toast(
+                    ToastLevel::Error,
+                    crate::i18n::tr(locale, "Could not rewind session", "会话回退失败"),
+                    Some(err),
+                );
                 false
             }
         }

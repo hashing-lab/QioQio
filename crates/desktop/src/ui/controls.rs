@@ -625,6 +625,8 @@ pub fn numeric_stepper_with_reset(
         .child(
             div()
                 .id(ElementId::Name(format!("{id_prefix}-dec").into()))
+                .role(gpui_kit::Role::Button)
+                .aria_label("Decrease")
                 .w(m.default_h)
                 .h_full()
                 .flex()
@@ -667,6 +669,8 @@ pub fn numeric_stepper_with_reset(
         .child(
             div()
                 .id(ElementId::Name(format!("{id_prefix}-inc").into()))
+                .role(gpui_kit::Role::Button)
+                .aria_label("Increase")
                 .w(m.default_h)
                 .h_full()
                 .flex()
@@ -966,7 +970,12 @@ pub fn status_label(
         .items_center()
         .gap_1p5()
         .child(div().flex_shrink_0().size_1p5().rounded_full().bg(dot))
-        .child(div().min_w_0().truncate().text_size(palette.fonts.xs).text_color(foreground).child(text.into()))
+        .child(
+            inline_label(text, palette.fonts.xs, palette)
+                .min_w_0()
+                .truncate()
+                .text_color(foreground),
+        )
 }
 
 /// Common modal body styling for screens that still own their overlay state.

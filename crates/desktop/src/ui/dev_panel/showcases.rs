@@ -2,7 +2,7 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, div, px,
@@ -15,7 +15,7 @@ use crate::domain::{
 };
 use crate::i18n::{LanguagePreference, Locale, tr};
 use crate::state::AppState;
-use crate::theme::{DesktopPalette, apply_desktop_theme};
+use crate::theme::{DesktopPalette, apply_desktop_theme_resolved};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 /// One-click interactive workflow & feature showcases (Multi-Agent Room, Persistent Schedules,
@@ -38,8 +38,8 @@ pub(super) fn render_feature_showcases_section(
         .child(section_title(
             tr(
                 locale,
-                "INTERACTIVE FEATURE SHOWCASES",
-                "核心功能效果一键演示",
+                "Interactive feature showcases",
+                "核心功能效果演示",
             ),
             palette,
         ))
@@ -51,7 +51,7 @@ pub(super) fn render_feature_showcases_section(
                     action_button(
                         ElementId::Name(format!("{id_prefix}-room").into()),
                         tr(locale, "Multi-Agent Room", "多 Agent 群聊协作"),
-                        ControlTone::Primary,
+                        ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
                     )
@@ -164,7 +164,7 @@ pub(super) fn render_modal_effects_section(
     v_flex()
         .gap_1p5()
         .child(section_title(
-            tr(locale, "MODALS & OVERLAY EFFECTS", "弹窗与浮层效果触发"),
+            tr(locale, "Modals & overlay effects", "弹窗与浮层效果触发"),
             palette,
         ))
         .child(
@@ -290,6 +290,7 @@ pub(super) fn render_modal_effects_section(
 pub(super) fn render_theme_and_locale_section(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
+    system_is_dark: bool,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -307,7 +308,7 @@ pub(super) fn render_theme_and_locale_section(
     v_flex()
         .gap_2()
         .child(section_title(
-            tr(locale, "THEME SWATCHES & TYPOGRAPHY", "主题配色与界面字号速切"),
+            tr(locale, "Theme swatches & typography", "主题配色与界面字号速切"),
             palette,
         ))
         .child(
@@ -316,7 +317,7 @@ pub(super) fn render_theme_and_locale_section(
                 .gap_1p5()
                 .children(themes.into_iter().map(|(pref, slug, label)| {
                     let preview = DesktopPalette::for_mode(pref);
-                    let active = current_theme.resolve(false) == pref.resolve(false);
+                    let active = current_theme.resolve(system_is_dark) == pref.resolve(system_is_dark);
                     let st = app_state.clone();
                     h_flex()
                         .id(ElementId::Name(format!("dev-theme-{slug}").into()))
@@ -338,12 +339,17 @@ pub(super) fn render_theme_and_locale_section(
                             palette.border
                         })
                         .hover(|s| s.bg(palette.bg_row_hover))
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             st.update(cx, |s, cx| {
                                 s.store.set_theme_mode(pref);
                                 cx.notify();
                             });
-                            apply_desktop_theme(pref, cx);
+                            let sys_dark = matches!(
+                                window.appearance(),
+                                gpui_kit::WindowAppearance::Dark
+                                    | gpui_kit::WindowAppearance::VibrantDark
+                            );
+                            apply_desktop_theme_resolved(pref.resolve(sys_dark), cx);
                         })
                         .child(
                             h_flex()
@@ -394,14 +400,11 @@ pub(super) fn render_theme_and_locale_section(
                         action_button(
                             ElementId::Name(format!("dev-lang-{slug}").into()),
                             label,
-                            if selected {
-                                ControlTone::Primary
-                            } else {
-                                ControlTone::Secondary
-                            },
+                            ControlTone::Ghost,
                             ControlSize::Compact,
                             palette,
                         )
+                        .selected(selected)
                         .on_click(move |_, _, cx| {
                             st.update(cx, |s, cx| {
                                 s.store.set_language(lang_pref);
@@ -416,14 +419,11 @@ pub(super) fn render_theme_and_locale_section(
                     action_button(
                         ElementId::Name(format!("dev-font-{}", sz as u32).into()),
                         format!("{}px", sz as u32),
-                        if selected {
-                            ControlTone::Primary
-                        } else {
-                            ControlTone::Ghost
-                        },
+                        ControlTone::Ghost,
                         ControlSize::Compact,
                         palette,
                     )
+                    .selected(selected)
                     .on_click(move |_, _, cx| {
                         st.update(cx, |s, cx| {
                             s.store.set_ui_font_size(sz);
@@ -450,7 +450,7 @@ pub(super) fn render_scenario_and_dock_section(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    tr(locale, "ACTIVE SCENARIO PROFILE", "当前对话场景配置"),
+                    tr(locale, "Active scenario profile", "当前对话场景配置"),
                     palette,
                 ))
                 .child(
@@ -463,14 +463,11 @@ pub(super) fn render_scenario_and_dock_section(
                             action_button(
                                 ElementId::Name(format!("dev-sc-{sc}").into()),
                                 scenario_display_label(sc, locale),
-                                if selected {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(selected)
                             .on_click(move |_, _, cx| {
                                 st.update(cx, |s, cx| {
                                     s.store.set_active_thread_scenario(sc);
@@ -484,7 +481,7 @@ pub(super) fn render_scenario_and_dock_section(
             v_flex()
                 .gap_1p5()
                 .child(section_title(
-                    tr(locale, "QUICK EFFECTS & DOCK JUMP", "快捷视觉效果与右侧面板"),
+                    tr(locale, "Quick effects & dock jump", "快捷视觉效果与右侧面板"),
                     palette,
                 ))
                 .child(
@@ -494,7 +491,7 @@ pub(super) fn render_scenario_and_dock_section(
                         .child(
                             action_button(
                                 "dev-state-sidebar-dots",
-                                tr(locale, "Light Up Sidebar Dots", "点亮侧边栏呼吸灯"),
+                                tr(locale, "Light up sidebar dots", "点亮侧边栏呼吸灯"),
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,

@@ -17,7 +17,8 @@ use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px, rgba,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    transparent_black,
 };
 
 use crate::i18n::{Locale, tr};
@@ -72,7 +73,15 @@ pub fn render_remote_ssh_modal(
             store.remote_workspace.statuses.clone(),
         )
     };
-    let ssh_hosts = discover_ssh_config_hosts();
+    let ssh_hosts = if let Some(cached) = modal.cached_ssh_hosts.clone() {
+        cached
+    } else {
+        let discovered = discover_ssh_config_hosts();
+        app_state.update(cx, |s, _| {
+            s.store.remote_ssh_modal.cached_ssh_hosts = Some(discovered.clone());
+        });
+        discovered
+    };
 
     let host_input = window.use_keyed_state("remote-ssh-host-in", cx, |window, cx| {
         InputState::new(window, cx).placeholder(tr(
@@ -108,6 +117,7 @@ pub fn render_remote_ssh_modal(
     let st_cancel = app_state.clone();
     let st_connect = app_state.clone();
     let st_refresh = app_state.clone();
+    let st_hosts_refresh = app_state.clone();
     let st_up = app_state.clone();
     let st_open = app_state.clone();
     let st_tunnel = app_state.clone();
@@ -147,19 +157,39 @@ pub fn render_remote_ssh_modal(
                         .text_size(palette.fonts.micro)
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_muted)
-                        .child(tr(locale, "SSH HOSTS (~/.ssh/config)", "SSH 主机 (~/.ssh/config)")),
+                        .child(tr(locale, "SSH hosts (~/.ssh/config)", "SSH 主机 (~/.ssh/config)")),
                 )
-                .when(!ssh_hosts.is_empty(), |row| {
-                    row.child(
-                        div()
-                            .px_1p5()
-                            .rounded_full()
-                            .bg(palette.bg_surface)
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_muted)
-                            .child(ssh_hosts.len().to_string()),
-                    )
-                }),
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_1()
+                        .when(!ssh_hosts.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .px_1p5()
+                                    .rounded_full()
+                                    .bg(palette.bg_surface)
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(ssh_hosts.len().to_string()),
+                            )
+                        })
+                        .child(
+                            icon_button(
+                                "remote-ssh-hosts-refresh-btn",
+                                LucideIcon::RefreshCw,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .tooltip(tr(locale, "Reload ~/.ssh/config", "重新加载 ~/.ssh/config"))
+                            .on_click(move |_, _, cx| {
+                                st_hosts_refresh.update(cx, |s, cx| {
+                                    s.store.remote_ssh_modal.refresh_cached_ssh_hosts();
+                                    cx.notify();
+                                });
+                            }),
+                        ),
+                ),
         )
         .child(
             v_flex()
@@ -217,13 +247,13 @@ pub fn render_remote_ssh_modal(
                         .cursor_pointer()
                         .px_2p5()
                         .py_1p5()
-                        .rounded(px(7.0))
+                        .rounded(palette.controls.radius_md)
                         .gap_2()
                         .items_center()
                         .bg(if selected {
                             palette.bg_row_active
                         } else {
-                            rgba(0x00000000).into()
+                            transparent_black()
                         })
                         .hover(|s| {
                             if selected {
@@ -322,7 +352,7 @@ pub fn render_remote_ssh_modal(
                         .text_size(palette.fonts.micro)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(palette.text_muted)
-                        .child(tr(locale, "Target Host", "目标主机")),
+                        .child(tr(locale, "Target host", "目标主机")),
                 )
                 .child(
                     h_flex()
@@ -388,7 +418,7 @@ pub fn render_remote_ssh_modal(
                                 .text_size(palette.fonts.micro)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
-                                .child(tr(locale, "Remote Path", "远端目录")),
+                                .child(tr(locale, "Remote path", "远端目录")),
                         )
                         .when_some(modal.remote_os, |row, os| {
                             row.child(
@@ -715,29 +745,17 @@ pub fn render_remote_ssh_modal(
                                 .text_color(palette.text_muted),
                         )
                 })),
-        )
-        .when(total_ssh_hosts > 8, |rail| {
-            rail.child(
-                div()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(palette.border_subtle)
-                    .text_size(palette.fonts.micro)
-                    .text_color(palette.text_muted)
-                    .child(match locale {
-                        Locale::ZhCn => format!("共 {total_ssh_hosts} 台主机 · 滚动查看更多"),
-                        Locale::EnUs => format!("{total_ssh_hosts} hosts · Scroll for more"),
-                    }),
-            )
-        });
+        );
+
+    let vp = window.viewport_size();
+    let modal_w = (vp.width - px(32.0)).min(px(760.0)).max(px(360.0));
+    let modal_h = (vp.height - px(32.0)).min(px(560.0)).max(px(320.0));
 
     let modal_card = style_dialog_panel(
         v_flex()
             .id("remote-ssh-modal-card")
-            .w(px(760.0))
-            .h(px(560.0))
+            .w(modal_w)
+            .h(modal_h)
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -772,7 +790,7 @@ pub fn render_remote_ssh_modal(
                             .text_size(palette.fonts.lg)
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
-                            .child(tr(locale, "Open Remote Folder via SSH", "通过 SSH 打开远程文件夹")),
+                            .child(tr(locale, "Open remote folder via SSH", "通过 SSH 打开远程文件夹")),
                     ),
             )
             .child(
@@ -786,6 +804,7 @@ pub fn render_remote_ssh_modal(
                     .on_click(move |_: &ClickEvent, _, cx| {
                         st_close.update(cx, |s, cx| {
                             s.store.remote_ssh_modal.open = false;
+                            s.store.remote_ssh_modal.cached_ssh_hosts = None;
                             cx.notify();
                         });
                     }),
@@ -845,7 +864,7 @@ pub fn render_remote_ssh_modal(
                                     .text_size(palette.fonts.xs)
                                     .font_weight(gpui_kit::FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
-                                    .child(tr(locale, "Local Gateway Tunnel", "本机 Gateway 隧道")),
+                                    .child(tr(locale, "Local Gateway tunnel", "本机 Gateway 隧道")),
                             )
                             .child(
                                 div()
@@ -877,6 +896,7 @@ pub fn render_remote_ssh_modal(
                         .on_click(move |_, _, cx| {
                             st_cancel.update(cx, |s, cx| {
                                 s.store.remote_ssh_modal.open = false;
+                                s.store.remote_ssh_modal.cached_ssh_hosts = None;
                                 cx.notify();
                             });
                         }),
@@ -884,7 +904,7 @@ pub fn render_remote_ssh_modal(
                     .child(
                         action_button(
                             "remote-ssh-open-project-btn",
-                            tr(locale, "Open Remote Project", "打开远程项目"),
+                            tr(locale, "Open remote project", "打开远程项目"),
                             if is_connected {
                                 ControlTone::Primary
                             } else {
@@ -903,6 +923,7 @@ pub fn render_remote_ssh_modal(
                                 } else {
                                     path_typed
                                 };
+                                s.store.remote_ssh_modal.cached_ssh_hosts = None;
                                 s.open_remote_ssh_project_live(host, chosen, cx);
                             });
                         }),
@@ -914,6 +935,7 @@ pub fn render_remote_ssh_modal(
         .id("remote-ssh-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(palette.modal_scrim())
         .flex()
         .items_center()
@@ -921,6 +943,7 @@ pub fn render_remote_ssh_modal(
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.remote_ssh_modal.open = false;
+                s.store.remote_ssh_modal.cached_ssh_hosts = None;
                 cx.notify();
             });
         })

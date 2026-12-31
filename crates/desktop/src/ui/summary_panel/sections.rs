@@ -3,6 +3,8 @@
 //! 仅在分区存在真实数据（或用户正在内联新增）时由父模块渲染；无内部滚动，
 //! 多条目分区支持整节折叠/展开以及超出条目手风琴式展开/收起。
 
+use std::collections::HashSet;
+
 use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -16,12 +18,15 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    MilestoneStatus, ScheduleRunStatus, ThreadSummarySnapshot, format_countdown_label,
-    format_schedule_trigger_label,
+    MilestoneSource, MilestoneStatus, ScheduleRunStatus, ThreadSummarySnapshot,
+    format_countdown_label, format_schedule_trigger_label,
 };
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
 use crate::theme::DesktopPalette;
+use crate::ui::context_menu::{
+    ContextMenuBuilder, ContextMenuTone, open_context_menu, with_input_edit_context_menu,
+};
 use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
 use crate::ui::motion;
 
@@ -154,16 +159,11 @@ pub(super) fn render_current_task_section(
     let Some(ref cur) = snap.current_task else {
         return div().into_any_element();
     };
-    let badge = if snap.is_working {
-        Some(tr(locale, "Live", "进行中").to_owned())
-    } else if snap.tasks_total > 0 {
-        Some(format!("{}/{}", snap.tasks_done, snap.tasks_total))
-    } else {
-        None
-    };
+    let badge = (snap.tasks_total > 0)
+        .then(|| format!("{}/{}", snap.tasks_done, snap.tasks_total));
 
     let row_tip = match locale {
-        Locale::EnUs => format!("{} · In Progress (managed by Agent)", cur.title),
+        Locale::EnUs => format!("{} · In progress (managed by Agent)", cur.title),
         Locale::ZhCn => format!("{} · 进行中（由 Agent 管理）", cur.title),
     };
 
@@ -174,7 +174,7 @@ pub(super) fn render_current_task_section(
         .gap_1()
         .child(static_section_header_row(
             LucideIcon::Activity,
-            tr(locale, "Current Task", "当前任务"),
+            tr(locale, "Current task", "当前任务"),
             badge,
             palette,
         ))
@@ -251,7 +251,7 @@ pub(super) fn render_schedule_section(
     let expanded = store.summary_expand.schedules_expanded;
     let now_ms = Utc::now().timestamp_millis();
     let st_add = app_state.clone();
-    let add_tip = tr(locale, "New schedule", "新建定时计划");
+    let add_tip = tr(locale, "New schedule", "新建定时任务");
     let count_badge = Some(if snap.enabled_schedule_count == snap.schedules.len() {
         snap.schedules.len().to_string()
     } else {
@@ -261,7 +261,7 @@ pub(super) fn render_schedule_section(
     let add_btn = h_flex()
         .id("summary-schedule-add")
         .cursor_pointer()
-        .size(px(20.0))
+        .size(palette.controls.compact_h)
         .rounded_sm()
         .items_center()
         .justify_center()
@@ -292,7 +292,7 @@ pub(super) fn render_schedule_section(
             SummarySectionKind::Schedule,
             collapsed,
             LucideIcon::CalendarClock,
-            tr(locale, "Schedule", "定时计划"),
+            tr(locale, "Schedule", "定时任务"),
             count_badge,
             Some(add_btn),
             app_state,
@@ -461,7 +461,7 @@ pub(super) fn render_schedule_section(
                                             format!("sum-sched-toggle-{}", sched.id).into(),
                                         ))
                                         .cursor_pointer()
-                                        .size(px(20.0))
+                                        .size(palette.controls.compact_h)
                                         .rounded_sm()
                                         .items_center()
                                         .justify_center()
@@ -490,7 +490,7 @@ pub(super) fn render_schedule_section(
                                             format!("sum-sched-run-{}", sched.id).into(),
                                         ))
                                         .cursor_pointer()
-                                        .size(px(20.0))
+                                        .size(palette.controls.compact_h)
                                         .rounded_sm()
                                         .items_center()
                                         .justify_center()
@@ -678,8 +678,57 @@ pub(super) fn render_milestones_section(
     let expanded = store.summary_expand.milestones_expanded;
     let adding_ms =
         store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Milestone);
+    let user_milestone_ids: HashSet<&str> = store
+        .active_thread_id
+        .as_deref()
+        .and_then(|tid| store.thread_milestones.get(tid))
+        .map(|list| {
+            list.iter()
+                .filter(|m| m.source == MilestoneSource::User)
+                .map(|m| m.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     let count_badge = (snap.milestones_total > 0)
         .then(|| format!("{}/{}", snap.milestones_reached, snap.milestones_total));
+
+    let st_add = app_state.clone();
+    let add_tip = tr(locale, "Add milestone", "新增里程碑");
+    let add_btn = h_flex()
+        .id("summary-milestone-add")
+        .cursor_pointer()
+        .size(palette.controls.compact_h)
+        .rounded_sm()
+        .items_center()
+        .justify_center()
+        .bg(if adding_ms {
+            palette.bg_row_active
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .hover(|s| s.bg(palette.bg_row_hover))
+        .tooltip(move |window, cx| Tooltip::new(add_tip).build(window, cx))
+        .on_click(move |_, _, cx| {
+            st_add.update(cx, |s, cx| {
+                if s.store.summary_expand.quick_add_target
+                    == Some(SummaryQuickAddTarget::Milestone)
+                {
+                    s.store.summary_expand.quick_add_target = None;
+                } else {
+                    s.store.summary_expand.milestones_collapsed = false;
+                    s.store.summary_expand.quick_add_target =
+                        Some(SummaryQuickAddTarget::Milestone);
+                }
+                cx.notify();
+            });
+        })
+        .child(
+            Icon::new(LucideIcon::Plus)
+                .size(palette.icon(12.5))
+                .text_color(palette.text_muted),
+        )
+        .test_support()
+        .into_any_element();
 
     let mut sec = v_flex()
         .id("summary-sec-milestones")
@@ -693,7 +742,7 @@ pub(super) fn render_milestones_section(
             LucideIcon::Milestone,
             tr(locale, "Milestones", "里程碑"),
             count_badge,
-            None,
+            Some(add_btn),
             app_state,
             locale,
             palette,
@@ -746,9 +795,20 @@ pub(super) fn render_milestones_section(
         };
         for ms in snap.milestones.iter().take(limit) {
             let status_label = ms.status.label_for(locale);
-            let row_tip = match locale {
-                Locale::EnUs => format!("{} · {status_label} (managed by Agent)", ms.title),
-                Locale::ZhCn => format!("{} · {status_label}（由 Agent 管理）", ms.title),
+            let is_user_ms = ms
+                .editable_milestone_id
+                .as_deref()
+                .is_some_and(|eid| user_milestone_ids.contains(eid));
+            let row_tip = if is_user_ms {
+                match locale {
+                    Locale::EnUs => format!("{} · {status_label} (added by you)", ms.title),
+                    Locale::ZhCn => format!("{} · {status_label}（手动添加）", ms.title),
+                }
+            } else {
+                match locale {
+                    Locale::EnUs => format!("{} · {status_label} (managed by Agent)", ms.title),
+                    Locale::ZhCn => format!("{} · {status_label}（由 Agent 管理）", ms.title),
+                }
             };
             let status_icon: AnyElement = match ms.status {
                 MilestoneStatus::Reached => Icon::new(LucideIcon::CircleCheck)
@@ -768,40 +828,98 @@ pub(super) fn render_milestones_section(
                     .border_color(palette.text_muted.opacity(0.45))
                     .into_any_element(),
             };
-            body = body.child(
-                h_flex()
-                    .id(ElementId::Name(format!("sum-ms-{}", ms.id).into()))
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_md()
-                    .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
-                    .child(div().flex_shrink_0().child(status_icon))
+            let ms_rm_id = ms.editable_milestone_id.clone();
+            let st_ctx = app_state.clone();
+            let st_rm = app_state.clone();
+            let rm_tip = tr(locale, "Remove milestone", "移除里程碑");
+            let mut row = h_flex()
+                .id(ElementId::Name(format!("sum-ms-{}", ms.id).into()))
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded_md()
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
+                .child(div().flex_shrink_0().child(status_icon))
+                .child(
+                    inline_label(ms.title.clone(), palette.fonts.xs, palette)
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if ms.status == MilestoneStatus::Reached {
+                            palette.text_secondary
+                        } else {
+                            palette.text_primary
+                        }),
+                )
+                .child(
+                    inline_label(status_label, palette.fonts.micro, palette)
+                        .flex_shrink_0()
+                        .text_color(if ms.status == MilestoneStatus::Active {
+                            palette.accent
+                        } else {
+                            palette.text_muted
+                        }),
+                );
+
+            if is_user_ms && let Some(rm_id) = ms_rm_id {
+                let rm_id_ctx = rm_id.clone();
+                let rm_id_btn = rm_id.clone();
+                row = row
+                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        let st_del = st_ctx.clone();
+                        let id_del = rm_id_ctx.clone();
+                        let menu = ContextMenuBuilder::new("summary-ms-ctx").item_full(
+                            "sum-ms-ctx-remove",
+                            tr(locale, "Remove milestone", "移除里程碑"),
+                            Some(LucideIcon::Trash),
+                            None,
+                            ContextMenuTone::Danger,
+                            false,
+                            false,
+                            move |_, cx| {
+                                st_del.update(cx, |s, cx| {
+                                    if s.store.remove_milestone(&id_del) {
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        );
+                        open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                        cx.stop_propagation();
+                    })
                     .child(
-                        inline_label(ms.title.clone(), palette.fonts.xs, palette)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(if ms.status == MilestoneStatus::Reached {
-                                palette.text_secondary
-                            } else {
-                                palette.text_primary
-                            }),
-                    )
-                    .child(
-                        inline_label(status_label, palette.fonts.micro, palette)
+                        h_flex()
+                            .id(ElementId::Name(format!("sum-ms-remove-{}", ms.id).into()))
+                            .cursor_pointer()
                             .flex_shrink_0()
-                            .text_color(if ms.status == MilestoneStatus::Active {
-                                palette.accent
-                            } else {
-                                palette.text_muted
-                            }),
-                    )
-                    .test_support(),
-            );
+                            .size(palette.controls.compact_h)
+                            .rounded_sm()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(palette.bg_row_active))
+                            .tooltip(move |window, cx| Tooltip::new(rm_tip).build(window, cx))
+                            .on_click(move |_, _, cx| {
+                                st_rm.update(cx, |s, cx| {
+                                    if s.store.remove_milestone(&rm_id_btn) {
+                                        cx.notify();
+                                    }
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(palette.icon(10.5))
+                                    .text_color(palette.text_muted),
+                            )
+                            .test_support(),
+                    );
+            }
+
+            body = body.child(row.test_support());
         }
 
         if total > budget.preview_limit {
@@ -892,7 +1010,11 @@ pub(super) fn render_inline_quick_add(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Input::new(quick_add_input).cleanable(false)),
+                    .child(with_input_edit_context_menu(
+                        Input::new(quick_add_input).cleanable(false),
+                        quick_add_input,
+                        app_state,
+                    )),
             )
             .child(
                 h_flex()

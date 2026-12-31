@@ -452,8 +452,8 @@ pub fn render_qr_code(
     target_size_px: f32,
     palette: &crate::theme::DesktopPalette,
 ) -> impl IntoElement {
-    let module_px = (target_size_px / (matrix.size as f32 + 4.0)).clamp(2.0, 6.0);
-    let quiet_px = module_px * 2.0;
+    let module_px = (target_size_px / (matrix.size as f32 + 8.0)).clamp(2.0, 6.0);
+    let quiet_px = module_px * 4.0;
     let dark_color = gpui_kit::black();
     let light_color = gpui_kit::white();
 

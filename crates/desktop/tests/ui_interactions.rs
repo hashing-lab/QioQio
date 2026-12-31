@@ -585,13 +585,19 @@ fn ui_command_palette_opens_and_closes_cleanly(cx: &mut TestAppContext) {
     let ui = UiDriver::launch(cx);
     ui.assert_absent(cx, "cmd-palette-card");
 
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     ui.assert_visible(cx, "cmd-pal-back");
 
     ui.click(cx, "cmd-pal-back");
     ui.assert_absent(cx, "cmd-palette-card");
+
+    // Sidebar `Add project` opens NewProjectModal rather than Quick Search.
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-add");
+    ui.assert_visible(cx, "new-proj-submit");
+    ui.press(cx, "escape");
+    ui.assert_absent(cx, "new-proj-submit");
 }
 
 /// Verifies Sidebar Project Filter dropdown (`All Projects` / per-project) and `New Thread` button.
@@ -3133,7 +3139,7 @@ fn ui_right_sidebar_closed_by_default_and_panel_toggles_work(cx: &mut TestAppCon
     ui.assert_visible(cx, "dock-tab-files");
 
     ui.assert_absent(cx, "dock-close");
-    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").label(), Some("Hide Right Sidebar"));
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").label(), Some("Hide right sidebar"));
 
     // Toggle right sidebar closed via PanelRight button
     ui.click(cx, "hdr-toggle-right-dock");
@@ -3802,8 +3808,7 @@ fn ui_escape_closes_command_palette_and_composer_popovers(cx: &mut TestAppContex
     let ui = UiDriver::launch(cx);
 
     // 1. Command Palette with non-empty query closes on first Escape.
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     ui.input(cx, "non-empty-search");
     ui.press(cx, "escape");
@@ -3811,8 +3816,7 @@ fn ui_escape_closes_command_palette_and_composer_popovers(cx: &mut TestAppContex
     assert!(!ui.store_read(cx, |s| s.command_palette_open));
 
     // 2. Command Palette with empty query also closes on first Escape.
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     ui.press(cx, "escape");
     ui.assert_absent(cx, "cmd-palette-card");
@@ -5861,7 +5865,7 @@ fn ui_right_dock_distinguishes_file_previews_with_the_same_name(cx: &mut TestApp
         let close = ui.find(cx, gpui_kit::ElementId::Name(format!("dock-tab-close-file-{path}").into()));
         assert_eq!(close.label(), Some(format!("Close {path}").as_str()));
     }
-    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").label(), Some("Hide Right Sidebar"));
+    assert_eq!(ui.find(cx, "hdr-toggle-right-dock").label(), Some("Hide right sidebar"));
 
     ui.click(cx, "dock-add-tab");
     ui.assert_visible(cx, "qioqio-context-menu");
@@ -6672,6 +6676,19 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     assert!(
         f32::from(standalone_row_bounds.bottom()) <= f32::from(projects_hdr_bounds.top()) + 1.0,
         "standalone thread row must live inside Recent above Projects, never under Projects"
+    );
+    // Unbound threads render the leading MessageCircle icon; project-bound threads do not.
+    ui.assert_visible(
+        cx,
+        gpui_kit::ElementId::Name(format!("wb-unbound-icon-recent-{standalone_tid}").into()),
+    );
+    ui.assert_absent(cx, "wb-unbound-icon-pinned-th-desktop-ui");
+    ui.assert_absent(cx, "wb-unbound-icon-recent-th-daemon-ws");
+    // Pinning an unbound thread preserves its unbound icon inside the Pinned group.
+    ui.store_update(cx, |s| s.toggle_pin_thread(&standalone_tid));
+    ui.assert_visible(
+        cx,
+        gpui_kit::ElementId::Name(format!("wb-unbound-icon-pinned-{standalone_tid}").into()),
     );
     assert!(
         standalone_wd.is_dir(),
@@ -7793,6 +7810,9 @@ fn ui_composer_autocomplete_popups_height_cap_fuzzy_and_keyboard_navigation(
             "Cargo.toml".to_owned(),
             "README.md".to_owned(),
         ];
+        // Isolate slash autocomplete from host-installed ~/.claude/skills so `/cm` deterministically
+        // matches only the 3 built-in commands (/compare, /compact, /commit).
+        s.local_skills.clear();
     });
 
     // 1. Type `/` to open slash popup (16 commands) and verify strict height cap (`<= 300px`)

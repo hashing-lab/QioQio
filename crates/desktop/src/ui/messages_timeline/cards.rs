@@ -949,16 +949,12 @@ pub(super) fn render_ask_user_card_ex(
                             })
                             .when(submitted, |this| {
                                 this.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .px_2()
-                                        .py_0p5()
-                                        .rounded_full()
-                                        .bg(palette.success_soft)
-                                        .text_size(palette.fonts.xs)
-                                        .text_color(palette.success)
-                                        .child(tr(locale, "Answered", "已回答")),
+                                    div().flex_shrink_0().child(status_label(
+                                        tr(locale, "Answered", "已回答"),
+                                        palette.success,
+                                        palette.success,
+                                        palette,
+                                    )),
                                 )
                             }),
                     )
@@ -1006,6 +1002,7 @@ pub(super) fn render_plan_card(
     markdown: &str,
     steps: &[PlanStep],
     status: PlanStatus,
+    max_image_w: f32,
     highlighter: &SyntaxHighlighter,
     palette: &DesktopPalette,
     locale: Locale,
@@ -1041,16 +1038,17 @@ pub(super) fn render_plan_card(
                         .text_color(palette.text_primary)
                         .child(title.to_string()),
                 )
-                .child(
+                .child({
+                    let (fg, dot) = match status {
+                        PlanStatus::Pending => (palette.accent, palette.accent),
+                        PlanStatus::Approved => (palette.success, palette.success),
+                        PlanStatus::Implementing => (palette.status_running, palette.status_running),
+                        PlanStatus::Rejected => (palette.text_muted, palette.text_muted),
+                    };
                     div()
-                        .px_2()
-                        .py_0p5()
-                        .rounded_full()
-                        .bg(palette.accent_soft)
-                        .text_size(palette.fs(11.0))
-                        .text_color(palette.accent)
-                        .child(status.label_for(locale)),
-                ),
+                        .flex_shrink_0()
+                        .child(status_label(status.label_for(locale), fg, dot, palette))
+                }),
         )
         .children(segments.into_iter().enumerate().map(|(idx, seg)| match seg {
             MarkdownSegment::Prose(chunk) => div()
@@ -1082,7 +1080,7 @@ pub(super) fn render_plan_card(
                 &alt,
                 &src,
                 None,
-                520.0,
+                max_image_w.min(520.0),
                 340.0,
                 palette,
                 locale,
@@ -1142,7 +1140,7 @@ pub(super) fn render_plan_card(
                     .child(
                         action_button(
                             ElementId::Name(format!("plan-ok-{id}").into()),
-                            tr(locale, "Implement Plan", "执行方案"),
+                            tr(locale, "Implement plan", "执行方案"),
                             ControlTone::Primary,
                             ControlSize::Default,
                             palette,
@@ -1168,8 +1166,27 @@ struct ErrorBannerCard {
     title: String,
     detail: String,
     recoverable: bool,
+    timeline_scroll_y: f32,
     locale: Locale,
     palette: DesktopPalette,
+}
+
+fn localize_error_banner_title(title: &str, locale: Locale) -> String {
+    if locale != Locale::ZhCn {
+        return title.to_owned();
+    }
+    match title.trim() {
+        "Rate Limit Reached" | "Rate limit reached" => "已达到速率限制".to_owned(),
+        "Provider API Key Required" | "Provider API key required" => {
+            "需要配置供应商 API 密钥".to_owned()
+        }
+        "Context Limit Exceeded" | "Context limit exceeded" => "上下文长度超出限制".to_owned(),
+        "Execution Timed Out" | "Execution timed out" => "执行超时".to_owned(),
+        "Live Harness Execution Failed" | "Live harness execution failed" => {
+            "执行失败".to_owned()
+        }
+        _ => title.to_owned(),
+    }
 }
 
 impl gpui_kit::RenderOnce for ErrorBannerCard {
@@ -1181,6 +1198,7 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
             title,
             detail,
             recoverable,
+            timeline_scroll_y,
             locale,
             palette,
         } = self;
@@ -1192,9 +1210,12 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
         let open = *state.read(cx);
         let is_auth = error_kind == ErrorKind::AuthExpired;
         let badge = error_kind.badge_for(locale);
+        let display_title = localize_error_banner_title(&title, locale);
         let headline = match error_kind {
-            ErrorKind::RateLimit429 => tr(locale, "Model rate limited — retry shortly", "模型暂时限流，稍后重试"),
-            ErrorKind::ContextOverflow => tr(locale, "Context limit reached", "会话已达上下文上限"),
+            ErrorKind::RateLimit429 => {
+                tr(locale, "Model rate limited; retry shortly", "模型暂时限流，稍后重试")
+            }
+            ErrorKind::ContextOverflow => tr(locale, "Context limit reached", "对话已达上下文上限"),
             ErrorKind::SandboxTimeout => tr(locale, "Execution timed out", "执行超时"),
             ErrorKind::AuthExpired => tr(locale, "Model credentials need attention", "模型凭证需要重新配置"),
             ErrorKind::ExecutionFailed => tr(locale, "Turn did not finish", "本轮未能完成"),
@@ -1298,7 +1319,7 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
                                                 s.store.resources_tab = ResourcesTab::Providers;
                                                 s.store.navigate_to_settings_tab(
                                                     crate::state::SettingsTab::ModelProviders,
-                                                    0.0,
+                                                    timeline_scroll_y,
                                                     false,
                                                 );
                                                 s.store.add_provider_open = true;
@@ -1365,8 +1386,11 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
                                     })
                                     .on_click(move |_, _, cx| {
                                         st_selfcheck.update(cx, |s, cx| {
-                                            s.store.primary_mode = PrimaryMode::Settings;
-                                            s.store.settings_tab = SettingsTab::Environment;
+                                            s.store.navigate_to_settings_tab(
+                                                SettingsTab::Environment,
+                                                timeline_scroll_y,
+                                                false,
+                                            );
                                             s.refresh_env_self_check(cx);
                                             cx.notify();
                                         });
@@ -1429,7 +1453,7 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
                                         .truncate()
                                         .text_size(palette.fonts.xs)
                                         .text_color(palette.text_muted)
-                                        .child(format!("{badge} · {title}")),
+                                        .child(format!("{badge} · {display_title}")),
                                 )
                                 .child(
                                     crate::ui::controls::QuietCopyButton::new(
@@ -1465,6 +1489,7 @@ pub(super) fn render_error_banner(
     title: &str,
     detail: &str,
     recoverable: bool,
+    timeline_scroll_y: f32,
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
@@ -1475,6 +1500,7 @@ pub(super) fn render_error_banner(
         title: title.to_string(),
         detail: detail.to_string(),
         recoverable,
+        timeline_scroll_y,
         locale,
         palette: *palette,
     }

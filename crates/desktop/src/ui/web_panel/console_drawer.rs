@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -12,7 +15,33 @@ use crate::domain::{WebConsoleEntry, WebConsoleLevel, WebTabState};
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyIcon, action_button, empty_state, icon_button, inline_label,
+    status_label,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum ConsoleLevelFilter {
+    #[default]
+    All,
+    Errors,
+    Warnings,
+}
+
+thread_local! {
+    static CONSOLE_LEVEL_FILTERS: RefCell<HashMap<String, ConsoleLevelFilter>> =
+        RefCell::new(HashMap::new());
+}
+
+fn current_filter(tab_id: &str) -> ConsoleLevelFilter {
+    CONSOLE_LEVEL_FILTERS.with(|map| map.borrow().get(tab_id).copied().unwrap_or_default())
+}
+
+fn set_filter(tab_id: &str, filter: ConsoleLevelFilter) {
+    CONSOLE_LEVEL_FILTERS.with(|map| {
+        map.borrow_mut().insert(tab_id.to_owned(), filter);
+    });
+}
 
 pub(super) fn render_console_drawer(
     app_state: &Entity<AppState>,
@@ -26,18 +55,45 @@ pub(super) fn render_console_drawer(
         .iter()
         .filter(|e| e.level.is_error_or_exception())
         .count();
+    let active_filter = current_filter(&tab_id);
+    let filtered: Vec<&WebConsoleEntry> = entries
+        .iter()
+        .rev()
+        .filter(|entry| match active_filter {
+            ConsoleLevelFilter::All => true,
+            ConsoleLevelFilter::Errors => entry.level.is_error_or_exception(),
+            ConsoleLevelFilter::Warnings => matches!(entry.level, WebConsoleLevel::Warning),
+        })
+        .collect();
 
     let st_clear = app_state.clone();
     let id_clear = tab_id.clone();
     let st_send = app_state.clone();
     let id_send = tab_id.clone();
     let st_close = app_state.clone();
-    let id_close = tab_id;
+    let id_close = tab_id.clone();
+
+    let err_label = match locale {
+        Locale::ZhCn => format!("{err_count} 个错误"),
+        Locale::EnUs if err_count == 1 => "1 error".to_owned(),
+        Locale::EnUs => format!("{err_count} errors"),
+    };
+
+    let filter_defs: [(ConsoleLevelFilter, &'static str, &'static str); 3] = [
+        (ConsoleLevelFilter::All, "web-console-filter-all", tr(locale, "All", "全部")),
+        (ConsoleLevelFilter::Errors, "web-console-filter-errors", tr(locale, "Errors", "错误")),
+        (
+            ConsoleLevelFilter::Warnings,
+            "web-console-filter-warnings",
+            tr(locale, "Warnings", "警告"),
+        ),
+    ];
 
     v_flex()
         .id("web-console-drawer")
         .w_full()
-        .h(px(196.0))
+        .min_w_0()
+        .h(px(212.0))
         .flex_shrink_0()
         .bg(palette.bg_sidebar)
         .border_t_1()
@@ -45,6 +101,8 @@ pub(super) fn render_console_drawer(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .flex_shrink_0()
                 .px_3()
                 .py_1p5()
@@ -55,8 +113,9 @@ pub(super) fn render_console_drawer(
                 .border_color(palette.border_subtle)
                 .child(
                     h_flex()
+                        .min_w_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             Icon::new(LucideIcon::SquareTerminal)
                                 .size(palette.controls.icon_sm)
@@ -72,24 +131,17 @@ pub(super) fn render_console_drawer(
                             .text_color(palette.text_primary),
                         )
                         .when(err_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.0))
-                                    .rounded_full()
-                                    .bg(palette.danger_soft)
-                                    .text_size(palette.fonts.micro)
-                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                    .text_color(palette.danger)
-                                    .child(match locale {
-                                        Locale::ZhCn => format!("{err_count} 个错误"),
-                                        Locale::EnUs => format!("{err_count} errors"),
-                                    }),
-                            )
+                            row.child(status_label(
+                                err_label,
+                                palette.danger,
+                                palette.danger,
+                                palette,
+                            ))
                         }),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_1()
                         .child(
@@ -111,7 +163,7 @@ pub(super) fn render_console_drawer(
                         .child(
                             action_button(
                                 "web-console-send-chat",
-                                tr(locale, "Send to Chat", "发送到对话"),
+                                tr(locale, "Send to chat", "发送到对话"),
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
@@ -143,43 +195,80 @@ pub(super) fn render_console_drawer(
                 ),
         )
         .child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .px_3()
+                .py_1()
+                .gap_1()
+                .items_center()
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .children(filter_defs.into_iter().map(|(kind, id, label)| {
+                    let selected = active_filter == kind;
+                    let tid = tab_id.clone();
+                    let st = app_state.clone();
+                    action_button(
+                        id,
+                        label,
+                        if selected {
+                            ControlTone::Secondary
+                        } else {
+                            ControlTone::Ghost
+                        },
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        set_filter(&tid, kind);
+                        st.update(cx, |_, cx| cx.notify());
+                    })
+                })),
+        )
+        .child(
             v_flex()
                 .id("web-console-scroll")
                 .flex_1()
                 .min_h_0()
+                .min_w_0()
                 .w_full()
                 .overflow_y_scrollbar()
-                .p_2()
-                .gap_1()
-                .when(entries.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .p_3()
-                            .text_size(palette.fonts.xs)
-                            .text_color(palette.text_muted)
-                            .child(tr(
-                                locale,
-                                "No console errors or uncaught exceptions captured on this page.",
-                                "当前页面暂无捕获的控制台错误或未捕获异常。",
-                            )),
-                    )
+                .px_2()
+                .when(filtered.is_empty(), |col| {
+                    col.child(empty_state(if entries.is_empty() {
+                        tr(
+                            locale,
+                            "No console errors or uncaught exceptions captured on this page.",
+                            "当前页面暂无捕获的控制台错误或未捕获异常。",
+                        )
+                    } else {
+                        tr(
+                            locale,
+                            "No console entries match this filter.",
+                            "当前筛选条件下没有控制台日志。",
+                        )
+                    }))
                 })
                 .children(
-                    entries
-                        .iter()
-                        .rev()
-                        .map(|entry| render_console_entry(entry, palette)),
+                    filtered
+                        .into_iter()
+                        .map(|entry| render_console_entry(entry, locale, palette)),
                 ),
         )
         .test_support()
 }
 
-fn render_console_entry(entry: &WebConsoleEntry, palette: &DesktopPalette) -> impl IntoElement {
-    let (badge, fg, bg) = match entry.level {
-        WebConsoleLevel::Error => ("ERROR", palette.danger, palette.danger_soft),
-        WebConsoleLevel::Exception => ("EXCEPTION", palette.danger, palette.danger_soft),
-        WebConsoleLevel::Warning => ("WARN", palette.warning, palette.warning_soft),
-        WebConsoleLevel::Log => ("LOG", palette.text_muted, palette.bg_surface),
+fn render_console_entry(
+    entry: &WebConsoleEntry,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> impl IntoElement {
+    let (level_label, fg) = match entry.level {
+        WebConsoleLevel::Error => (tr(locale, "Error", "错误"), palette.danger),
+        WebConsoleLevel::Exception => (tr(locale, "Exception", "异常"), palette.danger),
+        WebConsoleLevel::Warning => (tr(locale, "Warning", "警告"), palette.warning),
+        WebConsoleLevel::Log => (tr(locale, "Log", "日志"), palette.text_muted),
     };
     let loc = match (&entry.source_url, entry.line, entry.column) {
         (Some(src), Some(line), Some(col)) => Some(format!("{src}:{line}:{col}")),
@@ -188,43 +277,55 @@ fn render_console_entry(entry: &WebConsoleEntry, palette: &DesktopPalette) -> im
         _ => None,
     };
 
+    let mut copy_payload = format!("[{level_label}] {}", entry.message);
+    if let Some(ref location) = loc {
+        copy_payload.push('\n');
+        copy_payload.push_str(location);
+    }
+    if let Some(ref stack) = entry.stack {
+        copy_payload.push('\n');
+        copy_payload.push_str(stack);
+    }
+
     v_flex()
         .id(ElementId::Name(format!("web-console-entry-{}", entry.id).into()))
         .w_full()
-        .p_2()
+        .min_w_0()
+        .py_1p5()
+        .px_1p5()
         .gap_1()
-        .rounded(palette.controls.radius_sm)
-        .bg(palette.bg_surface)
-        .border_1()
+        .border_b_1()
         .border_color(palette.border_subtle)
         .child(
             h_flex()
                 .w_full()
                 .min_w_0()
                 .items_start()
+                .justify_between()
                 .gap_2()
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded_sm()
-                        .bg(bg)
-                        .font_family(palette.mono_font_family)
-                        .text_size(palette.fonts.micro)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(fg)
-                        .child(badge),
-                )
-                .child(
-                    div()
+                    h_flex()
                         .flex_1()
                         .min_w_0()
-                        .font_family(palette.mono_font_family)
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_primary)
-                        .child(entry.message.clone()),
-                ),
+                        .items_start()
+                        .gap_2()
+                        .child(status_label(level_label, fg, fg, palette).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.xs)
+                                .text_color(palette.text_primary)
+                                .child(entry.message.clone()),
+                        ),
+                )
+                .child(QuietCopyIcon::new(
+                    format!("web-console-copy-{}", entry.id),
+                    copy_payload,
+                    tr(locale, "Copy log entry", "复制日志"),
+                    palette,
+                )),
         )
         .when_some(loc, |col, location| {
             col.child(
@@ -243,9 +344,10 @@ fn render_console_entry(entry: &WebConsoleEntry, palette: &DesktopPalette) -> im
                 div()
                     .w_full()
                     .min_w_0()
-                    .p_1p5()
-                    .rounded_sm()
-                    .bg(palette.bg_canvas)
+                    .pl_2()
+                    .py_0p5()
+                    .border_l_2()
+                    .border_color(palette.border_subtle)
                     .font_family(palette.mono_font_family)
                     .text_size(palette.fonts.micro)
                     .text_color(palette.text_secondary)

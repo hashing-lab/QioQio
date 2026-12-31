@@ -541,6 +541,10 @@ impl DesktopStore {
             thread_backends: initial_thread_backends,
             pending_agent_switch: None,
             pending_undo_confirm: None,
+            rewind_in_flight: std::collections::HashSet::new(),
+            pending_restored_composer_prompt: None,
+            room_msg_feed_seqs: HashMap::new(),
+            pending_room_rewinds: HashMap::new(),
             local_acp_backends: probe_local_acp_backends(),
             acp_config_options: HashMap::new(),
             acp_probe_in_flight: std::collections::HashSet::new(),
@@ -698,25 +702,41 @@ impl DesktopStore {
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         {
             store.primary_mode = PrimaryMode::Workspace;
-            store.create_thread(None, Some("新建对话".to_owned()));
+            let locale = store.active_locale();
+            store.create_thread(None, Some(tr(locale, "New thread", "新建对话").to_owned()));
         }
         if std::env::var("QIOQIO_DESKTOP_DEMO_TOASTS")
             .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
         {
+            let locale = store.active_locale();
             store.push_toast(
                 ToastLevel::Success,
-                "Saved desktop.toml",
-                Some("/home/hunter/.qioqio/desktop/desktop.toml".to_owned()),
+                tr(locale, "Saved desktop.toml", "已保存 desktop.toml"),
+                Some("~/.qioqio/desktop/desktop.toml".to_owned()),
             );
             store.push_toast(
                 ToastLevel::Warning,
-                "Rate limit approaching",
-                Some("Upstream quota at 84% for this window".to_owned()),
+                tr(locale, "Rate limit approaching", "即将触发速率限制"),
+                Some(
+                    tr(
+                        locale,
+                        "Upstream quota at 84% for this window.",
+                        "当前周期的上游配额已使用 84%。",
+                    )
+                    .to_owned(),
+                ),
             );
             store.push_toast(
                 ToastLevel::Error,
-                "Provider connection failed",
-                Some("HTTP 401 from configured endpoint; inspect Keychain".to_owned()),
+                tr(locale, "Provider connection failed", "供应商连接失败"),
+                Some(
+                    tr(
+                        locale,
+                        "Endpoint returned HTTP 401. Check your API key in OS keychain.",
+                        "服务端点返回 HTTP 401，请检查系统密钥链中的 API Key。",
+                    )
+                    .to_owned(),
+                ),
             );
         }
         if preset_handoff_demo {

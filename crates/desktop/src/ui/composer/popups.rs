@@ -91,21 +91,17 @@ fn popup_header_meta(
     match kind {
         ComposerPopupKind::MentionFile if is_room => (
             LucideIcon::AtSign,
-            if has_assets {
-                tr(locale, "Room, Files & Assets", "房间成员、文件与资产")
-            } else {
-                tr(locale, "Room Members & Files", "房间成员与文件")
-            },
+            tr(locale, "Mentions", "提及"),
             "@",
         ),
         ComposerPopupKind::MentionFile => (
             LucideIcon::FileCode,
             if has_assets && has_real_files {
-                tr(locale, "Files & Assets", "工作区文件与资产")
+                tr(locale, "Attachments", "附件")
             } else if has_assets {
                 tr(locale, "Assets", "资产")
             } else if has_real_files {
-                tr(locale, "Workspace Files", "工作区文件")
+                tr(locale, "Workspace files", "工作区文件")
             } else {
                 tr(locale, "Files", "文件")
             },
@@ -113,20 +109,20 @@ fn popup_header_meta(
         ),
         ComposerPopupKind::SlashCommand => (
             LucideIcon::Terminal,
-            tr(locale, "Slash Commands", "斜杠命令"),
+            tr(locale, "Slash commands", "斜杠命令"),
             "/",
         ),
         ComposerPopupKind::Skill => (
             LucideIcon::Sparkles,
-            tr(locale, "Local Skills", "本地技能"),
+            tr(locale, "Local Skills", "本地 Skill"),
             "$",
         ),
         ComposerPopupKind::PullRequest => (
             LucideIcon::GitBranch,
             if has_commits {
-                tr(locale, "Recent Commits", "近期提交")
+                tr(locale, "Recent commits", "近期提交")
             } else {
-                tr(locale, "Git Refs & PRs", "Git 引用 / PR")
+                tr(locale, "Git refs", "Git 引用")
             },
             "#",
         ),
@@ -451,11 +447,9 @@ pub(super) fn render_composer_popup(
                         .text_color(palette.accent),
                 )
                 .child(
-                    div()
-                        .text_size(palette.fs(11.5))
+                    crate::ui::controls::inline_label(header_title, palette.fs(11.5), palette)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(header_title),
+                        .text_color(palette.text_primary),
                 )
                 .child(
                     div()
@@ -508,10 +502,12 @@ pub(super) fn render_composer_popup(
                     .text_color(palette.text_muted),
             )
             .child(
-                div()
-                    .text_size(palette.fonts.xs)
-                    .text_color(palette.text_muted)
-                    .child(popup_empty_copy(kind, &query, locale)),
+                crate::ui::controls::inline_label(
+                    popup_empty_copy(kind, &query, locale),
+                    palette.fonts.xs,
+                    palette,
+                )
+                .text_color(palette.text_muted),
             )
             .into_any_element()
     } else {
@@ -540,7 +536,7 @@ pub(super) fn render_composer_popup(
                         .w_full()
                         .gap(px(2.0))
                         .child(bubble_section_heading(
-                            tr(locale, "Room Members", "房间成员"),
+                            tr(locale, "Room members", "房间成员"),
                             palette,
                         ))
                         .child(row)
@@ -552,9 +548,9 @@ pub(super) fn render_composer_popup(
                         .child(bubble_divider(palette))
                         .child(bubble_section_heading(
                             if has_assets {
-                                tr(locale, "Files & Assets", "文件与资产")
+                                tr(locale, "Attachments", "附件")
                             } else {
-                                tr(locale, "Workspace Files", "工作区文件")
+                                tr(locale, "Workspace files", "工作区文件")
                             },
                             palette,
                         ))
@@ -622,7 +618,7 @@ pub(super) fn render_composer_popup(
                 ))
                 .child(render_keycap_hint(
                     "↵",
-                    tr(locale, "Confirm", "确认"),
+                    tr(locale, "Attach selected", "添加选中项"),
                     palette,
                 ))
                 .child(render_keycap_hint(

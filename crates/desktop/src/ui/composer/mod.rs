@@ -49,7 +49,8 @@ use attachments::render_composer_attachments;
 use context_ring::*;
 pub use model_catalog::{
     PickerModelOrigin, PickerModelRow, acp_rail_key, assemble_model_picker_catalog,
-    clean_model_display_label, filtered_model_picker_rows, parse_acp_rail_key,
+    assemble_model_picker_catalog_for_backend, clean_model_display_label,
+    filtered_model_picker_rows, parse_acp_rail_key,
 };
 pub(crate) use model_catalog::resolve_active_model_channel_info;
 use model_catalog::*;
@@ -57,7 +58,9 @@ use model_picker::*;
 use pickers::*;
 use popups::*;
 use queue_tray::render_queue_tray;
-use speech_controls::{build_speech_popover, render_active_waveform_pill};
+use speech_controls::{
+    build_speech_model_picker_popover, build_speech_popover, render_active_waveform_pill,
+};
 use workspace_shelf::render_workspace_top_shelf;
 
 pub const FAVORITES_PROVIDER_KEY: &str = "__favorites__";
@@ -344,7 +347,9 @@ pub fn render_composer(
     // A command such as /context can open a controlled picker without clicking More.
     // Keep that trigger mounted until the picker owning its state is dismissed.
     let inline_context = ctx_popover_open && !toolbar.showing("cmp-more-context");
-    let inline_speech = store.speech_popover_open && !toolbar.showing("cmp-more-speech");
+    let inline_speech = store.speech_popover_open
+        && !toolbar.showing("cmp-more-speech")
+        && !toolbar.showing("cmp-more-speech-model");
     let compact_toolbar = layout.overflow;
     let mut more = toolbar::MoreMenu::default();
     let active_model_channel = resolve_active_model_channel_info(store, active_backend, &model_id);
@@ -436,7 +441,6 @@ pub fn render_composer(
             app_state,
             tid.clone(),
             cfg.clone(),
-            &draft,
             locale,
             *palette,
         )
@@ -501,6 +505,21 @@ pub fn render_composer(
                 tr(locale, "Set up voice input", "设置语音输入")
             };
             more.push("cmp-more-speech", voice_label, String::new(), speech);
+            if engine.is_ready() {
+                let model_picker = build_speech_model_picker_popover(
+                    app_state,
+                    composer_input,
+                    speech_state,
+                    timeline_scroll_y,
+                    palette,
+                );
+                more.push(
+                    "cmp-more-speech-model",
+                    tr(locale, "Voice model…", "语音模型…"),
+                    engine.short_badge().to_owned(),
+                    model_picker,
+                );
+            }
             None
         } else {
             Some(speech.into_any_element())
@@ -764,9 +783,10 @@ pub fn render_composer(
                                         cx.stop_propagation();
                                         return;
                                     }
+                                    let paste_locale = st_paste.read(cx).store.active_locale();
                                     let Some(token) = item
                                         .text()
-                                        .and_then(|text| paste::paste_token(&text))
+                                        .and_then(|text| paste::paste_token(&text, paste_locale))
                                     else {
                                         return;
                                     };

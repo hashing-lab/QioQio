@@ -277,10 +277,8 @@ pub fn render_json_card(
                 .text_color(header_muted),
         )
         .child(
-            div()
-                .text_size(pal.fonts.micro)
-                .text_color(header_muted)
-                .child(tr(locale, "Copy", "复制")),
+            crate::ui::controls::inline_label(tr(locale, "Copy", "复制"), pal.fonts.micro, pal)
+                .text_color(header_muted),
         )
         .test_support();
 
@@ -327,8 +325,8 @@ pub fn render_json_card(
                                     .text_color(ct.line_number)
                                     .child(tr(
                                         locale,
-                                        "Code preview capped at 24K chars — switch to Tree to browse the full structure, or Copy.",
-                                        "代码预览已限制 24K 字符 — 切换到「树形」可无截断浏览完整结构，或点击复制获取全文。",
+                                        "Code preview capped at 24K chars: switch to Tree to browse the full structure, or copy.",
+                                        "代码预览已限制 24K 字符：切换到「树形」可无截断浏览完整结构，或点击复制获取全文。",
                                     )),
                             )
                             .when(parsed_val.is_some(), |row| {
@@ -352,7 +350,7 @@ pub fn render_json_card(
                                                 cx,
                                             );
                                         })
-                                        .child(tr(locale, "Open Tree", "切换树形"))
+                                        .child(tr(locale, "Switch to tree", "切换树形"))
                                         .test_support(),
                                 )
                             }),
@@ -371,7 +369,6 @@ pub fn render_json_card(
         .border_1()
         .border_color(ct.border)
         .when(accent_left, |el| el.border_l_2().border_color(pal.accent))
-        .when(!pal.is_dark, gpui_kit::Styled::shadow_xs)
         .overflow_hidden()
         .child(
             h_flex()
@@ -498,7 +495,6 @@ pub fn render_smart_payload_card(
         .border_1()
         .border_color(ct.border)
         .when(accent_left, |el| el.border_l_2().border_color(pal.accent))
-        .when(!pal.is_dark, gpui_kit::Styled::shadow_xs)
         .overflow_hidden()
         .child(
             h_flex()
@@ -602,10 +598,12 @@ pub fn render_smart_payload_card(
                                         .text_color(header_muted),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(header_muted)
-                                        .child(tr(locale, "Copy", "复制")),
+                                    crate::ui::controls::inline_label(
+                                        tr(locale, "Copy", "复制"),
+                                        pal.fonts.micro,
+                                        pal,
+                                    )
+                                    .text_color(header_muted),
                                 )
                                 .test_support(),
                         ),

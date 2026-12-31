@@ -72,7 +72,7 @@ fn is_open_process_segment(seg: &TurnSegment) -> bool {
 /// Builds a concise, localized summary for a folded run of segments (thinking + tools + notes).
 #[must_use]
 pub(super) fn format_process_fold_summary(
-    visible: &[(usize, TurnSegment)],
+    visible: &[(usize, &TurnSegment)],
     indices: &[usize],
     work_log: &[WorkLogEntry],
     locale: Locale,
@@ -81,6 +81,10 @@ pub(super) fn format_process_fold_summary(
     let mut note_count = 0usize;
     let mut tool_entries: Vec<&WorkLogEntry> = Vec::new();
     let mut seen_tool_ids: HashSet<&str> = HashSet::new();
+    let work_log_by_id: std::collections::HashMap<&str, &WorkLogEntry> = work_log
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
 
     for &vi in indices {
         let Some((_, seg)) = visible.get(vi) else {
@@ -91,7 +95,7 @@ pub(super) fn format_process_fold_summary(
             TurnSegment::ToolGroup { entry_ids, .. } => {
                 for eid in entry_ids {
                     if seen_tool_ids.insert(eid.as_str())
-                        && let Some(entry) = work_log.iter().find(|e| e.id == *eid)
+                        && let Some(entry) = work_log_by_id.get(eid.as_str()).copied()
                     {
                         tool_entries.push(entry);
                     }
@@ -135,7 +139,7 @@ pub(super) fn format_process_fold_summary(
 #[must_use]
 pub(crate) fn plan_turn_segment_display(
     turn_id: &str,
-    visible: &[(usize, TurnSegment)],
+    visible: &[(usize, &TurnSegment)],
     work_log: &[WorkLogEntry],
     is_streaming: bool,
     expanded_folds: &HashSet<String>,
@@ -185,7 +189,7 @@ pub(crate) fn plan_turn_segment_display(
 #[must_use]
 pub(super) fn plan_cluster_run(
     turn_id: &str,
-    visible: &[(usize, TurnSegment)],
+    visible: &[(usize, &TurnSegment)],
     indices: &[usize],
     work_log: &[WorkLogEntry],
     expanded_folds: &HashSet<String>,
@@ -195,13 +199,13 @@ pub(super) fn plan_cluster_run(
     let mut pos = 0usize;
     while pos < indices.len() {
         let vi = indices[pos];
-        if !is_process_segment(&visible[vi].1) {
+        if !is_process_segment(visible[vi].1) {
             out.push(SegmentDisplayItem::Single(vi));
             pos += 1;
             continue;
         }
         let run_start = pos;
-        while pos < indices.len() && is_process_segment(&visible[indices[pos]].1) {
+        while pos < indices.len() && is_process_segment(visible[indices[pos]].1) {
             pos += 1;
         }
         let run = &indices[run_start..pos];
@@ -214,7 +218,7 @@ pub(super) fn plan_cluster_run(
         // block is still open (`expanded: true, is_active: false`).
         let first_active = run
             .iter()
-            .position(|&idx| is_active_process_segment(&visible[idx].1, work_log))
+            .position(|&idx| is_active_process_segment(visible[idx].1, work_log))
             .unwrap_or(run.len());
         let inactive = &run[..first_active];
         if !inactive.is_empty() {
@@ -235,7 +239,7 @@ pub(super) fn plan_cluster_run(
                 while sub_pos < inactive.len() {
                     let sub_start = sub_pos;
                     while sub_pos < inactive.len()
-                        && !is_open_process_segment(&visible[inactive[sub_pos]].1)
+                        && !is_open_process_segment(visible[inactive[sub_pos]].1)
                     {
                         sub_pos += 1;
                     }
@@ -259,7 +263,7 @@ pub(super) fn plan_cluster_run(
                     }
                     // Emit any open segment(s) directly (e.g. currently open trailing thinking block).
                     while sub_pos < inactive.len()
-                        && is_open_process_segment(&visible[inactive[sub_pos]].1)
+                        && is_open_process_segment(visible[inactive[sub_pos]].1)
                     {
                         out.push(SegmentDisplayItem::Single(inactive[sub_pos]));
                         sub_pos += 1;
@@ -403,7 +407,7 @@ mod tests {
 
     #[test]
     fn streaming_turn_coalesces_consecutive_thinking_and_tools_while_keeping_live_tail() {
-        let visible = vec![
+        let visible = [
             (0, mk_thinking(false)),
             (1, mk_tool_group("g1", "e1")),
             (2, mk_thinking(false)),
@@ -426,9 +430,11 @@ mod tests {
             mk_entry("e4", ToolStatus::Running),
         ];
 
+        let visible_refs: Vec<(usize, &TurnSegment)> =
+            visible.iter().map(|(i, s)| (*i, s)).collect();
         let plan = plan_turn_segment_display(
             "t-1",
-            &visible,
+            &visible_refs,
             &work_log,
             true,
             &HashSet::new(),
@@ -450,7 +456,7 @@ mod tests {
 
     #[test]
     fn completed_turn_folds_all_pre_result_steps_and_notes_leaving_only_final_markdown() {
-        let visible = vec![
+        let visible = [
             (0, mk_thinking(false)),
             (1, mk_tool_group("g1", "e1")),
             (
@@ -475,9 +481,11 @@ mod tests {
             mk_entry("e2", ToolStatus::Success),
         ];
 
+        let visible_refs: Vec<(usize, &TurnSegment)> =
+            visible.iter().map(|(i, s)| (*i, s)).collect();
         let plan = plan_turn_segment_display(
             "t-done",
-            &visible,
+            &visible_refs,
             &work_log,
             false,
             &HashSet::new(),
@@ -514,10 +522,12 @@ mod tests {
             mk_entry("e3", ToolStatus::Success),
         ];
 
+        let streaming_refs: Vec<(usize, &TurnSegment)> =
+            visible_streaming.iter().map(|(i, s)| (*i, s)).collect();
         // While streaming: all 5 preceding collapsed items fold into ONE cluster, leaving only the open tail!
         let streaming_plan = plan_turn_segment_display(
             "t-live",
-            &visible_streaming,
+            &streaming_refs,
             &work_log,
             true,
             &HashSet::new(),
@@ -540,9 +550,11 @@ mod tests {
                 text: "Final result".into(),
             },
         ));
+        let done_refs: Vec<(usize, &TurnSegment)> =
+            visible_done.iter().map(|(i, s)| (*i, s)).collect();
         let done_plan = plan_turn_segment_display(
             "t-live",
-            &visible_done,
+            &done_refs,
             &work_log,
             false,
             &HashSet::new(),

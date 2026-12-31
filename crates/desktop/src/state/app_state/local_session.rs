@@ -272,6 +272,21 @@ impl DesktopStore {
             LocalSessionOutput::RoomFeedAppended { entry } => {
                 self.apply_room_feed_appended(thread_id, entry);
             }
+            LocalSessionOutput::UserInputPersisted { .. } => {}
+            LocalSessionOutput::RoomRewound {
+                request_id,
+                latest_seq,
+                rewound_members,
+                error,
+            } => {
+                if let Some(reply) = self.pending_room_rewinds.remove(&request_id) {
+                    let res = match error {
+                        Some(err) => Err(err),
+                        None => Ok((latest_seq, rewound_members)),
+                    };
+                    let _ = reply.send(res);
+                }
+            }
             LocalSessionOutput::LocalDone => {}
         }
     }
@@ -696,9 +711,10 @@ impl DesktopStore {
 impl AppState {
     pub fn switch_local_scenario(&mut self, raw: &str, cx: &mut Context<Self>) {
         let Some(scenario) = qioqio_profiles::canonical_scenario_alias(raw) else {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "Unknown session scenario",
+                tr(locale, "Unknown session scenario", "未识别的会话场景"),
                 Some(raw.to_owned()),
             );
             cx.notify();
@@ -743,9 +759,14 @@ impl AppState {
             .map(|(key, value)| (key.trim().to_owned(), value.trim().to_owned()))
             .unwrap_or_else(|| (format!("note/{}", Uuid::new_v4()), raw.to_owned()));
         if key.is_empty() || key.len() > 256 {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "Blackboard key must contain between 1 and 256 bytes",
+                tr(
+                    locale,
+                    "Blackboard key must be 1–256 bytes",
+                    "共享黑板键名长度需在 1–256 字节之间",
+                ),
                 None,
             );
             cx.notify();
@@ -763,9 +784,14 @@ impl AppState {
         let scenario_id = thread.scenario_id.clone();
 
         if self.store.active_harness_bridge.is_some() {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "The attached session owns its runtime settings",
+                tr(
+                    locale,
+                    "Attached session manages its own runtime settings",
+                    "当前已挂载的会话由远端或守护进程管理运行设置",
+                ),
                 None,
             );
             cx.notify();
@@ -774,9 +800,14 @@ impl AppState {
         if self.store.is_local_session_busy(&thread_id)
             || self.store.compaction_in_flight.as_deref() == Some(thread_id.as_str())
         {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Info,
-                "Wait for the active session operation",
+                tr(
+                    locale,
+                    "Wait for the active session operation to finish",
+                    "请等待当前会话操作完成",
+                ),
                 None,
             );
             cx.notify();
@@ -793,8 +824,23 @@ impl AppState {
                 .filter(|path| path.is_file())
                 .or_else(find_qioqio_harness_bin)
             else {
-                self.store
-                    .push_toast(ToastLevel::Warning, "Local Harness is unavailable", None);
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    tr(
+                        locale,
+                        "Local qioqio-harness is unavailable",
+                        "未找到本地 qioqio-harness 执行程序",
+                    ),
+                    Some(
+                        tr(
+                            locale,
+                            "Check Settings → Environment to verify the local runtime.",
+                            "请在「设置 → 环境」检查本地运行时状态。",
+                        )
+                        .to_owned(),
+                    ),
+                );
                 cx.notify();
                 return false;
             };
@@ -836,6 +882,7 @@ impl AppState {
             thread_id: thread_id.clone(),
             turn_id: format!("local-action-{}", Uuid::new_v4()),
             prompt: String::new(),
+            client_msg_id: None,
             provider: None,
             model_id: None,
             effort: None,

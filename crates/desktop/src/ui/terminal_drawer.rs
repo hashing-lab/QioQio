@@ -17,12 +17,12 @@ use gpui_kit::{
 
 use crate::i18n::tr;
 use crate::infra::terminal::{
-    TerminalGridPos, TerminalSelection, TerminalSpan, encode_keystroke_to_pty,
+    PtyStatus, TerminalGridPos, TerminalSelection, TerminalSpan, encode_keystroke_to_pty,
     evaluate_terminal_scroll_wheel, extract_selection_text, line_plain_text, word_bounds_at,
 };
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, status_label};
 
 const MAX_SCROLLBACK_RENDER_LINES: usize = 500;
 const TERM_PAD_LEFT: f32 = 14.0;
@@ -44,6 +44,9 @@ pub fn render_terminal_drawer(
     let locale = store.active_locale();
     let active_idx = store.active_terminal_idx;
     let active_term = store.terminals.get(active_idx);
+    let pty_status = active_term
+        .map(crate::infra::terminal::EmbeddedTerminal::pty_status)
+        .unwrap_or(PtyStatus::Idle);
     let auto_scroll = store.terminal_auto_scroll;
     let selection = store.terminal_selection;
     let grid_focused = terminal_focus.is_focused(window);
@@ -66,6 +69,7 @@ pub fn render_terminal_drawer(
     let tab_count = store.terminals.len();
 
     let st_add = app_state.clone();
+    let st_status_restart = app_state.clone();
     let st_close = app_state.clone();
     let st_term_ctx = app_state.clone();
     let st_key = app_state.clone();
@@ -78,11 +82,13 @@ pub fn render_terminal_drawer(
     let focus_click = terminal_focus.clone();
     let focus_key = terminal_focus.clone();
     let focus_ctx = terminal_focus.clone();
+    let focus_status_restart = terminal_focus.clone();
     let scroll_down = terminal_scroll.clone();
     let scroll_move = terminal_scroll.clone();
     let scroll_wheel = terminal_scroll.clone();
 
-    let hide_tip = tr(locale, "Hide Terminal", "隐藏终端");
+    let add_tip = tr(locale, "New terminal", "新建终端");
+    let hide_tip = tr(locale, "Hide terminal", "隐藏终端");
 
     let mono_font_px = palette.fs(12.0);
     let row_min_h = px((f32::from(mono_font_px) * 1.42).round().max(15.0));
@@ -102,10 +108,9 @@ pub fn render_terminal_drawer(
 
     let sel_bg = palette.accent.opacity(if palette.is_dark { 0.34 } else { 0.18 });
 
-    let line_texts_down = line_texts;
+    let line_texts_down = line_texts.clone();
+    let line_texts_move = line_texts;
     let line_lengths_down = line_lengths.clone();
-    let line_lengths_move = line_lengths.clone();
-    let all_output_key = all_output_text.clone();
     let selected_key = selected_text.clone();
     let all_output_ctx = all_output_text;
     let selected_ctx = selected_text;
@@ -157,7 +162,7 @@ pub fn render_terminal_drawer(
                                 panel_tab(ElementId::Name(format!("term-tab-{idx}").into()), is_active, palette, cx)
                                     .accessibility_label(title.clone())
                                     .set_position(idx + 1, tab_count)
-                                    .max_w(px(252.))
+                                    .max_w(px(168.))
                                     .tooltip(move |window, cx| {
                                         let store = &st_tip.read(cx).store;
                                         let Some(terminal) = store.terminals.get(idx) else {
@@ -283,7 +288,8 @@ pub fn render_terminal_drawer(
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .tooltip(tr(locale, "New Terminal", "新建终端"))
+                            .accessibility_label(add_tip)
+                            .tooltip(add_tip)
                             .on_click(move |_, _, cx| {
                                 st_add.update(cx, |s, cx| {
                                     s.add_terminal_tab_live(cx);
@@ -307,6 +313,78 @@ pub fn render_terminal_drawer(
                             }),
                         ),
                 ),
+        )
+        // Compact status strip when the active shell has exited or failed to spawn
+        .when(
+            matches!(pty_status, PtyStatus::Exited { .. } | PtyStatus::Failed { .. }),
+            |drawer| {
+                let (is_failed, msg) = match &pty_status {
+                    PtyStatus::Exited { shell, code } => (
+                        false,
+                        match (locale, code) {
+                            (crate::i18n::Locale::EnUs, Some(c)) => {
+                                format!("{shell} exited (code {c})")
+                            }
+                            (crate::i18n::Locale::EnUs, None) => format!("{shell} exited"),
+                            (crate::i18n::Locale::ZhCn, Some(c)) => {
+                                format!("{shell} 已退出（退出码 {c}）")
+                            }
+                            (crate::i18n::Locale::ZhCn, None) => format!("{shell} 已退出"),
+                        },
+                    ),
+                    PtyStatus::Failed { shell, error } => (
+                        true,
+                        match locale {
+                            crate::i18n::Locale::EnUs => format!("Failed to start {shell}: {error}"),
+                            crate::i18n::Locale::ZhCn => format!("启动 {shell} 失败：{error}"),
+                        },
+                    ),
+                    _ => unreachable!(),
+                };
+                let fg = if is_failed {
+                    palette.danger
+                } else {
+                    palette.warning
+                };
+                let bg = if is_failed {
+                    palette.danger_soft
+                } else {
+                    palette.warning_soft
+                };
+                drawer.child(
+                    h_flex()
+                        .id("term-pty-status-bar")
+                        .w_full()
+                        .min_w_0()
+                        .flex_shrink_0()
+                        .px_3()
+                        .py_1()
+                        .gap_2()
+                        .items_center()
+                        .justify_between()
+                        .bg(bg)
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(status_label(msg, fg, fg, palette).flex_1())
+                        .child(
+                            action_button(
+                                "term-status-restart",
+                                tr(locale, "Restart shell", "重启终端"),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::RotateCcw).size(palette.controls.icon_sm))
+                            .on_click(move |_, window, cx| {
+                                st_status_restart.update(cx, |s, cx| {
+                                    s.restart_active_terminal_pty(cx);
+                                });
+                                window.focus(&focus_status_restart, cx);
+                            }),
+                        )
+                        .test_support(),
+                )
+            },
         )
         // Real Interactive Alacritty VT100 Grid Viewport (selection, context menu, sticky scroll)
         .child(
@@ -334,7 +412,7 @@ pub fn render_terminal_drawer(
                                 scroll_down.offset(),
                                 cell_w,
                                 row_h_px,
-                                &line_lengths_down,
+                                &line_texts_down,
                                 ev.click_count >= 2,
                             );
                             st_mouse_down.update(cx, |s, cx| {
@@ -394,7 +472,7 @@ pub fn render_terminal_drawer(
                                 scroll_move.offset(),
                                 cell_w,
                                 row_h_px,
-                                &line_lengths_move,
+                                &line_texts_move,
                                 false,
                             );
                             st_mouse_move.update(cx, |s, cx| {
@@ -450,13 +528,12 @@ pub fn render_terminal_drawer(
                                         s.send_terminal_pty_bytes(txt.as_bytes(), cx);
                                     });
                                     cx.stop_propagation();
-                                } else if ev.keystroke.key.eq_ignore_ascii_case("c") {
-                                    let payload = if selected_key.is_empty() {
-                                        all_output_key.clone()
-                                    } else {
-                                        selected_key.clone()
-                                    };
-                                    cx.write_to_clipboard(ClipboardItem::new_string(payload));
+                                } else if ev.keystroke.key.eq_ignore_ascii_case("c")
+                                    && !selected_key.is_empty()
+                                {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        selected_key.clone(),
+                                    ));
                                     st_key.update(cx, |s, cx| {
                                         if s.store.terminal_selection.take().is_some() {
                                             cx.notify();
@@ -480,18 +557,17 @@ pub fn render_terminal_drawer(
                                     return;
                                 }
                                 if ev.keystroke.key.eq_ignore_ascii_case("c") {
-                                    let payload = if selected_key.is_empty() {
-                                        all_output_key.clone()
-                                    } else {
-                                        selected_key.clone()
-                                    };
-                                    cx.write_to_clipboard(ClipboardItem::new_string(payload));
-                                    st_key.update(cx, |s, cx| {
-                                        if s.store.terminal_selection.take().is_some() {
-                                            cx.notify();
-                                        }
-                                    });
-                                    cx.stop_propagation();
+                                    if !selected_key.is_empty() {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            selected_key.clone(),
+                                        ));
+                                        st_key.update(cx, |s, cx| {
+                                            if s.store.terminal_selection.take().is_some() {
+                                                cx.notify();
+                                            }
+                                        });
+                                        cx.stop_propagation();
+                                    }
                                     return;
                                 }
                             }
@@ -710,47 +786,68 @@ pub fn render_terminal_drawer(
                             .bottom_3()
                             .right_4()
                             .child(
-                                h_flex()
-                                    .id("term-scroll-bottom")
-                                    .cursor_pointer()
-                                    .h(px(26.0))
-                                    .px_2p5()
-                                    .gap_1()
-                                    .items_center()
-                                    .rounded_full()
-                                    .bg(palette.bg_surface_elevated)
-                                    .border_1()
-                                    .border_color(palette.border)
-                                    .shadow_md()
-                                    .hover(|s| s.bg(palette.bg_row_hover))
-                                    .on_click(move |_, _, cx| {
-                                        st_jump.update(cx, |s, cx| {
-                                            s.store.terminal_auto_scroll = true;
-                                            s.store.pending_smooth_terminal_scroll_to_bottom = true;
-                                            cx.notify();
-                                        });
-                                        cx.refresh_windows();
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::ArrowDown)
-                                            .size(palette.icon(12.0))
-                                            .text_color(palette.text_primary),
-                                    )
-                                    .child(
-                                        crate::ui::controls::inline_label(
-                                            tr(locale, "Bottom", "回到底部"),
-                                            palette.fonts.micro,
-                                            palette,
-                                        )
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary),
-                                    )
-                                    .test_support(),
+                                action_button(
+                                    "term-scroll-bottom",
+                                    tr(locale, "Bottom", "回到底部"),
+                                    ControlTone::Secondary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(
+                                    Icon::new(LucideIcon::ArrowDown)
+                                        .size(palette.controls.icon_sm),
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_jump.update(cx, |s, cx| {
+                                        s.store.terminal_auto_scroll = true;
+                                        s.store.pending_smooth_terminal_scroll_to_bottom = true;
+                                        cx.notify();
+                                    });
+                                    cx.refresh_windows();
+                                }),
                             ),
                     )
                 })
                 .test_support(),
         )
+}
+
+fn char_display_width(c: char) -> usize {
+    let cp = c as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
 }
 
 fn point_to_grid_pos(
@@ -759,10 +856,10 @@ fn point_to_grid_pos(
     scroll_off: Point<Pixels>,
     cell_w: f32,
     row_h: f32,
-    line_lengths: &[usize],
+    line_texts: &[String],
     floor_col: bool,
 ) -> TerminalGridPos {
-    if line_lengths.is_empty() {
+    if line_texts.is_empty() {
         return TerminalGridPos { row: 0, col: 0 };
     }
     let rel_y =
@@ -770,17 +867,28 @@ fn point_to_grid_pos(
     let row = (rel_y / row_h.max(1.0))
         .floor()
         .max(0.0)
-        .min((line_lengths.len() - 1) as f32) as usize;
+        .min((line_texts.len() - 1) as f32) as usize;
     let rel_x = (f32::from(pos.x) - f32::from(vp_bounds.origin.x) - TERM_PAD_LEFT).max(0.0);
-    let raw_col = if floor_col {
-        (rel_x / cell_w.max(1.0)).floor()
-    } else {
-        (rel_x / cell_w.max(1.0)).round()
-    } as usize;
-    let max_col = line_lengths.get(row).copied().unwrap_or(0);
+    let target_cells = rel_x / cell_w.max(1.0);
+    let line_text = line_texts.get(row).map(String::as_str).unwrap_or("");
+    let mut acc_cells = 0.0_f32;
+    let mut char_count = 0usize;
+    for (char_idx, ch) in line_text.chars().enumerate() {
+        char_count = char_idx + 1;
+        let w = char_display_width(ch) as f32;
+        let cutoff = if floor_col {
+            acc_cells + w
+        } else {
+            acc_cells + w * 0.5
+        };
+        if target_cells < cutoff {
+            return TerminalGridPos { row, col: char_idx };
+        }
+        acc_cells += w;
+    }
     TerminalGridPos {
         row,
-        col: raw_col.min(max_col),
+        col: char_count,
     }
 }
 

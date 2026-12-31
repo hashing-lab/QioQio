@@ -434,6 +434,13 @@ impl DesktopStore {
     }
 
     pub(in super::super) fn apply_room_feed_appended(&mut self, thread_id: &str, entry: RoomFeedEntry) {
+        if entry.kind == qioqio_daemon::local_session::RoomFeedKind::User
+            && let Some(req_id) = entry.request_id.as_deref()
+            && !req_id.trim().is_empty()
+        {
+            self.room_msg_feed_seqs
+                .insert((thread_id.to_owned(), req_id.to_owned()), entry.seq);
+        }
         if let Some(wt) = entry.task_worktree {
             self.record_task_worktree(thread_id, wt);
         }
@@ -597,7 +604,8 @@ impl DesktopStore {
     pub(in super::super) fn apply_private_room_thinking_delta(
         &mut self,
         turn_id: &str,
-        cleaned: &str,
+        text: &str,
+        append: bool,
         duration_ms: u64,
     ) -> bool {
         let Some((tid, mid)) = self.private_room_turns.get(turn_id).cloned() else {
@@ -611,11 +619,16 @@ impl DesktopStore {
                     &mut turn.work_log_collapsed,
                     &mut turn.segments,
                 );
-                turn.thinking = cleaned.to_owned();
+                if append {
+                    turn.thinking.push_str(text);
+                    append_thinking_segment_delta(&mut turn.segments, text, duration_ms);
+                } else {
+                    turn.thinking = text.to_owned();
+                    upsert_thinking_segment(&mut turn.segments, text.to_owned(), duration_ms);
+                }
                 turn.thinking_active = true;
                 turn.thinking_expanded = true;
                 turn.thinking_duration_ms = duration_ms;
-                upsert_thinking_segment(&mut turn.segments, cleaned.to_owned(), duration_ms);
                 if let Some(exp) = auto_collapse_aged_thinking_segments(
                     &turn.id,
                     &mut turn.segments,

@@ -694,7 +694,6 @@ impl AppState {
                 let locale = this.store.active_locale();
                 match res {
                     Ok((host_key, client, host_info)) => {
-                        let _ = locale;
                         this.cache_remote_client(host_key, client, host_info);
                         this.refresh_fact_cloud_live(cx);
                     }
@@ -702,8 +701,8 @@ impl AppState {
                         this.store.fact_cloud.last_error = Some(err.clone());
                         this.store.push_toast(
                             ToastLevel::Error,
-                            format!("Remote fact update failed: {err}"),
-                            None,
+                            tr(locale, "Could not update remote fact", "更新远端事实失败"),
+                            Some(err),
                         );
                     }
                 }
@@ -1112,19 +1111,34 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             let Ok(res) = rx.await else { return };
             let _ = weak.update(cx, |this, cx| {
+                let locale = this.store.active_locale();
                 match res {
                     Ok((host_key, client, host_info, eid)) => {
                         this.cache_remote_client(host_key, client, host_info);
                         this.store.push_toast(
                             ToastLevel::Success,
-                            "Session Tree Rewound",
-                            Some(format!("Remote head moved to event {eid}")),
+                            tr(locale, "Session tree rewound", "会话树已回退"),
+                            Some(match locale {
+                                crate::i18n::Locale::EnUs => {
+                                    format!("Remote head moved to event {eid}")
+                                }
+                                crate::i18n::Locale::ZhCn => {
+                                    format!("远端节点已回退至事件 {eid}")
+                                }
+                            }),
                         );
                         this.sync_remote_thread_artifacts(tid, cx);
                     }
                     Err(err) => {
-                        this.store
-                            .push_toast(ToastLevel::Error, "Remote Session Rewind Failed", Some(err));
+                        this.store.push_toast(
+                            ToastLevel::Error,
+                            tr(
+                                locale,
+                                "Could not rewind remote session",
+                                "远端会话回退失败",
+                            ),
+                            Some(err),
+                        );
                     }
                 }
                 cx.notify();

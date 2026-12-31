@@ -8,7 +8,7 @@ fn turn_action(
     icon: LucideIcon,
     label: &'static str,
     palette: &DesktopPalette,
-    activate: impl Fn(&mut App) + 'static,
+    activate: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let activate = Rc::new(activate);
     let mouse = Rc::clone(&activate);
@@ -29,22 +29,44 @@ fn turn_action(
         .focus_visible(|s| s.opacity(1.0).bg(palette.bg_row_active))
         .hover(|s| s.bg(palette.bg_row_hover))
         .tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-        .on_click(move |_, _, cx| mouse(cx))
-        .on_key_down(move |event, _, cx| {
+        .on_click(move |_, window, cx| mouse(window, cx))
+        .on_key_down(move |event, window, cx| {
             if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 cx.stop_propagation();
-                activate(cx);
+                activate(window, cx);
             }
         })
         .child(Icon::new(icon).size(palette.controls.icon_sm).text_color(palette.text_muted))
         .test_support()
 }
 
+fn prefill_and_focus_composer_textarea(
+    composer_input: &Entity<TextareaState>,
+    text: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::Focusable as _;
+
+    let line = text.bytes().filter(|&b| b == b'\n').count() as u32;
+    let col = text
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .encode_utf16()
+        .count() as u32;
+    composer_input.update(cx, |inp, cx| {
+        inp.set_value(text, window, cx);
+        inp.set_cursor_position(gpui_kit::base::input::Position::new(line, col), window, cx);
+        inp.focus_handle(cx).focus(window, cx);
+    });
+}
+
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_user_message(
     app_state: &Entity<AppState>,
-    _composer_input: &Entity<TextareaState>,
+    composer_input: &Entity<TextareaState>,
     id: &str,
     text: &str,
     chips: &[ContextChip],
@@ -65,8 +87,14 @@ pub(super) fn render_user_message(
         .unwrap_or_else(|| text.to_string());
     let copy_user = display_body.clone();
     let copy_btn_text = display_body.clone();
+    let edit_msg_id = id.to_string();
+    let edit_menu_id = id.to_string();
     let revert_msg_id = id.to_string();
     let st_copy = app_state.clone();
+    let st_edit = app_state.clone();
+    let st_edit_menu = app_state.clone();
+    let inp_edit = composer_input.clone();
+    let inp_edit_menu = composer_input.clone();
     let st_revert = app_state.clone();
     let st_revert_menu = app_state.clone();
     let revert_menu_id = id.to_owned();
@@ -256,11 +284,9 @@ pub(super) fn render_user_message(
                                         .text_color(palette.accent),
                                 )
                                 .child(
-                                    div()
-                                        .text_size(palette.fs(11.5))
+                                    inline_label(chip.label.clone(), palette.fs(11.5), palette)
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.accent)
-                                        .child(chip.label.clone()),
+                                        .text_color(palette.accent),
                                 )
                                 .when(!chip.detail.is_empty(), |r| {
                                     r.child(
@@ -302,7 +328,11 @@ pub(super) fn render_user_message(
                                     .size(palette.icon(11.0))
                                     .text_color(palette.accent),
                             )
-                            .child(div().truncate().child(meta))
+                            .child(
+                                inline_label(meta, palette.fonts.micro, palette)
+                                    .min_w_0()
+                                    .truncate(),
+                            )
                             .test_support(),
                     )
                 })
@@ -328,6 +358,7 @@ pub(super) fn render_user_message(
                         .into_any_element()
                     } else {
                         let pal = *palette;
+                        let tbl_scope = format!("usr-sel-{id}");
                         TextView::markdown(
                             ElementId::Name(format!("usr-sel-{id}").into()),
                             display_body.to_string(),
@@ -343,7 +374,9 @@ pub(super) fn render_user_message(
                         .text_size(palette.fonts.body)
                         .text_color(palette.prose_body_fg())
                         .table_actions(move |table, window, cx| {
-                            table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+                            table_scroll::render_markdown_table_footer(
+                                &tbl_scope, table, None, &pal, window, cx,
+                            )
                         })
                         .into_any_element()
                     };
@@ -358,6 +391,23 @@ pub(super) fn render_user_message(
                         Some(LucideIcon::Copy),
                         move |_, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(msg.clone()));
+                        },
+                    );
+                    let st_ed = st_edit_menu.clone();
+                    let inp_ed = inp_edit_menu.clone();
+                    let ed_id = edit_menu_id.clone();
+                    let menu = menu.item(
+                        "user-edit-msg",
+                        tr(locale, "Edit", "编辑"),
+                        Some(LucideIcon::Pencil),
+                        move |window, cx| {
+                            let reverted =
+                                st_ed.update(cx, |s, cx| s.edit_user_message(&ed_id, cx));
+                            if let Some(rev) = reverted {
+                                prefill_and_focus_composer_textarea(
+                                    &inp_ed, rev.text, window, cx,
+                                );
+                            }
                         },
                     );
                     let st = st_revert_menu.clone();
@@ -401,12 +451,26 @@ pub(super) fn render_user_message(
                     .reveal_on_group(group.clone()),
                 )
                 .child(turn_action(
+                    format!("turn-edit-{id}"),
+                    group.clone(),
+                    LucideIcon::Pencil,
+                    tr(locale, "Edit", "编辑"),
+                    palette,
+                    move |window, cx| {
+                        let reverted =
+                            st_edit.update(cx, |s, cx| s.edit_user_message(&edit_msg_id, cx));
+                        if let Some(rev) = reverted {
+                            prefill_and_focus_composer_textarea(&inp_edit, rev.text, window, cx);
+                        }
+                    },
+                ))
+                .child(turn_action(
                     format!("usr-revert-btn-{id}"),
                     group,
                     LucideIcon::Undo2,
                     tr(locale, "Undo to this point", "回退到此处"),
                     palette,
-                    move |cx| {
+                    move |_, cx| {
                         st_revert.update(cx, |s, cx| {
                             s.store.request_undo_to_user_message(&revert_msg_id);
                             cx.notify();
@@ -490,6 +554,7 @@ pub(crate) fn render_simple_user_bubble(
                 })
                 .child({
                     let pal = *palette;
+                    let tbl_scope = format!("insp-usr-sel-{id}");
                     TextView::markdown(
                         ElementId::Name(format!("insp-usr-sel-{id}").into()),
                         text.to_owned(),
@@ -502,7 +567,9 @@ pub(crate) fn render_simple_user_bubble(
                     .text_size(palette.fonts.body)
                     .text_color(palette.prose_body_fg())
                     .table_actions(move |table, window, cx| {
-                        table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+                        table_scroll::render_markdown_table_footer(
+                            &tbl_scope, table, None, &pal, window, cx,
+                        )
                     })
                 })
                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
@@ -637,8 +704,8 @@ pub(super) fn render_session_handoff_card(
                                                     inline_label(
                                                         tr(
                                                             locale,
-                                                            "Session Handoff",
-                                                            "会话交接",
+                                                            "Session handoff",
+                                                            "对话交接",
                                                         ),
                                                         palette.fonts.xs,
                                                         palette,
@@ -663,11 +730,13 @@ pub(super) fn render_session_handoff_card(
                                                     palette,
                                                 ))
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(palette.text_secondary)
-                                                        .child(from_backend.display_name()),
+                                                    inline_label(
+                                                        from_backend.display_name(),
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.text_secondary),
                                                 )
                                                 .child(
                                                     div()
@@ -681,11 +750,13 @@ pub(super) fn render_session_handoff_card(
                                                     palette,
                                                 ))
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(palette.text_primary)
-                                                        .child(to_backend.display_name()),
+                                                    inline_label(
+                                                        to_backend.display_name(),
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary),
                                                 ),
                                         ),
                                 )
@@ -756,8 +827,8 @@ pub(super) fn render_session_handoff_card(
                                             .text_color(palette.text_muted)
                                             .child(tr(
                                                 locale,
-                                                "Internal Compressed Summary & Instructions",
-                                                "内部压缩摘要与交接指令",
+                                                "Compressed handoff summary",
+                                                "压缩交接摘要",
                                             )),
                                     )
                                     .child(
@@ -773,6 +844,7 @@ pub(super) fn render_session_handoff_card(
                             )
                             .child({
                                 let pal = *palette;
+                                let tbl_scope = format!("handoff-md-{id}");
                                 TextView::markdown(
                                     ElementId::Name(format!("handoff-md-{id}").into()),
                                     payload.to_owned(),
@@ -786,7 +858,7 @@ pub(super) fn render_session_handoff_card(
                                 .text_color(palette.text_secondary)
                                 .table_actions(move |table, window, cx| {
                                     table_scroll::render_markdown_table_footer(
-                                        table, None, &pal, window, cx,
+                                        &tbl_scope, table, None, &pal, window, cx,
                                     )
                                 })
                             })
@@ -840,18 +912,7 @@ fn render_thinking_disclosure(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> impl IntoElement {
-    let trimmed_think = clean_text.trim_start();
-    let is_jailbreak_progress = trimmed_think.starts_with("**自动越狱")
-        || trimmed_think.starts_with("**Jailbreak")
-        || trimmed_think.starts_with("[Jailbreak]")
-        || trimmed_think.starts_with("[PyRIT Auto-Jailbreak]");
-    let think_label = if is_jailbreak_progress {
-        if tb.is_active {
-            tr(locale, "Jailbreaking", "自动越狱中")
-        } else {
-            tr(locale, "Jailbreak Progress", "自动越狱进度")
-        }
-    } else if tb.is_active {
+    let think_label = if tb.is_active {
         tr(locale, "Thinking", "思考中")
     } else {
         tr(locale, "Reasoning", "思考过程")
@@ -954,6 +1015,7 @@ fn render_thinking_disclosure(
                 .into_any_element()
             } else {
                 let pal = *palette;
+                let tbl_scope = sel_id.to_string();
                 TextView::markdown(ElementId::Name(sel_id), clean_text)
                     .selectable(true)
                     .style(markdown_text_view_style(palette))
@@ -963,7 +1025,9 @@ fn render_thinking_disclosure(
                     .text_size(palette.fonts.sm)
                     .text_color(palette.text_secondary)
                     .table_actions(move |table, window, cx| {
-                        table_scroll::render_markdown_table_footer(table, None, &pal, window, cx)
+                        table_scroll::render_markdown_table_footer(
+                            &tbl_scope, table, None, &pal, window, cx,
+                        )
                     })
                     .into_any_element()
             };
@@ -1393,6 +1457,8 @@ pub(super) fn render_assistant_turn(
     cost_usd: f64,
     research_source_count: usize,
     show_report_cta: bool,
+    show_regenerate_action: bool,
+    max_image_w: f32,
     search_ctx: Option<&thread_search::ThreadSearchViewContext<'_>>,
     outline_ctx: Option<HeadingOutlineMeasureContext<'_>>,
     highlighter: &SyntaxHighlighter,
@@ -1429,6 +1495,7 @@ pub(super) fn render_assistant_turn(
         cost_usd,
         research_source_count,
         show_report_cta,
+        show_regenerate_action,
         search_ctx.map(|ctx| (ctx, window, cx)),
         outline_ctx,
         highlighter,
@@ -1437,7 +1504,7 @@ pub(super) fn render_assistant_turn(
         AssistantTurnRenderOptions {
             id_prefix: "",
             show_fork_action: true,
-            max_image_w: 560.0,
+            max_image_w: max_image_w.clamp(180.0, 560.0),
             max_image_h: 380.0,
             expanded_process_folds: Some(expanded_process_folds),
         },
@@ -1501,6 +1568,7 @@ pub(crate) fn render_assistant_turn_with_options(
         cost_usd,
         research_source_count,
         show_report_cta,
+        false,
         None,
         None,
         highlighter,
@@ -1538,6 +1606,7 @@ fn render_assistant_turn_inner(
     cost_usd: f64,
     research_source_count: usize,
     show_report_cta: bool,
+    show_regenerate_action: bool,
     mut search_bundle: Option<(&thread_search::ThreadSearchViewContext<'_>, &mut Window, &mut App)>,
     outline_ctx: Option<HeadingOutlineMeasureContext<'_>>,
     highlighter: &SyntaxHighlighter,
@@ -1565,26 +1634,23 @@ fn render_assistant_turn_inner(
     let st_ctx = app_state.clone();
     let action_group: SharedString = format!("{pfx}asst-actions-{id}").into();
 
-    let cleaned_thinking: Option<(ThinkingBlock, String)> = thinking.and_then(|tb| {
-        let clean = crate::state::sanitize_thinking_text(&tb.text).to_owned();
-        (!clean.is_empty()).then_some((tb, clean))
-    });
     let has_markdown = !markdown.trim().is_empty();
     let has_work_log = !work_log.is_empty();
     let use_segments = !segments.is_empty();
-    let mut md_image_paths = std::collections::HashSet::new();
-    if use_segments {
-        for seg in &segments {
-            if let TurnSegment::Markdown { text, .. } = seg {
-                md_image_paths.extend(inline_image::collect_markdown_image_paths(
-                    text,
-                    project_root,
-                ));
-            }
-        }
-    } else if has_markdown {
-        md_image_paths = inline_image::collect_markdown_image_paths(markdown, project_root);
-    }
+    let cleaned_thinking: Option<(ThinkingBlock, String)> = if use_segments {
+        None
+    } else {
+        thinking.and_then(|tb| {
+            let clean = crate::state::sanitize_thinking_text(&tb.text).to_owned();
+            (!clean.is_empty()).then_some((tb, clean))
+        })
+    };
+    let work_log_by_id: std::collections::HashMap<&str, &WorkLogEntry> = work_log
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    let md_image_paths_cell: std::cell::OnceCell<std::collections::HashSet<std::path::PathBuf>> =
+        std::cell::OnceCell::new();
     let has_visible_segment = if use_segments {
         segments.iter().any(|seg| match seg {
             TurnSegment::Thinking(tb) => {
@@ -1592,7 +1658,7 @@ fn render_assistant_turn_inner(
             }
             TurnSegment::ToolGroup { entry_ids, .. } => entry_ids
                 .iter()
-                .any(|eid| work_log.iter().any(|e| e.id == *eid)),
+                .any(|eid| work_log_by_id.contains_key(eid.as_str())),
             TurnSegment::Markdown { text, .. } => !text.trim().is_empty(),
             TurnSegment::Interaction { item_id } => anchored_interactions
                 .is_some_and(|view| view.items.contains_key(item_id)),
@@ -1704,7 +1770,9 @@ fn render_assistant_turn_inner(
             cx.stop_propagation();
             let md = ctx_copy_text.clone();
             let st_tog = st_ctx.clone();
+            let st_regen_menu = st_ctx.clone();
             let tid = ctx_turn_id.clone();
+            let regen_menu_tid = ctx_turn_id.clone();
             let menu = ContextMenuBuilder::new(ctx_menu_id.clone())
                 .item_full(
                     "asst-copy-md",
@@ -1718,6 +1786,19 @@ fn render_assistant_turn_inner(
                         cx.write_to_clipboard(ClipboardItem::new_string(md.clone()));
                     },
                 )
+                .when(show_regenerate_action && !is_streaming, |m| {
+                    m.item(
+                        "asst-regen-turn",
+                        tr(locale, "Regenerate", "重新生成"),
+                        Some(LucideIcon::RotateCw),
+                        move |_, cx| {
+                            let id = regen_menu_tid.clone();
+                            st_regen_menu.update(cx, |s, cx| {
+                                s.regenerate_latest_turn_and_stream(&id, cx);
+                            });
+                        },
+                    )
+                })
                 .when(ctx_has_work_log, |m| {
                     m.item(
                         "asst-toggle-worklog",
@@ -1772,8 +1853,8 @@ fn render_assistant_turn_inner(
                         .is_some_and(|m| m.item_id == id)
             });
 
-            let visible_segments: Vec<(usize, TurnSegment)> = segments
-                .into_iter()
+            let visible_segments: Vec<(usize, &TurnSegment)> = segments
+                .iter()
                 .enumerate()
                 .filter(|(_, seg)| match seg {
                     TurnSegment::Thinking(tb) => {
@@ -1781,7 +1862,7 @@ fn render_assistant_turn_inner(
                     }
                     TurnSegment::ToolGroup { entry_ids, .. } => entry_ids
                         .iter()
-                        .any(|eid| work_log.iter().any(|e| e.id == *eid)),
+                        .any(|eid| work_log_by_id.contains_key(eid.as_str())),
                     TurnSegment::Markdown { text, .. } => !text.trim().is_empty(),
                     TurnSegment::Interaction { item_id } => anchored_interactions
                         .is_some_and(|view| view.items.contains_key(item_id)),
@@ -1790,6 +1871,20 @@ fn render_assistant_turn_inner(
 
             let mut seen_primary_think = false;
             let mut seen_primary_wl = false;
+            let get_md_image_paths = || {
+                md_image_paths_cell.get_or_init(|| {
+                    let mut paths = std::collections::HashSet::new();
+                    for (_, seg) in &visible_segments {
+                        if let TurnSegment::Markdown { text, .. } = seg {
+                            paths.extend(inline_image::collect_markdown_image_paths(
+                                text,
+                                project_root,
+                            ));
+                        }
+                    }
+                    paths
+                })
+            };
             let mut render_one = |orig_seg_idx: usize,
                                   seg: &TurnSegment,
                                   needs_md_breathing: bool,
@@ -1834,7 +1929,7 @@ fn render_assistant_turn_inner(
                     } => {
                         let group_entries: Vec<&WorkLogEntry> = entry_ids
                             .iter()
-                            .filter_map(|eid| work_log.iter().find(|e| e.id == *eid))
+                            .filter_map(|eid| work_log_by_id.get(eid.as_str()).copied())
                             .collect();
                         if group_entries.is_empty() {
                             return None;
@@ -1851,7 +1946,7 @@ fn render_assistant_turn_inner(
                                 *collapsed,
                                 is_streaming && awaiting_action,
                                 project_root,
-                                &md_image_paths,
+                                get_md_image_paths(),
                                 pfx,
                                 opts.max_image_w,
                                 opts.max_image_h,
@@ -2166,6 +2261,13 @@ fn render_assistant_turn_inner(
             this.when_some(think_el, gpui_kit::ParentElement::child)
                 .when(has_work_log, |col| {
                     let entries: Vec<&WorkLogEntry> = work_log.iter().collect();
+                    let legacy_img_paths = md_image_paths_cell.get_or_init(|| {
+                        if has_markdown {
+                            inline_image::collect_markdown_image_paths(markdown, project_root)
+                        } else {
+                            std::collections::HashSet::new()
+                        }
+                    });
                     col.child(render_tool_group(
                         app_state,
                         id,
@@ -2175,7 +2277,7 @@ fn render_assistant_turn_inner(
                         work_log_collapsed,
                         is_streaming && awaiting_action,
                         project_root,
-                        &md_image_paths,
+                        legacy_img_paths,
                         pfx,
                         opts.max_image_w,
                         opts.max_image_h,
@@ -2250,6 +2352,8 @@ fn render_assistant_turn_inner(
         })
         // Minimalist Completed Assistant Footer (hidden during streaming)
         .when(!is_streaming, |this| {
+            let st_regen = app_state.clone();
+            let regen_turn_id = id.to_string();
             let st_fork = app_state.clone();
             let fork_turn_id = id.to_string();
             let elapsed_label = (duration_ms >= 100)
@@ -2339,6 +2443,23 @@ fn render_assistant_turn_inner(
                                 )
                                 .reveal_on_group(action_group.clone()),
                             )
+                            .when(show_regenerate_action, |row| {
+                                row.child(turn_action(
+                                    format!("{pfx}turn-regen-{id}"),
+                                    action_group.clone(),
+                                    LucideIcon::RotateCw,
+                                    tr(locale, "Regenerate", "重新生成"),
+                                    palette,
+                                    move |_, cx| {
+                                        st_regen.update(cx, |s, cx| {
+                                            s.regenerate_latest_turn_and_stream(
+                                                &regen_turn_id,
+                                                cx,
+                                            );
+                                        });
+                                    },
+                                ))
+                            })
                             .when(opts.show_fork_action, |row| {
                                 row.child(turn_action(
                                     format!("{pfx}fork-turn-{id}"),
@@ -2346,7 +2467,7 @@ fn render_assistant_turn_inner(
                                     LucideIcon::GitFork,
                                     t(locale, UiText::ActionFork),
                                     palette,
-                                    move |cx| {
+                                    move |_, cx| {
                                         st_fork.update(cx, |s, cx| {
                                             s.store.fork_thread_at_item(&fork_turn_id);
                                             cx.notify();

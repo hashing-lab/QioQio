@@ -15,7 +15,7 @@ use crate::i18n::tr;
 use crate::infra::config::ScenarioCapabilityKind;
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, style_surface_card};
 
 const DISPLAY_SCENARIO_ORDER: &[&str] = &[
     "cyber",
@@ -67,6 +67,7 @@ pub(super) fn render_scenario_capabilities_section(
             h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .items_start()
                 .justify_between()
                 .gap_3()
@@ -93,8 +94,8 @@ pub(super) fn render_scenario_capabilities_section(
                                 .text_color(palette.text_muted)
                                 .child(tr(
                                     locale,
-                                    "Customize Shell, workspace writes, approval-free external reads, and network access per scenario. When approval-free external read is off, Act mode prompts for confirmation while Full Access passes through; built-in safety guards always protect .env, private keys, and docker.sock.",
-                                    "按场景配置 Shell、工作区写入、免审批读取工作区外文件与联网权限（自动保存）。关闭「区外免批」时，普通模式会弹窗审批、完全访问模式直接放行；.env / 私钥 / docker.sock 红线始终受内置安全守卫保护。",
+                                    "Per-scenario defaults for Shell, workspace write, external read, and network. When Ext. Read is off, Act prompts for approval while Full Access passes through; .env, private keys, and docker.sock stay protected.",
+                                    "按场景配置 Shell、写入、区外免批与联网默认权限。关闭「区外免批」时，「执行前确认」会弹窗审批，「完全访问」直接放行；.env、私钥与 docker.sock 始终受保护。",
                                 )),
                         ),
                 )
@@ -118,22 +119,18 @@ pub(super) fn render_scenario_capabilities_section(
                 }),
         )
         .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .rounded_xl()
-                .border_1()
-                .border_color(palette.border_subtle)
-                .bg(palette.bg_surface)
-                .overflow_hidden()
+            style_surface_card(
+                v_flex().w_full().min_w_0().overflow_hidden(),
+                palette,
+            )
                 // Fixed 9x4 Matrix Header
                 .child(
                     h_flex()
                         .w_full()
                         .min_w_0()
-                        .px_3p5()
+                        .px_3()
                         .py_2()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .bg(palette.bg_sidebar)
                         .border_b_1()
@@ -148,14 +145,14 @@ pub(super) fn render_scenario_capabilities_section(
                                 .child(tr(locale, "Scenario", "场景")),
                         )
                         .child(matrix_col_header(tr(locale, "Shell", "Shell"), palette))
-                        .child(matrix_col_header(tr(locale, "Write", "工作区写"), palette))
+                        .child(matrix_col_header(tr(locale, "Write", "写入"), palette))
                         .child(matrix_col_header(
                             tr(locale, "Ext. Read", "区外免批"),
                             palette,
                         ))
                         .child(matrix_col_header(tr(locale, "Network", "联网"), palette))
                         .when(has_any_override, |hdr| {
-                            hdr.child(div().w(px(58.0)).flex_shrink_0())
+                            hdr.child(div().w(px(52.0)).flex_shrink_0())
                         }),
                 )
                 // Compact 1-row-per-scenario entries
@@ -180,9 +177,9 @@ pub(super) fn render_scenario_capabilities_section(
                         .id(ElementId::Name(format!("set-scen-row-{scenario_id}").into()))
                         .w_full()
                         .min_w_0()
-                        .px_3p5()
+                        .px_3()
                         .py_2()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .when(idx > 0, |row| {
                             row.border_t_1().border_color(palette.border_subtle)
@@ -315,7 +312,7 @@ pub(super) fn render_scenario_capabilities_section(
                         .when(has_any_override, |row| {
                             row.child(
                                 h_flex()
-                                    .w(px(58.0))
+                                    .w(px(52.0))
                                     .flex_shrink_0()
                                     .justify_end()
                                     .when(customized, |slot| {
@@ -350,8 +347,10 @@ pub(super) fn render_scenario_capabilities_section(
 
 fn matrix_col_header(label: &'static str, palette: &DesktopPalette) -> impl IntoElement {
     div()
-        .w(px(74.0))
+        .w(px(58.0))
+        .min_w(px(48.0))
         .flex_shrink_0()
+        .truncate()
         .text_center()
         .text_size(palette.fonts.micro)
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -361,7 +360,8 @@ fn matrix_col_header(label: &'static str, palette: &DesktopPalette) -> impl Into
 
 fn matrix_switch_cell(switch: Switch) -> impl IntoElement {
     h_flex()
-        .w(px(74.0))
+        .w(px(58.0))
+        .min_w(px(48.0))
         .flex_shrink_0()
         .justify_center()
         .items_center()

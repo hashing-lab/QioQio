@@ -40,6 +40,17 @@ pub struct RemoteSshModalState {
     pub entries: Vec<RemoteDirEntry>,
     /// Incremented whenever backend updates `current_path` so the modal path input syncs once.
     pub path_sync_rev: u64,
+    /// Cached `~/.ssh/config` host entries populated on open/refresh to avoid per-frame disk I/O.
+    pub cached_ssh_hosts: Option<Vec<crate::infra::ssh_config::SshConfigHostEntry>>,
+}
+
+impl RemoteSshModalState {
+    /// Reloads `~/.ssh/config` hosts into the modal cache on demand.
+    pub fn refresh_cached_ssh_hosts(&mut self) -> Vec<crate::infra::ssh_config::SshConfigHostEntry> {
+        let hosts = crate::infra::ssh_config::discover_ssh_config_hosts();
+        self.cached_ssh_hosts = Some(hosts.clone());
+        hosts
+    }
 }
 
 impl Default for RemoteSshModalState {
@@ -58,6 +69,7 @@ impl Default for RemoteSshModalState {
             error: None,
             entries: Vec::new(),
             path_sync_rev: 0,
+            cached_ssh_hosts: None,
         }
     }
 }

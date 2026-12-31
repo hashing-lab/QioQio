@@ -9,21 +9,22 @@ use crate::ui::context_menu::{
     ContextMenuBuilder, open_context_menu, with_input_edit_context_menu,
 };
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{
-    DiffScope, DiffViewMode, FileChangeStatus,
+    DiffScope, DiffViewMode, FileChangeStatus, WorkspaceStrategy,
 };
 use crate::i18n::{Locale, UiText, t, tr};
 use crate::state::{AppState, app_state::ReviewLineAnchor};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+    ControlSize, ControlTone, SegmentedOption, action_button, empty_state, icon_button,
+    segmented_control,
 };
 
 use self::hunks::render_diff_file_hunks;
@@ -40,9 +41,22 @@ pub fn render_diff_panel(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let branch_name = store
-        .git_branches
-        .first()
-        .cloned()
+        .active_thread_summary()
+        .and_then(|s| s.branch_name)
+        .filter(|b| !b.trim().is_empty())
+        .or_else(|| match &store.active_thread()?.workspace_strategy {
+            WorkspaceStrategy::Worktree { branch, .. } if !branch.trim().is_empty() => {
+                Some(branch.clone())
+            }
+            _ => None,
+        })
+        .or_else(|| {
+            store
+                .active_project()
+                .map(|p| p.default_branch.clone())
+                .filter(|b| !b.trim().is_empty())
+        })
+        .or_else(|| store.git_branches.first().cloned())
         .or_else(|| {
             store
                 .active_thread()
@@ -78,7 +92,7 @@ pub fn render_diff_panel(
         )
     } else if matches!(scope, DiffScope::Checkpoint(_)) {
         (
-            tr(locale, "No file diff recorded for this checkpoint", "此检查点没有可用的文件差异"),
+            tr(locale, "No file diff recorded for this checkpoint", "此检查点没有可用的文件变更"),
             tr(locale, "Switch the scope to see working tree changes.", "切换范围可查看工作区改动。"),
         )
     } else {
@@ -173,6 +187,7 @@ pub fn render_diff_panel(
                                                     DiffScope::Uncommitted
                                                 }
                                             };
+                                            s.refresh_live_git_diff(cx);
                                             cx.notify();
                                         });
                                     }),
@@ -399,29 +414,29 @@ pub fn render_diff_panel(
                                         .child(format!("-{}", file.removed)),
                                 )
                                 .child(
-                                    div()
-                                        .id(ElementId::Name(format!("df-stg-{}", file.id).into()))
-                                        .px_1p5()
-                                        .py_0p5()
-                                        .rounded_sm()
-                                        .hover(|style| style.bg(palette.bg_row_active))
-                                        .text_size(palette.fs(10.0))
-                                        .text_color(if file.staged {
-                                            palette.success
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            let id = fid_stage.clone();
-                                            st_stage.update(cx, |s, cx| {
-                                                s.toggle_diff_file_staged_live(id, cx);
-                                            });
-                                        })
-                                        .child(if file.staged {
+                                    action_button(
+                                        ElementId::Name(format!("df-stg-{}", file.id).into()),
+                                        if file.staged {
                                             t(locale, UiText::DiffStaged)
                                         } else {
                                             t(locale, UiText::DiffStage)
-                                        }),
+                                        },
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .text_color(if file.staged {
+                                        palette.success
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let id = fid_stage.clone();
+                                        st_stage.update(cx, |s, cx| {
+                                            s.toggle_diff_file_staged_live(id, cx);
+                                        });
+                                    }),
                                 ),
                         )
                         .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
@@ -474,9 +489,9 @@ pub fn render_diff_panel(
             )
         })
         .when_some(store.review_line.as_ref().filter(|anchor| anchor.is_current(store)), |panel, anchor| {
-            panel.child(render_review_note(app_state, review_note, composer_input, anchor, locale, palette))
+            panel.child(render_review_note(app_state, review_note, composer_input, anchor, locale, palette, cx))
         })
-        // Hunk Diff Viewport or Codex Empty State
+        // Hunk Diff Viewport or Empty State
         .child(match active_file {
             Some(file) => v_flex()
                 .flex_1()
@@ -505,90 +520,186 @@ pub fn render_diff_panel(
                 .w_full()
                 .px_6()
                 .py_12()
-                .gap_2()
                 .items_center()
                 .justify_center()
-                .child(
-                    div()
-                        .w(px(36.0))
-                        .h(px(36.0))
-                        .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            Icon::new(LucideIcon::FileDiff)
-                                .size(palette.icon(17.0))
-                                .text_color(palette.text_muted),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(palette.fonts.sm)
-                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .text_center()
-                        .child(empty_title),
-                )
-                .child(
-                    div()
-                        .text_size(palette.fonts.xs)
-                        .text_color(palette.text_muted)
-                        .text_center()
-                        .child(empty_sub),
-                )
+                .child(empty_state(format!("{empty_title}\n{empty_sub}")))
                 .test_support()
                 .into_any_element(),
         })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn commit_review_note_to_draft(
+    app: &Entity<AppState>,
+    note: &Entity<InputState>,
+    composer: &Entity<TextareaState>,
+    anchor: &ReviewLineAnchor,
+    line_label: &str,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if !anchor.is_current(&app.read(cx).store) {
+        return;
+    }
+    let value = note.read(cx).value();
+    let body: String = value.trim().chars().take(1024).collect();
+    if body.is_empty() {
+        return;
+    }
+    let comment = format!(
+        "{} {}:{line_label}\n{body}",
+        tr(locale, "Review feedback for", "审阅意见："),
+        anchor.path
+    );
+    composer.update(cx, |input, cx| {
+        let draft = input.value().to_string();
+        let mut lines = draft.split('\n');
+        let mut last = lines.next().unwrap_or_default();
+        let mut row = 0u32;
+        for line in lines {
+            row += 1;
+            last = line;
+        }
+        input.set_cursor_position(
+            Position::new(row, last.encode_utf16().count() as u32),
+            window,
+            cx,
+        );
+        input.insert(
+            if draft.is_empty() {
+                comment
+            } else {
+                format!("\n\n{comment}")
+            },
+            window,
+            cx,
+        );
+    });
+    app.update(cx, |s, cx| {
+        s.store.review_line = None;
+        s.store.diff_review_expanded = false;
+        cx.notify();
+    });
+}
+
 fn render_review_note(
-    app: &Entity<AppState>, note: &Entity<InputState>, composer: &Entity<TextareaState>,
-    anchor: &ReviewLineAnchor, locale: Locale, palette: &DesktopPalette,
+    app: &Entity<AppState>,
+    note: &Entity<InputState>,
+    composer: &Entity<TextareaState>,
+    anchor: &ReviewLineAnchor,
+    locale: Locale,
+    palette: &DesktopPalette,
+    cx: &App,
 ) -> impl IntoElement {
-    let cancel = app.clone();
-    let app = app.clone();
-    let note_for_save = note.clone();
-    let composer = composer.clone();
-    let anchor = anchor.clone();
-    let line_label = anchor.line.new_line.map(|line| format!("L{line}"))
+    let is_empty = note.read(cx).value().trim().is_empty();
+    let cancel_btn = app.clone();
+    let cancel_key = app.clone();
+    let app_btn = app.clone();
+    let app_key = app.clone();
+    let note_btn = note.clone();
+    let note_key = note.clone();
+    let composer_btn = composer.clone();
+    let composer_key = composer.clone();
+    let anchor_btn = anchor.clone();
+    let anchor_key = anchor.clone();
+    let line_label = anchor
+        .line
+        .new_line
+        .map(|line| format!("L{line}"))
         .or_else(|| anchor.line.old_line.map(|line| format!("old L{line}")))
         .unwrap_or_else(|| "—".into());
-    v_flex().id("diff-review-note").w_full().gap_2().p_3()
-        .border_b_1().border_color(palette.border_subtle)
-        .child(div().truncate().text_size(palette.fonts.sm)
-            .child(format!("{}: {line_label}", anchor.path)))
-        .child(Input::new(note).cleanable(false))
-        .child(h_flex().justify_end().gap_2()
-            .child(action_button("diff-review-cancel", tr(locale, "Cancel", "取消"),
-                ControlTone::Ghost, ControlSize::Compact, palette)
-                .on_click(move |_, _, cx| cancel.update(cx, |s, cx| {
-                    s.store.review_line = None;
-                    cx.notify();
-                })))
-            .child(action_button("diff-review-draft", tr(locale, "Add to draft", "加入对话草稿"),
-                ControlTone::Primary, ControlSize::Compact, palette)
-                .on_click(move |_, window, cx| {
-                    if !anchor.is_current(&app.read(cx).store) { return; }
-                    let value = note_for_save.read(cx).value();
-                    let body: String = value.trim().chars().take(1024).collect();
-                    if body.is_empty() { return; }
-                    let comment = format!("{} {}:{line_label}\n{body}",
-                        tr(locale, "Review feedback for", "审阅意见："), anchor.path);
-                    composer.update(cx, |input, cx| {
-                        let draft = input.value().to_string();
-                        let mut lines = draft.split('\n');
-                        let mut last = lines.next().unwrap_or_default();
-                        let mut row = 0u32;
-                        for line in lines { row += 1; last = line; }
-                        input.set_cursor_position(Position::new(row, last.encode_utf16().count() as u32), window, cx);
-                        input.insert(if draft.is_empty() { comment } else { format!("\n\n{comment}") }, window, cx);
-                    });
-                    app.update(cx, |s, cx| {
-                        s.store.review_line = None;
-                        s.store.diff_review_expanded = false;
-                        cx.notify();
-                    });
-                })))
+    let line_label_btn = line_label.clone();
+    let line_label_key = line_label.clone();
+    v_flex()
+        .id("diff-review-note")
+        .w_full()
+        .gap_2()
+        .p_3()
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(
+            div()
+                .truncate()
+                .text_size(palette.fonts.sm)
+                .child(format!("{}: {line_label}", anchor.path)),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .on_key_down(move |ev: &KeyDownEvent, window, cx| match ev.keystroke.key.as_str() {
+                    "enter" => {
+                        if !note_key.read(cx).value().trim().is_empty() {
+                            cx.stop_propagation();
+                            commit_review_note_to_draft(
+                                &app_key,
+                                &note_key,
+                                &composer_key,
+                                &anchor_key,
+                                &line_label_key,
+                                locale,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        cancel_key.update(cx, |s, cx| {
+                            s.store.review_line = None;
+                            cx.notify();
+                        });
+                    }
+                    _ => {}
+                })
+                .child(with_input_edit_context_menu(
+                    Input::new(note).cleanable(false),
+                    note,
+                    app,
+                )),
+        )
+        .child(
+            h_flex()
+                .justify_end()
+                .gap_2()
+                .child(
+                    action_button(
+                        "diff-review-cancel",
+                        tr(locale, "Cancel", "取消"),
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .on_click(move |_, _, cx| {
+                        cancel_btn.update(cx, |s, cx| {
+                            s.store.review_line = None;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .child(
+                    action_button(
+                        "diff-review-draft",
+                        tr(locale, "Add to draft", "加入对话草稿"),
+                        ControlTone::Primary,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .disabled(is_empty)
+                    .on_click(move |_, window, cx| {
+                        commit_review_note_to_draft(
+                            &app_btn,
+                            &note_btn,
+                            &composer_btn,
+                            &anchor_btn,
+                            &line_label_btn,
+                            locale,
+                            window,
+                            cx,
+                        );
+                    }),
+                ),
+        )
         .test_support()
 }

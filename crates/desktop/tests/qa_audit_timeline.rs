@@ -1362,3 +1362,121 @@ fn qa_timeline_in_conversation_search_ctrl_f_navigates_and_dismisses(
     ui.assert_absent(cx, "thread-search-bar");
     assert!(ui.store_read(cx, |s| s.thread_search.query.is_empty()));
 }
+
+#[gpui_kit::test]
+fn qa_long_timeline_virtualizes_offscreen_turns_and_materializes_on_search_jump(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use gpui_kit::{AppContext as _, px, size};
+    use qioqio_desktop::domain::{ThinkingBlock, TimelineItem, TurnSegment};
+
+    let ui = UiDriver::launch_with_size(cx, size(px(1200.0), px(760.0)));
+    let tid = ui.store_update(cx, |s| {
+        let tid = s.create_thread(None, Some("Long Virtualized Session".into()));
+        let mut items = Vec::with_capacity(92);
+        for i in 0..46 {
+            let prompt_body = if i == 2 {
+                "Early needle prompt: UNIQUE_OFFSCREEN_TOKEN_42".to_owned()
+            } else {
+                format!("User prompt turn #{i} with enough detail to occupy a real bubble.")
+            };
+            items.push(TimelineItem::UserMessage {
+                id: format!("u-long-{i}"),
+                text: prompt_body,
+                chips: Vec::new(),
+                target_member_handles: Vec::new(),
+                timestamp: "2026-12-31T07:00:00Z".into(),
+            });
+            items.push(TimelineItem::AssistantTurn {
+                id: format!("t-long-{i}"),
+                model_id: "glm-5.3-flash".into(),
+                agent_backend: None,
+                participant: None,
+                task_worktree_id: None,
+                thinking: Some(ThinkingBlock {
+                    text: format!("collapsed reasoning {i} {}", "r".repeat(4096)),
+                    duration_ms: 800,
+                    expanded: false,
+                    is_active: false,
+                }),
+                work_log: Vec::new(),
+                work_log_collapsed: true,
+                markdown: format!(
+                    "## Turn {i} Summary\n\nDetailed findings for turn {i} with `inline_code_{i}` and prose."
+                ),
+                segments: vec![
+                    TurnSegment::Thinking(ThinkingBlock {
+                        text: format!("collapsed reasoning {i} {}", "r".repeat(4096)),
+                        duration_ms: 800,
+                        expanded: false,
+                        is_active: false,
+                    }),
+                    TurnSegment::Markdown {
+                        id: format!("md-pre-{i}"),
+                        text: format!("Checking step {i}"),
+                    },
+                    TurnSegment::Markdown {
+                        id: format!("md-final-{i}"),
+                        text: format!(
+                            "## Turn {i} Summary\n\nDetailed findings for turn {i} with `inline_code_{i}` and prose."
+                        ),
+                    },
+                ],
+                is_streaming: false,
+                duration_ms: 420,
+                tokens_in: 1200,
+                tokens_out: 240,
+                cached_tokens: 900,
+                cost_usd: 0.0,
+            });
+        }
+        s.timelines.insert(tid.clone(), items);
+        s.select_thread(&tid);
+        s.pending_scroll_to_bottom = true;
+        s.timeline_scrolled_up = false;
+        tid
+    });
+    ui.render(cx);
+    ui.render(cx);
+
+    // 1. Tail turn is mounted as a real element while far off-screen early turn #0 is a placeholder.
+    ui.assert_visible(cx, "asst-t-long-45");
+    ui.assert_absent(cx, "usr-copy-btn-u-long-0");
+    ui.assert_absent(cx, "asst-t-long-0");
+
+    // 2. Ctrl+F / Cmd+F search still indexes all 92 items and materializes the off-screen match.
+    ui.store_update(cx, |s| {
+        s.open_thread_search();
+        s.set_thread_search_query("UNIQUE_OFFSCREEN_TOKEN_42".to_owned());
+    });
+    ui.render(cx);
+    ui.render(cx);
+    assert_eq!(
+        ui.store_read(cx, |s| s.active_thread_search_results().total()),
+        1,
+        "thread search must still find matches in off-screen virtualized turns"
+    );
+    assert!(
+        ui.exists(cx, "usr-copy-btn-u-long-2"),
+        "matched off-screen user message must materialize on search jump"
+    );
+    ui.assert_visible(cx, "asst-t-long-2");
+    ui.assert_absent(cx, "asst-t-long-44");
+
+    // 3. Jumping back to bottom via store flag remounts the tail cleanly and snaps to bottom.
+    ui.store_update(cx, |s| {
+        s.close_thread_search(true);
+        s.pending_scroll_to_bottom = true;
+        s.timeline_scrolled_up = false;
+        let _ = &tid;
+    });
+    ui.render(cx);
+    ui.render(cx);
+    ui.assert_visible(cx, "asst-t-long-45");
+    let (off_y, max_y) = cx.read_entity(&ui.shell, |shell, _| shell.timeline_scroll_metrics());
+    assert!(max_y > 1000.0, "long virtualized timeline must preserve full scroll range: max_y={max_y}");
+    assert!(
+        (max_y + off_y).abs() <= 4.0,
+        "scroll-to-bottom must snap cleanly to the tail (off_y={off_y}, max_y={max_y})"
+    );
+}

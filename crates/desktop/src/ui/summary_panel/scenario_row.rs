@@ -40,8 +40,8 @@ fn build_scenario_menu(
     let active_norm = normalize_desktop_scenario_id(active_scenario_id);
     let mut builder = ContextMenuBuilder::new("summary-scenario-menu").header(tr(
         locale,
-        "Session Scenario",
-        "会话场景",
+        "Session scenario",
+        "对话场景",
     ));
     for &sc in CANONICAL_DESKTOP_SCENARIOS {
         let st = app_state.clone();

@@ -707,7 +707,7 @@ fn render_hover_actions(
                         cx,
                     );
                 })
-                .child("Path")
+                .child(tr(locale, "Path", "路径"))
                 .test_support(),
         )
         .child(

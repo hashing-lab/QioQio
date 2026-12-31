@@ -268,11 +268,11 @@ fn build_room_member_mention_items(
     let member_total = 1 + participants.len();
     let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
 
-    // 1. Broadcast `@all`
+    // 1. Mention `@all`
     let all_desc = tr(
         locale,
-        "Broadcast to all room members",
-        "向房间内所有成员广播",
+        "Mention all room members",
+        "在消息中提及全体成员",
     )
     .to_owned();
     let all_sec = tr(locale, "Everyone", "全体成员").to_owned();
@@ -582,8 +582,8 @@ fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> Built
             "/doctor",
             tr(
                 locale,
-                "Audit missing tools/keys and one-click repair",
-                "打开环境自检页面，检测缺失工具或凭据并一键修复",
+                "Audit missing tools or credentials and repair them",
+                "打开环境自检页面，检测并修复缺失的工具或凭据",
             ),
             None,
         ),
@@ -591,7 +591,7 @@ fn build_slash_items(store: &DesktopStore, query: &str, locale: Locale) -> Built
             "/feedback",
             tr(
                 locale,
-                "Open feedback dialog with screenshots & files (up to 10)",
+                "Open feedback dialog with screenshots or files (up to 10)",
                 "打开反馈弹窗，支持截图或上传本地文件（最多 10 张）",
             ),
             None,

@@ -75,6 +75,14 @@ fn plain_text_summary_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
+type RenderableImageCacheMap = std::collections::HashMap<(PathBuf, u128, u64), bool>;
+
+fn renderable_image_cache() -> &'static std::sync::Mutex<RenderableImageCacheMap> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<RenderableImageCacheMap>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 fn is_renderable_image_asset(rec: &AssetRecord, local_path: Option<&PathBuf>) -> bool {
     let is_img = rec.kind == AssetKind::Image
         || rec
@@ -87,17 +95,32 @@ fn is_renderable_image_asset(rec: &AssetRecord, local_path: Option<&PathBuf>) ->
     let Some(path) = local_path else {
         return false;
     };
-    if !path.is_file() {
-        return false;
-    }
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if meta.len() > 32 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
         return false;
     }
-    sniff_image_dimensions(path)
-        .is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= 40_000_000)
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let key = (path.clone(), mtime_nanos, meta.len());
+    if let Ok(cache) = renderable_image_cache().lock()
+        && let Some(&cached) = cache.get(&key)
+    {
+        return cached;
+    }
+    let ok = sniff_image_dimensions(path)
+        .is_some_and(|(w, h)| u64::from(w) * u64::from(h) <= 40_000_000);
+    if let Ok(mut cache) = renderable_image_cache().lock() {
+        if cache.len() >= 512 {
+            cache.clear();
+        }
+        cache.insert(key, ok);
+    }
+    ok
 }
 
 fn render_asset_thumbnail(
@@ -900,22 +923,22 @@ fn render_asset_card(
                         )
                         .child(render_asset_quick_actions(app_state, rec, locale, palette, cx)),
                 )
-                // Entity structured attribute preview chips
+                // Entity structured attribute inline preview (calm mono metadata instead of pill wall)
                 .when(!attr_chips.is_empty(), |col| {
+                    let preview_line = attr_chips
+                        .into_iter()
+                        .map(|(k, v)| format!("{k}: {v}"))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
                     col.child(
-                        h_flex()
+                        div()
                             .w_full()
                             .min_w_0()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(attr_chips.into_iter().map(|(k, v)| {
-                                badge_pill(
-                                    &format!("{k}: {v}"),
-                                    pal.text_secondary,
-                                    pal.bg_canvas,
-                                    &pal,
-                                )
-                            })),
+                            .font_family(pal.mono_font_family)
+                            .text_size(pal.fonts.micro)
+                            .text_color(pal.text_muted)
+                            .truncate()
+                            .child(preview_line),
                     )
                 })
                 .when(has_footer_meta, |col| {
@@ -1245,7 +1268,7 @@ pub(super) fn render_assets_collection(
                                 .child(
                                     action_button(
                                         "assets-empty-new-btn",
-                                        tr(locale, "New Asset", "新建资产"),
+                                        tr(locale, "New asset", "新建资产"),
                                         ControlTone::Primary,
                                         ControlSize::Compact,
                                         palette,
@@ -1261,7 +1284,7 @@ pub(super) fn render_assets_collection(
                                 .child(
                                     action_button(
                                         "assets-empty-import-btn",
-                                        tr(locale, "Import Files", "导入文件"),
+                                        tr(locale, "Import files", "导入文件"),
                                         ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,

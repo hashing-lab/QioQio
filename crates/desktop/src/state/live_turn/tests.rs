@@ -50,7 +50,54 @@ fn loads_and_rolls_back_real_jsonl_tree_event_log() {
     let head = rt
         .block_on(async { qioqio_core::EventLog::head(&reopened).await })
         .expect("head");
-    assert_eq!(head, Some(e1_id));
+    assert_eq!(head, Some(e1_id.clone()));
+
+    // Also verify true single-session undo by `client_msg_id` and rollback before Turn 1 (`None`).
+    let mut meta2 = std::collections::BTreeMap::new();
+    meta2.insert(
+        qioqio_core::USER_INPUT_CLIENT_MSG_ID_KEY.to_owned(),
+        serde_json::json!("u-msg-2"),
+    );
+    let u2 = qioqio_core::EventEnvelope::new(
+        Some(e1_id.clone()),
+        qioqio_core::AgentId::new(),
+        qioqio_core::ExecutorKind::Native,
+        qioqio_core::EventPayload::UserInput {
+            content: "Second question".to_owned(),
+            metadata: meta2,
+        },
+    );
+    rt.block_on(async {
+        qioqio_core::EventLog::append(&reopened, u2).await.unwrap();
+    });
+    drop(reopened);
+
+    let rolled_t2 = rt
+        .block_on(rollback_single_session_before_user_message(
+            dir.path(),
+            "u-msg-2",
+            1,
+            "Second question",
+            Duration::from_millis(500),
+        ))
+        .expect("rollback before u-msg-2");
+    assert!(matches!(rolled_t2, Some(Some(_))));
+
+    let rolled_t1 = rt
+        .block_on(rollback_single_session_before_user_message(
+            dir.path(),
+            "u-legacy-1",
+            0,
+            "First question",
+            Duration::from_millis(500),
+        ))
+        .expect("rollback before Turn 1");
+    assert_eq!(rolled_t1, Some(None));
+    let reopened2 = qioqio_core::JsonlTreeEventLog::open(&log_path).expect("reopen 2");
+    let head2 = rt
+        .block_on(async { qioqio_core::EventLog::head(&reopened2).await })
+        .expect("head 2");
+    assert_eq!(head2, None, "rolling back Turn 1 must move .head to None");
 }
 
 #[test]

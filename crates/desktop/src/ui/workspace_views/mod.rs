@@ -240,27 +240,115 @@ fn detail_kv(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoEle
         )
 }
 
+/// Option descriptor for [`segmented_control_with_disabled`], allowing individual segments to be disabled.
+pub(crate) struct DisabledSegmentedOption {
+    pub id: ElementId,
+    pub label: gpui_kit::SharedString,
+    pub disabled: bool,
+    pub tooltip: Option<gpui_kit::SharedString>,
+}
+
+/// Recessed single-track SegmentedControl supporting per-segment `.disabled(...)` state and tooltips.
+pub(crate) fn segmented_control_with_disabled(
+    track_id: impl Into<ElementId>,
+    options: Vec<DisabledSegmentedOption>,
+    selected_index: usize,
+    size: ControlSize,
+    palette: &DesktopPalette,
+    on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    use gpui_kit::component::button::ButtonRounded;
+    let pal = *palette;
+    let m = pal.controls;
+    let h = match size {
+        ControlSize::Compact => m.compact_h,
+        ControlSize::Default => m.default_h,
+        ControlSize::Large => m.large_h,
+    };
+    let on_select = std::rc::Rc::new(on_select);
+    let inset = px(2.0);
+    let item_radius = (m.radius_md - inset).max(px(0.0));
+    let active_bg = pal.segmented_active_bg();
+    let active_border = pal.segmented_active_border();
+
+    h_flex()
+        .id(track_id)
+        .h(h)
+        .p(inset)
+        .gap(px(2.0))
+        .items_center()
+        .flex_shrink_0()
+        .rounded(m.radius_md)
+        .bg(pal.bg_row_hover)
+        .border_1()
+        .border_color(pal.border_subtle)
+        .children(options.into_iter().enumerate().map(|(idx, opt)| {
+            let active = idx == selected_index;
+            let cb = on_select.clone();
+            let disabled = opt.disabled;
+            action_button(opt.id, opt.label, ControlTone::Ghost, size, &pal)
+                .h_full()
+                .rounded(ButtonRounded::Size(item_radius))
+                .selected(active)
+                .toggled(active)
+                .disabled(disabled)
+                .when(active, |b| {
+                    b.bg(active_bg)
+                        .border_1()
+                        .border_color(active_border)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .text_color(pal.text_primary)
+                })
+                .when(!active, |b| b.text_color(pal.text_secondary))
+                .when_some(opt.tooltip, gpui_kit::component::button::Button::tooltip)
+                .on_click(move |_, window, cx| {
+                    if !disabled {
+                        cb(idx, window, cx);
+                    }
+                })
+        }))
+        .test_support()
+        .into_any_element()
+}
+
+/// Computes responsive horizontal padding (`px(16)` on narrow viewports `< 1050px`, `px(28)` wider)
+/// and responsive right-hand inspector width for Settings Master-Detail views.
+pub(crate) fn responsive_master_detail_metrics(
+    window: &Window,
+    sidebar_open: bool,
+) -> (gpui_kit::Pixels, gpui_kit::Pixels, bool) {
+    let vp_w = f32::from(window.viewport_size().width);
+    let sidebar_w = if sidebar_open { 264.0 } else { 0.0 };
+    let content_w = (vp_w - sidebar_w).max(400.0);
+    let pad_x = if vp_w < 1050.0 { px(16.0) } else { px(28.0) };
+    let inspector_w = px((content_w * 0.38).clamp(280.0, 368.0));
+    let narrow_hide_empty = vp_w < 1080.0;
+    (pad_x, inspector_w, narrow_hide_empty)
+}
+
 fn flat_info_row(label: &str, value: &str, palette: &DesktopPalette) -> impl IntoElement {
     h_flex()
         .w_full()
         .min_w_0()
+        .flex_wrap()
         .py_3()
         .justify_between()
         .items_center()
-        .gap_4()
+        .gap_x_4()
+        .gap_y_1()
         .border_b_1()
         .border_color(palette.border_subtle)
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_shrink_0()
                 .text_size(palette.fs(13.0))
                 .text_color(palette.text_primary)
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .flex_shrink_0()
+                .min_w_0()
+                .truncate()
                 .text_size(palette.fs(12.0))
                 .text_color(palette.text_muted)
                 .child(value.to_owned()),

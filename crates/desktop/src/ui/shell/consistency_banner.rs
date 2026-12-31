@@ -14,7 +14,10 @@ use crate::infra::version_consistency::{
 };
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, icon_button, status_label, style_dialog_panel,
+    style_flat_section,
+};
 use crate::ui::motion;
 
 /// Returns `true` when the simplified fallback version-consistency modal should be shown.
@@ -71,7 +74,7 @@ pub(super) fn render_runtime_consistency_modal(
 
     let (title, subtitle) = if auto_failed {
         (
-            tr(locale, "Auto-Update Failed", "组件自动更新失败"),
+            tr(locale, "Auto-update failed", "组件自动更新失败"),
             tr(
                 locale,
                 "Could not update automatically. Retry or check Settings.",
@@ -80,7 +83,7 @@ pub(super) fn render_runtime_consistency_modal(
         )
     } else if desktop_needs_restart {
         (
-            tr(locale, "Restart Required", "需要重启桌面端"),
+            tr(locale, "Restart required", "需要重启桌面端"),
             tr(
                 locale,
                 "A newer Desktop build is ready. Restart to apply.",
@@ -89,7 +92,7 @@ pub(super) fn render_runtime_consistency_modal(
         )
     } else {
         (
-            tr(locale, "Component Update Needed", "组件版本不一致"),
+            tr(locale, "Component update needed", "组件版本不一致"),
             tr(
                 locale,
                 "Some components are out of date with Desktop.",
@@ -101,11 +104,11 @@ pub(super) fn render_runtime_consistency_modal(
     let primary_label = if repairing {
         tr(locale, "Updating…", "正在更新…")
     } else if auto_failed {
-        tr(locale, "Retry Update", "重试更新")
+        tr(locale, "Retry update", "重试更新")
     } else if desktop_needs_restart {
-        tr(locale, "Restart Now", "立即重启")
+        tr(locale, "Restart now", "立即重启")
     } else {
-        tr(locale, "Update Now", "立即更新")
+        tr(locale, "Update now", "立即更新")
     };
 
     let mismatched_checks: Vec<ComponentIdentityCheck> = report
@@ -147,18 +150,16 @@ pub(super) fn render_runtime_consistency_modal(
                 }
             })
             .child(motion::animate_modal_card(
-                v_flex()
-                    .id("runtime-consistency-modal")
-                    .w(px(420.0))
-                    .max_w(px(440.0))
-                    .rounded_2xl()
-                    .bg(palette.bg_surface)
-                    .border_1()
-                    .border_color(palette.border)
-                    .shadow_lg()
-                    .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
-                    .test_support()
+                style_dialog_panel(
+                    v_flex()
+                        .id("runtime-consistency-modal")
+                        .w(px(420.0))
+                        .max_w(px(440.0))
+                        .overflow_hidden()
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .test_support(),
+                    palette,
+                )
                     // Compact Header
                     .child(
                         h_flex()
@@ -210,32 +211,20 @@ pub(super) fn render_runtime_consistency_modal(
                                     ),
                             )
                             .child(
-                                h_flex()
-                                    .id("consistency-dismiss-btn")
-                                    .flex_shrink_0()
-                                    .size(px(26.0))
-                                    .rounded_md()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(!repairing, |el| {
-                                        el.cursor_pointer()
-                                            .hover(|s| s.bg(palette.bg_row_hover))
-                                            .on_click(move |_, _, cx| {
-                                                st_close_x.update(cx, |s, cx| {
-                                                    s.dismiss_runtime_consistency_banner(cx);
-                                                });
-                                            })
-                                    })
-                                    .tooltip(move |window, cx| {
-                                        Tooltip::new(tr(locale, "Dismiss (Esc)", "稍后再说 (Esc)"))
-                                            .build(window, cx)
-                                    })
-                                    .child(
-                                        Icon::new(LucideIcon::X)
-                                            .size(palette.icon(14.0))
-                                            .text_color(palette.text_muted),
-                                    )
-                                    .test_support(),
+                                icon_button(
+                                    "consistency-dismiss-btn",
+                                    LucideIcon::X,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .disabled(repairing)
+                                .accessibility_label(tr(locale, "Dismiss", "稍后再说"))
+                                .tooltip(tr(locale, "Dismiss (Esc)", "稍后再说 (Esc)"))
+                                .on_click(move |_, _, cx| {
+                                    st_close_x.update(cx, |s, cx| {
+                                        s.dismiss_runtime_consistency_banner(cx);
+                                    });
+                                }),
                             ),
                     )
                     // Minimal Body: only mismatched components (zero paths, zero SHA hashes, zero overlap)
@@ -245,58 +234,52 @@ pub(super) fn render_runtime_consistency_modal(
                             .pb_4()
                             .gap_2p5()
                             .child(
-                                v_flex()
-                                    .id("consistency-detail-rows")
-                                    .w_full()
-                                    .rounded_xl()
-                                    .bg(palette.bg_canvas)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
-                                    .px_3p5()
-                                    .py_2()
-                                    .gap_1p5()
-                                    .test_support()
-                                    .children(mismatched_checks.into_iter().map(|chk| {
-                                        let bin_name = chk.component.binary_name();
-                                        h_flex()
+                                style_flat_section(
+                                    v_flex()
+                                        .id("consistency-detail-rows")
+                                        .w_full()
+                                        .pt_2p5()
+                                        .gap_1p5()
+                                        .test_support(),
+                                    palette,
+                                )
+                                .children(mismatched_checks.into_iter().map(|chk| {
+                                    let bin_name = chk.component.binary_name();
+                                    h_flex()
+                                        .id(ElementId::Name(
+                                            format!("consistency-row-{bin_name}").into(),
+                                        ))
+                                        .w_full()
+                                        .min_w_0()
+                                        .py(px(2.0))
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .test_support()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(palette.fonts.xs)
+                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                .text_color(palette.text_primary)
+                                                .child(chk.component.display_name()),
+                                        )
+                                        .child(
+                                            status_label(
+                                                chk.status.label(locale),
+                                                palette.warning,
+                                                palette.warning,
+                                                palette,
+                                            )
                                             .id(ElementId::Name(
-                                                format!("consistency-row-{bin_name}").into(),
+                                                format!("consistency-badge-{bin_name}").into(),
                                             ))
-                                            .w_full()
-                                            .min_w_0()
-                                            .py(px(2.0))
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_3()
-                                            .test_support()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(palette.fonts.xs)
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(palette.text_primary)
-                                                    .child(chk.component.display_name()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id(ElementId::Name(
-                                                        format!("consistency-badge-{bin_name}")
-                                                            .into(),
-                                                    ))
-                                                    .flex_shrink_0()
-                                                    .px_2()
-                                                    .py(px(2.0))
-                                                    .rounded_md()
-                                                    .bg(palette.warning_soft)
-                                                    .text_size(palette.fonts.micro)
-                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                    .text_color(palette.warning)
-                                                    .child(chk.status.label(locale))
-                                                    .test_support(),
-                                            )
-                                    })),
+                                            .flex_shrink_0()
+                                            .test_support(),
+                                        )
+                                })),
                             )
                             .when_some(last_error, |body, err_text| {
                                 let err_tip = err_text.clone();
@@ -329,12 +312,11 @@ pub(super) fn render_runtime_consistency_modal(
                             .gap_2()
                             .border_t_1()
                             .border_color(palette.border_subtle)
-                            .bg(palette.bg_canvas)
                             .child(
                                 action_button(
                                     "consistency-later-btn",
                                     tr(locale, "Later", "稍后再说"),
-                                    ControlTone::Secondary,
+                                    ControlTone::Ghost,
                                     ControlSize::Default,
                                     palette,
                                 )
@@ -347,36 +329,20 @@ pub(super) fn render_runtime_consistency_modal(
                             )
                             .when(has_action, |row| {
                                 row.child(
-                                    h_flex()
-                                        .id("consistency-relaunch-btn")
-                                        .h(palette.controls.default_h)
-                                        .px_3p5()
-                                        .rounded(palette.controls.radius_md)
-                                        .items_center()
-                                        .gap_1p5()
-                                        .bg(palette.accent)
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.on_accent)
-                                        .when(repairing, |el| el.opacity(0.65))
-                                        .when(!repairing, |el| {
-                                            el.cursor_pointer()
-                                                .hover(|s| s.opacity(0.9))
-                                                .on_click(move |_, _, cx| {
-                                                    st_repair.update(cx, |s, cx| {
-                                                        s.repair_and_relaunch_runtime_consistency(
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::RefreshCw)
-                                                .size(palette.icon(13.0))
-                                                .text_color(palette.on_accent),
-                                        )
-                                        .child(primary_label)
-                                        .test_support(),
+                                    action_button(
+                                        "consistency-relaunch-btn",
+                                        primary_label,
+                                        ControlTone::Primary,
+                                        ControlSize::Default,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::RefreshCw))
+                                    .disabled(repairing)
+                                    .on_click(move |_, _, cx| {
+                                        st_repair.update(cx, |s, cx| {
+                                            s.repair_and_relaunch_runtime_consistency(cx);
+                                        });
+                                    }),
                                 )
                             }),
                     ),
@@ -393,137 +359,127 @@ pub(crate) fn render_consistency_component_rows(
     palette: &DesktopPalette,
     locale: Locale,
 ) -> AnyElement {
-    v_flex()
-        .id("consistency-detail-rows")
-        .w_full()
-        .rounded_xl()
-        .bg(palette.bg_canvas)
-        .border_1()
-        .border_color(palette.border_subtle)
-        .px_3p5()
-        .py_2p5()
-        .gap_2p5()
-        .test_support()
-        .children(checks.into_iter().map(|chk| {
-            let mismatch = chk.status.is_mismatch();
-            let status_fg = if mismatch {
-                palette.warning
-            } else {
-                palette.success
-            };
-            let status_bg = if mismatch {
-                palette.warning_soft
-            } else {
-                palette.success_soft
-            };
-            let fp_text = match chk.short_actual_fp() {
-                Some(actual) if actual != chk.short_expected_fp() => {
-                    format!("{actual} → {}", chk.short_expected_fp())
-                }
-                Some(actual) => actual.to_owned(),
-                None => format!("— → {}", chk.short_expected_fp()),
-            };
-            let profile_text = match chk.actual_profile.as_deref() {
-                Some(p) if p != chk.expected_profile => {
-                    format!("{p} ≠ {}", chk.expected_profile)
-                }
-                Some(p) => p.to_owned(),
-                None => chk.expected_profile.clone(),
-            };
-            let path_display = chk
-                .binary_path
-                .as_ref()
-                .map(|p| crate::infra::git::shorten_display_path(p))
-                .unwrap_or_else(|| chk.detail.clone());
-            let path_tip = chk
-                .binary_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| chk.detail.clone());
-            let bin_name = chk.component.binary_name();
+    style_flat_section(
+        v_flex()
+            .id("consistency-detail-rows")
+            .w_full()
+            .pt_2p5()
+            .gap_2p5()
+            .test_support(),
+        palette,
+    )
+    .children(checks.into_iter().map(|chk| {
+        let mismatch = chk.status.is_mismatch();
+        let status_fg = if mismatch {
+            palette.warning
+        } else {
+            palette.success
+        };
+        let fp_text = match chk.short_actual_fp() {
+            Some(actual) if actual != chk.short_expected_fp() => {
+                format!("{actual} → {}", chk.short_expected_fp())
+            }
+            Some(actual) => actual.to_owned(),
+            None => format!("— → {}", chk.short_expected_fp()),
+        };
+        let profile_text = match chk.actual_profile.as_deref() {
+            Some(p) if p != chk.expected_profile => {
+                format!("{p} ≠ {}", chk.expected_profile)
+            }
+            Some(p) => p.to_owned(),
+            None => chk.expected_profile.clone(),
+        };
+        let path_display = chk
+            .binary_path
+            .as_ref()
+            .map(|p| crate::infra::git::shorten_display_path(p))
+            .unwrap_or_else(|| chk.detail.clone());
+        let path_tip = chk
+            .binary_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| chk.detail.clone());
+        let bin_name = chk.component.binary_name();
 
-            v_flex()
-                .id(ElementId::Name(format!("consistency-row-{bin_name}").into()))
-                .w_full()
-                .min_w_0()
-                .gap_0p5()
-                .test_support()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            h_flex()
+        v_flex()
+            .id(ElementId::Name(format!("consistency-row-{bin_name}").into()))
+            .w_full()
+            .min_w_0()
+            .gap_0p5()
+            .test_support()
+            .child(
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_primary)
+                                    .child(chk.component.display_name()),
+                            )
+                            .child(
+                                status_label(
+                                    chk.status.label(locale),
+                                    status_fg,
+                                    status_fg,
+                                    palette,
+                                )
+                                .id(ElementId::Name(
+                                    format!("consistency-badge-{bin_name}").into(),
+                                ))
                                 .flex_shrink_0()
-                                .items_center()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .text_size(palette.fonts.xs)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_primary)
-                                        .child(chk.component.display_name()),
-                                )
-                                .child(
-                                    div()
-                                        .id(ElementId::Name(
-                                            format!("consistency-badge-{bin_name}").into(),
-                                        ))
-                                        .flex_shrink_0()
-                                        .px_2()
-                                        .py(px(1.0))
-                                        .rounded_sm()
-                                        .bg(status_bg)
-                                        .text_size(palette.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(status_fg)
-                                        .child(chk.status.label(locale))
-                                        .test_support(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(ElementId::Name(format!("consistency-fp-{bin_name}").into()))
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .justify_end()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .font_family(palette.mono_font_family)
-                                        .text_size(palette.fonts.micro)
-                                        .text_color(if mismatch {
-                                            palette.text_primary
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .child(format!("{fp_text} · {profile_text}")),
-                                )
                                 .test_support(),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(ElementId::Name(
-                            format!("consistency-path-{bin_name}").into(),
-                        ))
-                        .w_full()
-                        .min_w_0()
-                        .font_family(palette.mono_font_family)
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(path_tip.clone()).build(window, cx)
-                        })
-                        .child(path_display),
-                )
-        }))
-        .into_any_element()
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("consistency-fp-{bin_name}").into()))
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(palette.mono_font_family)
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(if mismatch {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .child(format!("{fp_text} · {profile_text}")),
+                            )
+                            .test_support(),
+                    ),
+            )
+            .child(
+                div()
+                    .id(ElementId::Name(
+                        format!("consistency-path-{bin_name}").into(),
+                    ))
+                    .w_full()
+                    .min_w_0()
+                    .font_family(palette.mono_font_family)
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.text_muted)
+                    .truncate()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(path_tip.clone()).build(window, cx)
+                    })
+                    .child(path_display),
+            )
+    }))
+    .into_any_element()
 }
 
 /// Renders the persistent Build Consistency section card inside `Settings → Environment`.
@@ -575,19 +531,14 @@ pub(crate) fn render_consistency_settings_card(
         tr(locale, "Update", "立即更新")
     };
 
-    v_flex()
-        .id("env-consistency-card")
-        .p_3p5()
-        .gap_2p5()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(if has_mismatch {
-            palette.warning
-        } else {
-            palette.border
-        })
-        .test_support()
+    style_flat_section(
+        v_flex()
+            .id("env-consistency-card")
+            .pt_3p5()
+            .gap_2p5()
+            .test_support(),
+        palette,
+    )
         .child(
             h_flex()
                 .w_full()
@@ -613,7 +564,7 @@ pub(crate) fn render_consistency_settings_card(
                                         .text_color(palette.text_primary)
                                         .child(tr(
                                             locale,
-                                            "Component Build Consistency",
+                                            "Component build consistency",
                                             "三端构建一致性",
                                         )),
                                 )
@@ -639,6 +590,7 @@ pub(crate) fn render_consistency_settings_card(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .disabled(repairing)
                                 .on_click(move |_, _, cx| {
                                     st_repair.update(cx, |s, cx| {
                                         s.repair_and_relaunch_runtime_consistency(cx);
@@ -658,6 +610,7 @@ pub(crate) fn render_consistency_settings_card(
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .disabled(checking || repairing)
                             .on_click(move |_, _, cx| {
                                 st_check.update(cx, |s, cx| {
                                     s.check_runtime_consistency(cx);

@@ -67,8 +67,15 @@ pub(super) fn render_assets_table_view(
     let show_checkboxes = a.multi_select_mode || !a.selected_asset_ids.is_empty();
     let attr_cols = store.effective_table_attr_columns();
     let all_attr_keys = a.discovered_attr_keys.clone();
-    let active_attr_filters = a.attr_filters.clone();
     let sort_order = a.sort_order;
+    let table_min_w = 210.0
+        + 110.0
+        + if show_checkboxes { 28.0 } else { 0.0 }
+        + if show_scope_col { 72.0 } else { 0.0 }
+        + (attr_cols.len() as f32 * 124.0)
+        + 116.0
+        + 82.0
+        + 72.0;
 
     let st_csv = app_state.clone();
     let st_jsonl = app_state.clone();
@@ -186,25 +193,7 @@ pub(super) fn render_assets_table_view(
                                 .font_family(pal.mono_font_family)
                                 .text_color(pal.text_muted)
                                 .child(count_summary),
-                        )
-                        .children(active_attr_filters.iter().map(|(k, v)| {
-                            let k_del = k.clone();
-                            let st_rm = app_state.clone();
-                            action_button(
-                                ElementId::Name(format!("assets-attr-chip-{k}").into()),
-                                format!("{k}={v} ×"),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .on_click(move |_, _, cx| {
-                                let key = k_del.clone();
-                                st_rm.update(cx, |s, cx| {
-                                    s.store.remove_assets_attr_filter(&key);
-                                    cx.notify();
-                                });
-                            })
-                        })),
+                        ),
                 )
                 .child(
                     h_flex()
@@ -274,9 +263,10 @@ pub(super) fn render_assets_table_view(
                         ),
                 ),
         )
-        // Table Container
+        // Table Container (horizontal + vertical scrolling so wide attribute columns never clip)
         .child(
-            v_flex()
+            div()
+                .id("assets-table-hscroll")
                 .flex_1()
                 .w_full()
                 .min_w_0()
@@ -285,9 +275,15 @@ pub(super) fn render_assets_table_view(
                 .bg(pal.bg_surface)
                 .border_1()
                 .border_color(pal.border_subtle)
-                .overflow_hidden()
-                // Header Row
+                .overflow_x_scrollbar()
                 .child(
+                    v_flex()
+                        .w_full()
+                        .min_w(px(table_min_w))
+                        .h_full()
+                        .min_h_0()
+                        // Header Row
+                        .child(
                     h_flex()
                         .w_full()
                         .px_3()
@@ -702,6 +698,7 @@ pub(super) fn render_assets_table_view(
                                     )
                                 }),
                         ),
+                ),
                 ),
         )
         .test_support()

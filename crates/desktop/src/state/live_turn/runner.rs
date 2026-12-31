@@ -14,7 +14,16 @@ pub fn spawn_live_harness_turn_in_mode(
     mode: WorkMode,
 ) -> (LiveTurnHandle, mpsc::UnboundedReceiver<LiveTurnEvent>) {
     let prompt = std::mem::take(&mut req.prompt);
-    spawn_local_harness_action(rt, req, mode, LocalSessionAction::Turn { prompt })
+    let client_msg_id = req.client_msg_id.take();
+    spawn_local_harness_action(
+        rt,
+        req,
+        mode,
+        LocalSessionAction::Turn {
+            prompt,
+            client_msg_id,
+        },
+    )
 }
 
 pub fn spawn_room_session(

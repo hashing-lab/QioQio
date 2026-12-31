@@ -5,8 +5,8 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    div, px,
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Styled as _, div, px,
 };
 use qioqio_daemon::{DeviceRole, PairChallengeStatus};
 
@@ -43,7 +43,7 @@ pub fn render_pairing_approval_overlay(
     let locale = store.active_locale();
     let device_name = pending
         .device_name
-        .unwrap_or_else(|| tr(locale, "Remote Device", "远程设备").to_owned());
+        .unwrap_or_else(|| tr(locale, "Remote device", "远程设备").to_owned());
     let pid_ok = pending.pair_id.clone();
     let pid_rej = pending.pair_id.clone();
     let st_ok = app_state.clone();
@@ -57,7 +57,8 @@ pub fn render_pairing_approval_overlay(
                 .top(px(58.0))
                 .right(px(20.0))
                 .w(px(336.0))
-                .p_4(),
+                .p_4()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()),
             palette,
         )
         .border_color(palette.accent.opacity(0.5))
@@ -127,7 +128,7 @@ pub fn render_pairing_approval_overlay(
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(palette.fonts.hero)
+                            .text_size(palette.fonts.lg)
                             .font_family(palette.mono_font_family)
                             .font_weight(gpui_kit::FontWeight::BOLD)
                             .text_color(palette.accent)

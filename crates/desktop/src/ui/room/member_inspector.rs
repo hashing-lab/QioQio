@@ -158,6 +158,7 @@ pub fn render_room_member_inspector(
         expanded_wide,
         highlighter,
         storage_blocked,
+        expanded_process_folds,
         locale,
     ) = {
         let store = &app_state.read(cx).store;
@@ -229,6 +230,7 @@ pub fn render_room_member_inspector(
             store.child_review_expanded,
             store.highlighter.clone(),
             store.workspace_storage_error.is_some(),
+            store.expanded_process_folds.clone(),
             store.active_locale(),
         )
     };
@@ -449,7 +451,7 @@ pub fn render_room_member_inspector(
                                                     .text_size(palette.fonts.micro)
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(palette.warning)
-                                                    .child("Lead"),
+                                                    .child(tr(locale, "Lead", "主控")),
                                             ),
                                     )
                                 })
@@ -518,8 +520,9 @@ pub fn render_room_member_inspector(
                                     .tooltip(edit_tip)
                                     .on_click(move |_, _, cx| {
                                         st_edit.update(cx, |s, cx| {
-                                            s.store
-                                                .open_edit_room_member_modal(&tid_edit, &mid_edit);
+                                            s.open_edit_room_member_modal_and_probe(
+                                                &tid_edit, &mid_edit, cx,
+                                            );
                                             cx.notify();
                                         });
                                     }),
@@ -584,7 +587,7 @@ pub fn render_room_member_inspector(
                             let tip = tr(
                                 locale,
                                 "Open task worktree diff",
-                                "在 Diff 面板查看任务工作树变更",
+                                "在变更面板查看任务 Worktree 变更",
                             );
                             h_flex()
                                 .id(ElementId::Name(
@@ -659,6 +662,7 @@ pub fn render_room_member_inspector(
                                     &public_turns,
                                     &private_turns,
                                     &recent_tools,
+                                    expanded_process_folds,
                                     active_workdir.as_deref(),
                                     expanded_wide,
                                     &highlighter,

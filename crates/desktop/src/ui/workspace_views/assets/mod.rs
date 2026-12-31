@@ -84,8 +84,6 @@ pub(super) fn badge_pill(text: &str, fg: Hsla, bg: Hsla, pal: &DesktopPalette) -
         .py_0p5()
         .rounded_sm()
         .bg(bg)
-        .border_1()
-        .border_color(fg.opacity(0.28))
         .font_family(pal.mono_font_family)
         .text_size(pal.fonts.micro)
         .text_color(fg)
@@ -150,11 +148,12 @@ pub fn trigger_assets_clipboard_paste(app_state: &Entity<AppState>, cx: &mut App
     if let Some(text) = item.text()
         && !text.trim().is_empty()
     {
+        let locale = app_state.read(cx).store.active_locale();
         let first_line: String = text
             .lines()
             .find(|l| !l.trim().is_empty())
             .map(str::trim)
-            .unwrap_or("Clipboard Note")
+            .unwrap_or(tr(locale, "Clipboard note", "剪贴板笔记"))
             .chars()
             .take(48)
             .collect();
@@ -830,7 +829,7 @@ pub fn render_assets_explorer_view(
                             .py_0p5()
                             .gap_1()
                             .items_center()
-                            .rounded_full()
+                            .rounded(pal.controls.radius_sm)
                             .bg(pal.accent_soft)
                             .border_1()
                             .border_color(pal.accent.opacity(0.35))
@@ -908,14 +907,11 @@ pub fn render_assets_explorer_view(
                                                 Locale::ZhCn => format!("{d}跳"),
                                                 Locale::EnUs => format!("{d}h"),
                                             },
-                                            if focus_max_depth == d {
-                                                ControlTone::Primary
-                                            } else {
-                                                ControlTone::Ghost
-                                            },
+                                            ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
                                         )
+                                        .selected(focus_max_depth == d)
                                         .on_click(move |_, _, cx| {
                                             st_d.update(cx, |s, cx| {
                                                 s.store.set_assets_focus_max_depth(d);
@@ -1248,11 +1244,12 @@ pub fn render_large_asset_import_modal(
             .id("assets-large-import-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(pal.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(move |_, _, cx| {
+            .on_mouse_down(gpui_kit::MouseButton::Left, move |_, _, cx| {
                 st_bg.update(cx, |s, cx| {
                     s.store.cancel_pending_large_asset_import();
                     cx.notify();
@@ -1262,9 +1259,11 @@ pub fn render_large_asset_import_modal(
                 v_flex()
                     .id("assets-large-import-modal")
                     .w(px(460.0))
+                    .max_w(gpui_kit::relative(0.92))
+                    .max_h(gpui_kit::relative(0.90))
                     .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         v_flex()
                             .p_5()

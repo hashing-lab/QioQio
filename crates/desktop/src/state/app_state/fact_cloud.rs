@@ -1,13 +1,16 @@
 //! Live state & native SQLite operations for the full-page pure-Rust GPUI
 //! OpenFact Local Fact Cloud Explorer (`PrimaryMode::FactCloud`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
+use gpui_kit::Entity;
+use gpui_kit::component::input::InputState;
 use qioqio_facts::{
-    CompositeRedactor, DefaultPackRedactor, ExportOptions, ExportReport, FactDetail, FactRecord,
-    FactStore, FactUiSnapshot, LifecycleState, OriginRef, PackFormat, ReviseAction,
-    ReviseFactRequest, export_pack,
+    AnalysisAspect, CompositeRedactor, DefaultPackRedactor, ExportOptions, ExportReport,
+    FactDetail, FactKind, FactRecord, FactStore, FactUiSnapshot, LifecycleState, NewFactInput,
+    OriginRef, OutcomeClass, PackFormat, ReviseAction, ReviseFactRequest, ScopeSpec, Testability,
+    VerificationStatus, Visibility, export_pack,
 };
 use qioqio_plugins::m10_safety_guard::Redactor;
 use qioqio_profiles::QioqioHome;
@@ -85,6 +88,7 @@ pub struct FactCloudExplorerState {
     pub graph_relation_filter: Option<String>,
     pub graph_pan: (f32, f32),
     pub graph_zoom: f32,
+    pub graph_viewport_bounds: (f32, f32, f32, f32),
     pub graph_node_offsets: HashMap<String, (f32, f32)>,
     pub graph_drag: GraphDragState,
     pub graph_hovered_node: Option<String>,
@@ -100,6 +104,12 @@ pub struct FactCloudExplorerState {
     pub last_export_path: Option<String>,
     pub include_internal_export: bool,
     pub include_private_export: bool,
+    pub new_fact_open: bool,
+    pub new_fact_kind: FactKind,
+    pub new_fact_title_input: Option<Entity<InputState>>,
+    pub new_fact_claim_input: Option<Entity<InputState>>,
+    pub new_fact_vault_input: Option<Entity<InputState>>,
+    pub new_fact_surface_input: Option<Entity<InputState>>,
 }
 
 impl Default for FactCloudExplorerState {
@@ -115,6 +125,7 @@ impl Default for FactCloudExplorerState {
             graph_relation_filter: None,
             graph_pan: (32.0, 28.0),
             graph_zoom: 1.0,
+            graph_viewport_bounds: (0.0, 0.0, 760.0, 440.0),
             graph_node_offsets: HashMap::new(),
             graph_drag: GraphDragState::Idle,
             graph_hovered_node: None,
@@ -130,6 +141,12 @@ impl Default for FactCloudExplorerState {
             last_export_path: None,
             include_internal_export: false,
             include_private_export: false,
+            new_fact_open: false,
+            new_fact_kind: FactKind::Observation,
+            new_fact_title_input: None,
+            new_fact_claim_input: None,
+            new_fact_vault_input: None,
+            new_fact_surface_input: None,
         }
     }
 }
@@ -139,6 +156,38 @@ impl FactCloudExplorerState {
         self.graph_node_offsets.clear();
         self.graph_pan = (32.0, 28.0);
         self.graph_zoom = 1.0;
+        self.graph_drag = GraphDragState::Idle;
+    }
+
+    /// Zooms the Relation Graph around a viewport-local cursor anchor `(ax, ay)`.
+    pub fn zoom_graph_at(&mut self, factor: f32, anchor: (f32, f32)) {
+        let old_zoom = self.graph_zoom.clamp(0.45, 1.85);
+        let new_zoom = (old_zoom * factor).clamp(0.45, 1.85);
+        if (new_zoom - old_zoom).abs() < 1e-4 {
+            return;
+        }
+        let world_x = (anchor.0 - self.graph_pan.0) / old_zoom;
+        let world_y = (anchor.1 - self.graph_pan.1) / old_zoom;
+        self.graph_zoom = new_zoom;
+        self.graph_pan = (anchor.0 - world_x * new_zoom, anchor.1 - world_y * new_zoom);
+    }
+
+    /// Fits all visible graph nodes comfortably inside the current viewport bounds.
+    pub fn fit_graph_to_bounds(&mut self, world_min: (f32, f32), world_max: (f32, f32)) {
+        let vw = self.graph_viewport_bounds.2.max(240.0);
+        let vh = self.graph_viewport_bounds.3.max(200.0);
+        let content_w = (world_max.0 - world_min.0).max(120.0);
+        let content_h = (world_max.1 - world_min.1).max(80.0);
+        let pad = 28.0;
+        let avail_w = (vw - pad * 2.0).max(120.0);
+        let avail_h = (vh - pad * 2.0).max(100.0);
+        let zoom = (avail_w / content_w)
+            .min(avail_h / content_h)
+            .clamp(0.45, 1.25);
+        let cx = (world_min.0 + world_max.0) * 0.5;
+        let cy = (world_min.1 + world_max.1) * 0.5;
+        self.graph_zoom = zoom;
+        self.graph_pan = (vw * 0.5 - cx * zoom, vh * 0.5 - cy * zoom);
         self.graph_drag = GraphDragState::Idle;
     }
 
@@ -381,7 +430,125 @@ impl DesktopStore {
         }
     }
 
+    /// Records a new fact directly into the local `FactStore` (initializing `facts.db`
+    /// if needed) so Desktop users can author facts without dropping to CLI.
+    pub fn add_local_fact(
+        &mut self,
+        title: String,
+        claim: String,
+        vault: String,
+        surface: String,
+        kind: FactKind,
+    ) -> Result<String, String> {
+        let locale = self.active_locale();
+        if self.fact_cloud.remote_host.is_some() {
+            let err = tr(
+                locale,
+                "Adding local facts is unavailable while connected to a remote SSH host.",
+                "连接远端 SSH 主机时无法直接写入本地事实库。",
+            )
+            .to_owned();
+            self.fact_cloud.last_error = Some(err.clone());
+            return Err(err);
+        }
+        let clean_title = title.trim().to_owned();
+        let clean_claim = claim.trim().to_owned();
+        if clean_title.is_empty() || clean_claim.is_empty() {
+            let err = tr(
+                locale,
+                "Title and claim are both required.",
+                "请填写标题与核心声明。",
+            )
+            .to_owned();
+            self.fact_cloud.last_error = Some(err.clone());
+            return Err(err);
+        }
+        let clean_vault = {
+            let v = vault.trim();
+            if v.is_empty() {
+                self.fact_cloud
+                    .selected_vault
+                    .clone()
+                    .unwrap_or_else(|| "global".to_owned())
+            } else {
+                v.to_owned()
+            }
+        };
+        let clean_surface = surface.trim().to_owned();
+        let dir = self
+            .fact_cloud
+            .facts_dir_override
+            .clone()
+            .or_else(|| self.fact_cloud.facts_dir.clone())
+            .unwrap_or_else(resolve_desktop_facts_dir);
+        let input = NewFactInput {
+            vault: clean_vault,
+            visibility: Visibility::Private,
+            kind,
+            title: clean_title,
+            claim: clean_claim,
+            excerpt: None,
+            surface: clean_surface,
+            dimension: AnalysisAspect::default(),
+            sub_anchors: Vec::new(),
+            scope: ScopeSpec::default(),
+            testability: Testability::TestableNow,
+            requested_status: Some(VerificationStatus::Observed),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: OutcomeClass::TargetBehavior,
+            wait_condition: None,
+            skill_refs: Vec::new(),
+            tags: Vec::new(),
+            origin: OriginRef::human("desktop_ui"),
+            evidence: Vec::new(),
+            host_verified_evidence: false,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        };
+        match FactStore::open_dir(&dir).and_then(|s| s.record_fact(input)) {
+            Ok((fact, _notes)) => {
+                let fid = fact.id.clone();
+                self.fact_cloud.new_fact_open = false;
+                self.fact_cloud.last_error = None;
+                self.refresh_fact_cloud_snapshot();
+                self.select_fact_cloud_fact(Some(fid.clone()));
+                self.push_toast(
+                    ToastLevel::Success,
+                    tr(locale, "Fact saved", "已保存事实"),
+                    Some(fact.title),
+                );
+                Ok(fid)
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                self.fact_cloud.last_error = Some(msg.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Failed to save fact", "保存事实失败"),
+                    Some(msg.clone()),
+                );
+                Err(msg)
+            }
+        }
+    }
+
     pub fn run_fact_cloud_export(&mut self, dry_run: bool) {
+        let locale = self.active_locale();
+        if self.fact_cloud.remote_host.is_some() {
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(
+                    locale,
+                    "Export is unavailable for remote SSH sessions",
+                    "远端 SSH 会话暂不支持本地导出",
+                ),
+                None,
+            );
+            return;
+        }
         let dir = self
             .fact_cloud
             .facts_dir

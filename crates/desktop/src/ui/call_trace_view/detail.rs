@@ -21,6 +21,9 @@ use crate::ui::code_view::{
     JsonViewerAction, JsonViewerDispatch, JsonViewerStateRef, render_json_card,
     render_smart_payload_card,
 };
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyButton, empty_state, status_label,
+};
 
 use super::detail_request::{render_request_tab, render_tools_tab};
 use super::dialogue_blocks::{
@@ -65,6 +68,7 @@ pub(super) fn render_llm_detail(
 
     let summary_header = v_flex()
         .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .px_5()
         .pt_4()
@@ -75,6 +79,8 @@ pub(super) fn render_llm_detail(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
@@ -82,64 +88,59 @@ pub(super) fn render_llm_detail(
                     h_flex()
                         .flex_1()
                         .min_w_0()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .bg(pal.accent_soft)
+                                .flex_shrink_0()
                                 .text_size(pal.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .font_family(pal.mono_font_family)
                                 .text_color(pal.accent)
-                                .child(format!("{:02}", call.seq)),
+                                .child(format!("#{:02}", call.seq)),
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(pal.fonts.body)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(pal.text_primary)
                                 .truncate()
                                 .child(call.effective_model().to_owned()),
                         )
-                        .child(meta_chip(
-                            &format_role_label(&call.role, locale),
-                            pal.text_secondary,
-                            pal.bg_surface,
-                            pal,
-                        ))
-                        .when(!call.provider_id.is_empty(), |row| {
-                            row.child(meta_chip(
-                                &call.provider_id,
-                                pal.text_muted,
-                                pal.bg_surface,
-                                pal,
-                            ))
-                        })
-                        .child(meta_chip(
-                            if call.stream {
-                                tr(locale, "stream", "流式")
-                            } else {
-                                tr(locale, "sync", "同步")
-                            },
-                            pal.text_muted,
-                            pal.bg_surface,
-                            pal,
-                        )),
+                        .child({
+                            let mut meta = vec![format_role_label(&call.role, locale)];
+                            if !call.provider_id.is_empty() {
+                                meta.push(call.provider_id.clone());
+                            }
+                            meta.push(
+                                if call.stream {
+                                    tr(locale, "stream", "流式")
+                                } else {
+                                    tr(locale, "sync", "同步")
+                                }
+                                .to_owned(),
+                            );
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(pal.fonts.xs)
+                                .text_color(pal.text_secondary)
+                                .child(format!("· {}", meta.join(" · ")))
+                        }),
                 )
-                .child(meta_chip(
-                    &finish_label,
+                .child(status_label(
+                    finish_label,
                     if call.has_error() {
                         pal.danger
                     } else {
                         pal.success
                     },
                     if call.has_error() {
-                        pal.danger_soft
+                        pal.danger
                     } else {
-                        pal.bg_surface
+                        pal.success
                     },
                     pal,
                 )),
@@ -147,6 +148,7 @@ pub(super) fn render_llm_detail(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .flex_wrap()
                 .items_center()
                 .gap_x_4()
@@ -166,14 +168,24 @@ pub(super) fn render_llm_detail(
                 ))
                 .child(kv_inline(
                     tr(locale, "Tokens", "Token"),
-                    format!(
-                        "{} in / {} out{}",
-                        format_trace_tokens(usage.input_tokens),
-                        format_trace_tokens(usage.output_tokens),
-                        call.cache_hit_percent()
-                            .map(|p| format!(" · {p}% cache"))
-                            .unwrap_or_default()
-                    ),
+                    match locale {
+                        Locale::ZhCn => format!(
+                            "{} 输入 / {} 输出{}",
+                            format_trace_tokens(usage.input_tokens),
+                            format_trace_tokens(usage.output_tokens),
+                            call.cache_hit_percent()
+                                .map(|p| format!(" · 缓存 {p}%"))
+                                .unwrap_or_default()
+                        ),
+                        Locale::EnUs => format!(
+                            "{} in / {} out{}",
+                            format_trace_tokens(usage.input_tokens),
+                            format_trace_tokens(usage.output_tokens),
+                            call.cache_hit_percent()
+                                .map(|p| format!(" · {p}% cache"))
+                                .unwrap_or_default()
+                        ),
+                    },
                     pal,
                 ))
                 .when(usage.reasoning_tokens > 0, |row| {
@@ -185,7 +197,11 @@ pub(super) fn render_llm_detail(
                 })
                 .when(!call.request.prefix_hash.is_empty(), |row| {
                     let short_hash: String = call.request.prefix_hash.chars().take(10).collect();
-                    row.child(kv_inline("Prefix", short_hash, pal))
+                    row.child(kv_inline(
+                        tr(locale, "Prefix", "前缀哈希"),
+                        short_hash,
+                        pal,
+                    ))
                 }),
         )
         .when(call.is_summary_fallback, |col| {
@@ -219,6 +235,8 @@ pub(super) fn render_llm_detail(
 
     let tab_bar = h_flex()
         .w_full()
+        .min_w_0()
+        .flex_wrap()
         .flex_shrink_0()
         .px_5()
         .gap_4()
@@ -373,13 +391,17 @@ fn render_response_tab(
                                         .child(tr(locale, "Model Call Error", "模型调用错误")),
                                 ),
                         )
-                        .child(super::quiet_copy::QuietCopy::new(
-                            "trace-copy-resp-err",
-                            &call.id,
-                            err_copy,
-                            locale,
-                            pal,
-                        )),
+                        .child(
+                            QuietCopyButton::new(
+                                "trace-copy-resp-err",
+                                tr(locale, "Copy", "复制"),
+                                err_copy,
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                pal,
+                            )
+                            .with_scope(&call.id),
+                        ),
                 )
                 .child(
                     div()
@@ -393,15 +415,11 @@ fn render_response_tab(
 
     let Some(ref resp) = call.response else {
         if call.error.is_none() {
-            col = col.child(
-                div()
-                    .p_3()
-                    .rounded_lg()
-                    .bg(pal.bg_surface)
-                    .text_size(pal.fonts.xs)
-                    .text_color(pal.text_muted)
-                    .child(tr(locale, "No response captured.", "未捕获到响应数据。")),
-            );
+            col = col.child(empty_state(tr(
+                locale,
+                "No response captured.",
+                "未捕获到响应数据。",
+            )));
         }
         return col.into_any_element();
     };
@@ -438,15 +456,19 @@ fn render_response_tab(
                                 .text_size(pal.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(pal.accent)
-                                .child(tr(locale, "Reasoning / Thinking", "思考过程 (Reasoning)")),
+                                .child(tr(locale, "Thinking", "思考过程")),
                         )
-                        .child(super::quiet_copy::QuietCopy::new(
-                            "trace-copy-resp-reasoning",
-                            &call.id,
-                            reasoning.clone(),
-                            locale,
-                            pal,
-                        )),
+                        .child(
+                            QuietCopyButton::new(
+                                "trace-copy-resp-reasoning",
+                                tr(locale, "Copy", "复制"),
+                                reasoning.clone(),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                pal,
+                            )
+                            .with_scope(&call.id),
+                        ),
                 )
                 .child(div().w_full().min_w_0().p_3().child(
                     render_markdown_or_highlighted(
@@ -499,15 +521,19 @@ fn render_response_tab(
                             .text_size(pal.fonts.xs)
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_color(pal.text_primary)
-                            .child(tr(locale, "Assistant Content", "模型回复正文")),
+                            .child(tr(locale, "Assistant reply", "模型回复正文")),
                     )
-                    .child(super::quiet_copy::QuietCopy::new(
-                        "trace-copy-resp-content",
-                        &call.id,
-                        content_text.clone(),
-                        locale,
-                        pal,
-                    )),
+                    .child(
+                        QuietCopyButton::new(
+                            "trace-copy-resp-content",
+                            tr(locale, "Copy", "复制"),
+                            content_text.clone(),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            pal,
+                        )
+                        .with_scope(&call.id),
+                    ),
             )
             .child(div().w_full().min_w_0().p_3().child(
                 render_markdown_or_highlighted(
@@ -527,7 +553,10 @@ fn render_response_tab(
                 .text_size(pal.fonts.xs)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(pal.text_primary)
-                .child(format!("Tool Calls ({})", resp.tool_calls.len())),
+                .child(match locale {
+                    Locale::ZhCn => format!("工具调用 ({})", resp.tool_calls.len()),
+                    Locale::EnUs => format!("Tool calls ({})", resp.tool_calls.len()),
+                }),
         );
         for (i, tc) in resp.tool_calls.iter().enumerate() {
             let pretty = serde_json::to_string_pretty(&tc.arguments)
@@ -581,8 +610,8 @@ fn render_raw_json_tab(
                     .text_color(pal.text_muted)
                     .child(tr(
                         locale,
-                        "Switch between syntax-highlighted JSON, interactive Tree, or direct rendered Dialogue:",
-                        "可在语法高亮代码、交互折叠树与「JSON 对话直渲染」之间一键切换：",
+                        "Switch between syntax-highlighted JSON, interactive tree, or rendered dialogue:",
+                        "可在语法高亮代码、交互折叠树与「JSON 对话直渲染」之间切换：",
                     )),
             )
             .child(
@@ -717,13 +746,19 @@ pub(super) fn render_tool_detail(
         .bg(pal.bg_canvas)
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .pb_3()
                 .border_b_1()
                 .border_color(pal.border_subtle)
                 .child(
                     h_flex()
+                        .min_w_0()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -739,21 +774,34 @@ pub(super) fn render_tool_detail(
                                 .text_color(pal.text_primary)
                                 .child(tool.tool_name.clone()),
                         )
-                        .child(meta_chip(&tool.call_id, pal.text_muted, pal.bg_surface, pal)),
+                        .child(
+                            div()
+                                .text_size(pal.fonts.micro)
+                                .font_family(pal.mono_font_family)
+                                .text_color(pal.text_muted)
+                                .child(format!("· {}", tool.call_id)),
+                        ),
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .items_center()
                         .gap_2()
-                        .child(meta_chip(&dur, pal.text_secondary, pal.bg_surface, pal))
-                        .child(meta_chip(
-                            if tool.is_error { "ERROR" } else { "OK" },
-                            if tool.is_error { pal.danger } else { pal.success },
+                        .child(
+                            div()
+                                .text_size(pal.fonts.micro)
+                                .font_family(pal.mono_font_family)
+                                .text_color(pal.text_secondary)
+                                .child(dur),
+                        )
+                        .child(status_label(
                             if tool.is_error {
-                                pal.danger_soft
+                                tr(locale, "Error", "错误")
                             } else {
-                                pal.bg_surface
+                                tr(locale, "OK", "正常")
                             },
+                            if tool.is_error { pal.danger } else { pal.success },
+                            if tool.is_error { pal.danger } else { pal.success },
                             pal,
                         )),
                 ),

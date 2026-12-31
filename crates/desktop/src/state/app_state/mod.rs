@@ -53,7 +53,8 @@ use crate::state::live_turn::{
     HarnessCompactOutcome, HarnessDoctorSnapshot, LiveTurnEvent, LiveTurnHandle, LiveTurnRequest,
     SessionEventSummary, find_qioqio_harness_bin,
     load_thread_session_events, load_workspace_blackboard_entries, read_session_lineage_projection,
-    rollback_thread_session_to, run_harness_compact_blocking, run_harness_doctor_blocking,
+    rollback_single_session_before_user_message, rollback_thread_session_to,
+    run_harness_compact_blocking, run_harness_doctor_blocking,
     spawn_live_harness_turn,
 };
 use crate::state::mock_engine::{MockStreamDelta, spawn_mock_turn_stream};
@@ -191,6 +192,10 @@ pub struct PendingUndoConfirm {
     pub checkpoint_git_ref: Option<String>,
     pub changed_files: Vec<UndoChangedFile>,
     pub revert_files: bool,
+    /// True when the active single session uses an external ACP runtime or the Room includes ACP members.
+    pub has_acp_context: bool,
+    /// True when the rewound Room range contains AssistantTurns bound to isolated Task Worktrees.
+    pub has_worktrees_in_range: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -810,6 +815,16 @@ pub struct DesktopStore {
     pub pending_agent_switch: Option<PendingAgentSwitch>,
     /// Secondary confirmation state when the user clicks "Undo to this point" on a user prompt.
     pub pending_undo_confirm: Option<PendingUndoConfirm>,
+    /// Threads currently executing an asynchronous true rollback (blocks concurrent sends/undos).
+    pub rewind_in_flight: std::collections::HashSet<ThreadId>,
+    /// Prompt text restored asynchronously after a true undo completes (drained by the shell into `composer_input`).
+    pub pending_restored_composer_prompt: Option<String>,
+    /// Live `(thread_id, user_msg_id) -> room_feed.jsonl seq` anchor cache populated via `RoomFeedAppended`.
+    pub(crate) room_msg_feed_seqs: HashMap<(ThreadId, String), u64>,
+    /// In-flight `RoomRewind` receipt waiters keyed by `request_id`.
+    #[allow(clippy::type_complexity)]
+    pub(crate) pending_room_rewinds:
+        HashMap<String, tokio::sync::oneshot::Sender<Result<(u64, Vec<String>), String>>>,
     pub local_acp_backends: Vec<AcpBackendStatus>,
     /// Dynamically discovered ACP `session/new` `configOptions` keyed by backend.
     pub acp_config_options: HashMap<AgentBackend, Vec<AcpDynamicConfigOption>>,

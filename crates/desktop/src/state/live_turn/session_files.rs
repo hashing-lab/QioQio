@@ -144,6 +144,16 @@ pub fn rollback_thread_session_to(
     session_dir: &Path,
     target_event_id: &str,
 ) -> Result<(), String> {
+    rollback_thread_session_head(rt, session_dir, Some(target_event_id))
+}
+
+/// Rolls back a thread's `JsonlTreeEventLog` head pointer to `target_event_id` (`None` resets
+/// `.head` to an empty session before Turn 1 without deleting append-only `events.jsonl`).
+pub fn rollback_thread_session_head(
+    rt: &tokio::runtime::Runtime,
+    session_dir: &Path,
+    target_event_id: Option<&str>,
+) -> Result<(), String> {
     let log_path = session_dir.join("events.jsonl");
     if !log_path.is_file() {
         return Err(format!("No events.jsonl at {}", log_path.display()));
@@ -153,9 +163,72 @@ pub fn rollback_thread_session_to(
         qioqio_core::SessionOwnerInfo::current("desktop-rollback", None),
     )
     .map_err(|e| format!("open event log failed: {e}"))?;
-    let target = qioqio_core::EventId::from_string(target_event_id.to_owned());
-    rt.block_on(async { qioqio_core::EventLog::set_head(&log, Some(target)).await })
+    let target = target_event_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| qioqio_core::EventId::from_string(s.to_owned()));
+    rt.block_on(async { qioqio_core::EventLog::set_head(&log, target).await })
         .map_err(|e| format!("rollback failed: {e}"))
+}
+
+/// True single-session rollback before a specific user message (`client_msg_id`), waiting up to
+/// `wait_lock_timeout` for a cancelling `qioqio-harness` subprocess to release `events.jsonl.lock`.
+///
+/// - `Ok(Some(Some(prev_id)))` -> `.head` moved to `prev_id`.
+/// - `Ok(Some(None))` -> `.head` moved to `None` (empty session before Turn 1).
+/// - `Ok(None)` -> target message was not persisted on disk yet; no `.head` change required.
+pub async fn rollback_single_session_before_user_message(
+    session_dir: &Path,
+    client_msg_id: &str,
+    user_ordinal: usize,
+    prompt_text: &str,
+    wait_lock_timeout: Duration,
+) -> Result<Option<Option<String>>, String> {
+    let log_path = session_dir.join("events.jsonl");
+    if !log_path.is_file() {
+        return Ok(None);
+    }
+
+    let deadline = tokio::time::Instant::now() + wait_lock_timeout;
+    let log = loop {
+        match qioqio_core::JsonlTreeEventLog::open_exclusive(
+            &log_path,
+            qioqio_core::SessionOwnerInfo::current("desktop-undo", None),
+        ) {
+            Ok(log) => break log,
+            Err(err) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(format!("open event log failed: {err}"));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+    };
+
+    let lineage = match qioqio_core::EventLog::head(&log)
+        .await
+        .map_err(|e| format!("read event head failed: {e}"))?
+    {
+        Some(hid) => qioqio_core::EventLog::lineage(&log, &hid)
+            .await
+            .map_err(|e| format!("read event lineage failed: {e}"))?,
+        None => Vec::new(),
+    };
+
+    let Some(target_head) = qioqio_daemon::room_rewind::resolve_single_session_rollback_head(
+        &lineage,
+        client_msg_id,
+        user_ordinal,
+        prompt_text,
+    ) else {
+        return Ok(None);
+    };
+
+    qioqio_core::EventLog::set_head(&log, target_head.clone())
+        .await
+        .map_err(|e| format!("rollback event head failed: {e}"))?;
+
+    Ok(Some(target_head.map(|id| id.as_str().to_owned())))
 }
 
 /// Compact summary of one entry read from a local `BlackboardStore` (`blackboard.jsonl`).

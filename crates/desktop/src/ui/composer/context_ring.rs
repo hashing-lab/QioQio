@@ -3,8 +3,17 @@ use crate::domain::{ContextUsageSource, ContextUsageView};
 use crate::state::{CompactionSupport, SessionCompactionCapability};
 
 fn format_token_count(tok: u64) -> String {
-    if tok >= 1_000 {
-        format!("{:.1}k", tok as f64 / 1000.0)
+    if tok >= 1_000_000 {
+        if tok.is_multiple_of(1_048_576) {
+            return format!("{}M", tok / 1_048_576);
+        }
+        let raw = format!("{:.1}", tok as f64 / 1_000_000.0);
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}M")
+    } else if tok >= 1_000 {
+        let raw = format!("{:.1}", tok as f64 / 1_000.0);
+        let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}k")
     } else {
         tok.to_string()
     }
@@ -22,7 +31,7 @@ pub(super) fn format_context_category_breakdown(
                 "conversation" => tr(locale, "Conversation", "对话历史"),
                 "tools" => tr(locale, "Tools", "工具定义"),
                 "mcp" => "MCP",
-                "skills" => tr(locale, "Skills", "技能"),
+                "skills" => tr(locale, "Skills", "Skill"),
                 other => other,
             };
             format!("{label}: {} tokens", format_token_count(*tokens))
@@ -105,16 +114,20 @@ pub(super) fn build_context_ring_popover(
     });
     let limit_label = match (usage.limit_tokens, primary_tokens) {
         (Some(lim), Some(used)) => {
-            let rem = lim.saturating_sub(used) as f64 / 1000.0;
+            let lim_fmt = format_token_count(lim);
+            let rem_fmt = format_token_count(lim.saturating_sub(used));
             match locale {
-                Locale::EnUs => format!("Window: {}k ({rem:.1}k remaining)", lim / 1000),
-                Locale::ZhCn => format!("模型窗口：{}k（剩余 {rem:.1}k）", lim / 1000),
+                Locale::EnUs => format!("Window: {lim_fmt} ({rem_fmt} remaining)"),
+                Locale::ZhCn => format!("模型窗口：{lim_fmt}（剩余 {rem_fmt}）"),
             }
         }
-        (Some(lim), None) => match locale {
-            Locale::EnUs => format!("Window: {}k tokens", lim / 1000),
-            Locale::ZhCn => format!("模型窗口：{}k tokens", lim / 1000),
-        },
+        (Some(lim), None) => {
+            let lim_fmt = format_token_count(lim);
+            match locale {
+                Locale::EnUs => format!("Window: {lim_fmt} tokens"),
+                Locale::ZhCn => format!("模型窗口：{lim_fmt} tokens"),
+            }
+        }
         (None, _) => tr(
             locale,
             "Window: Unknown (not reported)",
@@ -159,18 +172,21 @@ pub(super) fn build_context_ring_popover(
                         ),
                 ),
         )
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
             let st_compact = app_action.clone();
             let st_cw = app_action.clone();
             let comp = compaction.clone();
             let cw_options = acp_context_window_options.clone();
             let cw_selected = selected_context_window.clone();
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let pop_w =
+                (292.0 * scale_f).min((f32::from(window.viewport_size().width) - 24.0).max(240.0));
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
                         .id("cmp-ctx-popover-body")
-                        .w(px(292.0))
+                        .w(px(pop_w))
                         .p_3()
                         .gap_2p5()
                     .child(
@@ -182,7 +198,7 @@ pub(super) fn build_context_ring_popover(
                                     .text_size(palette.fonts.sm)
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child(tr(locale, "Context Window", "上下文窗口")),
+                                    .child(tr(locale, "Context window", "上下文窗口")),
                             )
                             .child(
                                 div()
@@ -270,37 +286,43 @@ pub(super) fn build_context_ring_popover(
                                             "上下文窗口档位",
                                         )),
                                 )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .flex_wrap()
-                                        .children(cw_options.iter().cloned().map(|(val, label)| {
-                                            let active = cw_selected.as_deref() == Some(val.as_str());
-                                            let st_tier = st_cw.clone();
-                                            let val_click = val.clone();
-                                            crate::ui::controls::action_button(
-                                                gpui_kit::ElementId::Name(
-                                                    format!("ctx-tier-{val}").into(),
-                                                ),
-                                                label,
-                                                if active {
-                                                    ControlTone::Primary
-                                                } else {
-                                                    ControlTone::Secondary
-                                                },
-                                                ControlSize::Compact,
-                                                &palette,
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                st_tier.update(cx, |s, cx| {
+                                .child({
+                                    let selected_idx = cw_selected
+                                        .as_deref()
+                                        .and_then(|sel| {
+                                            cw_options.iter().position(|(val, _)| val == sel)
+                                        })
+                                        .unwrap_or(0);
+                                    let values: Vec<String> =
+                                        cw_options.iter().map(|(val, _)| val.clone()).collect();
+                                    let options = cw_options
+                                        .iter()
+                                        .map(|(val, label)| crate::ui::controls::SegmentedOption {
+                                            id: gpui_kit::ElementId::Name(
+                                                format!("ctx-tier-{val}").into(),
+                                            ),
+                                            label: label.clone().into(),
+                                            icon: None,
+                                        })
+                                        .collect();
+                                    crate::ui::controls::segmented_control(
+                                        "ctx-tier-segmented",
+                                        options,
+                                        selected_idx,
+                                        ControlSize::Compact,
+                                        &palette,
+                                        move |idx, _, cx| {
+                                            if let Some(val_click) = values.get(idx).cloned() {
+                                                st_cw.update(cx, |s, cx| {
                                                     s.store.set_active_thread_acp_context_window(
-                                                        val_click.clone(),
+                                                        val_click,
                                                     );
                                                     cx.notify();
                                                 });
-                                            })
-                                        })),
-                                )
+                                            }
+                                        },
+                                    )
+                                })
                                 .test_support(),
                         )
                     })
@@ -312,17 +334,18 @@ pub(super) fn build_context_ring_popover(
                                 .child(
                                     action_button(
                                         "ctx-compact-btn",
-                                        tr(
-                                            locale,
-                                            "Compact Context (/compact)",
-                                            "压缩上下文 (/compact)",
-                                        ),
+                                        tr(locale, "Compact context", "压缩上下文"),
                                         ControlTone::Secondary,
                                         ControlSize::Default,
                                         &palette,
                                     )
                                     .w_full()
                                     .icon(Icon::new(LucideIcon::Minimize2))
+                                    .tooltip(tr(
+                                        locale,
+                                        "Summarize older turns with /compact",
+                                        "使用 /compact 压缩较早的对话上下文",
+                                    ))
                                     .disabled(!comp.can_run_now)
                                     .on_click(move |_, window, cx| {
                                         st_compact.update(cx, |s, cx| {
@@ -333,6 +356,19 @@ pub(super) fn build_context_ring_popover(
                                     })
                                     .into_any_element(),
                                 )
+                                .when(comp.blocked_reason.is_none(), |c| {
+                                    c.child(
+                                        div()
+                                            .font_family(palette.mono_font_family)
+                                            .text_size(palette.fonts.micro)
+                                            .text_color(palette.text_muted)
+                                            .child(tr(
+                                                locale,
+                                                "Shortcut: /compact",
+                                                "快捷命令：/compact",
+                                            )),
+                                    )
+                                })
                                 .when_some(comp.blocked_reason.clone(), |c, blocked| {
                                     c.child(
                                         div()

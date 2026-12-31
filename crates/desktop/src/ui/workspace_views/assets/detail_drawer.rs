@@ -6,9 +6,12 @@
 //! facet filters, inline 1-click `LinkState` cycling, searchable `+ Add Link`, multi-target
 //! promotion (`Session -> Project` & `Session -> Global`), single-asset export, and subgraph focus.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::UNIX_EPOCH;
 
 use gpui_kit::{FontWeight, MouseButton, ObjectFit, StyledImage as _, img};
 use qioqio_assets::{AssetKind, AssetLink, AssetRecord, AssetScope, LinkState, Sensitivity, StorageMode};
@@ -26,18 +29,48 @@ const MAX_EXCERPT_BYTES: usize = 16 * 1024;
 const MAX_EXCERPT_LINES: usize = 80;
 const MAX_EXPANDED_BYTES: usize = 128 * 1024;
 
+type ExcerptCacheKey = (PathBuf, u128, u64, bool);
+type ExcerptCacheMap = HashMap<ExcerptCacheKey, Option<(String, bool)>>;
+
+fn text_excerpt_cache() -> &'static Mutex<ExcerptCacheMap> {
+    static CACHE: OnceLock<Mutex<ExcerptCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 fn read_text_excerpt(path: &Path, expanded: bool) -> Option<(String, bool)> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() {
         return None;
     }
+    let mtime_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let key = (path.to_path_buf(), mtime_nanos, meta.len(), expanded);
+    if let Ok(cache) = text_excerpt_cache().lock()
+        && let Some(hit) = cache.get(&key)
+    {
+        return hit.clone();
+    }
+    let computed = read_text_excerpt_uncached(path, meta.len(), expanded);
+    if let Ok(mut cache) = text_excerpt_cache().lock() {
+        if cache.len() >= 128 {
+            cache.clear();
+        }
+        cache.insert(key, computed.clone());
+    }
+    computed
+}
+
+fn read_text_excerpt_uncached(path: &Path, len: u64, expanded: bool) -> Option<(String, bool)> {
     let byte_cap = if expanded {
         MAX_EXPANDED_BYTES
     } else {
         MAX_EXCERPT_BYTES
     };
     let file = File::open(path).ok()?;
-    let mut raw = Vec::with_capacity((byte_cap + 1).min(meta.len() as usize));
+    let mut raw = Vec::with_capacity((byte_cap + 1).min(len as usize));
     file.take((byte_cap + 1) as u64)
         .read_to_end(&mut raw)
         .ok()?;
@@ -1092,7 +1125,7 @@ pub(super) fn render_asset_detail_drawer(
                                             .child(tr(
                                                 locale,
                                                 "Attributes (click value to filter)",
-                                                "结构化属性（点击值可一键筛选）",
+                                                "结构化属性（点击值可筛选）",
                                             )),
                                     )
                                     .child(

@@ -165,6 +165,9 @@ impl RoomParticipant {
     }
 }
 
+/// Sentinel `default_target_member_id` value representing explicit broadcast to every participant.
+pub const ROOM_TARGET_ALL: &str = "@all";
+
 /// Persisted multi-agent Room configuration stored as JSON in `threads.room_config_json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoomConfig {
@@ -226,11 +229,19 @@ impl RoomConfig {
         self.participants.iter().find(|p| p.is_lead)
     }
 
-    /// Resolves the default room target when a user message contains no explicit `@handle`:
+    /// Returns `true` when the user explicitly selected `@all` as the composer routing target.
+    #[must_use]
+    pub fn is_broadcast_all_target(&self) -> bool {
+        self.default_target_member_id
+            .as_deref()
+            .is_some_and(|id| id.eq_ignore_ascii_case(ROOM_TARGET_ALL))
+    }
+
+    /// Resolves the active single fallback room target:
     /// `default_target_member_id > Lead > first participant`.
     ///
     /// Assigning a Room Lead updates `default_target_member_id` to the Lead automatically, while
-    /// switching the default routing target later preserves the Lead's orchestration role.
+    /// switching the routing target later preserves the Lead's orchestration role.
     #[must_use]
     pub fn default_target(&self) -> Option<&RoomParticipant> {
         self.default_target_member_id
@@ -238,6 +249,17 @@ impl RoomConfig {
             .and_then(|id| self.participant(id))
             .or_else(|| self.lead())
             .or_else(|| self.participants.first())
+    }
+
+    /// Resolves the authoritative recipient(s) selected in the composer target selector:
+    /// all participants when `@all` is selected, otherwise the single selected member.
+    #[must_use]
+    pub fn selected_targets(&self) -> Vec<&RoomParticipant> {
+        if self.is_broadcast_all_target() {
+            self.participants.iter().collect()
+        } else {
+            self.default_target().into_iter().collect()
+        }
     }
 }
 

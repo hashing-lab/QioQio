@@ -31,7 +31,7 @@ struct SettingsNavGroup {
 const PREF_ITEMS: &[SettingsNavEntry] = &[SettingsNavEntry {
     tab: SettingsTab::General,
     icon: LucideIcon::SlidersHorizontal,
-    keywords: "general appearance theme font language typography web viewer browser cdp wkwebview incognito cache 通用 外观 主题 字体 语言 网页 浏览器 无痕 缓存",
+    keywords: "general appearance theme font language typography web viewer browser cdp wkwebview incognito cache voice speech stt dictation microphone 通用 外观 主题 字体 语言 网页 浏览器 无痕 缓存 语音 听写 麦克风",
 }];
 
 const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[
@@ -58,7 +58,7 @@ const CAPABILITY_ITEMS: &[SettingsNavEntry] = &[
     SettingsNavEntry {
         tab: SettingsTab::Modules,
         icon: LucideIcon::Cpu,
-        keywords: "modules plugins hot-plug harness m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 scaffold sandbox critic blackboard compressor frontier fact facts cloud asset assets graph topology 模块 插件 热插拔 脚手架 沙箱 盲审 黑板 压缩 事实云 资产 拓扑",
+        keywords: "modules plugins hot-plug harness m01 m02 m03 m04 m05 m06 m07 m08 m09 m10 m11 m12 m13 m14 m15 m16 m17 m18 radix redteam pyrit scaffold sandbox critic blackboard compressor frontier fact facts cloud asset assets graph topology 模块 插件 热插拔 脚手架 沙箱 盲审 黑板 压缩 事实云 资产 拓扑 基数 红队",
     },
 ];
 
@@ -76,7 +76,7 @@ const RUNTIME_ITEMS: &[SettingsNavEntry] = &[
     SettingsNavEntry {
         tab: SettingsTab::Models,
         icon: LucideIcon::Globe,
-        keywords: "network service proxy daemon remote ssh gateway ws mobile browser hub pwa pairing 网络 服务 代理 远程 网关 手机 浏览器 配对",
+        keywords: "network service proxy daemon qioqiod restart remote ssh gateway ws mobile browser hub pwa pairing 网络 服务 代理 远程 网关 重启 手机 浏览器 配对",
     },
 ];
 

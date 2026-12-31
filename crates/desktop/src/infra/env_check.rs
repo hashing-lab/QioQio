@@ -41,10 +41,10 @@ impl EnvCheckCategory {
     #[must_use]
     pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::CoreRuntime => tr(locale, "Core Runtime", "核心运行时"),
-            Self::Credentials => tr(locale, "Credentials & Model Access", "凭据与模型访问"),
-            Self::AcpAgents => tr(locale, "ACP Coding Agents", "ACP 编程智能体"),
-            Self::WorkspaceTools => tr(locale, "Workspace & CLI Tools", "工作区与 CLI 工具"),
+            Self::CoreRuntime => tr(locale, "Core runtime", "核心运行时"),
+            Self::Credentials => tr(locale, "Credentials", "凭据"),
+            Self::AcpAgents => tr(locale, "ACP coding agents", "ACP 编程 Agent"),
+            Self::WorkspaceTools => tr(locale, "Workspace tools", "工作区工具"),
         }
     }
 }
@@ -97,7 +97,7 @@ impl EnvFixAction {
             Self::StartDaemon => tr(locale, "Start qioqiod", "启动 qioqiod").to_owned(),
             Self::OpenProviders => tr(locale, "Add API Key", "配置 API Key").to_owned(),
             Self::MigrateLegacyCredentials => {
-                tr(locale, "Migrate to Keychain", "迁移至密钥库").to_owned()
+                tr(locale, "Migrate to keychain", "迁移至密钥链").to_owned()
             }
             Self::InstallNpmPackage { .. } => tr(locale, "Install via npm", "通过 npm 安装").to_owned(),
             Self::InitLocalCa => tr(locale, "Init Root CA", "初始化根证书").to_owned(),
@@ -107,7 +107,7 @@ impl EnvFixAction {
                 "Copy Check Cmd" => tr(locale, "Copy check command", "复制检查命令").to_owned(),
                 _ => label.clone(),
             },
-            Self::OpenAgentsTab => tr(locale, "Select Agent", "选择智能体").to_owned(),
+            Self::OpenAgentsTab => tr(locale, "Select Agent", "选择 Agent").to_owned(),
         }
     }
 }

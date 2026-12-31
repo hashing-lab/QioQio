@@ -243,8 +243,7 @@ fn qa_overlay_command_palette_thread_rows_after_seed(cx: &mut gpui_kit::TestAppC
         s.create_thread(None, Some("Palette probe thread one".to_owned()));
         s.create_thread(None, Some("Palette probe thread two".to_owned()));
     });
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     let row_one = ui.exists(cx, "cp-th-palette-probe-thread-one");
     let row_two = ui.exists(cx, "cp-th-palette-probe-thread-two");

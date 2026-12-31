@@ -4,12 +4,19 @@ use super::super::*;
 use super::classify_live_turn_error;
 
 impl DesktopStore {
-    /// Persists an in-flight streaming timeline snapshot to SQLite WAL.
+    /// Persists an in-flight streaming timeline snapshot to SQLite WAL incrementally.
     ///
     /// First token arrival, tool boundaries, approval cards, and shutdown pass `force = true`;
     /// continuous thinking and markdown deltas pass `force = false` and throttle to at most one
     /// write per 350ms so even uncatchable crashes lose almost nothing (and zero tool steps).
-    pub(crate) fn persist_streaming_timeline(&mut self, thread_id: &str, force: bool) {
+    /// Only the mutated `dirty_indices` rows are serialized and upserted when the persisted
+    /// history prefix matches, avoiding multi-megabyte full-history rewrites on long threads.
+    pub(crate) fn persist_streaming_timeline(
+        &mut self,
+        thread_id: &str,
+        force: bool,
+        dirty_indices: &[usize],
+    ) {
         const STREAM_PERSIST_INTERVAL: std::time::Duration = std::time::Duration::from_millis(350);
         let now = std::time::Instant::now();
         if !force
@@ -23,7 +30,7 @@ impl DesktopStore {
         let Some(items) = self.timelines.get(thread_id) else {
             return;
         };
-        if let Err(err) = self.db.replace_thread_timeline(thread_id, items) {
+        if let Err(err) = self.db.sync_thread_timeline_dirty(thread_id, items, dirty_indices) {
             tracing::warn!(%err, thread_id, "failed persisting in-flight streaming timeline");
             return;
         }
@@ -75,7 +82,12 @@ impl DesktopStore {
             LiveTurnEvent::SessionActionFinished { thread_id, turn_id, error } => {
                 self.finish_local_session(&thread_id, &turn_id);
                 if let Some(message) = error {
-                    self.push_toast(ToastLevel::Error, "Harness session action failed", Some(message));
+                    let locale = self.active_locale();
+                    self.push_toast(
+                        ToastLevel::Error,
+                        tr(locale, "Harness session action failed", "Harness 会话操作失败"),
+                        Some(message),
+                    );
                 }
             }
             LiveTurnEvent::TurnCancelled { thread_id, turn_id } => {
@@ -87,16 +99,25 @@ impl DesktopStore {
                 turn_id,
                 delta,
             } => {
+                if delta.is_empty() {
+                    return;
+                }
                 let timing = self
                     .active_turn_timings
                     .entry(turn_id.clone())
                     .or_insert_with(ActiveTurnTiming::start_now);
-                timing.raw_thinking_buf.push_str(&delta);
-                let cleaned = sanitize_thinking_text(&timing.raw_thinking_buf).to_owned();
-                if cleaned.is_empty() || is_partial_thinking_heartbeat(&cleaned) {
-                    return;
-                }
-                timing.mark_thinking_started();
+                let (append_only, text_piece) = if timing.thinking_started_at.is_some() {
+                    (true, delta)
+                } else {
+                    timing.raw_thinking_buf.push_str(&delta);
+                    let cleaned = sanitize_thinking_text(&timing.raw_thinking_buf).to_owned();
+                    if cleaned.is_empty() || is_partial_thinking_heartbeat(&cleaned) {
+                        return;
+                    }
+                    timing.mark_thinking_started();
+                    timing.raw_thinking_buf.clear();
+                    (false, cleaned)
+                };
                 let live_think_ms = timing
                     .thinking_started_at
                     .map_or(0, |s| s.elapsed().as_millis() as u64);
@@ -106,13 +127,20 @@ impl DesktopStore {
                         &turn_id,
                         RoomMemberState::Thinking,
                     );
-                    if self.apply_private_room_thinking_delta(&turn_id, &cleaned, live_think_ms) {
+                    if self.apply_private_room_thinking_delta(
+                        &turn_id,
+                        &text_piece,
+                        append_only,
+                        live_think_ms,
+                    ) {
                         return;
                     }
                 }
                 let mut first_thinking_chunk = false;
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    let mut started_new_segment = false;
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
@@ -133,20 +161,38 @@ impl DesktopStore {
                                 expanded: true,
                                 is_active: true,
                             });
-                            tb.text = cleaned.clone();
-                            tb.duration_ms = live_think_ms;
-                            tb.is_active = true;
-                            upsert_thinking_segment(segments, cleaned, live_think_ms);
+                            if append_only && tb.is_active {
+                                tb.text.push_str(&text_piece);
+                                tb.duration_ms = live_think_ms;
+                                started_new_segment = append_thinking_segment_delta(
+                                    segments,
+                                    &text_piece,
+                                    live_think_ms,
+                                );
+                            } else {
+                                tb.text = text_piece.clone();
+                                tb.duration_ms = live_think_ms;
+                                tb.is_active = true;
+                                started_new_segment =
+                                    upsert_thinking_segment(segments, text_piece, live_think_ms);
+                            }
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
-                    auto_collapse_aged_thinking(
-                        items,
-                        &self.user_toggled_thinking,
-                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
+                    if first_thinking_chunk || started_new_segment {
+                        dirty_indices.extend(auto_collapse_aged_thinking(
+                            items,
+                            &self.user_toggled_thinking,
+                            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                        ));
+                    }
                 }
-                self.persist_streaming_timeline(&thread_id, first_thinking_chunk);
+                self.persist_streaming_timeline(
+                    &thread_id,
+                    first_thinking_chunk,
+                    &dirty_indices,
+                );
             }
             LiveTurnEvent::MarkdownChunk {
                 thread_id,
@@ -164,8 +210,10 @@ impl DesktopStore {
                     }
                 }
                 let mut first_markdown_chunk = false;
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    let mut should_auto_collapse = false;
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
@@ -179,6 +227,12 @@ impl DesktopStore {
                             && *id == turn_id
                         {
                             first_markdown_chunk = markdown.trim().is_empty();
+                            let had_active_thinking = thinking
+                                .as_ref()
+                                .is_some_and(|tb| tb.is_active)
+                                || segments.iter().any(|s| {
+                                    matches!(s, TurnSegment::Thinking(tb) if tb.is_active)
+                                });
                             let think_ms = self
                                 .active_turn_timings
                                 .get_mut(&turn_id)
@@ -187,6 +241,10 @@ impl DesktopStore {
                             collapse_finished_tool_groups(work_log, work_log_collapsed, segments);
                             let starting_new_md_seg =
                                 !matches!(segments.last(), Some(TurnSegment::Markdown { .. }));
+                            let prev_md_seg_empty = matches!(
+                                segments.last(),
+                                Some(TurnSegment::Markdown { text, .. }) if text.trim().is_empty()
+                            );
                             if starting_new_md_seg
                                 && !markdown.is_empty()
                                 && !markdown.ends_with('\n')
@@ -197,16 +255,27 @@ impl DesktopStore {
                             markdown.push_str(&chunk);
                             append_markdown_segment(segments, &chunk);
                             *tokens_out += (chunk.len() / 4).max(1) as u64;
+                            should_auto_collapse = first_markdown_chunk
+                                || had_active_thinking
+                                || starting_new_md_seg
+                                || prev_md_seg_empty;
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
-                    auto_collapse_aged_thinking(
-                        items,
-                        &self.user_toggled_thinking,
-                        THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
+                    if should_auto_collapse {
+                        dirty_indices.extend(auto_collapse_aged_thinking(
+                            items,
+                            &self.user_toggled_thinking,
+                            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+                        ));
+                    }
                 }
-                self.persist_streaming_timeline(&thread_id, first_markdown_chunk);
+                self.persist_streaming_timeline(
+                    &thread_id,
+                    first_markdown_chunk,
+                    &dirty_indices,
+                );
             }
             LiveTurnEvent::ToolUpdate {
                 thread_id,
@@ -268,8 +337,9 @@ impl DesktopStore {
                     }
                 }
                 let mut updated_entry_id = None;
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             thinking,
@@ -286,19 +356,20 @@ impl DesktopStore {
                             collapse_active_thinking(thinking, segments, think_ms);
                             updated_entry_id = Some(entry.id.clone());
                             upsert_work_log_and_segment(work_log, segments, entry);
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
-                    auto_collapse_aged_thinking(
+                    dirty_indices.extend(auto_collapse_aged_thinking(
                         items,
                         &self.user_toggled_thinking,
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
+                    ));
                 }
                 if let Some(entry_id) = updated_entry_id {
                     self.maybe_refresh_active_external_child(&thread_id, &turn_id, &entry_id);
                 }
-                self.persist_streaming_timeline(&thread_id, true);
+                self.persist_streaming_timeline(&thread_id, true, &dirty_indices);
             }
             LiveTurnEvent::AcpCapabilities {
                 executor_id,
@@ -388,7 +459,7 @@ impl DesktopStore {
                 thread_id, turn_id, call_id, step,
             } => {
                 self.children.progress(&thread_id, &turn_id, &call_id, step);
-                let label = tr(self.active_locale(), "Subagent step", "子代理步骤");
+                let label = tr(self.active_locale(), "Sub-agent step", "子 Agent 步骤");
                 if let Some(items) = self.timelines.get_mut(&thread_id)
                     && let Some(entry) = items.iter_mut().find_map(|item| {
                         match item {
@@ -404,19 +475,24 @@ impl DesktopStore {
             }
             LiveTurnEvent::DelegationSettled { thread_id, turn_id, call_id, failed } => {
                 self.settle_child(&thread_id, &turn_id, &call_id, failed);
-                if let Some(items) = self.timelines.get_mut(&thread_id)
-                    && let Some(entry) = items.iter_mut().find_map(|item| {
-                        match item {
-                            TimelineItem::AssistantTurn { id, work_log, .. } if *id == turn_id => {
-                                work_log.iter_mut().find(|entry| entry.id == call_id && entry.status == ToolStatus::Running)
+                let mut dirty_indices = Vec::new();
+                if let Some(items) = self.timelines.get_mut(&thread_id) {
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
+                        if let TimelineItem::AssistantTurn { id, work_log, .. } = item
+                            && *id == turn_id
+                        {
+                            if let Some(entry) = work_log
+                                .iter_mut()
+                                .find(|entry| entry.id == call_id && entry.status == ToolStatus::Running)
+                            {
+                                entry.status = if failed { ToolStatus::Failed } else { ToolStatus::Success };
+                                dirty_indices.push(idx);
                             }
-                            _ => None,
+                            break;
                         }
-                    })
-                {
-                    entry.status = if failed { ToolStatus::Failed } else { ToolStatus::Success };
+                    }
                 }
-                self.persist_streaming_timeline(&thread_id, true);
+                self.persist_streaming_timeline(&thread_id, true, &dirty_indices);
             }
             LiveTurnEvent::TurnComplete {
                 thread_id,
@@ -429,8 +505,9 @@ impl DesktopStore {
                 self.finish_local_session(&thread_id, &turn_id);
                 self.last_streaming_persist_at.remove(&thread_id);
                 let mut timing = self.active_turn_timings.remove(&turn_id);
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             is_streaming,
@@ -482,19 +559,21 @@ impl DesktopStore {
                             } else if *t_in > 0 {
                                 *t_cached = (*t_cached).min(*t_in);
                             }
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
-                    auto_collapse_aged_thinking(
+                    dirty_indices.extend(auto_collapse_aged_thinking(
                         items,
                         &self.user_toggled_thinking,
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
-                    for item in items.iter_mut() {
+                    ));
+                    for (idx, item) in items.iter_mut().enumerate() {
                         if let TimelineItem::SessionHandoff { status, .. } = item
                             && *status == HandoffStatus::Pending
                         {
                             *status = HandoffStatus::Delivered;
+                            dirty_indices.push(idx);
                         }
                     }
                 }
@@ -535,12 +614,27 @@ impl DesktopStore {
                         .get(&thread_id)
                         .map(Vec::as_slice)
                         .unwrap_or(&[]);
-                    if let Err(err) = self.db.commit_thread_and_timeline(&thread_clone, items_slice) {
+                    if let Err(err) = self.db.commit_thread_and_sync_timeline_dirty(
+                        &thread_clone,
+                        items_slice,
+                        &dirty_indices,
+                    ) {
                         tracing::error!(%err, %thread_id, "turn completed but workspace save failed");
-                        self.push_toast(ToastLevel::Error, "Could not save completed turn", Some(err.to_string()));
+                        let locale = self.active_locale();
+                        self.push_toast(
+                            ToastLevel::Error,
+                            tr(
+                                locale,
+                                "Could not save completed turn",
+                                "未能保存已完成的对话轮次",
+                            ),
+                            Some(err.to_string()),
+                        );
                     }
                 } else if let Some(items) = self.timelines.get(&thread_id) {
-                    let _ = self.db.replace_thread_timeline(&thread_id, items);
+                    let _ = self
+                        .db
+                        .sync_thread_timeline_dirty(&thread_id, items, &dirty_indices);
                 }
                 if projection.is_some() {
                     self.reconcile_thread_projection_from_runtime(&thread_id);
@@ -590,8 +684,9 @@ impl DesktopStore {
                             }
                         })
                     });
+                let mut dirty_indices = Vec::new();
                 if let Some(items) = self.timelines.get_mut(&thread_id) {
-                    for item in items.iter_mut().rev() {
+                    for (idx, item) in items.iter_mut().enumerate().rev() {
                         if let TimelineItem::AssistantTurn {
                             id,
                             is_streaming,
@@ -613,6 +708,7 @@ impl DesktopStore {
                                 collapse_active_thinking(thinking, segments, Some(think_ms));
                             }
                             finalize_turn_segments(thinking, work_log, work_log_collapsed, segments, ToolStatus::Unconfirmed);
+                            dirty_indices.push(idx);
                             break;
                         }
                     }
@@ -631,25 +727,34 @@ impl DesktopStore {
                         recoverable: true,
                         dismissed: false,
                     });
-                    auto_collapse_aged_thinking(
+                    dirty_indices.push(items.len() - 1);
+                    dirty_indices.extend(auto_collapse_aged_thinking(
                         items,
                         &self.user_toggled_thinking,
                         THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
-                    );
-                    for item in items.iter_mut() {
+                    ));
+                    for (idx, item) in items.iter_mut().enumerate() {
                         if let TimelineItem::SessionHandoff { status, .. } = item
                             && *status == HandoffStatus::Pending
                         {
                             *status = HandoffStatus::Failed;
+                            dirty_indices.push(idx);
                         }
                     }
-                    let _ = self.db.replace_thread_timeline(&thread_id, items);
+                    let _ = self
+                        .db
+                        .sync_thread_timeline_dirty(&thread_id, items, &dirty_indices);
                 }
                 if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
                     t.status = SessionStatus::Error;
                     let _ = self.db.upsert_thread(t);
                 }
-                self.push_toast(ToastLevel::Error, "Live Harness Turn Failed", Some(message));
+                let locale = self.active_locale();
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Live Harness turn failed", "本地 Harness 轮次执行失败"),
+                    Some(message),
+                );
                 self.refresh_db_stats();
             }
             LiveTurnEvent::PlanUpdated {

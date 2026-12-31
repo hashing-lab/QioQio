@@ -61,7 +61,13 @@ pub(super) fn render_top_nav_rows(
         let owner_diff = owner.clone();
         let active = overview.diff_active;
         let files_label = (snap.diff_files > 0).then(|| match locale {
-            Locale::EnUs => format!("{} files", snap.diff_files),
+            Locale::EnUs => {
+                if snap.diff_files == 1 {
+                    "1 file".to_owned()
+                } else {
+                    format!("{} files", snap.diff_files)
+                }
+            }
             Locale::ZhCn => format!("{} 文件", snap.diff_files),
         });
         column = column.child(
@@ -346,8 +352,9 @@ pub(super) fn render_top_nav_rows(
         let app_res = app.clone();
         let owner_res = owner.clone();
         let open_report = overview.research_report;
+        let active = overview.research_active;
         let label = if open_report {
-            tr(locale, "Research Report", "研究报告").to_owned()
+            tr(locale, "Research report", "研究报告").to_owned()
         } else {
             match locale {
                 Locale::ZhCn => format!("研究来源 · {}", overview.research_sources),
@@ -355,10 +362,18 @@ pub(super) fn render_top_nav_rows(
             }
         };
         column = column.child(
-            nav_row_shell("summary-overview-research", false, palette)
+            nav_row_shell("summary-overview-research", active, palette)
                 .on_click(move |_, _, cx| {
                     app_res.update(cx, |state, cx| {
-                        if state.store.active_thread_id.as_deref() == Some(owner_res.as_str()) {
+                        if state.store.active_thread_id.as_deref() != Some(owner_res.as_str()) {
+                            return;
+                        }
+                        if state.store.right_dock_open
+                            && state.store.right_dock_tab == RightDockTab::Research
+                        {
+                            state.store.right_dock_open = false;
+                            state.store.research_expanded = false;
+                        } else {
                             state.store.summary_expand.narrow_overlay_expanded = false;
                             let target_sub = if open_report {
                                 crate::state::ResearchSubTab::Report
@@ -366,14 +381,14 @@ pub(super) fn render_top_nav_rows(
                                 crate::state::ResearchSubTab::Sources
                             };
                             state.store.open_research_panel(Some(target_sub));
-                            cx.notify();
                         }
+                        cx.notify();
                     });
                 })
                 .child(nav_row_leading(
                     IconName::BookOpen,
                     label,
-                    false,
+                    active,
                     palette,
                 ))
                 .test_support(),

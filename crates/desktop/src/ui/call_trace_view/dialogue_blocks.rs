@@ -10,7 +10,7 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement as _,
+    AnyElement, ElementId, Entity, HighlightStyle, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, StatefulInteractiveElement as _, Styled as _, StyledText, div,
     px, relative,
 };
@@ -26,6 +26,9 @@ use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::code_view::{
     render_selectable_code_body_compact, render_treesitter_code_card, try_parse_json_structure,
+};
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyButton, QuietCopyIcon, style_flat_section,
 };
 use crate::ui::messages_timeline::code_block::render_selectable_markdown_chunk;
 
@@ -217,18 +220,12 @@ pub(super) fn render_dialogue_block_card(
         _ => format_local_datetime(block.timestamp),
     };
 
-    let border_color = if has_active_hit {
-        pal.accent.opacity(0.85)
+    let accent_border = if has_active_hit {
+        Some(pal.accent.opacity(0.85))
     } else if block.is_error {
-        pal.danger.opacity(0.50)
+        Some(pal.danger.opacity(0.60))
     } else {
-        pal.border_subtle
-    };
-
-    let card_bg = if block.is_error {
-        pal.danger_soft
-    } else {
-        pal.bg_canvas
+        None
     };
 
     let copy_body = block.content.clone();
@@ -241,8 +238,8 @@ pub(super) fn render_dialogue_block_card(
         .cursor_pointer()
         .w_full()
         .min_w_0()
-        .px_3()
-        .py_2()
+        .px_2p5()
+        .py_1p5()
         .gap_2()
         .items_center()
         .justify_between()
@@ -286,6 +283,7 @@ pub(super) fn render_dialogue_block_card(
                             .text_color(pal.accent)
                             .child(match locale {
                                 Locale::ZhCn => format!("{hit_count} 命中"),
+                                Locale::EnUs if hit_count == 1 => "1 hit".to_owned(),
                                 Locale::EnUs => format!("{hit_count} hits"),
                             }),
                     )
@@ -304,7 +302,7 @@ pub(super) fn render_dialogue_block_card(
                         .child(time_meta),
                 )
                 .child(
-                    crate::ui::controls::QuietCopyIcon::new(
+                    QuietCopyIcon::new(
                         format!("ct-blk-copy-{}", block.block_key),
                         copy_body,
                         tr(locale, "Copy", "复制"),
@@ -327,76 +325,57 @@ pub(super) fn render_dialogue_block_card(
 
     let has_tool_pills = block.tool_name.is_some() || block.call_id.is_some();
 
-    v_flex()
-        .id(ElementId::Name(format!("ct-blk-card-{}", block.block_key).into()))
-        .w_full()
-        .min_w_0()
-        .rounded_lg()
-        .bg(card_bg)
-        .border_1()
-        .border_color(border_color)
-        .overflow_hidden()
-        .child(header)
-        .when(has_tool_pills && !collapsed, |card| {
-            let cid_opt = block.call_id.clone();
-            card.child(
-                h_flex()
-                    .w_full()
-                    .px_3()
-                    .pb_1p5()
-                    .gap_1p5()
-                    .flex_wrap()
-                    .items_center()
-                    .when_some(block.tool_name.clone(), |row, tname| {
-                        row.child(
-                            div()
-                                .px_2()
-                                .py(px(1.5))
-                                .rounded_md()
-                                .bg(pal.bg_surface)
-                                .border_1()
-                                .border_color(pal.border_subtle)
-                                .font_family(pal.mono_font_family)
-                                .text_size(pal.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(pal.text_primary)
-                                .child(tname),
-                        )
-                    })
-                    .when_some(cid_opt, |row, cid| {
-                        let cid_copy = cid.clone();
-                        let cid_elem_id =
-                            ElementId::Name(format!("ct-blk-cid-{}", block.block_key).into());
-                        row.child(
-                            div()
-                                .id(cid_elem_id)
-                                .cursor_pointer()
-                                .px_2()
-                                .py(px(1.5))
-                                .rounded_md()
-                                .bg(pal.bg_surface)
-                                .border_1()
-                                .border_color(pal.border_subtle)
-                                .font_family(pal.mono_font_family)
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_muted)
-                                .hover(|s| s.text_color(pal.text_primary))
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        cid_copy.clone(),
-                                    ));
-                                })
-                                .child(cid),
-                        )
-                    }),
-            )
-        })
-        .when(!collapsed, |card| {
-            card.child(render_block_body(app_state, block, search, locale, pal))
-        })
-        .test_support()
-        .into_any_element()
+    style_flat_section(
+        v_flex()
+            .id(ElementId::Name(
+                format!("ct-blk-card-{}", block.block_key).into(),
+            ))
+            .w_full()
+            .min_w_0(),
+        pal,
+    )
+    .when(block.is_error, |el| el.bg(pal.danger_soft))
+    .when_some(accent_border, |el, col| el.border_l_2().border_color(col))
+    .overflow_hidden()
+    .child(header)
+    .when(has_tool_pills && !collapsed, |card| {
+        let cid_opt = block.call_id.clone();
+        card.child(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .px_2p5()
+                .pb_1p5()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .when_some(block.tool_name.clone(), |row, tname| {
+                    row.child(
+                        div()
+                            .font_family(pal.mono_font_family)
+                            .text_size(pal.fonts.micro)
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(pal.text_primary)
+                            .child(tname),
+                    )
+                })
+                .when_some(cid_opt, |row, cid| {
+                    row.child(QuietCopyButton::new(
+                        format!("ct-blk-cid-{}", block.block_key),
+                        cid.clone(),
+                        cid,
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        pal,
+                    ))
+                }),
+        )
+    })
+    .when(!collapsed, |card| {
+        card.child(render_block_body(app_state, block, search, locale, pal))
+    })
+    .test_support()
+    .into_any_element()
 }
 
 fn render_block_body(
@@ -417,18 +396,16 @@ fn render_block_body(
             div()
                 .w_full()
                 .min_w_0()
-                .px_3()
-                .pb_3()
+                .px_2p5()
+                .pb_2p5()
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
                         .px_3()
-                        .py_2p5()
-                        .rounded_md()
+                        .py_2()
+                        .rounded(pal.controls.radius_sm)
                         .bg(ct.bg)
-                        .border_1()
-                        .border_color(ct.border)
                         .child(if search_hits_here {
                             let s = search.expect("checked");
                             render_highlighted_text(
@@ -473,18 +450,16 @@ fn render_block_body(
             div()
                 .w_full()
                 .min_w_0()
-                .px_3()
-                .pb_3()
+                .px_2p5()
+                .pb_2p5()
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
                         .px_3()
-                        .py_2p5()
-                        .rounded_md()
+                        .py_2()
+                        .rounded(pal.controls.radius_sm)
                         .bg(ct.bg)
-                        .border_1()
-                        .border_color(ct.border)
                         .child(if search_hits_here {
                             let s = search.expect("checked");
                             render_highlighted_text(

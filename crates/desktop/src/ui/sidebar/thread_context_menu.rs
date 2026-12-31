@@ -92,6 +92,95 @@ pub(super) fn open_thread_copy_menu(
     open_context_menu(app_state, position, menu, window, cx);
 }
 
+fn append_move_project_items(
+    mut builder: ContextMenuBuilder,
+    app_state: &Entity<AppState>,
+    thread_id: String,
+    current_project_id: String,
+    user_projects: Vec<(String, String, bool)>,
+    locale: Locale,
+) -> ContextMenuBuilder {
+    for (pid, pname, is_remote) in user_projects {
+        let is_current = pid == current_project_id;
+        let st_p = app_state.clone();
+        let tid_p = thread_id.clone();
+        let pid_click = pid.clone();
+        let icon = if is_remote {
+            Some(LucideIcon::Globe)
+        } else {
+            Some(LucideIcon::Folder)
+        };
+        builder = builder.item_full(
+            format!("thread-move-to-{pid}"),
+            pname,
+            icon,
+            None,
+            ContextMenuTone::Default,
+            is_current,
+            is_current,
+            move |_, cx| {
+                let t = tid_p.clone();
+                let p = pid_click.clone();
+                st_p.update(cx, |s, cx| {
+                    s.move_thread_to_project_live(&t, &p, cx);
+                });
+            },
+        );
+    }
+    let is_no_proj = current_project_id == crate::domain::NO_PROJECT_ID;
+    let st_none = app_state.clone();
+    let tid_none = thread_id;
+    builder.separator().item_full(
+        "thread-move-to-no-project",
+        tr(locale, "No project", "普通对话（无项目）"),
+        Some(LucideIcon::MessageCircle),
+        None,
+        ContextMenuTone::Default,
+        is_no_proj,
+        is_no_proj,
+        move |_, cx| {
+            let t = tid_none.clone();
+            st_none.update(cx, |s, cx| {
+                s.move_thread_to_project_live(&t, crate::domain::NO_PROJECT_ID, cx);
+            });
+        },
+    )
+}
+
+/// Opens the standalone move-to-project context menu (used by the hover `···` row popover).
+pub(super) fn open_thread_move_project_menu(
+    app_state: &Entity<AppState>,
+    thread_id: &str,
+    position: Point<Pixels>,
+    locale: Locale,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (current_project_id, user_projects) = {
+        let store = &app_state.read(cx).store;
+        let cur_pid = store
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.project_id.clone())
+            .unwrap_or_else(|| crate::domain::NO_PROJECT_ID.to_owned());
+        let projs: Vec<(String, String, bool)> = store
+            .user_projects()
+            .map(|p| (p.id.clone(), p.name.clone(), p.is_remote()))
+            .collect();
+        (cur_pid, projs)
+    };
+    let menu = append_move_project_items(
+        ContextMenuBuilder::new(format!("thread-move-{thread_id}")),
+        app_state,
+        thread_id.to_owned(),
+        current_project_id,
+        user_projects,
+        locale,
+    );
+    open_context_menu(app_state, position, menu, window, cx);
+}
+
 /// Builds the full sidebar thread right-click context menu with Call Trace & cascading Copy submenu.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_thread_context_menu(
@@ -164,6 +253,11 @@ pub(super) fn build_thread_context_menu(
                 let id = id_open.clone();
                 st_open.update(cx, |s, cx| {
                     s.store.select_thread(&id);
+                    if s.store.right_dock_open
+                        || s.store.remote_ssh_target_for_thread(&id).is_some()
+                    {
+                        s.refresh_live_git_diff(cx);
+                    }
                     cx.notify();
                 });
             },
@@ -203,51 +297,14 @@ pub(super) fn build_thread_context_menu(
                 "thread-move-project",
                 tr(locale, "Move to project", "移至项目"),
                 Some(LucideIcon::Folder),
-                move |mut sub| {
-                    for (pid, pname, is_remote) in user_projects {
-                        let is_current = pid == current_project_id;
-                        let st_p = st_move.clone();
-                        let tid_p = id_move.clone();
-                        let pid_click = pid.clone();
-                        let icon = if is_remote {
-                            Some(LucideIcon::Globe)
-                        } else {
-                            Some(LucideIcon::Folder)
-                        };
-                        sub = sub.item_full(
-                            format!("thread-move-to-{pid}"),
-                            pname,
-                            icon,
-                            None,
-                            crate::ui::context_menu::ContextMenuTone::Default,
-                            is_current,
-                            is_current,
-                            move |_, cx| {
-                                let t = tid_p.clone();
-                                let p = pid_click.clone();
-                                st_p.update(cx, |s, cx| {
-                                    s.move_thread_to_project_live(&t, &p, cx);
-                                });
-                            },
-                        );
-                    }
-                    let is_no_proj = current_project_id == crate::domain::NO_PROJECT_ID;
-                    let st_none = st_move.clone();
-                    let tid_none = id_move.clone();
-                    sub.separator().item_full(
-                        "thread-move-to-no-project",
-                        tr(locale, "No project", "普通会话（无项目）"),
-                        Some(LucideIcon::MessageSquare),
-                        None,
-                        crate::ui::context_menu::ContextMenuTone::Default,
-                        is_no_proj,
-                        is_no_proj,
-                        move |_, cx| {
-                            let t = tid_none.clone();
-                            st_none.update(cx, |s, cx| {
-                                s.move_thread_to_project_live(&t, crate::domain::NO_PROJECT_ID, cx);
-                            });
-                        },
+                move |sub| {
+                    append_move_project_items(
+                        sub,
+                        &st_move,
+                        id_move,
+                        current_project_id,
+                        user_projects,
+                        locale,
                     )
                 },
             )

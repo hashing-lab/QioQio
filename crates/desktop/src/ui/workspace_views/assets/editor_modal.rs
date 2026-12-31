@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use gpui_kit::component::input::{Textarea, TextareaState};
-use gpui_kit::FontWeight;
+use gpui_kit::{FontWeight, MouseButton};
 use qioqio_assets::{AssetKind, AssetScope, Sensitivity};
 use serde_json::Value;
 
@@ -48,7 +48,10 @@ pub fn render_asset_editor_modal(
     cx: &mut App,
 ) -> impl IntoElement {
     let pal = *palette;
-    let locale = app_state.read(cx).store.active_locale();
+    let (locale, modal_error) = {
+        let store = &app_state.read(cx).store;
+        (store.active_locale(), store.assets.last_error.clone())
+    };
     let is_editing = draft.editing.is_some();
     let key_prefix = format!(
         "assets-ed-{}-{}",
@@ -191,17 +194,22 @@ pub fn render_asset_editor_modal(
         ("archived", tr(locale, "Archived", "已归档")),
         ("obsolete", tr(locale, "Obsolete", "已废弃")),
     ];
+    let can_submit = !title_input.read(cx).value().trim().is_empty();
+    let vp = window.viewport_size();
+    let modal_w = (vp.width - px(32.0)).min(px(640.0)).max(px(320.0));
+    let modal_max_h = (vp.height - px(32.0)).min(px(690.0)).max(px(300.0));
 
     motion::animate_modal_backdrop(
         div()
             .id("assets-editor-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(pal.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 st_bg.update(cx, |s, cx| {
                     s.store.close_asset_editor_modal();
                     cx.notify();
@@ -210,11 +218,11 @@ pub fn render_asset_editor_modal(
             .child(motion::animate_modal_card(
                 v_flex()
                     .id("assets-editor-modal")
-                    .w(px(640.0))
-                    .max_h(px(690.0))
+                    .w(modal_w)
+                    .max_h(modal_max_h)
                     .map(|surface| style_dialog_panel(surface, palette))
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         h_flex()
@@ -241,9 +249,9 @@ pub fn render_asset_editor_modal(
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(pal.text_primary)
                                             .child(if is_editing {
-                                                tr(locale, "Edit Asset", "编辑资产")
+                                                tr(locale, "Edit asset", "编辑资产")
                                             } else {
-                                                tr(locale, "New Asset", "新建资产")
+                                                tr(locale, "New asset", "新建资产")
                                             }),
                                     ),
                             )
@@ -318,14 +326,11 @@ pub fn render_asset_editor_modal(
                                                                         .into(),
                                                                     ),
                                                                     scope_label(sc, locale),
-                                                                    if chosen_scope == sc {
-                                                                        ControlTone::Primary
-                                                                    } else {
-                                                                        ControlTone::Ghost
-                                                                    },
+                                                                    ControlTone::Ghost,
                                                                     ControlSize::Compact,
                                                                     palette,
                                                                 )
+                                                                .selected(chosen_scope == sc)
                                                                 .disabled(!available)
                                                                 .on_click(move |_, _, cx| {
                                                                     st_sc.update(cx, |s, cx| {
@@ -375,14 +380,11 @@ pub fn render_asset_editor_modal(
                                                                 .into(),
                                                             ),
                                                             kind_label(k, locale),
-                                                            if chosen_kind == k {
-                                                                ControlTone::Primary
-                                                            } else {
-                                                                ControlTone::Ghost
-                                                            },
+                                                            ControlTone::Ghost,
                                                             ControlSize::Compact,
                                                             palette,
                                                         )
+                                                        .selected(chosen_kind == k)
                                                         .icon(Icon::new(kind_icon(k)))
                                                         .on_click(move |_, _, cx| {
                                                             st_k.update(cx, |s, cx| {
@@ -685,14 +687,11 @@ pub fn render_asset_editor_modal(
                                                                     .into(),
                                                                 ),
                                                                 label,
-                                                                if active {
-                                                                    ControlTone::Secondary
-                                                                } else {
-                                                                    ControlTone::Ghost
-                                                                },
+                                                                ControlTone::Ghost,
                                                                 ControlSize::Compact,
                                                                 palette,
                                                             )
+                                                            .selected(active)
                                                             .on_click(move |_, _, cx| {
                                                                 let v = val_owned.clone();
                                                                 st_s.update(cx, |s, cx| {
@@ -765,6 +764,23 @@ pub fn render_asset_editor_modal(
                                     ),
                             ),
                     )
+                    .when_some(modal_error, |card, err| {
+                        card.child(
+                            div()
+                                .id("assets-editor-error")
+                                .mx_5()
+                                .mb_2()
+                                .px_3()
+                                .py_2()
+                                .rounded_md()
+                                .bg(pal.danger_soft)
+                                .border_1()
+                                .border_color(pal.danger.opacity(0.32))
+                                .text_size(pal.fonts.xs)
+                                .text_color(pal.danger)
+                                .child(err),
+                        )
+                    })
                     // Footer
                     .child(
                         h_flex()
@@ -795,14 +811,15 @@ pub fn render_asset_editor_modal(
                                 action_button(
                                     "assets-editor-submit",
                                     if is_editing {
-                                        tr(locale, "Save Changes", "保存修改")
+                                        tr(locale, "Save changes", "保存修改")
                                     } else {
-                                        tr(locale, "Create Asset", "创建资产")
+                                        tr(locale, "Create asset", "创建资产")
                                     },
                                     ControlTone::Primary,
                                     ControlSize::Default,
                                     palette,
                                 )
+                                .disabled(!can_submit)
                                 .on_click(move |_, _, cx| {
                                     let title = title_sub.read(cx).value().to_string();
                                     let summary = summary_sub.read(cx).value().to_string();

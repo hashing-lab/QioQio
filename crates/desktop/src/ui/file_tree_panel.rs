@@ -1,5 +1,7 @@
-use std::collections::{BTreeMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -8,7 +10,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
@@ -19,9 +21,110 @@ use crate::state::app_state::session_files::{
 };
 use crate::state::{AppState, FileTreeSearchMode};
 use crate::theme::DesktopPalette;
+use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
 };
+
+const CONTENT_SEARCH_FILE_CAP: usize = 120;
+const CONTENT_SEARCH_RESULT_CAP: usize = 60;
+const CONTENT_SEARCH_CACHE_TTL: Duration = Duration::from_secs(8);
+const FOCUSED_DIR_CACHE_TTL: Duration = Duration::from_secs(5);
+const CACHE_MAX_ENTRIES: usize = 32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ContentSearchCacheKey {
+    workdir: Option<PathBuf>,
+    paths_len: usize,
+    first_path: String,
+    last_path: String,
+    query_lower: String,
+}
+
+#[derive(Clone, Debug)]
+struct ContentSearchCacheEntry {
+    at: Instant,
+    entries: Vec<TreeEntry>,
+    truncated: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct FocusedDirCacheKey {
+    workdir: Option<PathBuf>,
+    norm_dir: String,
+    paths_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct FocusedDirCacheEntry {
+    at: Instant,
+    entries: Vec<TreeEntry>,
+}
+
+fn content_search_cache() -> &'static Mutex<HashMap<ContentSearchCacheKey, ContentSearchCacheEntry>>
+{
+    static CACHE: OnceLock<Mutex<HashMap<ContentSearchCacheKey, ContentSearchCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn focused_dir_cache() -> &'static Mutex<HashMap<FocusedDirCacheKey, FocusedDirCacheEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<FocusedDirCacheKey, FocusedDirCacheEntry>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn invalidate_file_tree_caches() {
+    content_search_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    focused_dir_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+}
+
+fn mention_path_in_composer(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    mention_path: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let return_to_chat = app_state.read(cx).store.file_preview_expansion() == Some(true);
+    composer_input.update(cx, |input, cx| {
+        let existing = input.value();
+        // Edit in place so an existing paste capsule keeps its token and undo data.
+        let end = existing.len();
+        let clear_blank = !return_to_chat && existing.trim().is_empty();
+        let gap = if clear_blank || end == 0 || existing.ends_with(char::is_whitespace) {
+            ""
+        } else {
+            " "
+        };
+        let start = if clear_blank { 0 } else { end };
+        input.set_selected_range(start..end, cx);
+        input.insert(format!("{gap}@{mention_path} "), window, cx);
+        if return_to_chat {
+            input.focus(window, cx);
+        }
+    });
+    let basename = Path::new(mention_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(mention_path)
+        .to_owned();
+    let detail = mention_path.to_owned();
+    app_state.update(cx, |s, cx| {
+        if return_to_chat {
+            s.store.set_file_preview_expanded(false);
+        }
+        s.store
+            .add_composer_chip(ContextChipKind::File, &basename, &detail);
+        cx.notify();
+    });
+}
 
 #[derive(Clone, Debug)]
 enum TreeEntry {
@@ -216,15 +319,61 @@ fn build_tree_entries(paths: &[String], expanded: &HashSet<String>) -> Vec<TreeE
     out
 }
 
-fn search_file_contents(
+fn search_file_contents_cached(
     workdir: Option<&Path>,
     paths: &[String],
     query_lower: &str,
-) -> Vec<TreeEntry> {
+) -> (Vec<TreeEntry>, bool) {
+    let key = ContentSearchCacheKey {
+        workdir: workdir.map(Path::to_path_buf),
+        paths_len: paths.len(),
+        first_path: paths.first().cloned().unwrap_or_default(),
+        last_path: paths.last().cloned().unwrap_or_default(),
+        query_lower: query_lower.to_owned(),
+    };
+    {
+        let cache = content_search_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.get(&key)
+            && hit.at.elapsed() < CONTENT_SEARCH_CACHE_TTL
+        {
+            return (hit.entries.clone(), hit.truncated);
+        }
+    }
+
+    let (entries, truncated) = search_file_contents_uncached(workdir, paths, query_lower);
+    let mut cache = content_search_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        ContentSearchCacheEntry {
+            at: Instant::now(),
+            entries: entries.clone(),
+            truncated,
+        },
+    );
+    (entries, truncated)
+}
+
+fn search_file_contents_uncached(
+    workdir: Option<&Path>,
+    paths: &[String],
+    query_lower: &str,
+) -> (Vec<TreeEntry>, bool) {
     let mut out = Vec::new();
     let any_absolute = paths.iter().any(|p| Path::new(p).is_absolute());
     if workdir.is_none() && !any_absolute {
-        for p in paths.iter().filter(|p| p.to_lowercase().contains(query_lower)).take(80) {
+        let mut truncated = false;
+        for p in paths.iter().filter(|p| p.to_lowercase().contains(query_lower)) {
+            if out.len() >= 80 {
+                truncated = true;
+                break;
+            }
             let name = Path::new(p)
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -237,15 +386,16 @@ fn search_file_contents(
                 snippet: None,
             });
         }
-        return out;
+        return (out, truncated);
     }
 
-    for rel in paths.iter().take(120) {
+    let mut truncated = paths.len() > CONTENT_SEARCH_FILE_CAP;
+    for rel in paths.iter().take(CONTENT_SEARCH_FILE_CAP) {
         if rel.contains("..") {
             continue;
         }
         let abs = if Path::new(rel).is_absolute() {
-            std::path::PathBuf::from(rel)
+            PathBuf::from(rel)
         } else if let Some(root) = workdir {
             root.join(rel)
         } else {
@@ -280,19 +430,58 @@ fn search_file_contents(
                 break;
             }
         }
-        if out.len() >= 60 {
+        if out.len() >= CONTENT_SEARCH_RESULT_CAP {
+            truncated = true;
             break;
         }
     }
-    out
+    (out, truncated)
 }
 
-fn build_focused_dir_entries(
+fn build_focused_dir_entries_cached(
     workdir: Option<&Path>,
     focus_dir: &str,
     workspace_paths: &[String],
 ) -> Vec<TreeEntry> {
     let norm = focus_dir.trim().trim_start_matches("./").trim_end_matches('/');
+    let key = FocusedDirCacheKey {
+        workdir: workdir.map(Path::to_path_buf),
+        norm_dir: norm.to_owned(),
+        paths_len: workspace_paths.len(),
+    };
+    {
+        let cache = focused_dir_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = cache.get(&key)
+            && hit.at.elapsed() < FOCUSED_DIR_CACHE_TTL
+        {
+            return hit.entries.clone();
+        }
+    }
+
+    let entries = build_focused_dir_entries_uncached(workdir, norm, workspace_paths);
+    let mut cache = focused_dir_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= CACHE_MAX_ENTRIES {
+        cache.clear();
+    }
+    cache.insert(
+        key,
+        FocusedDirCacheEntry {
+            at: Instant::now(),
+            entries: entries.clone(),
+        },
+    );
+    entries
+}
+
+fn build_focused_dir_entries_uncached(
+    workdir: Option<&Path>,
+    norm: &str,
+    workspace_paths: &[String],
+) -> Vec<TreeEntry> {
     let mut dirs: Vec<(String, String)> = Vec::new();
     let mut files: Vec<(String, String)> = Vec::new();
 
@@ -391,18 +580,21 @@ pub fn render_file_tree_panel(
     let active_tid_for_bind = store.active_thread_id.clone();
 
     let is_focused_dir = focus_dir.is_some() && query_lower.is_empty() && !is_session_touched_fallback;
+    let mut content_search_truncated = false;
     let entries: Vec<TreeEntry> = if let Some(ref dir) = focus_dir
         && query_lower.is_empty()
         && !is_session_touched_fallback
     {
-        build_focused_dir_entries(workdir.as_deref(), dir, &all_paths)
+        build_focused_dir_entries_cached(workdir.as_deref(), dir, &all_paths)
     } else if query_lower.is_empty() && is_session_touched_fallback {
         let groups = group_session_touched_files(&all_paths, &store.projects);
         build_session_touched_tree_entries(&groups, &expanded)
     } else if query_lower.is_empty() {
         build_tree_entries(&all_paths, &expanded)
     } else if mode == FileTreeSearchMode::Content {
-        search_file_contents(workdir.as_deref(), &all_paths, &query_lower)
+        let (found, truncated) = search_file_contents_cached(workdir.as_deref(), &all_paths, &query_lower);
+        content_search_truncated = truncated;
+        found
     } else {
         all_paths
             .iter()
@@ -422,6 +614,12 @@ pub fn render_file_tree_panel(
                 }
             })
             .collect()
+    };
+
+    let count_label = if query_lower.is_empty() {
+        format!("{}", all_paths.len())
+    } else {
+        format!("{}/{}", entries.len(), all_paths.len())
     };
 
     let (empty_id, empty_hint) = if all_paths.is_empty() {
@@ -488,7 +686,7 @@ pub fn render_file_tree_panel(
                             div()
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.text_muted)
-                                .child(format!("{}", all_paths.len())),
+                                .child(count_label),
                         )
                         .child(
                             icon_button(
@@ -499,6 +697,7 @@ pub fn render_file_tree_panel(
                             )
                             .tooltip(t(locale, UiText::ProvidersRefresh))
                             .on_click(move |_, _, cx| {
+                                invalidate_file_tree_caches();
                                 st_refresh.update(cx, |s, cx| {
                                     s.refresh_live_git_diff(cx);
                                 });
@@ -521,6 +720,27 @@ pub fn render_file_tree_panel(
                 ))
                 .test_support(),
         )
+        // Content search cap hint
+        .when(content_search_truncated, |col| {
+            col.child(
+                div()
+                    .id("ft-content-cap-hint")
+                    .w_full()
+                    .px_3()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.bg_surface)
+                    .text_size(palette.fonts.micro)
+                    .text_color(palette.text_muted)
+                    .truncate()
+                    .child(tr(
+                        locale,
+                        "Scanned first 120 files (showing up to 60 matches).",
+                        "已扫描前 120 个文件（最多显示 60 条匹配）。",
+                    )),
+            )
+        })
         // Session-touched external files fallback bar (when thread workspace has no files)
         .when(is_session_touched_fallback, |col| {
             let st_bind = app_state.clone();
@@ -550,7 +770,7 @@ pub fn render_file_tree_panel(
                             )
                             .child(
                                 crate::ui::controls::inline_label(
-                                    tr(locale, "Session-touched files", "会话触达的外部文件"),
+                                    tr(locale, "Session-touched files", "对话触达的外部文件"),
                                     palette.fonts.micro,
                                     palette,
                                 )
@@ -570,11 +790,15 @@ pub fn render_file_tree_panel(
                             row.child(
                                 action_button(
                                     "ft-bind-suggested-project",
-                                    label,
+                                    label.clone(),
                                     ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .max_w(px(160.0))
+                                .min_w_0()
+                                .overflow_hidden()
+                                .tooltip(label)
                                 .px_2()
                                 .on_click(move |_, _, cx| {
                                     let t = tid.clone();
@@ -642,29 +866,23 @@ pub fn render_file_tree_panel(
                             .test_support(),
                     )
                     .when_some(parent_dir, |row, parent| {
+                        let up_tip = tr(locale, "Parent directory", "上一级目录");
                         row.child(
-                            h_flex()
-                                .id("ft-focus-dir-up")
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .px_1()
-                                .py_0p5()
-                                .items_center()
-                                .rounded_sm()
-                                .hover(|s| s.bg(palette.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    let p = parent.clone();
-                                    st_up.update(cx, |s, cx| {
-                                        s.store.file_tree_focus_dir = Some(p);
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::CornerLeftUp)
-                                        .size(palette.icon(11.5))
-                                        .text_color(palette.text_muted),
-                                )
-                                .test_support(),
+                            icon_button(
+                                "ft-focus-dir-up",
+                                LucideIcon::CornerLeftUp,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .accessibility_label(up_tip)
+                            .tooltip(up_tip)
+                            .on_click(move |_, _, cx| {
+                                let p = parent.clone();
+                                st_up.update(cx, |s, cx| {
+                                    s.store.file_tree_focus_dir = Some(p);
+                                    cx.notify();
+                                });
+                            }),
                         )
                     })
                     .child(
@@ -726,8 +944,12 @@ pub fn render_file_tree_panel(
                                 let idx = dir_seq;
                                 dir_seq += 1;
                                 let st_dir = app_state.clone();
+                                let st_ctx = app_state.clone();
+                                let cmp_ctx = composer_input.clone();
                                 let dir_key = full_path.clone();
-                                let indent = (depth as f32) * 12.0;
+                                let dir_copy = full_path.clone();
+                                let dir_mention = full_path;
+                                let indent = ((depth as f32) * 12.0).min(96.0);
                                 h_flex()
                                     .id(ElementId::Name(format!("ft-dir-{idx}").into()))
                                     .w_full()
@@ -745,6 +967,52 @@ pub fn render_file_tree_panel(
                                         st_dir.update(cx, |s, cx| {
                                             s.expand_remote_dir_live(key, is_focused_dir, cx);
                                         });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                        cx.stop_propagation();
+                                        let p_copy = dir_copy.clone();
+                                        let p_mention = dir_mention.clone();
+                                        let st_m = st_ctx.clone();
+                                        let cmp_m = cmp_ctx.clone();
+                                        let st_col = st_ctx.clone();
+                                        let menu = ContextMenuBuilder::new("ft-dir-menu")
+                                            .item(
+                                                "ft-ctx-copy-path",
+                                                tr(locale, "Copy path", "复制路径"),
+                                                Some(LucideIcon::Copy),
+                                                move |_, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        p_copy.clone(),
+                                                    ));
+                                                },
+                                            )
+                                            .item(
+                                                "ft-ctx-mention",
+                                                tr(locale, "Mention @folder in chat", "在对话中引用 @目录"),
+                                                Some(LucideIcon::AtSign),
+                                                move |window, cx| {
+                                                    mention_path_in_composer(
+                                                        &st_m,
+                                                        &cmp_m,
+                                                        &p_mention,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                            .separator()
+                                            .item(
+                                                "ft-ctx-collapse-all",
+                                                tr(locale, "Collapse all", "全部折叠"),
+                                                Some(LucideIcon::ChevronsDownUp),
+                                                move |_, cx| {
+                                                    st_col.update(cx, |s, cx| {
+                                                        s.store.file_tree_expanded_dirs.clear();
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            );
+                                        open_context_menu(&st_ctx, ev.position, menu, window, cx);
                                     })
                                     .child(
                                         Icon::new(if expanded {
@@ -780,8 +1048,12 @@ pub fn render_file_tree_panel(
                                 file_seq += 1;
                                 let is_sel = preview_path.as_deref() == Some(rel_path.as_str());
                                 let st_file = app_state.clone();
+                                let st_ctx = app_state.clone();
+                                let cmp_ctx = composer_input.clone();
                                 let path_click = rel_path.clone();
-                                let indent = (depth as f32) * 12.0;
+                                let path_copy = rel_path.clone();
+                                let path_mention = rel_path.clone();
+                                let indent = ((depth as f32) * 12.0).min(96.0);
 
                                 v_flex()
                                     .id(ElementId::Name(format!("ft-file-{idx}").into()))
@@ -810,6 +1082,52 @@ pub fn render_file_tree_panel(
                                         st_file.update(cx, |s, cx| {
                                             s.open_file_preview_live(&p, &[], cx);
                                         });
+                                    })
+                                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                                        cx.stop_propagation();
+                                        let p_copy = path_copy.clone();
+                                        let p_mention = path_mention.clone();
+                                        let st_m = st_ctx.clone();
+                                        let cmp_m = cmp_ctx.clone();
+                                        let st_col = st_ctx.clone();
+                                        let menu = ContextMenuBuilder::new("ft-file-menu")
+                                            .item(
+                                                "ft-ctx-copy-path",
+                                                tr(locale, "Copy path", "复制路径"),
+                                                Some(LucideIcon::Copy),
+                                                move |_, cx| {
+                                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                                        p_copy.clone(),
+                                                    ));
+                                                },
+                                            )
+                                            .item(
+                                                "ft-ctx-mention",
+                                                tr(locale, "Mention @file in chat", "在对话中引用 @文件"),
+                                                Some(LucideIcon::AtSign),
+                                                move |window, cx| {
+                                                    mention_path_in_composer(
+                                                        &st_m,
+                                                        &cmp_m,
+                                                        &p_mention,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                },
+                                            )
+                                            .separator()
+                                            .item(
+                                                "ft-ctx-collapse-all",
+                                                tr(locale, "Collapse all", "全部折叠"),
+                                                Some(LucideIcon::ChevronsDownUp),
+                                                move |_, cx| {
+                                                    st_col.update(cx, |s, cx| {
+                                                        s.store.file_tree_expanded_dirs.clear();
+                                                        cx.notify();
+                                                    });
+                                                },
+                                            );
+                                        open_context_menu(&st_ctx, ev.position, menu, window, cx);
                                     })
                                     .child(
                                         h_flex()
@@ -892,39 +1210,7 @@ fn render_file_document(
             .accessibility_label(mention_label)
             .tooltip(mention_label)
             .on_click(move |_, window, cx| {
-                let return_to_chat = st_mention.read(cx).store.file_preview_expansion()
-                    == Some(true);
-                cmp_mention.update(cx, |input, cx| {
-                    let existing = input.value();
-                    // Edit in place so an existing paste capsule keeps its token and undo data.
-                    let end = existing.len();
-                    let clear_blank = !return_to_chat && existing.trim().is_empty();
-                    let gap = if clear_blank || end == 0 || existing.ends_with(char::is_whitespace) {
-                        ""
-                    } else {
-                        " "
-                    };
-                    let start = if clear_blank { 0 } else { end };
-                    input.set_selected_range(start..end, cx);
-                    input.insert(format!("{gap}@{mention_path} "), window, cx);
-                    if return_to_chat {
-                        input.focus(window, cx);
-                    }
-                });
-                let basename = Path::new(&mention_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&mention_path)
-                    .to_owned();
-                let detail = mention_path.clone();
-                st_mention.update(cx, |s, cx| {
-                    if return_to_chat {
-                        s.store.set_file_preview_expanded(false);
-                    }
-                    s.store
-                        .add_composer_chip(ContextChipKind::File, &basename, &detail);
-                    cx.notify();
-                });
+                mention_path_in_composer(&st_mention, &cmp_mention, &mention_path, window, cx);
             }),
         )
         .when_some(copy_file_code, |row, copy_file_code| {
@@ -1037,6 +1323,10 @@ fn render_file_document(
                             ),
                         )
                     };
+                    let is_missing = !is_remote_loading
+                        && !matches!(data, Some(AttachmentPreviewData::Binary { .. }));
+                    let st_retry = app_state.clone();
+                    let retry_path = path_for_motion.clone();
                     v_flex()
                         .id(id)
                         .flex_1()
@@ -1049,6 +1339,24 @@ fn render_file_document(
                         .text_size(palette.fonts.sm)
                         .child(Icon::new(LucideIcon::File).size(palette.icon(20.)))
                         .child(title)
+                        .when(is_missing, |col| {
+                            col.child(
+                                action_button(
+                                    "ft-preview-retry",
+                                    tr(locale, "Retry", "重试"),
+                                    ControlTone::Secondary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::RefreshCw).size(palette.controls.icon_sm))
+                                .on_click(move |_, _, cx| {
+                                    let p = retry_path.clone();
+                                    st_retry.update(cx, |s, cx| {
+                                        s.open_file_preview_live(&p, &[], cx);
+                                    });
+                                }),
+                            )
+                        })
                         .test_support()
                         .into_any_element()
                 }

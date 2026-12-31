@@ -195,7 +195,7 @@ impl DiffScope {
                 Locale::EnUs => format!("Checkpoint #{n}"),
                 Locale::ZhCn => format!("检查点 #{n}"),
             },
-            Self::BranchVsMain => tr(locale, "Branch vs main", "分支与 main 差异").to_owned(),
+            Self::BranchVsMain => tr(locale, "Branch vs main", "分支与 main 变更").to_owned(),
             Self::TaskWorktree {
                 task_id, branch, ..
             } => {
@@ -871,7 +871,7 @@ impl ToolKind {
             Self::Edit => tr(locale, "Edit", "编辑"),
             Self::Write => tr(locale, "Write", "写入"),
             Self::Bash => tr(locale, "Terminal", "终端"),
-            Self::SubAgent => tr(locale, "Sub-Agent", "子智能体"),
+            Self::SubAgent => tr(locale, "Sub-agent", "子 Agent"),
             Self::Blackboard => tr(locale, "Blackboard", "共享黑板"),
             Self::Mcp => tr(locale, "MCP Tool", "MCP 工具"),
         }
@@ -1047,10 +1047,10 @@ impl ErrorKind {
     pub const fn badge_for(self, locale: Locale) -> &'static str {
         match self {
             Self::RateLimit429 => "HTTP 429",
-            Self::ContextOverflow => tr(locale, "CONTEXT LIMIT", "上下文超限"),
-            Self::SandboxTimeout => tr(locale, "SANDBOX TIMEOUT", "沙箱超时"),
-            Self::AuthExpired => tr(locale, "AUTH EXPIRED", "认证失效"),
-            Self::ExecutionFailed => tr(locale, "EXECUTION FAILED", "执行失败"),
+            Self::ContextOverflow => tr(locale, "Context limit", "上下文超限"),
+            Self::SandboxTimeout => tr(locale, "Sandbox timeout", "沙箱超时"),
+            Self::AuthExpired => tr(locale, "Auth expired", "认证失效"),
+            Self::ExecutionFailed => tr(locale, "Execution failed", "执行失败"),
         }
     }
 }
@@ -1577,7 +1577,7 @@ impl PresetId {
             Self::ToolExecutionStorm => tr(
                 locale,
                 "Parallel Read/Search/Edit/Bash/Sub-Agent work-log execution",
-                "并行执行读取 / 搜索 / 编辑 / 终端 / 子智能体工作日志",
+                "并行执行读取 / 搜索 / 编辑 / 终端 / 子 Agent 工作日志",
             ),
             Self::PendingStandardApproval => tr(
                 locale,

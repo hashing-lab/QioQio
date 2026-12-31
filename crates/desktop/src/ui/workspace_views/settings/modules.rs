@@ -46,11 +46,15 @@ pub(super) fn render_settings_modules_tab(
     app_state: &Entity<AppState>,
     modules_search: Option<&Entity<InputState>>,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let pal = *palette;
+    let (compact_pad_x, inspector_w, _) =
+        responsive_master_detail_metrics(window, store.sidebar_open);
+    let vp_w = f32::from(window.viewport_size().width);
 
     let scope = store.modules_scope;
     let target_project_id = store.effective_modules_target_project_id();
@@ -278,6 +282,7 @@ pub(super) fn render_settings_modules_tab(
                 .child(
                     h_flex()
                         .flex_shrink_0()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(build_modules_preset_picker(
@@ -553,7 +558,11 @@ pub(super) fn render_settings_modules_tab(
                 ))
                 .child(
                     h_flex()
+                        .flex_1()
+                        .min_w(px(180.0))
+                        .flex_wrap()
                         .items_center()
+                        .justify_end()
                         .gap_2()
                         .child(
                             h_flex()
@@ -616,7 +625,9 @@ pub(super) fn render_settings_modules_tab(
                             row.child(
                                 div()
                                     .id("set-modules-search")
-                                    .w(px(200.0))
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .max_w(px(260.0))
                                     .child(with_input_edit_context_menu(
                                         Input::new(search_in).small(),
                                         search_in,
@@ -831,6 +842,7 @@ pub(super) fn render_settings_modules_tab(
                 scope,
                 target_project_id.clone(),
                 target_thread_id.clone(),
+                inspector_w,
                 locale,
                 palette,
                 cx,
@@ -838,6 +850,14 @@ pub(super) fn render_settings_modules_tab(
         })
     } else {
         None
+    };
+
+    let master_pad_x = if vp_w < 1050.0 {
+        compact_pad_x
+    } else if has_inspector {
+        px(28.0)
+    } else {
+        px(40.0)
     };
 
     h_flex()
@@ -854,8 +874,7 @@ pub(super) fn render_settings_modules_tab(
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .when(has_inspector, gpui_kit::Styled::px_7)
-                .when(!has_inspector, gpui_kit::Styled::px_10)
+                .px(master_pad_x)
                 .py_8()
                 .overflow_y_scrollbar()
                 .id("settings-main-scroll")

@@ -212,13 +212,11 @@ fn render_board_column(
                 ),
         )
         .when(facts.is_empty(), |col| {
-            col.child(
-                div()
-                    .py_6()
-                    .text_size(pal.fonts.micro)
-                    .text_color(pal.text_muted)
-                    .child(tr(locale, "No matching facts", "暂无匹配事实")),
-            )
+            col.child(crate::ui::controls::empty_state(tr(
+                locale,
+                "No matching facts",
+                "暂无匹配事实",
+            )))
         })
         .children(facts.iter().map(|f| {
             render_fact_card(
@@ -278,25 +276,25 @@ pub(super) fn render_facts_board(
     let columns: [(&'static str, &str, Hsla, &[&FactRecord]); 4] = [
         (
             "fc-col-verified",
-            tr(locale, "Verified & Active", "已验证有效"),
+            tr(locale, "Verified & active", "已验证有效"),
             palette.success,
             &verified,
         ),
         (
             "fc-col-staged",
-            tr(locale, "Observed / Staged", "观测与待审候选"),
+            tr(locale, "Observed / staged", "观测与待审候选"),
             palette.warning,
             &staged,
         ),
         (
             "fc-col-negatives",
-            tr(locale, "Bounded Negatives", "有界负向界定"),
+            tr(locale, "Bounded negatives", "有界负向界定"),
             palette.text_secondary,
             &negatives,
         ),
         (
             "fc-col-contested",
-            tr(locale, "Contested / Historical", "争议与历史"),
+            tr(locale, "Contested / historical", "争议与历史"),
             palette.danger,
             &contested,
         ),
@@ -431,7 +429,7 @@ pub(super) fn render_surface_tree(
                 .text_size(pal.fonts.xs)
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(pal.text_primary)
-                .child(tr(locale, "Structural Surface Tree", "结构化路径树")),
+                .child(tr(locale, "Structural surface tree", "结构化路径树")),
         )
         .child(
             h_flex()
@@ -459,7 +457,7 @@ pub(super) fn render_surface_tree(
                         .text_size(pal.fonts.micro)
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .text_color(pal.text_primary)
-                        .child(tr(locale, "All Surfaces", "全部路径")),
+                        .child(tr(locale, "All surfaces", "全部路径")),
                 )
                 .child(
                     div()

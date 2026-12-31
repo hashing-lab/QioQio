@@ -177,6 +177,19 @@ fn fork_and_revert_thread_timeline_work_cleanly() {
         .expect("reverted text");
     assert_eq!(restored.text, "Second prompt");
     assert_eq!(store.active_timeline().len(), 2);
+    // Persistence verification: SQLite timeline_items must match the rewound timeline so
+    // undone messages never resurrect on restart.
+    let snap = store
+        .db
+        .load_workspace()
+        .expect("load db snapshot after undo")
+        .expect("workspace snapshot present");
+    let persisted_tl = snap.timelines.get(&orig_tid).expect("persisted timeline");
+    assert_eq!(
+        persisted_tl.len(),
+        2,
+        "SQLite timeline_items must be truncated atomically on undo"
+    );
 }
 
 #[test]
@@ -3431,4 +3444,87 @@ fn codebuddy_turn_error_reports_codebuddy_acp_channel_and_rate_limit_kind() {
         "must not leak Volcengine Gateway channel on CodeBuddy ACP turn: {}",
         banner.1
     );
+}
+
+#[test]
+fn thinking_delta_streams_incrementally_across_multiple_bursts_without_losing_heartbeat_stripping() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Incremental Thinking".into()));
+    let (_, turn_id, _) = store.submit_composer_text("analyze").expect("submit");
+
+    // Burst 1: heartbeat prefix followed by 40 incremental chunks.
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "正在思考...".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "Step 1:".to_owned(),
+    });
+    for i in 0..40 {
+        store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+            thread_id: tid.clone(),
+            turn_id: turn_id.clone(),
+            delta: format!(" chunk-{i}"),
+        });
+    }
+
+    // Tool boundary resets the thinking burst timer & heartbeat buffer.
+    store.apply_live_turn_event(LiveTurnEvent::ToolUpdate {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        entry: WorkLogEntry {
+            id: "call-1".into(),
+            kind: ToolKind::Read,
+            status: ToolStatus::Success,
+            title: "Read".into(),
+            target: "Cargo.toml".into(),
+            duration_ms: 12,
+            summary: "ok".into(),
+            detail_output: String::new(),
+            expanded: false,
+            diff_stats: None,
+            delegated_agent: None,
+        },
+    });
+
+    // Burst 2: fresh heartbeat prefix must still be stripped before second burst appends.
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: "Thinking... Burst 2".to_owned(),
+    });
+    store.apply_live_turn_event(LiveTurnEvent::ThinkingDelta {
+        thread_id: tid.clone(),
+        turn_id: turn_id.clone(),
+        delta: " done".to_owned(),
+    });
+
+    let item = store.timelines[&tid]
+        .iter()
+        .find(|i| i.id() == turn_id)
+        .expect("turn exists");
+    let TimelineItem::AssistantTurn {
+        thinking, segments, ..
+    } = item
+    else {
+        panic!("expected AssistantTurn");
+    };
+    assert_eq!(
+        thinking.as_ref().map(|tb| tb.text.as_str()),
+        Some("Burst 2 done")
+    );
+    let thinking_texts: Vec<&str> = segments
+        .iter()
+        .filter_map(|s| match s {
+            TurnSegment::Thinking(tb) => Some(tb.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thinking_texts.len(), 2);
+    assert!(thinking_texts[0].starts_with("Step 1: chunk-0"));
+    assert!(thinking_texts[0].ends_with("chunk-39"));
+    assert_eq!(thinking_texts[1], "Burst 2 done");
 }

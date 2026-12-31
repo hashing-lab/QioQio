@@ -1,5 +1,5 @@
 //! User feedback modal state, screenshot/local-file attachment management (up to 10 items),
-//! desktop screenshot capture helper, and local mock submission pipeline.
+//! desktop screenshot capture helper, and local JSON archive submission pipeline.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -224,6 +224,13 @@ impl DesktopStore {
             .unwrap_or_else(|| std::env::temp_dir().join("qioqio-feedback"))
     }
 
+    fn feedback_archive_dir(&self) -> PathBuf {
+        self.config_path
+            .parent()
+            .map(|p| p.join("feedback"))
+            .unwrap_or_else(|| std::env::temp_dir().join("qioqio-feedback-archive"))
+    }
+
     /// Handles OS file/image drag-and-drop or clipboard file paths into the Feedback modal.
     /// Ignores directories/nonexistent entries cleanly and surfaces concise user feedback.
     pub fn attach_feedback_dropped_paths(&mut self, paths: &[PathBuf]) -> (usize, usize) {
@@ -287,8 +294,9 @@ impl DesktopStore {
         Ok(added)
     }
 
-    /// Submits feedback locally in mock mode (no remote backend call yet), records the mock
-    /// submission in memory, shows a confirmation toast, and resets & closes the modal.
+    /// Persists feedback as a local JSON bundle (+ copied attachments) under
+    /// `<config_dir>/feedback/<ticket_id>/feedback.json`, records it in memory,
+    /// shows a localized confirmation toast, and resets & closes the modal.
     pub fn submit_feedback_mock(
         &mut self,
         message_override: Option<String>,
@@ -331,6 +339,26 @@ impl DesktopStore {
             diagnostics_summary,
             submitted_at: Utc::now().to_rfc3339(),
         };
+
+        let bundle_dir = self.feedback_archive_dir().join(&ticket_id);
+        let archive_result = persist_feedback_bundle(&bundle_dir, &record);
+        let bundle_json_path = match archive_result {
+            Ok(path) => path,
+            Err(io_err) => {
+                let err = match locale {
+                    Locale::EnUs => format!("Failed to save local feedback archive: {io_err}"),
+                    Locale::ZhCn => format!("保存本地反馈归档失败：{io_err}"),
+                };
+                self.feedback_modal.error = Some(err.clone());
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Could not save feedback", "无法保存反馈"),
+                    Some(err.clone()),
+                );
+                return Err(err);
+            }
+        };
+
         let att_count = record.attachments.len();
         self.submitted_feedback.push(record.clone());
         if self.submitted_feedback.len() > 32 {
@@ -345,32 +373,97 @@ impl DesktopStore {
             ..FeedbackModalState::default()
         };
 
+        let saved_display = bundle_json_path.display().to_string();
         let title = match locale {
-            Locale::EnUs => format!("Feedback submitted (Mock · #{ticket_id})"),
-            Locale::ZhCn => format!("反馈已提交（Mock · #{ticket_id}）"),
+            Locale::EnUs => format!("Feedback saved locally (#{ticket_id})"),
+            Locale::ZhCn => format!("反馈已保存到本地（#{ticket_id}）"),
         };
         let detail = if att_count > 0 {
             Some(match locale {
                 Locale::EnUs => format!(
-                    "Saved locally with {att_count} attachment(s). Backend upload not connected yet."
+                    "Archived {att_count} attachment(s) to {saved_display} (not uploaded automatically)."
                 ),
                 Locale::ZhCn => {
-                    format!("已本地记录，包含 {att_count} 个附件（暂未接入服务端）。")
+                    format!("已归档至 {saved_display}，含 {att_count} 个附件（不自动上传）。")
                 }
             })
         } else {
-            Some(
-                tr(
-                    locale,
-                    "Saved locally in mock mode (backend upload not connected yet).",
-                    "当前为本地 Mock 模式，暂未接入服务端上传。",
-                )
-                .to_owned(),
-            )
+            Some(match locale {
+                Locale::EnUs => format!("Saved to {saved_display} (not uploaded automatically)."),
+                Locale::ZhCn => format!("已保存至 {saved_display}（不自动上传）。"),
+            })
         };
         self.push_toast(ToastLevel::Success, title, detail);
         Ok(record)
     }
+}
+
+fn sanitize_archive_filename(raw: &str, fallback_index: usize) -> String {
+    let base = Path::new(raw)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    let cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        format!("attachment-{fallback_index:02}")
+    } else {
+        format!("{fallback_index:02}-{trimmed}")
+    }
+}
+
+fn persist_feedback_bundle(
+    bundle_dir: &Path,
+    record: &SubmittedFeedbackRecord,
+) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(bundle_dir).map_err(|e| format!("create dir: {e}"))?;
+    let att_dir = bundle_dir.join("attachments");
+    let mut archived_attachments = Vec::with_capacity(record.attachments.len());
+
+    for (idx, att) in record.attachments.iter().enumerate() {
+        let mut archived_rel: Option<String> = None;
+        if att.path.is_file() {
+            let _ = std::fs::create_dir_all(&att_dir);
+            let file_name = sanitize_archive_filename(&att.label, idx + 1);
+            let dest = att_dir.join(&file_name);
+            if std::fs::copy(&att.path, &dest).is_ok() {
+                archived_rel = Some(format!("attachments/{file_name}"));
+            }
+        }
+        archived_attachments.push(serde_json::json!({
+            "id": att.id,
+            "label": att.label,
+            "source_path": att.path.to_string_lossy(),
+            "archived_file": archived_rel,
+            "is_image": att.is_image,
+            "size_bytes": att.size_bytes,
+            "from_screenshot": att.from_screenshot,
+        }));
+    }
+
+    let payload = serde_json::json!({
+        "ticket_id": record.ticket_id,
+        "category": record.category.id_slug(),
+        "message": record.message,
+        "include_diagnostics": record.include_diagnostics,
+        "diagnostics_summary": record.diagnostics_summary,
+        "submitted_at": record.submitted_at,
+        "attachments": archived_attachments,
+    });
+    let json_path = bundle_dir.join("feedback.json");
+    let serialized =
+        serde_json::to_string_pretty(&payload).map_err(|e| format!("serialize json: {e}"))?;
+    std::fs::write(&json_path, serialized).map_err(|e| format!("write feedback.json: {e}"))?;
+    Ok(json_path)
 }
 
 impl AppState {
@@ -606,21 +699,22 @@ async fn capture_desktop_png(out_path: &Path, #[allow(unused_variables)] locale:
 mod tests {
     use super::*;
 
-    fn test_store() -> DesktopStore {
+    fn test_store() -> (DesktopStore, tempfile::TempDir) {
         let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
         let tmp = tempfile::tempdir().expect("tempdir");
-        DesktopStore::bootstrap(
+        let store = DesktopStore::bootstrap(
             rt,
             tmp.path().join("desktop.toml"),
             tmp.path().join("desktop.db"),
             true,
             TracingRingBuffer::new(),
-        )
+        );
+        (store, tmp)
     }
 
     #[test]
     fn feedback_enforces_ten_attachment_limit_and_mock_submits_cleanly() {
-        let mut store = test_store();
+        let (mut store, _guard) = test_store();
         let tmp = tempfile::tempdir().expect("tempdir");
         let mut paths = Vec::new();
         for i in 0..12 {
@@ -647,21 +741,32 @@ mod tests {
         assert_eq!((added2, skipped2), (1, 0));
         assert_eq!(store.feedback_modal.attachments.len(), 10);
 
-        // Mock submit records the ticket, closes modal, and resets draft/attachments.
+        // Submit archives JSON + attachment copies, records ticket, and resets modal.
         let rec = store
             .submit_feedback_mock(None)
-            .expect("mock feedback submit");
+            .expect("local archive feedback submit");
         assert!(rec.ticket_id.starts_with("FB-"));
         assert_eq!(rec.attachments.len(), 10);
         assert!(!store.feedback_modal.open);
         assert!(store.feedback_modal.attachments.is_empty());
         assert!(store.feedback_modal.draft_text.is_empty());
         assert_eq!(store.submitted_feedback.len(), 1);
+
+        let bundle_json = store
+            .feedback_archive_dir()
+            .join(&rec.ticket_id)
+            .join("feedback.json");
+        assert!(bundle_json.is_file(), "feedback.json must be written to local archive");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&bundle_json).expect("read json"))
+                .expect("valid json");
+        assert_eq!(parsed["ticket_id"].as_str(), Some(rec.ticket_id.as_str()));
+        assert_eq!(parsed["attachments"].as_array().map(Vec::len), Some(10));
     }
 
     #[test]
     fn empty_feedback_submission_is_rejected_with_error() {
-        let mut store = test_store();
+        let (mut store, _guard) = test_store();
         store.open_feedback_modal(None);
         assert!(store.submit_feedback_mock(Some("   ".into())).is_err());
         assert!(store.feedback_modal.error.is_some());
@@ -671,7 +776,7 @@ mod tests {
 
     #[test]
     fn live_store_defaults_to_real_screenshot_capture_and_png_validation_checks_dimensions() {
-        let store = test_store();
+        let (store, _guard) = test_store();
         assert!(
             !store.mock_feedback_capture,
             "live windows must default to real OS screenshot capture even when dev_mock_mode is on"

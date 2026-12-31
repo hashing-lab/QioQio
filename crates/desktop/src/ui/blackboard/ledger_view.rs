@@ -35,8 +35,8 @@ pub(super) fn render_ledger_view(
             tr(locale, "No evidence ledger records yet", "暂无证据账本记录"),
             tr(
                 locale,
-                "Recorded attempts (HardClosed / ScopedTried / EnvError) and verified deliverables appear here with clickable links to their underlying event logs.",
-                "当智能体记录尝试结果（HardClosed / ScopedTried / EnvError）或提交可核验交付物时，将在此展示并支持一键跳转对应原始事件证据。",
+                "Recorded attempts and verified deliverables appear here with clickable links to their underlying event logs.",
+                "当智能体记录尝试结果（硬关闭 / 限定尝试 / 环境异常）或提交可核验交付物时，将在此展示并支持跳转对应原始事件证据。",
             ),
             palette,
         );
@@ -113,7 +113,7 @@ fn render_deliverables_section(
                     div()
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_muted)
-                        .child("Record-Before-Report"),
+                        .child(tr(locale, "Record before report", "先记后报")),
                 ),
         )
         .children(deliverables.iter().map(|d| {
@@ -195,10 +195,8 @@ fn render_deliverables_section(
                         .w_full()
                         .px_2()
                         .py_1p5()
-                        .rounded_md()
+                        .rounded_sm()
                         .bg(palette.bg_code)
-                        .border_1()
-                        .border_color(palette.border_subtle)
                         .font_family(palette.mono_font_family)
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_primary)
@@ -351,7 +349,7 @@ fn render_attempts_section(
                         .gap_1()
                         .when(hard_closed > 0, |r| {
                             r.child(render_soft_pill(
-                                format!("HardClosed {hard_closed}"),
+                                format!("{} {hard_closed}", tr(locale, "Hard closed", "硬关闭")),
                                 palette.bg_surface_elevated,
                                 palette.text_secondary,
                                 palette.border_subtle,
@@ -360,7 +358,7 @@ fn render_attempts_section(
                         })
                         .when(scoped > 0, |r| {
                             r.child(render_soft_pill(
-                                format!("Scoped {scoped}"),
+                                format!("{} {scoped}", tr(locale, "Scoped", "限定尝试")),
                                 palette.warning_soft,
                                 palette.warning,
                                 palette.warning.opacity(0.24),
@@ -369,7 +367,7 @@ fn render_attempts_section(
                         })
                         .when(reopened > 0, |r| {
                             r.child(render_soft_pill(
-                                format!("Reopen {reopened}"),
+                                format!("{} {reopened}", tr(locale, "Reopen", "待重开")),
                                 palette.purple_soft,
                                 palette.purple,
                                 palette.purple.opacity(0.24),
@@ -378,7 +376,7 @@ fn render_attempts_section(
                         })
                         .when(env_err > 0, |r| {
                             r.child(render_soft_pill(
-                                format!("EnvErr {env_err}"),
+                                format!("{} {env_err}", tr(locale, "Env error", "环境异常")),
                                 palette.danger_soft,
                                 palette.danger,
                                 palette.danger.opacity(0.24),
@@ -390,12 +388,20 @@ fn render_attempts_section(
         .children(attempts.iter().map(|att| {
             let (grade_lbl, grade_fg, grade_bg) = match att.grade {
                 EvidenceGrade::HardClosed => (
-                    "HardClosed",
+                    tr(locale, "Hard closed", "硬关闭"),
                     palette.text_secondary,
                     palette.bg_surface_elevated,
                 ),
-                EvidenceGrade::ScopedTried => ("ScopedTried", palette.warning, palette.warning_soft),
-                EvidenceGrade::EnvError => ("EnvError", palette.danger, palette.danger_soft),
+                EvidenceGrade::ScopedTried => (
+                    tr(locale, "Scoped tried", "限定尝试"),
+                    palette.warning,
+                    palette.warning_soft,
+                ),
+                EvidenceGrade::EnvError => (
+                    tr(locale, "Env error", "环境异常"),
+                    palette.danger,
+                    palette.danger_soft,
+                ),
             };
             let is_reopen = att.status == AttemptStatus::ReopenCandidate;
             let st_ev = app_state.clone();

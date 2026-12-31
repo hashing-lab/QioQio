@@ -70,6 +70,10 @@ pub struct McpAddModalState {
     pub session_gen: u64,
     pub tab: McpAddTab,
     pub editing_original_name: Option<String>,
+    pub original_scope: Option<CapabilityScope>,
+    pub original_disabled: bool,
+    pub existing_env_keys: Vec<String>,
+    pub existing_header_keys: Vec<String>,
     pub scope: CapabilityScope,
     pub conflict: ConflictPolicy,
     pub transport: McpTransportKind,
@@ -283,6 +287,10 @@ impl DesktopStore {
             session_gen: self.capabilities_ui.modal_gen_seq,
             tab: initial_tab,
             editing_original_name: None,
+            original_scope: None,
+            original_disabled: false,
+            existing_env_keys: Vec::new(),
+            existing_header_keys: Vec::new(),
             scope: CapabilityScope::Global,
             conflict: ConflictPolicy::Skip,
             transport: McpTransportKind::Stdio,
@@ -309,6 +317,10 @@ impl DesktopStore {
             session_gen: self.capabilities_ui.modal_gen_seq,
             tab: McpAddTab::Form,
             editing_original_name: Some(rec.name.clone()),
+            original_scope: Some(scope),
+            original_disabled: rec.disabled,
+            existing_env_keys: rec.env_keys.clone(),
+            existing_header_keys: rec.header_keys.clone(),
             scope,
             conflict: ConflictPolicy::Overwrite,
             transport: rec.transport,
@@ -360,19 +372,24 @@ impl DesktopStore {
     }
 
     pub fn start_editing_selected_skill(&mut self) {
-        let Some(sel_key) = self.capabilities_ui.skills_selected_key.clone() else {
-            return;
-        };
+        if let Some(sel_key) = self.capabilities_ui.skills_selected_key.clone() {
+            self.start_editing_skill_by_key(&sel_key);
+        }
+    }
+
+    pub fn start_editing_skill_by_key(&mut self, key: &str) {
         let Some(entry) = self
             .capabilities_ui
             .skills
             .iter()
-            .find(|s| s.key == sel_key && !s.read_only)
+            .find(|s| s.key == key && !s.read_only)
+            .cloned()
         else {
             return;
         };
         match read_skill_markdown(&entry.path) {
             Ok(md) => {
+                self.capabilities_ui.skills_selected_key = Some(entry.key);
                 self.capabilities_ui.skills_edit_gen =
                     self.capabilities_ui.skills_edit_gen.wrapping_add(1);
                 self.capabilities_ui.skills_edit_draft = md;
@@ -937,8 +954,31 @@ impl AppState {
         let qhome = resolve_qioqio_home();
         let wd = self.store.active_workdir();
 
-        let (env_keys, env_map) = parse_multiline_kv(&env_text);
-        let (header_keys, hdr_map) = parse_multiline_kv(&headers_text);
+        let is_editing = modal.editing_original_name.is_some();
+        let orig_scope = modal.original_scope.unwrap_or(modal.scope);
+        let (parsed_env_keys, parsed_env_map) = parse_multiline_kv(&env_text);
+        let (parsed_header_keys, parsed_hdr_map) = parse_multiline_kv(&headers_text);
+
+        let mut env_keys = if is_editing {
+            modal.existing_env_keys.clone()
+        } else {
+            Vec::new()
+        };
+        for k in parsed_env_keys {
+            if !env_keys.contains(&k) {
+                env_keys.push(k);
+            }
+        }
+        let mut header_keys = if is_editing {
+            modal.existing_header_keys.clone()
+        } else {
+            Vec::new()
+        };
+        for k in parsed_header_keys {
+            if !header_keys.contains(&k) {
+                header_keys.push(k);
+            }
+        }
 
         let clean_name = name.trim().to_owned();
         let record = McpServerRecord {
@@ -962,36 +1002,59 @@ impl AppState {
             header_keys,
             tool_prefix: Some(tool_prefix.trim().to_owned()).filter(|s| !s.is_empty()),
             deferred: modal.deferred,
-            disabled: false,
+            disabled: if is_editing {
+                modal.original_disabled
+            } else {
+                false
+            },
             target_agents: modal.target_agents.clone(),
             note: Some(note.trim().to_owned()).filter(|s| !s.is_empty()),
         };
 
-        let secrets = if env_map.is_empty() && hdr_map.is_empty() {
-            None
-        } else {
-            Some(McpSecretEntry {
-                env: env_map.clone(),
-                headers: hdr_map.clone(),
-            })
-        };
+        let is_rename_or_move = modal
+            .editing_original_name
+            .as_deref()
+            .is_some_and(|orig| orig != clean_name || orig_scope != modal.scope);
 
-        // If renamed during edit, remove old entry first.
-        if let Some(ref orig) = modal.editing_original_name
-            && orig != &clean_name
+        // Preserve & migrate existing 0600 secrets BEFORE any rename/scope deletion.
+        let mut merged_env = BTreeMap::new();
+        let mut merged_hdr = BTreeMap::new();
+        if let Some(orig) = modal.editing_original_name.as_deref()
+            && let Some(existing_sec) =
+                load_existing_mcp_secrets(&qhome, wd.as_deref(), orig_scope, orig)
         {
-            let _ = delete_mcp_server(&qhome, wd.as_deref(), modal.scope, orig);
+            merged_env = existing_sec.env;
+            merged_hdr = existing_sec.headers;
         }
+        let has_new_secret_input = !parsed_env_map.is_empty() || !parsed_hdr_map.is_empty();
+        merged_env.extend(parsed_env_map);
+        merged_hdr.extend(parsed_hdr_map);
+        let secrets = if (is_rename_or_move || has_new_secret_input)
+            && (!merged_env.is_empty() || !merged_hdr.is_empty())
+        {
+            Some(McpSecretEntry {
+                env: merged_env.clone(),
+                headers: merged_hdr.clone(),
+            })
+        } else {
+            None
+        };
 
         match upsert_mcp_server(&qhome, wd.as_deref(), modal.scope, record.clone(), secrets) {
             Ok(_) => {
+                // Delete old entry & old secret key only AFTER the new entry + migrated secrets succeed.
+                if is_rename_or_move
+                    && let Some(ref orig) = modal.editing_original_name
+                {
+                    let _ = delete_mcp_server(&qhome, wd.as_deref(), orig_scope, orig);
+                }
                 self.store.capabilities_ui.mcp_add_modal = None;
                 self.store.mark_mcp_changed_for_active_session();
                 self.store.refresh_capabilities_catalog();
                 let new_key = format!("{}:{}", modal.scope.as_str(), clean_name);
                 self.store.capabilities_ui.mcp_selected_key = Some(new_key);
                 if modal.scope == CapabilityScope::Global {
-                    self.best_effort_sync_mcp_to_qioqiod(record, env_map, hdr_map, cx);
+                    self.best_effort_sync_mcp_to_qioqiod(record, merged_env, merged_hdr, cx);
                 }
             }
             Err(err) => {
@@ -1190,10 +1253,13 @@ impl AppState {
         }
         let qhome = resolve_qioqio_home();
         let wd = self.store.active_workdir();
-        let mut entry = McpSecretEntry::default();
-        if let Some(existing) = resolve_runtime_mcp_configs(&qhome, wd.as_deref(), false, None)
-            .into_iter()
-            .find(|s| s.scope == scope && s.record.name == server_name)
+        let mut entry = load_existing_mcp_secrets(&qhome, wd.as_deref(), scope, &server_name)
+            .unwrap_or_default();
+        if entry.env.is_empty()
+            && entry.headers.is_empty()
+            && let Some(existing) = resolve_runtime_mcp_configs(&qhome, wd.as_deref(), false, None)
+                .into_iter()
+                .find(|s| s.scope == scope && s.record.name == server_name)
         {
             entry.env = existing.env;
             entry.headers = existing.headers;
@@ -1531,6 +1597,37 @@ impl AppState {
         })
         .detach();
     }
+}
+
+fn load_existing_mcp_secrets(
+    qioqio_home: &std::path::Path,
+    workspace_root: Option<&std::path::Path>,
+    scope: CapabilityScope,
+    server_name: &str,
+) -> Option<McpSecretEntry> {
+    let raw = std::fs::read_to_string(
+        qioqio_home.join(qioqio_profiles::capabilities::mcp::MCP_SECRETS_FILE),
+    )
+    .ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let servers = doc.get("servers")?.as_object()?;
+    let clean = server_name.trim();
+    let key = match scope {
+        CapabilityScope::Global => format!("global::{clean}"),
+        CapabilityScope::Project => {
+            let ws_key = workspace_root
+                .map(|ws| {
+                    std::fs::canonicalize(ws)
+                        .unwrap_or_else(|_| ws.to_path_buf())
+                        .display()
+                        .to_string()
+                })
+                .unwrap_or_default();
+            format!("project::{ws_key}::{clean}")
+        }
+    };
+    let entry_val = servers.get(&key).or_else(|| servers.get(clean))?;
+    serde_json::from_value::<McpSecretEntry>(entry_val.clone()).ok()
 }
 
 fn parse_multiline_kv(raw: &str) -> (Vec<String>, BTreeMap<String, String>) {

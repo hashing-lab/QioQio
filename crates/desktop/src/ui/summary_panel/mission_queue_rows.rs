@@ -15,7 +15,10 @@ use crate::domain::{CloudWorkerTaskUiRow, MissionSnapshotSummary, MissionUnitUiR
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+use crate::ui::context_menu::with_input_edit_context_menu;
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, icon_button, inline_label, status_label,
+};
 
 fn format_compact_tokens(tokens: u64) -> String {
     if tokens >= 1_000_000 {
@@ -149,29 +152,24 @@ pub(super) fn render_budget_meter(
         .into_any_element()
 }
 
-fn render_pill_tag(
+fn render_meta_tag(
     id: ElementId,
     icon: Option<LucideIcon>,
     text: String,
     fg: gpui_kit::Hsla,
-    bg: gpui_kit::Hsla,
-    border: Option<gpui_kit::Hsla>,
     palette: &DesktopPalette,
 ) -> AnyElement {
     h_flex()
         .id(id)
         .items_center()
-        .gap_1()
-        .px_1p5()
-        .py(px(1.0))
-        .rounded_sm()
-        .bg(bg)
-        .when_some(border, |el, b| el.border_1().border_color(b))
+        .gap_0p5()
+        .flex_shrink_0()
         .when_some(icon, |el, ic| {
-            el.child(Icon::new(ic).size(palette.icon(10.5)).text_color(fg))
+            el.child(Icon::new(ic).size(palette.icon(10.0)).text_color(fg))
         })
         .child(
             inline_label(text, palette.fonts.micro, palette)
+                .font_family(palette.mono_font_family)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(fg),
         )
@@ -291,7 +289,7 @@ pub(super) fn render_unit_row(
 
     let st_inspect = app_state.clone();
     let uid_inspect = uid.clone();
-    let inspect_tip = tr(locale, "Inspect unit session", "查看单元会话");
+    let inspect_tip = tr(locale, "Inspect unit session", "查看单元对话");
     actions = actions.child(
         icon_button(
             ElementId::Name(format!("mission-unit-inspect-{uid}").into()),
@@ -345,13 +343,11 @@ pub(super) fn render_unit_row(
                                 .text_color(palette.text_primary)
                                 .child(unit.title.clone()),
                         )
-                        .child(render_pill_tag(
+                        .child(render_meta_tag(
                             ElementId::Name(format!("mission-unit-epoch-{uid}").into()),
                             None,
                             format!("E#{}", unit.epoch),
-                            palette.accent,
-                            palette.accent_soft,
-                            None,
+                            palette.text_muted,
                             palette,
                         )),
                 )
@@ -363,20 +359,18 @@ pub(super) fn render_unit_row(
                 .min_w_0()
                 .flex_wrap()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .when_some(
                     unit.resource_lock
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty()),
                     |row, lock| {
-                        row.child(render_pill_tag(
+                        row.child(render_meta_tag(
                             ElementId::Name(format!("mission-unit-lock-{uid}").into()),
                             Some(LucideIcon::Lock),
                             lock.to_owned(),
                             palette.text_secondary,
-                            palette.bg_surface,
-                            Some(palette.border_subtle),
                             palette,
                         ))
                     },
@@ -387,13 +381,11 @@ pub(super) fn render_unit_row(
                         .map(str::trim)
                         .filter(|s| !s.is_empty()),
                     |row, vantage| {
-                        row.child(render_pill_tag(
+                        row.child(render_meta_tag(
                             ElementId::Name(format!("mission-unit-vantage-{uid}").into()),
                             None,
                             vantage.to_owned(),
                             palette.purple,
-                            palette.purple_soft,
-                            None,
                             palette,
                         ))
                     },
@@ -422,7 +414,11 @@ pub(super) fn render_unit_row(
                         .id("mission-steer-input")
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(steer_input).cleanable(false))
+                        .child(with_input_edit_context_menu(
+                            Input::new(steer_input).cleanable(false),
+                            steer_input,
+                            app_state,
+                        ))
                         .test_support(),
                 )
                 .child(
@@ -533,17 +529,21 @@ pub(super) fn render_cloud_tasks_subblock(
                                         .child(format!("{} · {}", task.task_id, task.status)),
                                 )
                                 .when(task.is_untrusted(), |row| {
-                                    row.child(render_pill_tag(
-                                        ElementId::Name(
-                                            format!("mission-cloud-untrusted-{tid}").into(),
-                                        ),
-                                        Some(LucideIcon::TriangleAlert),
-                                        "untrusted".to_owned(),
-                                        palette.warning,
-                                        palette.warning_soft,
-                                        Some(palette.warning.opacity(0.4)),
-                                        palette,
-                                    ))
+                                    row.child(
+                                        h_flex()
+                                            .id(ElementId::Name(
+                                                format!("mission-cloud-untrusted-{tid}").into(),
+                                            ))
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .child(status_label(
+                                                tr(locale, "Untrusted", "未受信任"),
+                                                palette.warning,
+                                                palette.warning,
+                                                palette,
+                                            ))
+                                            .test_support(),
+                                    )
                                 }),
                         )
                         .child(

@@ -6,8 +6,8 @@ use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, div, px,
+    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    Pixels, Point, Styled as _, Window, div, px,
 };
 
 use crate::domain::{DiffFile, DiffLineKind, DiffScope, DiffViewMode};
@@ -17,6 +17,61 @@ use crate::state::{AppState, app_state::ReviewLineAnchor};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
+
+#[allow(clippy::too_many_arguments)]
+fn open_diff_line_context_menu(
+    app_state: &Entity<AppState>,
+    review_note: &Entity<InputState>,
+    line_copy: String,
+    hunk_ctx: String,
+    anchor: Option<ReviewLineAnchor>,
+    locale: Locale,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let menu = ContextMenuBuilder::new("diff-hunk-menu")
+        .item(
+            "diff-copy-line",
+            tr(locale, "Copy line", "复制行"),
+            Some(LucideIcon::Copy),
+            move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(line_copy.clone()));
+            },
+        )
+        .item(
+            "diff-copy-hunk",
+            tr(locale, "Copy hunk", "复制变更块"),
+            Some(LucideIcon::Files),
+            move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(hunk_ctx.clone()));
+            },
+        );
+    let menu = if let Some(anchor) = anchor
+        && anchor.is_current(&app_state.read(cx).store)
+    {
+        let state = app_state.clone();
+        let input = review_note.clone();
+        menu.separator().item(
+            "diff-review-line",
+            tr(locale, "Comment on this line…", "评论此行…"),
+            None,
+            move |window, cx| {
+                if !anchor.is_current(&state.read(cx).store) {
+                    return;
+                }
+                input.update(cx, |i, cx| i.set_value("", window, cx));
+                state.update(cx, |s, cx| {
+                    s.store.review_line = Some(anchor.clone());
+                    cx.notify();
+                });
+            },
+        )
+    } else {
+        menu
+    };
+    open_context_menu(app_state, position, menu, window, cx);
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_diff_file_hunks(
@@ -30,6 +85,7 @@ pub(super) fn render_diff_file_hunks(
     locale: Locale,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
+    let gutter_w = palette.fs(34.0).max(palette.fs(32.0));
     v_flex()
         .w_full()
         .min_w_0()
@@ -141,8 +197,12 @@ pub(super) fn render_diff_file_hunks(
                             let hunk_ctx = hunk_ctx_text.clone();
                             let review_note = review_note.clone();
                             let anchor = thread_id.map(|thread_id| ReviewLineAnchor {
-                                thread_id: thread_id.to_owned(), scope: scope.clone(),
-                                file: file.id.clone(), hunk: hunk.id.clone(), path: file.path.clone(), line: line.clone(),
+                                thread_id: thread_id.to_owned(),
+                                scope: scope.clone(),
+                                file: file.id.clone(),
+                                hunk: hunk.id.clone(),
+                                path: file.path.clone(),
+                                line: line.clone(),
                             });
                             h_flex()
                                 .id(ElementId::Name(
@@ -166,52 +226,22 @@ pub(super) fn render_diff_file_hunks(
                                 .line_height(gpui_kit::relative(1.55))
                                 .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, window, cx| {
                                     cx.stop_propagation();
-                                    let l_txt = line_copy.clone();
-                                    let h_txt = hunk_ctx.clone();
-                                    let menu = ContextMenuBuilder::new("diff-hunk-menu")
-                                        .item(
-                                            "diff-copy-line",
-                                            tr(locale, "Copy line", "复制行"),
-                                            Some(LucideIcon::Copy),
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    l_txt.clone(),
-                                                ));
-                                            },
-                                        )
-                                        .item(
-                                            "diff-copy-hunk",
-                                            tr(locale, "Copy hunk", "复制差异块"),
-                                            Some(LucideIcon::Files),
-                                            move |_, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    h_txt.clone(),
-                                                ));
-                                            },
-                                        );
-                                    let menu = if let Some(anchor) = anchor.clone()
-                                        && anchor.is_current(&st_line_cp.read(cx).store)
-                                    {
-                                        let state = st_line_cp.clone();
-                                        let input = review_note.clone();
-                                        menu.separator().item(
-                                            "diff-review-line", tr(locale, "Comment on this line…", "评论此行…"), None,
-                                            move |window, cx| {
-                                                if !anchor.is_current(&state.read(cx).store) { return; }
-                                                input.update(cx, |i, cx| i.set_value("", window, cx));
-                                                state.update(cx, |s, cx| {
-                                                    s.store.review_line = Some(anchor.clone());
-                                                    cx.notify();
-                                                });
-                                            },
-                                        )
-                                    } else { menu };
-                                    open_context_menu(&st_line_cp, ev.position, menu, window, cx);
+                                    open_diff_line_context_menu(
+                                        &st_line_cp,
+                                        &review_note,
+                                        line_copy.clone(),
+                                        hunk_ctx.clone(),
+                                        anchor.clone(),
+                                        locale,
+                                        ev.position,
+                                        window,
+                                        cx,
+                                    );
                                 })
                                 .test_support()
                                 .child(
                                     div()
-                                        .w(palette.fs(23.0))
+                                        .min_w(gutter_w)
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .text_right()
@@ -224,7 +254,7 @@ pub(super) fn render_diff_file_hunks(
                                 )
                                 .child(
                                     div()
-                                        .w(palette.fs(23.0))
+                                        .min_w(gutter_w)
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .text_right()
@@ -277,6 +307,18 @@ pub(super) fn render_diff_file_hunks(
                                             }
                                             _ => gpui_kit::transparent_black(),
                                         };
+                                        let st_line_cp = app_state.clone();
+                                        let line_copy = line.content.clone();
+                                        let hunk_ctx = hunk_ctx_text.clone();
+                                        let review_note = review_note.clone();
+                                        let anchor = thread_id.map(|thread_id| ReviewLineAnchor {
+                                            thread_id: thread_id.to_owned(),
+                                            scope: scope.clone(),
+                                            file: file.id.clone(),
+                                            hunk: hunk.id.clone(),
+                                            path: file.path.clone(),
+                                            line: line.clone(),
+                                        });
                                         h_flex()
                                             .id(ElementId::Name(
                                                 format!("{view_id}-{side}-{index}").into(),
@@ -296,9 +338,28 @@ pub(super) fn render_diff_file_hunks(
                                             .px_2()
                                             .py(px(1.0))
                                             .gap_1p5()
+                                            .when(visible, |cell| {
+                                                cell.on_mouse_down(
+                                                    gpui_kit::MouseButton::Right,
+                                                    move |ev, window, cx| {
+                                                        cx.stop_propagation();
+                                                        open_diff_line_context_menu(
+                                                            &st_line_cp,
+                                                            &review_note,
+                                                            line_copy.clone(),
+                                                            hunk_ctx.clone(),
+                                                            anchor.clone(),
+                                                            locale,
+                                                            ev.position,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )
+                                            })
                                             .child(
                                                 div()
-                                                    .w(palette.fs(23.0))
+                                                    .min_w(gutter_w)
                                                     .text_right()
                                                     .flex_shrink_0()
                                                     .whitespace_nowrap()

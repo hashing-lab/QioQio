@@ -23,7 +23,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, Hsla, InteractiveElement as _, IntoElement,
@@ -35,7 +35,8 @@ use crate::i18n::{Locale, tr};
 use crate::state::{AppState, BlackboardBackendKind, BlackboardSnapshot, BlackboardSubTab};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
-    ControlSize, ControlTone, SegmentedOption, action_button, icon_button, segmented_control,
+    ControlSize, ControlTone, SegmentedOption, action_button, empty_state, icon_button,
+    segmented_control,
 };
 
 /// Input handles owned by `DesktopShell` and passed into the Blackboard panel.
@@ -224,14 +225,11 @@ pub fn render_blackboard_panel(
                                     action_button(
                                         "bb-new-entry-btn",
                                         tr(locale, "New", "新建"),
-                                        if ui.composer_open {
-                                            ControlTone::Primary
-                                        } else {
-                                            ControlTone::Secondary
-                                        },
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
+                                    .selected(ui.composer_open)
                                     .icon(Icon::new(LucideIcon::Plus))
                                     .on_click(move |_, window, cx| {
                                         let opening = !st_add
@@ -376,6 +374,7 @@ pub fn render_blackboard_panel(
                             expanded_wide,
                             locale,
                             palette,
+                            cx,
                         ),
                         BlackboardSubTab::Ledger => ledger_view::render_ledger_view(
                             app_state,
@@ -545,72 +544,35 @@ fn render_empty_hero(
         .items_center()
         .justify_center()
         .gap_3()
-        .rounded_xl()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
+        .child(empty_state(if m04_enabled {
+            tr(locale, "Blackboard is ready", "共享黑板已就绪")
+        } else {
+            tr(
+                locale,
+                "M04 State Blackboard is off",
+                "当前对话未启用 M04 状态黑板",
+            )
+        }))
         .child(
             div()
-                .w(px(44.0))
-                .h(px(44.0))
-                .rounded_xl()
-                .bg(palette.accent_soft)
-                .border_1()
-                .border_color(palette.accent.opacity(0.24))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    Icon::new(LucideIcon::Database)
-                        .size(palette.icon(20.0))
-                        .text_color(palette.accent),
-                ),
-        )
-        .child(
-            v_flex()
-                .items_center()
-                .gap_1()
                 .max_w(px(300.0))
-                .child(
-                    div()
-                        .text_center()
-                        .text_size(palette.fonts.sm)
-                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                        .text_color(palette.text_primary)
-                        .child(if m04_enabled {
-                            tr(
-                                locale,
-                                "Blackboard is ready",
-                                "共享黑板已就绪",
-                            )
-                        } else {
-                            tr(
-                                locale,
-                                "M04 State Blackboard is off",
-                                "当前会话未启用 M04 状态黑板",
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_center()
-                        .text_size(palette.fonts.xs)
-                        .line_height(gpui_kit::relative(1.5))
-                        .text_color(palette.text_muted)
-                        .child(if m04_enabled {
-                            tr(
-                                locale,
-                                "Verified facts, multi-agent intent locks, evidence ledgers, and coverage matrices written during turns appear here in real time.",
-                                "智能体在协作过程中写入的核心事实、意图租约锁、证据账本与覆盖矩阵将实时呈现在此处。",
-                            )
-                        } else {
-                            tr(
-                                locale,
-                                "Enable M04 in this session to persist shared facts, coordinate subagents with lease locks, and track verified evidence.",
-                                "启用 M04 后，可持久共享跨轮事实、通过租约锁协调多智能体，并追踪证据账本与覆盖矩阵。",
-                            )
-                        }),
-                ),
+                .text_center()
+                .text_size(palette.fonts.xs)
+                .line_height(gpui_kit::relative(1.5))
+                .text_color(palette.text_muted)
+                .child(if m04_enabled {
+                    tr(
+                        locale,
+                        "Verified facts, multi-agent intent locks, evidence ledgers, and coverage matrices written during turns appear here in real time.",
+                        "智能体在协作过程中写入的核心事实、意图租约锁、证据账本与覆盖矩阵将实时呈现在此处。",
+                    )
+                } else {
+                    tr(
+                        locale,
+                        "Enable M04 in this conversation to persist shared facts, coordinate subagents with lease locks, and track verified evidence.",
+                        "启用 M04 后，可持久共享跨轮事实、通过租约锁协调多智能体，并追踪证据账本与覆盖矩阵。",
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -622,7 +584,7 @@ fn render_empty_hero(
                     row.child(
                         action_button(
                             "bb-enable-m04-btn",
-                            tr(locale, "Enable M04 in Session", "为当前会话启用 M04"),
+                            tr(locale, "Enable M04 in conversation", "为当前对话启用 M04"),
                             ControlTone::Primary,
                             ControlSize::Default,
                             palette,
@@ -639,7 +601,7 @@ fn render_empty_hero(
                 .child(
                     action_button(
                         "bb-empty-create-btn",
-                        tr(locale, "Add First Entry", "手动新建记录"),
+                        tr(locale, "Add first entry", "手动新建记录"),
                         if m04_enabled {
                             ControlTone::Primary
                         } else {
@@ -708,7 +670,7 @@ pub(super) fn kind_visual(
 }
 
 pub(super) fn render_subtab_empty_card(
-    icon: LucideIcon,
+    _icon: LucideIcon,
     title: &str,
     body: &str,
     palette: &DesktopPalette,
@@ -718,23 +680,8 @@ pub(super) fn render_subtab_empty_card(
         .py_6()
         .px_4()
         .items_center()
-        .gap_2()
-        .rounded_lg()
-        .bg(palette.bg_surface)
-        .border_1()
-        .border_color(palette.border_subtle)
-        .child(
-            Icon::new(icon)
-                .size(palette.icon(18.0))
-                .text_color(palette.text_muted),
-        )
-        .child(
-            div()
-                .text_size(palette.fonts.xs)
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .text_color(palette.text_primary)
-                .child(title.to_owned()),
-        )
+        .gap_1p5()
+        .child(empty_state(title.to_owned()))
         .child(
             div()
                 .max_w(px(300.0))
@@ -744,5 +691,24 @@ pub(super) fn render_subtab_empty_card(
                 .text_color(palette.text_muted)
                 .child(body.to_owned()),
         )
+        .into_any_element()
+}
+
+pub(super) fn render_truncation_footer(
+    shown: usize,
+    total: usize,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    div()
+        .w_full()
+        .pt_1()
+        .text_size(palette.fonts.micro)
+        .font_family(palette.mono_font_family)
+        .text_color(palette.text_muted)
+        .child(match locale {
+            Locale::EnUs => format!("Showing {shown} of {total}"),
+            Locale::ZhCn => format!("仅显示前 {shown} / 共 {total} 项"),
+        })
         .into_any_element()
 }

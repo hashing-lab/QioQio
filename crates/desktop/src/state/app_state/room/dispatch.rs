@@ -1,6 +1,6 @@
 //! Room message dispatch, non-blocking steer, cancellation, and lazy Room Host spawning.
 
-use super::mentions::{format_context_chip_header, parse_room_mentions, task_label_slug};
+use super::mentions::{format_context_chip_header, task_label_slug};
 use super::RoomDispatchPlan;
 use super::super::*;
 
@@ -97,12 +97,14 @@ impl DesktopStore {
 
     /// Prepares and routes a Room user message without blocking on busy sibling members.
     ///
+    /// - Routes strictly to the recipient(s) explicitly selected in the composer target selector
+    ///   (`RoomConfig::selected_targets`, either one member or `@all`). Inline `@handle` mentions
+    ///   in `raw_text` stay prompt content so users can instruct the active agent to delegate work.
     /// - Single target currently busy (`is_active_work`) with a live Room Host -> non-blocking
     ///   `RoomSteer`.
-    /// - Idle targets (or default target when no `@handle` is mentioned) -> appends `UserMessage`
-    ///   with `target_member_handles`, resets `room_next_isolation` to `Shared`, and sends
-    ///   `RoomSend` immediately if the Room Host is already live, or returns
-    ///   [`RoomDispatchPlan::StartHostAndSend`] for lazy spawning.
+    /// - Idle targets -> appends `UserMessage` with `target_member_handles`, resets
+    ///   `room_next_isolation` to `Shared`, and sends `RoomSend` immediately if the Room Host is
+    ///   already live, or returns [`RoomDispatchPlan::StartHostAndSend`] for lazy spawning.
     pub fn prepare_room_message(
         &mut self,
         thread_id: &str,
@@ -120,20 +122,37 @@ impl DesktopStore {
             );
             return None;
         }
+        if self.rewind_in_flight.contains(thread_id) {
+            self.push_toast(
+                ToastLevel::Info,
+                tr(
+                    self.active_locale(),
+                    "Rewind in progress; please wait a moment",
+                    "正在撤回上下文，请稍候再发送",
+                ),
+                None,
+            );
+            return None;
+        }
         let text = raw_text.trim();
         if text.is_empty() && self.composer_chips.is_empty() {
             return None;
         }
-        let participants: Vec<RoomParticipant> = self
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .and_then(|t| t.room_config.as_ref())
-            .map(|c| c.participants.clone())
-            .unwrap_or_default();
-        if participants.is_empty() {
-            return None;
-        }
+        let (target_ids, target_handles): (Vec<String>, Vec<String>) = {
+            let cfg = self
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| t.room_config.as_ref())?;
+            let selected = cfg.selected_targets();
+            if selected.is_empty() {
+                return None;
+            }
+            selected
+                .into_iter()
+                .map(|m| (m.id.clone(), m.handle.clone()))
+                .unzip()
+        };
 
         self.prompt_history_cursor = None;
         self.prompt_history_draft = None;
@@ -143,18 +162,6 @@ impl DesktopStore {
                 self.prompt_history.remove(0);
             }
         }
-
-        let parsed = parse_room_mentions(text, &participants);
-        let (target_ids, target_handles): (Vec<String>, Vec<String>) =
-            if !parsed.member_ids.is_empty() {
-                (parsed.member_ids, parsed.handles)
-            } else {
-                let default_member = self.default_room_target(thread_id)?;
-                (
-                    vec![default_member.id.clone()],
-                    vec![default_member.handle.clone()],
-                )
-            };
 
         let has_live_host = self.has_live_room_session(thread_id);
         let is_member_busy = |mid: &str| {
@@ -220,10 +227,18 @@ impl DesktopStore {
             .then(|| task_label_slug(text))
             .flatten();
 
+        if isolation == RoomTaskIsolation::Shared
+            && self.remote_ssh_target_for_thread(thread_id).is_none()
+            && let Some(wd) = self.workdir_for_thread(thread_id)
+        {
+            self.maybe_insert_auto_checkpoint(thread_id, &wd, 0);
+        }
+
+        let msg_id = format!("u-{}", &Uuid::new_v4().to_string()[..8]);
         let timeline = self.timelines.entry(thread_id.to_owned()).or_default();
         let previous_len = timeline.len();
         timeline.push(TimelineItem::UserMessage {
-            id: format!("u-{}", &Uuid::new_v4().to_string()[..8]),
+            id: msg_id.clone(),
             text: text.to_owned(),
             chips,
             timestamp: Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -266,7 +281,9 @@ impl DesktopStore {
             self.pending_scroll_to_bottom = true;
             self.timeline_scrolled_up = false;
         }
-        let request_id = format!("room-req-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        // Reuse `msg_id` as `RoomSend.request_id` so `room_feed.jsonl` entries anchor 1:1 to
+        // `TimelineItem::UserMessage::id` without adding schema fields.
+        let request_id = msg_id;
 
         if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room)
             && handle.send_room_message(
@@ -309,6 +326,18 @@ impl DesktopStore {
         member_id: &str,
         raw_text: &str,
     ) -> Option<RoomDispatchPlan> {
+        if self.rewind_in_flight.contains(thread_id) {
+            self.push_toast(
+                ToastLevel::Info,
+                tr(
+                    self.active_locale(),
+                    "Rewind in progress; please wait a moment",
+                    "正在撤回上下文，请稍候再发送",
+                ),
+                None,
+            );
+            return None;
+        }
         let text = raw_text.trim();
         if text.is_empty() {
             return None;
@@ -564,6 +593,7 @@ impl AppState {
                     thread_id: thread_id.clone(),
                     turn_id: room_op_id,
                     prompt: String::new(),
+                    client_msg_id: None,
                     provider: None,
                     model_id: None,
                     effort: None,

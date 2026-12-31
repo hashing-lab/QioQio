@@ -111,19 +111,30 @@ pub fn render_integrations_view_with_inputs(
                                 .gap_4()
                                 .child(
                                     h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .gap_3()
                                         .justify_between()
                                         .items_center()
-                                        .child(flat_section_heading(
-                                            tr(int_locale, "Browser Extension", "浏览器扩展"),
-                                            Some(tr(
-                                                int_locale,
-                                                "MV3 web AI bridge with explicit user pairing and opt-in workspace disclosure.",
-                                                "支持显式用户配对与按需工作区授权的 MV3 网页 AI 桥接扩展。",
-                                            )),
-                                            palette,
-                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(flat_section_heading(
+                                                    tr(int_locale, "Browser Extension", "浏览器扩展"),
+                                                    Some(tr(
+                                                        int_locale,
+                                                        "MV3 web AI bridge with explicit user pairing and opt-in workspace disclosure.",
+                                                        "支持显式用户配对与按需工作区授权的 MV3 网页 AI 桥接扩展。",
+                                                    )),
+                                                    palette,
+                                                )),
+                                        )
                                         .child(
                                             h_flex()
+                                                .flex_shrink_0()
+                                                .flex_wrap()
                                                 .gap_2()
                                                 .when(gw_endpoint_label.is_none(), |row| {
                                                     row.child(
@@ -291,17 +302,77 @@ pub fn render_integrations_view_with_inputs(
                                 ))
                                 .into_any_element()
                             }
-                            IntegrationsTab::Endpoints => v_flex()
+                            IntegrationsTab::Endpoints => {
+                                let ep_gw_offline = store.http_client.gateway_config().is_none();
+                                let st_ep_start = app_state.clone();
+                                let st_ep_refresh = app_state.clone();
+                                let ep_total = endpoints.len();
+                                let ep_overflow = ep_total.saturating_sub(20);
+                                v_flex()
                                 .gap_5()
-                                .child(flat_section_heading(
-                                    tr(int_locale, "Endpoints", "端点"),
-                                    Some(tr(
-                                        int_locale,
-                                        "Manage registered LLM endpoints routed through the local gateway and direct-bypass hostnames. Turning an endpoint off stops gateway interception for its hosts.",
-                                        "管理经由本地网关路由的模型端点与直连绕过域名。关闭端点开关将停止网关代理对应域名；右键条目可复制或删除。",
-                                    )),
-                                    palette,
-                                ))
+                                .child(
+                                    h_flex()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex_wrap()
+                                        .gap_3()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .child(flat_section_heading(
+                                                    tr(int_locale, "Endpoints", "端点"),
+                                                    Some(tr(
+                                                        int_locale,
+                                                        "Manage registered LLM endpoints routed through the local gateway and direct-bypass hostnames. Turning an endpoint off stops gateway interception for its hosts.",
+                                                        "管理经由本地网关路由的模型端点与直连绕过域名。关闭端点开关将停止网关代理对应域名；右键条目可复制或删除。",
+                                                    )),
+                                                    palette,
+                                                )),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .flex_wrap()
+                                                .gap_2()
+                                                .when(ep_gw_offline, |row| {
+                                                    row.child(
+                                                        action_button(
+                                                            "int-ep-start-gw",
+                                                            tr(
+                                                                int_locale,
+                                                                "Start qioqiod",
+                                                                "启动 qioqiod",
+                                                            ),
+                                                            ControlTone::Primary,
+                                                            ControlSize::Default,
+                                                            palette,
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            st_ep_start.update(cx, |s, cx| {
+                                                                s.start_or_connect_qioqiod(cx);
+                                                            });
+                                                        }),
+                                                    )
+                                                })
+                                                .child(
+                                                    action_button(
+                                                        "int-ep-refresh",
+                                                        tr(int_locale, "Refresh", "刷新"),
+                                                        ControlTone::Secondary,
+                                                        ControlSize::Default,
+                                                        palette,
+                                                    )
+                                                    .on_click(move |_, _, cx| {
+                                                        st_ep_refresh.update(cx, |s, cx| {
+                                                            s.refresh_gateway_integrations(cx);
+                                                        });
+                                                    }),
+                                                ),
+                                        ),
+                                )
                                 .child(
                                     v_flex()
                                         .gap_1()
@@ -313,12 +384,10 @@ pub fn render_integrations_view_with_inputs(
                                                 .text_color(palette.text_primary)
                                                 .child(match int_locale {
                                                     Locale::ZhCn => format!(
-                                                        "LLM 端点 ({})",
-                                                        endpoints.len()
+                                                        "LLM 端点 ({ep_total})"
                                                     ),
                                                     Locale::EnUs => format!(
-                                                        "LLM Endpoints ({})",
-                                                        endpoints.len()
+                                                        "LLM Endpoints ({ep_total})"
                                                     ),
                                                 }),
                                         )
@@ -328,11 +397,19 @@ pub fn render_integrations_view_with_inputs(
                                                     .py_3()
                                                     .text_size(palette.fs(12.5))
                                                     .text_color(palette.text_muted)
-                                                    .child(tr(
-                                                        int_locale,
-                                                        "No endpoints loaded from qioqiod.",
-                                                        "尚未从 qioqiod 加载端点。",
-                                                    )),
+                                                    .child(if ep_gw_offline {
+                                                        tr(
+                                                            int_locale,
+                                                            "qioqiod is offline. Start the local service to load LLM endpoints.",
+                                                            "qioqiod 未连接，请先启动本地后台服务再加载 LLM 端点。",
+                                                        )
+                                                    } else {
+                                                        tr(
+                                                            int_locale,
+                                                            "No endpoints loaded from qioqiod.",
+                                                            "尚未从 qioqiod 加载端点。",
+                                                        )
+                                                    }),
                                             )
                                         })
                                         .children(endpoints.into_iter().take(20).map(|ep| {
@@ -354,9 +431,12 @@ pub fn render_integrations_view_with_inputs(
                                                 .border_color(palette.border_subtle)
                                                 .child(
                                                     v_flex()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .gap_0p5()
                                                         .child(
                                                             div()
+                                                                .truncate()
                                                                 .text_size(palette.fs(13.0))
                                                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                                 .text_color(palette.text_primary)
@@ -368,6 +448,7 @@ pub fn render_integrations_view_with_inputs(
                                                         )
                                                         .child(
                                                             div()
+                                                                .truncate()
                                                                 .text_size(palette.fs(12.0))
                                                                 .text_color(palette.text_muted)
                                                                 .child(format!(
@@ -448,7 +529,25 @@ pub fn render_integrations_view_with_inputs(
                                                         cx,
                                                     );
                                                 })
-                                        })),
+                                        }))
+                                        .when(ep_overflow > 0, |list| {
+                                            list.child(
+                                                div()
+                                                    .py_2()
+                                                    .border_t_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .text_size(palette.fonts.micro)
+                                                    .text_color(palette.text_muted)
+                                                    .child(match int_locale {
+                                                        Locale::ZhCn => {
+                                                            format!("另有 {ep_overflow} 个端点未展开")
+                                                        }
+                                                        Locale::EnUs => {
+                                                            format!("+{ep_overflow} more endpoints")
+                                                        }
+                                                    }),
+                                            )
+                                        }),
                                 )
                                 .when_some(bypass, |col, snap| {
                                     let custom_rules: Vec<qioqio_contract::api::BypassRule> = snap
@@ -582,7 +681,8 @@ pub fn render_integrations_view_with_inputs(
                                             }),
                                     )
                                 })
-                                .into_any_element(),
+                                .into_any_element()
+                            }
                         }),
                 )
 }

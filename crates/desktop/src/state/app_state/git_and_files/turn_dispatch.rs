@@ -412,9 +412,288 @@ impl AppState {
                 );
                 cx.notify();
             }
+            Err("room") => {
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    crate::i18n::tr(
+                        locale,
+                        "Retry is not available in multi-agent rooms",
+                        "多 Agent 房间不支持直接重试",
+                    ),
+                    Some(
+                        crate::i18n::tr(
+                            locale,
+                            "Send a follow-up message mentioning the target agent instead.",
+                            "请在输入框中 @ 目标 Agent 发送后续消息。",
+                        )
+                        .to_owned(),
+                    ),
+                );
+                cx.notify();
+            }
             Err(_) => {
                 cx.notify();
             }
+        }
+    }
+
+    /// Regenerates the latest completed assistant turn in standard (non-room) chat by cleanly
+    /// re-running the preceding user prompt without duplicating the user message bubble.
+    pub fn regenerate_latest_turn_and_stream(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+        if let Some(detail) = self.store.workspace_storage_error.clone() {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Error,
+                crate::i18n::tr(
+                    locale,
+                    "Workspace storage unavailable; message not sent",
+                    "工作区存储不可用，消息未发送",
+                ),
+                Some(detail),
+            );
+            cx.notify();
+            return;
+        }
+        if self.store.active_agent_backend == AgentBackend::Native {
+            let active_model_id = self
+                .store
+                .active_thread()
+                .map(|t| t.model_id.clone())
+                .unwrap_or_else(|| self.store.config.default_model_id.clone());
+            if !self.store.has_gateway_pool_model(&active_model_id)
+                && let Some(owner_acp) = self.store.find_cross_acp_model_owner(&active_model_id)
+            {
+                let locale = self.store.active_locale();
+                let agent_name = owner_acp.short_label();
+                self.store.push_toast(
+                    ToastLevel::Warning,
+                    match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("该模型仅支持在 {agent_name} Agent 中使用")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("This model requires the {agent_name} agent")
+                        }
+                    },
+                    Some(match locale {
+                        crate::i18n::Locale::ZhCn => {
+                            format!("请先切换到 {agent_name} Agent，或在模型列表中选择 QioQio 可用的模型。")
+                        }
+                        crate::i18n::Locale::EnUs => {
+                            format!("Switch to the {agent_name} agent first, or select a model available in QioQio.")
+                        }
+                    }),
+                );
+                cx.notify();
+                return;
+            }
+        }
+
+        let Some(thread_id) = self.store.active_thread_id.clone() else {
+            return;
+        };
+        if self.store.is_room_thread(&thread_id) {
+            return;
+        }
+        let compacting_this_thread =
+            self.store.compaction_in_flight.as_deref() == Some(thread_id.as_str());
+        if self
+            .store
+            .active_thread()
+            .is_some_and(|t| t.status.is_active_work())
+            || self.store.is_local_session_busy(&thread_id)
+            || compacting_this_thread
+        {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "A turn is already in progress",
+                    "当前轮次正在执行中，请稍候再试",
+                ),
+                None,
+            );
+            cx.notify();
+            return;
+        }
+
+        let (user_idx, prompt_text, chips) = {
+            let items = self
+                .store
+                .timelines
+                .get(&thread_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let Some(latest_turn_idx) = items
+                .iter()
+                .rposition(|item| matches!(item, TimelineItem::AssistantTurn { .. }))
+            else {
+                return;
+            };
+            let matches_target = matches!(
+                &items[latest_turn_idx],
+                TimelineItem::AssistantTurn {
+                    id,
+                    is_streaming: false,
+                    ..
+                } if id == turn_id
+            );
+            if !matches_target {
+                return;
+            }
+            let found_user = items[..latest_turn_idx]
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(idx, item)| match item {
+                    TimelineItem::UserMessage { text, chips, .. }
+                        if !text.trim().is_empty() || !chips.is_empty() =>
+                    {
+                        Some((idx, text.clone(), chips.clone()))
+                    }
+                    _ => None,
+                });
+            let Some(found) = found_user else {
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Info,
+                    crate::i18n::tr(
+                        locale,
+                        "No previous prompt to regenerate",
+                        "没有可重新生成的上一条提示词",
+                    ),
+                    None,
+                );
+                cx.notify();
+                return;
+            };
+            found
+        };
+
+        let context_header = composer_and_handoff::format_context_chip_header(&chips);
+        let prompt_for_agent = format!("{context_header}{prompt_text}");
+        let backend = self.store.active_agent_backend;
+        let model_id = self.store.effective_turn_model_id(&thread_id, backend);
+        let new_turn_id = format!("turn-{}", &Uuid::new_v4().to_string()[..8]);
+
+        self.store.invalidate_composer_suggestion(&thread_id);
+        let timeline = self.store.timelines.entry(thread_id.clone()).or_default();
+        let previous_items = timeline.clone();
+        timeline.truncate(user_idx + 1);
+        timeline.push(TimelineItem::AssistantTurn {
+            id: new_turn_id.clone(),
+            model_id,
+            agent_backend: Some(backend),
+            participant: None,
+            task_worktree_id: None,
+            thinking: None,
+            work_log: Vec::new(),
+            work_log_collapsed: false,
+            markdown: String::new(),
+            segments: Vec::new(),
+            is_streaming: true,
+            duration_ms: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+        let _ = auto_collapse_aged_thinking(
+            timeline,
+            &self.store.user_toggled_thinking,
+            THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
+        );
+        self.store
+            .active_turn_timings
+            .insert(new_turn_id.clone(), ActiveTurnTiming::start_now());
+        self.store.last_streaming_persist_at.remove(&thread_id);
+
+        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+            let previous_thread = t.clone();
+            t.status = SessionStatus::Streaming;
+            t.resume_pending = false;
+            t.agent_backend = backend;
+            t.updated_at = "now".to_string();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            if let Err(err) = self.store.db.commit_thread_and_timeline(t, timeline) {
+                *t = previous_thread;
+                *timeline = previous_items;
+                self.store.active_turn_timings.remove(&new_turn_id);
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    crate::i18n::tr(
+                        locale,
+                        "Regenerate failed: could not save the turn",
+                        "重新生成失败：无法保存当前轮次",
+                    ),
+                    Some(err.to_string()),
+                );
+                cx.notify();
+                return;
+            }
+        } else {
+            *timeline = previous_items;
+            self.store.active_turn_timings.remove(&new_turn_id);
+            cx.notify();
+            return;
+        }
+
+        self.store.thread_backends.insert(thread_id.clone(), backend);
+        self.store.pending_scroll_to_bottom = true;
+        self.store.timeline_scrolled_up = false;
+        self.store.sim_generation += 1;
+        self.last_submitted_turn = Some((thread_id.clone(), new_turn_id.clone()));
+        cx.notify();
+        self.dispatch_turn_job((thread_id, new_turn_id, prompt_for_agent), cx);
+    }
+
+    /// Rewinds the active thread to a previous user message so it can be edited in the composer.
+    /// When no files changed since the pre-turn checkpoint, rewinds immediately and returns the
+    /// restored prompt + attachments for composer prefill; otherwise leaves `pending_undo_confirm`
+    /// open so the user can decide whether to revert Git files as well.
+    pub fn edit_user_message(
+        &mut self,
+        msg_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<RevertedPrompt> {
+        if let Some(tid) = self.store.active_thread_id.as_deref()
+            && self.store.compaction_in_flight.as_deref() == Some(tid)
+        {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Info,
+                crate::i18n::tr(
+                    locale,
+                    "Waiting for context compaction to finish",
+                    "请等待上下文压缩完成后再编辑",
+                ),
+                None,
+            );
+            cx.notify();
+            return None;
+        }
+        self.store.request_undo_to_user_message(msg_id);
+        let no_file_changes = self
+            .store
+            .pending_undo_confirm
+            .as_ref()
+            .is_some_and(|p| p.changed_files.is_empty());
+        if no_file_changes {
+            let pending = self.store.pending_undo_confirm.take()?;
+            let reverted = self.store.revert_thread_to_user_message(&pending.msg_id);
+            if reverted.is_some()
+                && let Some(items) = self.store.timelines.get(&pending.thread_id)
+            {
+                let _ = self.store.db.replace_thread_timeline(&pending.thread_id, items);
+            }
+            cx.notify();
+            reverted
+        } else {
+            cx.notify();
+            None
         }
     }
 
@@ -951,40 +1230,26 @@ impl AppState {
                         ));
                     }
                     let executor = effective_backend.executor_flag().map(str::to_string);
-                    if !is_remote_turn
-                        && self.store.config.auto_checkpoint
-                        && detect_git_branch(&workdir).is_some()
-                        && let Ok(cp) = git_create_checkpoint(&workdir)
-                        && (cp.files_changed > 0 || cp.added > 0 || cp.removed > 0)
-                    {
-                        let turn_idx = self
-                            .store
-                            .timelines
-                            .get(&thread_id)
-                            .map(|v| {
-                                v.iter()
-                                    .filter(|i| {
-                                        matches!(i, TimelineItem::CheckpointMarker { .. })
-                                            && !i.is_empty_checkpoint()
-                                    })
-                                    .count()
-                                    + 1
-                            })
-                            .unwrap_or(1);
-                        let marker = TimelineItem::CheckpointMarker {
-                            id: format!("cp-{}", Uuid::new_v4()),
-                            turn_index: turn_idx,
-                            git_ref: cp.git_ref,
-                            files_changed: cp.files_changed,
-                            added: cp.added,
-                            removed: cp.removed,
-                            summary: String::new(),
-                        };
-                        if let Some(items) = self.store.timelines.get_mut(&thread_id) {
-                            let insert_pos = items.len().saturating_sub(2);
-                            items.insert(insert_pos, marker);
-                        }
+                    if !is_remote_turn {
+                        self.store
+                            .maybe_insert_auto_checkpoint(&thread_id, &workdir, 2);
                     }
+                    let client_msg_id = self
+                        .store
+                        .timelines
+                        .get(&thread_id)
+                        .and_then(|items| {
+                            let turn_pos = items
+                                .iter()
+                                .rposition(|i| {
+                                    matches!(i, TimelineItem::AssistantTurn { id, .. } if id == &turn_id)
+                                })
+                                .unwrap_or(items.len());
+                            items[..turn_pos].iter().rev().find_map(|i| match i {
+                                TimelineItem::UserMessage { id, .. } => Some(id.clone()),
+                                _ => None,
+                            })
+                        });
                     let adaptive_plugins = self.store.config.adaptive_plugin_routing;
                     let scenario_id = self
                         .store
@@ -1012,6 +1277,7 @@ impl AppState {
                             thread_id,
                             turn_id,
                             prompt,
+                            client_msg_id,
                             provider,
                             model_id,
                             effort,

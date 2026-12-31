@@ -410,29 +410,35 @@ impl DesktopStore {
     }
 
     pub fn save_config(&mut self) {
+        let locale = self.active_locale();
         match self.config.save(&self.config_path) {
             Ok(()) => self.push_toast(
                 ToastLevel::Success,
-                "Saved desktop.toml",
+                tr(locale, "Saved desktop.toml", "已保存 desktop.toml"),
                 Some(self.config_path.display().to_string()),
             ),
             Err(err) => self.push_toast(
                 ToastLevel::Error,
-                "Failed saving TOML config",
+                tr(locale, "Could not save TOML config", "无法保存 TOML 配置"),
                 Some(err.to_string()),
             ),
         }
     }
 
     pub fn reload_config(&mut self) {
+        let locale = self.active_locale();
         match DesktopConfig::load_or_default(&self.config_path) {
             Ok(cfg) => {
                 self.config = cfg;
-                self.push_toast(ToastLevel::Info, "Reloaded desktop.toml", None);
+                self.push_toast(
+                    ToastLevel::Info,
+                    tr(locale, "Reloaded desktop.toml", "已重新加载 desktop.toml"),
+                    None,
+                );
             }
             Err(err) => self.push_toast(
                 ToastLevel::Error,
-                "Failed loading TOML config",
+                tr(locale, "Could not load TOML config", "无法加载 TOML 配置"),
                 Some(err.to_string()),
             ),
         }
@@ -446,10 +452,18 @@ impl DesktopStore {
     pub fn reset_database(&mut self) {
         let _ = self.db.reset_all();
         self.refresh_db_stats();
+        let locale = self.active_locale();
         self.push_toast(
             ToastLevel::Warning,
-            "SQLite tables cleared",
-            Some("Click Seed Demo DB or pick a preset to repopulate".into()),
+            tr(locale, "SQLite tables cleared", "已清空 SQLite 数据表"),
+            Some(
+                tr(
+                    locale,
+                    "Click Seed demo DB or pick a preset to repopulate.",
+                    "点击写入演示数据或选择一个预设即可重新填充。",
+                )
+                .to_owned(),
+            ),
         );
     }
 
@@ -457,9 +471,10 @@ impl DesktopStore {
         let snap = self.current_snapshot();
         let _ = self.db.seed_snapshot(&snap);
         self.refresh_db_stats();
+        let locale = self.active_locale();
         self.push_toast(
             ToastLevel::Success,
-            "Persisted workspace to SQLite (rusqlite)",
+            tr(locale, "Saved workspace to SQLite", "已将工作区数据写入 SQLite"),
             None,
         );
     }
@@ -696,7 +711,7 @@ impl DesktopStore {
             ToastLevel::Info,
             crate::i18n::tr(
                 locale,
-                "Loaded Asset Space Dev Showcase",
+                "Loaded Asset Space dev showcase",
                 "已载入资产空间演示样例（隔离临时目录）",
             ),
             Some(sandbox_root.display().to_string()),

@@ -405,7 +405,7 @@ pub(super) fn render_topology_canvas(
                                 .min_w_0()
                                 .items_center()
                                 .gap_1()
-                                .overflow_hidden()
+                                .flex_wrap()
                                 .child(
                                     action_button(
                                         "assets-graph-state-all",
@@ -414,14 +414,11 @@ pub(super) fn render_topology_canvas(
                                             tr(locale, "All", "全部"),
                                             graph.edges.len()
                                         ),
-                                        if state_filter.is_none() {
-                                            ControlTone::Primary
-                                        } else {
-                                            ControlTone::Ghost
-                                        },
+                                        ControlTone::Ghost,
                                         ControlSize::Compact,
                                         palette,
                                     )
+                                    .selected(state_filter.is_none())
                                     .on_click(move |_, _, cx| {
                                         st_state_all.update(cx, |s, cx| {
                                             s.store.set_assets_graph_state_filter(None);
@@ -440,14 +437,11 @@ pub(super) fn render_topology_canvas(
                                     action_button(
                                         btn_id,
                                         label,
-                                        if active {
-                                            ControlTone::Primary
-                                        } else {
-                                            ControlTone::Ghost
-                                        },
+                                        ControlTone::Ghost,
                                         ControlSize::Compact,
                                         palette,
                                     )
+                                    .selected(active)
                                     .on_click(move |_, _, cx| {
                                         st_c.update(cx, |s, cx| {
                                             let next = if s.store.assets.graph_state_filter

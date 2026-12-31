@@ -3,12 +3,59 @@
 use super::super::*;
 
 impl DesktopStore {
+    /// SSOT helper that records a non-destructive pre-turn Git checkpoint marker when
+    /// `auto_checkpoint` is enabled and `workdir` has tracked modifications.
+    pub(crate) fn maybe_insert_auto_checkpoint(
+        &mut self,
+        thread_id: &str,
+        workdir: &std::path::Path,
+        insert_before_tail_count: usize,
+    ) {
+        if !self.config.auto_checkpoint || detect_git_branch(workdir).is_none() {
+            return;
+        }
+        let Ok(cp) = git_create_checkpoint(workdir) else {
+            return;
+        };
+        if cp.files_changed == 0 && cp.added == 0 && cp.removed == 0 {
+            return;
+        }
+        let turn_idx = self
+            .timelines
+            .get(thread_id)
+            .map(|v| {
+                v.iter()
+                    .filter(|i| {
+                        matches!(i, TimelineItem::CheckpointMarker { .. })
+                            && !i.is_empty_checkpoint()
+                    })
+                    .count()
+                    + 1
+            })
+            .unwrap_or(1);
+        let marker = TimelineItem::CheckpointMarker {
+            id: format!("cp-{}", Uuid::new_v4()),
+            turn_index: turn_idx,
+            git_ref: cp.git_ref,
+            files_changed: cp.files_changed,
+            added: cp.added,
+            removed: cp.removed,
+            summary: String::new(),
+        };
+        let items = self.timelines.entry(thread_id.to_owned()).or_default();
+        let insert_pos = items.len().saturating_sub(insert_before_tail_count);
+        items.insert(insert_pos, marker);
+    }
+
     /// Opens the "Confirm Undo" secondary confirmation dialog targeting user message `msg_id`,
     /// inspecting the nearest pre-turn checkpoint and any changed files since that point.
     pub fn request_undo_to_user_message(&mut self, msg_id: &str) {
         let Some(tid) = self.active_thread_id.clone() else {
             return;
         };
+        if self.rewind_in_flight.contains(&tid) {
+            return;
+        }
         let Some(items) = self.timelines.get(&tid) else {
             return;
         };
@@ -68,6 +115,29 @@ impl DesktopStore {
             Vec::new()
         };
 
+        let has_worktrees_in_range = items[idx..].iter().any(|item| {
+            matches!(
+                item,
+                TimelineItem::AssistantTurn {
+                    task_worktree_id: Some(_),
+                    ..
+                }
+            )
+        });
+        let has_acp_context = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .is_some_and(|t| {
+                if let Some(cfg) = t.room_config.as_ref() {
+                    cfg.participants
+                        .iter()
+                        .any(|p| p.backend != AgentBackend::Native)
+                } else {
+                    t.agent_backend != AgentBackend::Native
+                }
+            });
+
         self.pending_undo_confirm = Some(PendingUndoConfirm {
             thread_id: tid,
             msg_id: msg_id.to_owned(),
@@ -77,6 +147,8 @@ impl DesktopStore {
             checkpoint_git_ref,
             changed_files,
             revert_files: false,
+            has_acp_context,
+            has_worktrees_in_range,
         });
     }
 
@@ -84,51 +156,151 @@ impl DesktopStore {
         self.pending_undo_confirm = None;
     }
 
-    /// Reverts the active thread to just before the user message `msg_id`, returning its original
-    /// prompt text and attachments (`composer_chips`) so the composer can repopulate both.
-    pub fn revert_thread_to_user_message(&mut self, msg_id: &str) -> Option<RevertedPrompt> {
-        let tid = self.active_thread_id.clone()?;
-        let (original_text, original_chips, idx) = {
-            let items = self.timelines.get(&tid)?;
+    /// Inspects a target user message prior to true backend rollback, returning
+    /// `(user_ordinal, prompt_text, is_room)`.
+    pub(crate) fn undo_target_metadata(&self, tid: &str, msg_id: &str) -> Option<(usize, String, bool)> {
+        let items = self.timelines.get(tid)?;
+        let idx = items.iter().position(|item| {
+            matches!(item, TimelineItem::UserMessage { id, .. } if id == msg_id)
+        })?;
+        let prompt_text = match &items[idx] {
+            TimelineItem::UserMessage { text, .. } => text.clone(),
+            _ => return None,
+        };
+        let user_ordinal = items[..idx]
+            .iter()
+            .filter(|item| matches!(item, TimelineItem::UserMessage { .. }))
+            .count();
+        let is_room = self.is_room_thread(tid);
+        Some((user_ordinal, prompt_text, is_room))
+    }
+
+    /// Atomically commits a verified UI + SQLite timeline rewind to just before `msg_id`
+    /// (persisting via `commit_thread_and_timeline`, restoring composer chips, prompt text,
+    /// room target selection, and clearing stale runtime / approval views).
+    pub(crate) fn commit_reverted_thread_projection(
+        &mut self,
+        tid: &str,
+        msg_id: &str,
+        reset_context_usage_to_zero: bool,
+    ) -> Option<RevertedPrompt> {
+        let (original_text, original_chips, target_handles, idx) = {
+            let items = self.timelines.get(tid)?;
             let idx = items.iter().position(|item| {
                 matches!(item, TimelineItem::UserMessage { id, .. } if id == msg_id)
             })?;
             match &items[idx] {
-                TimelineItem::UserMessage { text, chips, .. } => {
-                    (text.clone(), chips.clone(), idx)
-                }
+                TimelineItem::UserMessage {
+                    text,
+                    chips,
+                    target_member_handles,
+                    ..
+                } => (
+                    text.clone(),
+                    chips.clone(),
+                    target_member_handles.clone(),
+                    idx,
+                ),
                 _ => return None,
             }
         };
 
+        let prev_timeline = self.timelines.get(tid).cloned().unwrap_or_default();
+        let truncated_timeline = prev_timeline[..idx].to_vec();
+
+        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+            let prev_thread = t.clone();
+            t.status = SessionStatus::Idle;
+            t.updated_at = local_hhmm_now();
+            t.last_activity_ms = Utc::now().timestamp_millis();
+            if reset_context_usage_to_zero {
+                t.context_used_tokens = 0;
+                t.last_input_tokens = None;
+                t.last_turn_input_tokens = None;
+            }
+            if !target_handles.is_empty()
+                && let Some(cfg) = t.room_config.as_mut()
+            {
+                let matched_ids: Vec<String> = cfg
+                    .participants
+                    .iter()
+                    .filter(|p| {
+                        target_handles.iter().any(|h| {
+                            p.handle
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case(h.trim_start_matches('@'))
+                        })
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                if matched_ids.len() > 1 && matched_ids.len() == cfg.participants.len() {
+                    cfg.default_target_member_id = Some(crate::domain::ROOM_TARGET_ALL.to_owned());
+                } else if let Some(first_id) = matched_ids.into_iter().next() {
+                    cfg.default_target_member_id = Some(first_id);
+                }
+            }
+            if let Err(err) = self.db.commit_thread_and_timeline(t, &truncated_timeline) {
+                *t = prev_thread;
+                self.push_toast(
+                    ToastLevel::Error,
+                    crate::i18n::tr(
+                        self.active_locale(),
+                        "Could not persist rewound conversation",
+                        "无法保存撤回后的对话记录",
+                    ),
+                    Some(err.to_string()),
+                );
+                return None;
+            }
+        }
+
+        self.timelines.insert(tid.to_owned(), truncated_timeline);
+        self.invalidate_composer_suggestion(tid);
+        self.local_approvals
+            .retain(|_, (thread_id, _)| thread_id != tid);
+        for ((rt_tid, _), view) in &mut self.room_member_runtime {
+            if rt_tid == tid {
+                view.state = RoomMemberState::Idle;
+                view.active_tool = None;
+                view.active_turn_id = None;
+            }
+        }
+        if reset_context_usage_to_zero {
+            self.local_session_status.remove(tid);
+            self.thread_context_breakdown.remove(tid);
+        }
+        if self.active_thread_id.as_deref() == Some(tid) {
+            self.composer_chips = original_chips.clone();
+            self.pending_restored_composer_prompt = Some(original_text.clone());
+            self.prompt_history_cursor = None;
+            self.prompt_history_draft = None;
+        }
+        Some(RevertedPrompt {
+            text: original_text,
+            chips: original_chips,
+        })
+    }
+
+    /// Reverts the active thread to just before the user message `msg_id`, returning its original
+    /// prompt text and attachments (`composer_chips`) so the composer can repopulate both.
+    pub fn revert_thread_to_user_message(&mut self, msg_id: &str) -> Option<RevertedPrompt> {
+        let tid = self.active_thread_id.clone()?;
+        let is_room = self.is_room_thread(&tid);
         if self.active_thread().is_some_and(|t| t.status.is_active_work()) {
             self.sim_generation += 1;
-            if let Some(handle) = self.local_sessions.get(&tid) {
+            if !is_room
+                && let Some(handle) = self.local_sessions.get(&tid)
+            {
                 handle.cancel();
             }
             if let Some(bridge) = &self.active_harness_bridge {
                 let _ = bridge.cancel_current_turn(None);
             }
         }
-
-        if let Some(items) = self.timelines.get_mut(&tid) {
-            items.truncate(idx);
-        }
-        self.invalidate_composer_suggestion(&tid);
-        self.composer_chips = original_chips.clone();
-        self.prompt_history_cursor = None;
-        self.prompt_history_draft = None;
-
-        if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
-            t.status = SessionStatus::Idle;
-            t.updated_at = local_hhmm_now();
-            t.last_activity_ms = Utc::now().timestamp_millis();
-            let _ = self.db.upsert_thread(t);
-        }
-        Some(RevertedPrompt {
-            text: original_text,
-            chips: original_chips,
-        })
+        let reset_zero = self
+            .undo_target_metadata(&tid, msg_id)
+            .is_some_and(|(ord, _, _)| ord == 0);
+        self.commit_reverted_thread_projection(&tid, msg_id, reset_zero)
     }
 
     pub fn dismiss_error_banner(&mut self, banner_id: &str) {

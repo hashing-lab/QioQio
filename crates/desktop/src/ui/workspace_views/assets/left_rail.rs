@@ -495,18 +495,15 @@ pub(super) fn render_assets_left_rail(
                                 } else {
                                     tr(locale, "Off", "开启")
                                 },
-                                if m16.enabled {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(m16.enabled)
                             .tooltip(tr(
                                 locale,
                                 "Toggle M16 Asset Space tools for the Agent (applies on next turn)",
-                                "一键开/关 Agent 侧 M16 资产空间工具（下一轮对话生效）",
+                                "开/关 Agent 侧 M16 资产空间工具（下一轮对话生效）",
                             ))
                             .on_click(move |_, _, cx| {
                                 st_m16_toggle.update(cx, |s, cx| {
@@ -545,8 +542,8 @@ pub(super) fn render_assets_left_rail(
                         } else {
                             tr(
                                 locale,
-                                "Off by default to keep prompt cache lean.",
-                                "默认关闭以节省上下文；开启后 Agent 可读写资产。",
+                                "Off by default to keep context lean; enable to let Agent access assets.",
+                                "默认关闭以节省上下文；开启后 Agent 可访问资产。",
                             )
                             .to_owned()
                         }),

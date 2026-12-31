@@ -147,18 +147,28 @@ pub fn render_skill_add_modal(
         CapabilityScope::Global => 0,
         CapabilityScope::Project => 1,
     };
-    let scope_control = segmented_control(
+    let no_wd_tip: Option<gpui_kit::SharedString> = (!has_workdir).then(|| {
+        tr(
+            locale,
+            "Open a local project workspace to install to Project scope",
+            "请先打开本地项目工作区再安装到当前项目",
+        )
+        .into()
+    });
+    let scope_control = segmented_control_with_disabled(
         "skill-add-scope",
         vec![
-            SegmentedOption {
+            DisabledSegmentedOption {
                 id: "skill-add-scope-global".into(),
                 label: tr(locale, "Global", "全局").into(),
-                icon: None,
+                disabled: false,
+                tooltip: None,
             },
-            SegmentedOption {
+            DisabledSegmentedOption {
                 id: "skill-add-scope-project".into(),
                 label: tr(locale, "Project", "当前项目").into(),
-                icon: None,
+                disabled: !has_workdir,
+                tooltip: no_wd_tip,
             },
         ],
         scope_idx,
@@ -274,7 +284,7 @@ pub fn render_skill_add_modal(
                                 .text_size(palette.fonts.body)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child(tr(locale, "Add / Import Skill", "添加 / 导入 Skill")),
+                                .child(tr(locale, "Add Skill", "添加 Skill")),
                         )
                         .child(
                             icon_button(
@@ -560,7 +570,7 @@ pub fn render_skill_add_modal(
                                                 tr(
                                                     locale,
                                                     "Select a .zip skill archive containing SKILL.md.",
-                                                    "选择一个包含 SKILL.md 的 .zip 技能压缩包。",
+                                                    "选择一个包含 SKILL.md 的 .zip Skill 压缩包。",
                                                 )
                                                 .to_owned()
                                             } else {
@@ -759,7 +769,7 @@ pub fn render_skill_add_modal(
                                                     ),
                                             ),
                                     )
-                                    .children(draft.candidates.iter().map(|cand| {
+                                    .children(draft.candidates.iter().enumerate().map(|(idx, cand)| {
                                         let checked =
                                             draft.selected_rel_paths.contains(&cand.rel_path);
                                         let rel = cand.rel_path.clone();
@@ -773,7 +783,11 @@ pub fn render_skill_add_modal(
                                             .border_color(palette.border_subtle)
                                             .child(
                                                 Checkbox::new(ElementId::Name(
-                                                    format!("skill-cand-chk-{}", cand.slug).into(),
+                                                    format!(
+                                                        "skill-cand-chk-{idx}-{}",
+                                                        cand.rel_path
+                                                    )
+                                                    .into(),
                                                 ))
                                                 .checked(checked)
                                                 .on_click(move |val, _, cx| {

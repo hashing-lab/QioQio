@@ -145,6 +145,8 @@ pub(super) fn render_relation_graph_canvas(
 
     let pan = fc.graph_pan;
     let zoom = fc.graph_zoom.clamp(0.45, 1.85);
+    let compact_nodes = zoom < 0.72;
+    let tight_nodes = !compact_nodes && zoom < 0.90;
     let selected_id = fc.selected_fact_id.clone();
     let focus_anchor = fc
         .graph_hovered_node
@@ -219,14 +221,33 @@ pub(super) fn render_relation_graph_canvas(
 
     let paint_clusters: Vec<PaintClusterSpec> = clusters.iter().map(|(_, c)| c.clone()).collect();
 
+    let (world_min, world_max) = if positions.is_empty() {
+        ((0.0_f32, 0.0_f32), (NODE_W, NODE_H))
+    } else {
+        let mut min_x = f32::MAX;
+        let mut min_y = f32::MAX;
+        let mut max_x = f32::MIN;
+        let mut max_y = f32::MIN;
+        for &(x, y) in positions.values() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + NODE_W);
+            max_y = max_y.max(y + NODE_H);
+        }
+        ((min_x, min_y), (max_x, max_y))
+    };
+
     let st_all_rel = app_state.clone();
     let st_zoom_out = app_state.clone();
     let st_zoom_in = app_state.clone();
+    let st_fit = app_state.clone();
     let st_reset_layout = app_state.clone();
     let st_bg_down = app_state.clone();
     let st_move = app_state.clone();
     let st_up = app_state.clone();
+    let st_up_out = app_state.clone();
     let st_wheel = app_state.clone();
+    let st_prepaint = app_state.clone();
 
     v_flex()
         .id("fc-graph-root")
@@ -254,17 +275,14 @@ pub(super) fn render_relation_graph_canvas(
                                 "fc-graph-rel-all",
                                 format!(
                                     "{} ({})",
-                                    tr(locale, "All Edges", "全部关系"),
+                                    tr(locale, "All edges", "全部关系"),
                                     all_edges.len()
                                 ),
-                                if rel_filter.is_none() {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Ghost
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(rel_filter.is_none())
                             .on_click(move |_, _, cx| {
                                 st_all_rel.update(cx, |s, cx| {
                                     s.store.fact_cloud.graph_relation_filter = None;
@@ -279,14 +297,11 @@ pub(super) fn render_relation_graph_canvas(
                             action_button(
                                 ElementId::Name(format!("fc-graph-rel-{rk}").into()),
                                 rk,
-                                if is_sel {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Ghost
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(is_sel)
                             .on_click(move |_, _, cx| {
                                 let next = rk_click.clone();
                                 st_r.update(cx, |s, cx| {
@@ -353,8 +368,23 @@ pub(super) fn render_relation_graph_canvas(
                         )
                         .child(
                             action_button(
+                                "fc-graph-fit",
+                                tr(locale, "Fit to view", "适配视图"),
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                st_fit.update(cx, |s, cx| {
+                                    s.store.fact_cloud.fit_graph_to_bounds(world_min, world_max);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(
+                            action_button(
                                 "fc-graph-reset",
-                                tr(locale, "Reset Layout", "重置布局"),
+                                tr(locale, "Reset layout", "重置布局"),
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
@@ -416,7 +446,15 @@ pub(super) fn render_relation_graph_canvas(
                 })
                 .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
                     let pos = (f32::from(ev.position.x), f32::from(ev.position.y));
+                    let left_held = ev.pressed_button == Some(MouseButton::Left);
                     st_move.update(cx, |s, cx| {
+                        if !left_held {
+                            if !matches!(s.store.fact_cloud.graph_drag, GraphDragState::Idle) {
+                                s.store.fact_cloud.graph_drag = GraphDragState::Idle;
+                                cx.notify();
+                            }
+                            return;
+                        }
                         let zoom_now = s.store.fact_cloud.graph_zoom.clamp(0.45, 1.85);
                         match &mut s.store.fact_cloud.graph_drag {
                             GraphDragState::Idle => {}
@@ -463,22 +501,58 @@ pub(super) fn render_relation_graph_canvas(
                         cx.notify();
                     });
                 })
+                .on_mouse_up_out(MouseButton::Left, move |_: &MouseUpEvent, _, cx| {
+                    st_up_out.update(cx, |s, cx| {
+                        if !matches!(s.store.fact_cloud.graph_drag, GraphDragState::Idle) {
+                            s.store.fact_cloud.graph_drag = GraphDragState::Idle;
+                            cx.notify();
+                        }
+                    });
+                })
                 .on_scroll(move |ev: &ScrollEvent, _, cx| {
                     let dy = f32::from(ev.delta.pixel_delta(px(24.0)).y);
                     if dy.abs() < 0.1 {
                         return;
                     }
                     let factor = if dy > 0.0 { 1.08 } else { 0.92 };
+                    let mouse_x = f32::from(ev.position.x);
+                    let mouse_y = f32::from(ev.position.y);
                     st_wheel.update(cx, |s, cx| {
-                        s.store.fact_cloud.graph_zoom =
-                            (s.store.fact_cloud.graph_zoom * factor).clamp(0.45, 1.85);
+                        let (ox, oy, bw, bh) = s.store.fact_cloud.graph_viewport_bounds;
+                        let anchor = if bw > 40.0 && bh > 40.0 {
+                            (mouse_x - ox, mouse_y - oy)
+                        } else {
+                            (bw * 0.5, bh * 0.5)
+                        };
+                        s.store.fact_cloud.zoom_graph_at(factor, anchor);
                         cx.notify();
                     });
                 })
                 // Layer 0: GPU Vector Canvas (dot grid + AND clusters + cubic Bezier arrows)
                 .child(
                     canvas(
-                        |_, _, _| (),
+                        move |bounds: Bounds<Pixels>, window, cx| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            if bw > 40.0 && bh > 40.0 {
+                                let prev = st_prepaint.read(cx).store.fact_cloud.graph_viewport_bounds;
+                                if (prev.0 - ox).abs() > 2.0
+                                    || (prev.1 - oy).abs() > 2.0
+                                    || (prev.2 - bw).abs() > 2.0
+                                    || (prev.3 - bh).abs() > 2.0
+                                {
+                                    let st_defer = st_prepaint.clone();
+                                    window.defer(cx, move |_, cx| {
+                                        st_defer.update(cx, |s, _| {
+                                            s.store.fact_cloud.graph_viewport_bounds =
+                                                (ox, oy, bw, bh);
+                                        });
+                                    });
+                                }
+                            }
+                        },
                         move |bounds: Bounds<Pixels>, (), window, _| {
                             let ox = f32::from(bounds.origin.x);
                             let oy = f32::from(bounds.origin.y);
@@ -545,7 +619,16 @@ pub(super) fn render_relation_graph_canvas(
                                 let sy0 = oy + p0.1;
                                 let sx1 = ox + p1.0;
                                 let sy1 = oy + p1.1;
-                                let ctrl_dx = ((sx1 - sx0).abs() * 0.45).max(36.0 * zoom);
+                                let dx = sx1 - sx0;
+                                let (c1x, c1y, c2x, c2y) = if dx >= -8.0 {
+                                    let ctrl_dx = (dx.abs() * 0.45).max(36.0 * zoom);
+                                    (sx0 + ctrl_dx, sy0, sx1 - ctrl_dx, sy1)
+                                } else {
+                                    // Back-edge / cycle: arch cleanly above both nodes so arrowhead tangent tracks curve.
+                                    let arch = (58.0 * zoom).max((sy1 - sy0).abs() * 0.35);
+                                    let ctrl_dx = (dx.abs() * 0.35).max(48.0 * zoom);
+                                    (sx0 + ctrl_dx, sy0 - arch, sx1 - ctrl_dx, sy1 - arch)
+                                };
 
                                 let color = if e.highlighted {
                                     pal.accent
@@ -564,19 +647,40 @@ pub(super) fn render_relation_graph_canvas(
                                 pb.move_to(point(px(sx0), px(sy0)));
                                 pb.cubic_bezier_to(
                                     point(px(sx1), px(sy1)),
-                                    point(px(sx0 + ctrl_dx), px(sy0)),
-                                    point(px(sx1 - ctrl_dx), px(sy1)),
+                                    point(px(c1x), px(c1y)),
+                                    point(px(c2x), px(c2y)),
                                 );
                                 if let Ok(path) = pb.build() {
                                     window.paint_path(path, color);
                                 }
 
-                                // Arrowhead pointing into target node's left edge
+                                // Tangent-aligned arrowhead pointing along `p1 - c2`.
+                                let mut tx = sx1 - c2x;
+                                let mut ty = sy1 - c2y;
+                                let tlen = tx.hypot(ty);
+                                if tlen > 0.001 {
+                                    tx /= tlen;
+                                    ty /= tlen;
+                                } else {
+                                    tx = 1.0;
+                                    ty = 0.0;
+                                }
+                                let nx = -ty;
+                                let ny = tx;
                                 let ah = 6.5 * zoom.clamp(0.7, 1.3);
+                                let back_x = sx1 - tx * ah * 1.45;
+                                let back_y = sy1 - ty * ah * 1.45;
+                                let wing = ah * 0.72;
                                 let mut arrow = PathBuilder::fill();
                                 arrow.move_to(point(px(sx1), px(sy1)));
-                                arrow.line_to(point(px(sx1 - ah * 1.4), px(sy1 - ah * 0.75)));
-                                arrow.line_to(point(px(sx1 - ah * 1.4), px(sy1 + ah * 0.75)));
+                                arrow.line_to(point(
+                                    px(back_x + nx * wing),
+                                    px(back_y + ny * wing),
+                                ));
+                                arrow.line_to(point(
+                                    px(back_x - nx * wing),
+                                    px(back_y - ny * wing),
+                                ));
                                 arrow.line_to(point(px(sx1), px(sy1)));
                                 if let Ok(path) = arrow.build() {
                                     window.paint_path(path, color);
@@ -601,38 +705,43 @@ pub(super) fn render_relation_graph_canvas(
                         .font_family(pal.mono_font_family)
                         .text_size(pal.fonts.micro)
                         .text_color(pal.warning)
-                        .child(format!("AND-group: {gk}"))
+                        .child(match locale {
+                            Locale::EnUs => format!("AND group: {gk}"),
+                            Locale::ZhCn => format!("与条件组：{gk}"),
+                        })
                 }))
-                // Layer 1b: Edge midpoint labels
-                .children(visible_edges.iter().filter_map(|e| {
-                    let a = *positions.get(&e.from_id)?;
-                    let b = *positions.get(&e.to_id)?;
-                    let mid = world_to_screen(
-                        ((a.0 + NODE_W + b.0) * 0.5, (a.1 + b.1 + NODE_H) * 0.5),
-                        pan,
-                        zoom,
-                    );
-                    let lbl = match e.group_key.as_deref().filter(|g| !g.is_empty()) {
-                        Some(g) => format!("{} [AND:{g}]", e.relation_kind.as_str()),
-                        None => e.relation_kind.as_str().to_owned(),
-                    };
-                    Some(
-                        div()
-                            .absolute()
-                            .left(px(mid.0 - 44.0))
-                            .top(px(mid.1 - 16.0))
-                            .px_1p5()
-                            .py(px(1.0))
-                            .rounded_sm()
-                            .bg(pal.bg_surface.opacity(0.92))
-                            .border_1()
-                            .border_color(pal.border_subtle)
-                            .font_family(pal.mono_font_family)
-                            .text_size(pal.fonts.micro)
-                            .text_color(pal.text_muted)
-                            .child(lbl),
-                    )
-                }))
+                // Layer 1b: Edge midpoint labels (hidden when zoomed far out to prevent overlap)
+                .when(!compact_nodes, |vp| {
+                    vp.children(visible_edges.iter().filter_map(|e| {
+                        let a = *positions.get(&e.from_id)?;
+                        let b = *positions.get(&e.to_id)?;
+                        let mid = world_to_screen(
+                            ((a.0 + NODE_W + b.0) * 0.5, (a.1 + b.1 + NODE_H) * 0.5),
+                            pan,
+                            zoom,
+                        );
+                        let lbl = match e.group_key.as_deref().filter(|g| !g.is_empty()) {
+                            Some(g) => format!("{} [AND:{g}]", e.relation_kind.as_str()),
+                            None => e.relation_kind.as_str().to_owned(),
+                        };
+                        Some(
+                            div()
+                                .absolute()
+                                .left(px(mid.0 - 44.0))
+                                .top(px(mid.1 - 16.0))
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_sm()
+                                .bg(pal.bg_surface.opacity(0.92))
+                                .border_1()
+                                .border_color(pal.border_subtle)
+                                .font_family(pal.mono_font_family)
+                                .text_size(pal.fonts.micro)
+                                .text_color(pal.text_muted)
+                                .child(lbl),
+                        )
+                    }))
+                })
                 // Layer 1c: Interactive draggable native GPUI node cards
                 .children(node_ids.into_iter().filter_map(|nid| {
                     let world = *positions.get(&nid)?;
@@ -660,10 +769,12 @@ pub(super) fn render_relation_graph_canvas(
                             .top(px(scr.1))
                             .w(px(NODE_W * zoom))
                             .h(px(NODE_H * zoom))
-                            .px_2p5()
-                            .py_2()
-                            .justify_center()
-                            .gap_0p5()
+                            .overflow_hidden()
+                            .when(compact_nodes, |c| c.px_1p5().py_1().justify_center())
+                            .when(tight_nodes, |c| c.px_2().py_1().justify_center().gap_0p5())
+                            .when(!compact_nodes && !tight_nodes, |c| {
+                                c.px_2p5().py_2().justify_center().gap_0p5()
+                            })
                             .cursor_grab()
                             .rounded_lg()
                             .bg(if is_sel {
@@ -716,20 +827,30 @@ pub(super) fn render_relation_graph_canvas(
                             })
                             .child(
                                 div()
-                                    .text_size(pal.fonts.xs)
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(if compact_nodes {
+                                        pal.fonts.micro
+                                    } else {
+                                        pal.fonts.xs
+                                    })
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .text_color(pal.text_primary)
                                     .truncate()
                                     .child(title),
                             )
-                            .child(
-                                div()
-                                    .font_family(pal.mono_font_family)
-                                    .text_size(pal.fonts.micro)
-                                    .text_color(pal.text_muted)
-                                    .truncate()
-                                    .child(subtitle),
-                            )
+                            .when(!compact_nodes, |card| {
+                                card.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .font_family(pal.mono_font_family)
+                                        .text_size(pal.fonts.micro)
+                                        .text_color(pal.text_muted)
+                                        .truncate()
+                                        .child(subtitle),
+                                )
+                            })
                             .test_support(),
                     )
                 }))

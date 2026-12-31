@@ -656,12 +656,15 @@ impl AppState {
         .detach();
     }
 
-    /// Connects (or reconnects) the outbound public remote channel. Passing an empty URL
-    /// restores the built-in default public server (`DEFAULT_PUBLIC_REMOTE_URL`).
+    /// Connects (or reconnects) the outbound public remote channel when Remote Access is live.
+    /// When Remote Access is OFF, only persists the configured relay URL without auto-starting.
+    /// Passing an empty URL (or the default hosted URL) restores the built-in default public server.
     pub fn connect_desktop_relay(&mut self, raw_relay_url: String, cx: &mut Context<Self>) {
         let locale = self.store.active_locale();
         let trimmed = raw_relay_url.trim().to_owned();
-        let target_url = if trimmed.is_empty() {
+        let target_url = if trimmed.is_empty()
+            || trimmed == crate::infra::config::DEFAULT_PUBLIC_REMOTE_URL
+        {
             self.store.config.remote_hub.relay_url = None;
             crate::infra::config::DEFAULT_PUBLIC_REMOTE_URL.to_owned()
         } else {
@@ -670,8 +673,7 @@ impl AppState {
         };
         let Some(hub) = self.store.desktop_remote_hub.as_mut() else {
             let _ = self.store.config.save(&self.store.config_path);
-            let addr = self.configured_remote_hub_bind_addr();
-            self.start_desktop_remote_hub(addr, cx);
+            cx.notify();
             return;
         };
         if let Some(prev) = hub.relay_handle.take() {

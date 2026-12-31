@@ -1,24 +1,50 @@
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::dialog::DialogEntrance;
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, empty_state, icon_button};
 
 pub fn render_git_modal(
     app_state: &Entity<AppState>,
     commit_input: &Entity<InputState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
-    cx: &App,
+    window: &mut Window,
+    cx: &mut App,
 ) -> impl IntoElement {
+    let st_enter = app_state.clone();
+    let _enter_sub = window.use_keyed_state("git-modal-commit-enter-sub", cx, move |window, cx| {
+        cx.subscribe_in(
+            commit_input,
+            window,
+            move |_, inp, ev: &InputEvent, window, cx| {
+                if !matches!(ev, InputEvent::PressEnter { shift: false, .. }) {
+                    return;
+                }
+                if !st_enter.read(cx).store.git_modal_open {
+                    return;
+                }
+                let msg = inp.read(cx).value().trim().to_owned();
+                if msg.is_empty() {
+                    return;
+                }
+                inp.update(cx, |i, cx| i.set_value("", window, cx));
+                st_enter.update(cx, |s, cx| {
+                    s.commit_active_project_live(msg, cx);
+                });
+            },
+        )
+    });
+
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let is_real_repo = store.active_workdir().is_some();
@@ -43,6 +69,11 @@ pub fn render_git_modal(
     let files = store.active_diffs().to_vec();
     let branches = store.git_branches.clone();
     let staged_count = files.iter().filter(|f| f.staged).count();
+    let can_commit = !commit_input.read(cx).value().trim().is_empty();
+
+    let vp = window.viewport_size();
+    let modal_w = (vp.width - px(32.0)).min(px(520.0)).max(px(300.0));
+    let modal_max_h = (vp.height - px(32.0)).max(px(280.0));
 
     let st_bg = app_state.clone();
     let st_close = app_state.clone();
@@ -56,11 +87,12 @@ pub fn render_git_modal(
         .id("git-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(palette.modal_scrim())
         .flex()
         .items_center()
         .justify_center()
-        .on_click(move |_, _, cx| {
+        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             st_bg.update(cx, |s, cx| {
                 s.store.git_modal_open = false;
                 cx.notify();
@@ -69,17 +101,20 @@ pub fn render_git_modal(
         .child(crate::ui::motion::animate_modal_card(
             v_flex()
                 .id("git-modal-card")
-                .w(px(520.0))
+                .w(modal_w)
+                .max_h(modal_max_h)
                 .p_4()
                 .gap_3()
                 .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
-                .on_click(|_, _, _| {})
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
                     h_flex()
                         .items_center()
                         .justify_between()
                         .child(
                             h_flex()
+                                .min_w_0()
+                                .flex_1()
                                 .items_center()
                                 .gap_2()
                                 .child(
@@ -89,12 +124,14 @@ pub fn render_git_modal(
                                 )
                                 .child(
                                     div()
+                                        .min_w_0()
+                                        .truncate()
                                         .text_size(palette.fonts.sm)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.text_primary)
                                         .child(match locale {
                                             Locale::ZhCn => format!("Git 操作 · {branch}"),
-                                            Locale::EnUs => format!("Git Actions · {branch}"),
+                                            Locale::EnUs => format!("Git actions · {branch}"),
                                         }),
                                 ),
                         )
@@ -116,6 +153,9 @@ pub fn render_git_modal(
                 .when_some(active_worktree, |card, (wt_branch, wt_path)| {
                     let st_merge = app_state.clone();
                     let st_rm = app_state.clone();
+                    let wt_branch_confirm = wt_branch.clone();
+                    let wt_path_confirm = wt_path.clone();
+                    let pal_confirm = *palette;
                     card.child(
                         h_flex()
                             .p_2p5()
@@ -141,7 +181,7 @@ pub fn render_git_modal(
                                                     format!("隔离 Worktree · {wt_branch}")
                                                 }
                                                 Locale::EnUs => {
-                                                    format!("Isolated Worktree · {wt_branch}")
+                                                    format!("Isolated worktree · {wt_branch}")
                                                 }
                                             }),
                                     )
@@ -160,7 +200,7 @@ pub fn render_git_modal(
                                     .child(
                                         action_button(
                                             "git-wt-merge",
-                                            tr(locale, "Merge to Base", "合并到主分支"),
+                                            tr(locale, "Merge to base", "合并到主分支"),
                                             ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,
@@ -179,9 +219,80 @@ pub fn render_git_modal(
                                             ControlSize::Compact,
                                             palette,
                                         )
-                                        .on_click(move |_, _, cx| {
-                                            st_rm.update(cx, |s, cx| {
-                                                s.remove_active_worktree_live(cx);
+                                        .on_click(move |_, window, cx| {
+                                            if window.has_active_dialog(cx) {
+                                                return;
+                                            }
+                                            let st_confirm = st_rm.clone();
+                                            let branch_lbl = wt_branch_confirm.clone();
+                                            let path_lbl = wt_path_confirm.clone();
+                                            window.open_alert_dialog(cx, move |dialog, _, cx| {
+                                                let loc = st_confirm.read(cx).store.active_locale();
+                                                let st_do = st_confirm.clone();
+                                                let title = match loc {
+                                                    Locale::EnUs => {
+                                                        format!("Remove worktree {branch_lbl}?")
+                                                    }
+                                                    Locale::ZhCn => {
+                                                        format!("移除 Worktree「{branch_lbl}」？")
+                                                    }
+                                                };
+                                                let detail = match loc {
+                                                    Locale::EnUs => format!(
+                                                        "This deletes the linked worktree directory at {path_lbl}. Uncommitted changes inside it may be lost."
+                                                    ),
+                                                    Locale::ZhCn => format!(
+                                                        "将删除位于 {path_lbl} 的隔离 Worktree 目录，其中未提交的更改可能会丢失。"
+                                                    ),
+                                                };
+                                                dialog
+                                                    .title(title)
+                                                    .entrance(DialogEntrance::None)
+                                                    .centered()
+                                                    .on_ok(|_, _, _| false)
+                                                    .child(
+                                                        div()
+                                                            .text_size(pal_confirm.fonts.sm)
+                                                            .text_color(pal_confirm.text_secondary)
+                                                            .child(detail),
+                                                    )
+                                                    .footer(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .justify_end()
+                                                            .gap_2()
+                                                            .child(
+                                                                action_button(
+                                                                    "git-wt-remove-cancel",
+                                                                    tr(loc, "Cancel", "取消"),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Default,
+                                                                    &pal_confirm,
+                                                                )
+                                                                .on_click(|_, window, cx| {
+                                                                    window.close_dialog(cx);
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                action_button(
+                                                                    "git-wt-remove-confirm",
+                                                                    tr(
+                                                                        loc,
+                                                                        "Remove worktree",
+                                                                        "移除 Worktree",
+                                                                    ),
+                                                                    ControlTone::Danger,
+                                                                    ControlSize::Default,
+                                                                    &pal_confirm,
+                                                                )
+                                                                .on_click(move |_, window, cx| {
+                                                                    st_do.update(cx, |s, cx| {
+                                                                        s.remove_active_worktree_live(cx);
+                                                                    });
+                                                                    window.close_dialog(cx);
+                                                                }),
+                                                            ),
+                                                    )
                                             });
                                         }),
                                     ),
@@ -251,6 +362,7 @@ pub fn render_git_modal(
                 })
                 .child(
                     v_flex()
+                        .min_w_0()
                         .gap_1()
                         .child(
                             div()
@@ -267,40 +379,72 @@ pub fn render_git_modal(
                                     ),
                                 }),
                         )
-                        .children(files.into_iter().map(|f| {
-                            let fid = f.id.clone();
-                            let st_tog = app_state.clone();
-                            h_flex()
-                                .id(ElementId::Name(format!("git-modal-file-{}", f.id).into()))
-                                .cursor_pointer()
-                                .justify_between()
-                                .px_2()
-                                .py_1()
-                                .rounded_md()
-                                .bg(palette.bg_surface)
-                                .hover(|s| s.bg(palette.bg_row_hover))
-                                .text_size(palette.fonts.xs)
-                                .on_click(move |_, _, cx| {
-                                    let id = fid.clone();
-                                    st_tog.update(cx, |s, cx| {
-                                        s.toggle_diff_file_staged_live(id, cx);
-                                    });
-                                })
-                                .child(div().text_color(palette.text_primary).child(f.path))
-                                .child(
-                                    div()
-                                        .text_color(if f.staged {
-                                            palette.success
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .child(if f.staged {
-                                            tr(locale, "Staged", "已暂存")
-                                        } else {
-                                            tr(locale, "Unstaged", "未暂存")
-                                        }),
-                                )
-                        })),
+                        .when(files.is_empty(), |col| {
+                            col.child(empty_state(tr(
+                                locale,
+                                "No changed files",
+                                "当前无变更文件",
+                            )))
+                        })
+                        .when(!files.is_empty(), |col| {
+                            col.child(
+                                v_flex()
+                                    .id("git-modal-files-scroll")
+                                    .w_full()
+                                    .min_w_0()
+                                    .max_h(px(220.0))
+                                    .overflow_y_scrollbar()
+                                    .gap_1()
+                                    .children(files.into_iter().map(|f| {
+                                        let fid = f.id.clone();
+                                        let st_tog = app_state.clone();
+                                        h_flex()
+                                            .id(ElementId::Name(
+                                                format!("git-modal-file-{}", f.id).into(),
+                                            ))
+                                            .w_full()
+                                            .min_w_0()
+                                            .cursor_pointer()
+                                            .justify_between()
+                                            .items_center()
+                                            .gap_2()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_md()
+                                            .bg(palette.bg_surface)
+                                            .hover(|s| s.bg(palette.bg_row_hover))
+                                            .text_size(palette.fonts.xs)
+                                            .on_click(move |_, _, cx| {
+                                                let id = fid.clone();
+                                                st_tog.update(cx, |s, cx| {
+                                                    s.toggle_diff_file_staged_live(id, cx);
+                                                });
+                                            })
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(palette.text_primary)
+                                                    .child(f.path),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(if f.staged {
+                                                        palette.success
+                                                    } else {
+                                                        palette.text_muted
+                                                    })
+                                                    .child(if f.staged {
+                                                        tr(locale, "Staged", "已暂存")
+                                                    } else {
+                                                        tr(locale, "Unstaged", "未暂存")
+                                                    }),
+                                            )
+                                    })),
+                            )
+                        }),
                 )
                 .child(
                     v_flex()
@@ -309,13 +453,25 @@ pub fn render_git_modal(
                             div()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
-                                .child(tr(locale, "Commit / PR Title", "提交信息 / PR 标题")),
+                                .child(tr(locale, "Commit / PR title", "提交信息 / PR 标题")),
                         )
                         .child(crate::ui::context_menu::with_input_edit_context_menu(
                             Input::new(commit_input).small(),
                             commit_input,
                             app_state,
-                        )),
+                        ))
+                        .when(!can_commit, |col| {
+                            col.child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Enter a commit message to enable Commit (press Enter to submit).",
+                                        "输入提交信息后可提交（按 Enter 直接提交）。",
+                                    )),
+                            )
+                        }),
                 )
                 .child(
                     h_flex()
@@ -329,8 +485,12 @@ pub fn render_git_modal(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(!can_commit)
                             .on_click(move |_, window, cx| {
-                                let msg = inp_commit.read(cx).value().to_string();
+                                let msg = inp_commit.read(cx).value().trim().to_owned();
+                                if msg.is_empty() {
+                                    return;
+                                }
                                 inp_commit.update(cx, |i, cx| i.set_value("", window, cx));
                                 st_commit.update(cx, |s, cx| {
                                     s.commit_active_project_live(msg, cx);
@@ -340,7 +500,7 @@ pub fn render_git_modal(
                         .child(
                             action_button(
                                 "git-pr-go",
-                                tr(locale, "Push & Create PR", "推送并创建 PR"),
+                                tr(locale, "Push & create PR", "推送并创建 PR"),
                                 ControlTone::Primary,
                                 ControlSize::Default,
                                 palette,

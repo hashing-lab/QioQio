@@ -3,8 +3,9 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -15,7 +16,7 @@ use crate::domain::{DiffScope, RoomTaskWorktree};
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_task_worktrees_bar(
@@ -33,10 +34,11 @@ pub(super) fn render_task_worktrees_bar(
     };
     let count = worktrees.len();
     let header_title = match locale {
-        Locale::EnUs => format!("Task Worktrees ({count})"),
-        Locale::ZhCn => format!("任务工作树 ({count})"),
+        Locale::EnUs => format!("Task worktrees ({count})"),
+        Locale::ZhCn => format!("任务 Worktree ({count})"),
     };
     let st_base = app_state.clone();
+    let pal = *palette;
 
     v_flex()
         .id("diff-task-worktrees-bar")
@@ -121,6 +123,10 @@ pub(super) fn render_task_worktrees_bar(
                 let st_discard = app_state.clone();
                 let tid_discard = thread_id.clone();
                 let task_discard = wt.task_id.clone();
+                let branch_confirm = branch_label.clone();
+                let path_confirm = wt.path.clone();
+
+                let discard_tip = tr(locale, "Discard worktree", "删除 Worktree");
 
                 h_flex()
                     .w_full()
@@ -219,22 +225,96 @@ pub(super) fn render_task_worktrees_bar(
                                 }),
                             )
                             .child(
-                                action_button(
+                                icon_button(
                                     ElementId::Name(
                                         format!("diff-wt-discard-{}", wt.task_id).into(),
                                     ),
-                                    tr(locale, "Discard", "丢弃"),
-                                    ControlTone::Danger,
+                                    LucideIcon::Trash,
                                     ControlSize::Compact,
                                     palette,
                                 )
-                                .icon(Icon::new(LucideIcon::Trash))
+                                .accessibility_label(discard_tip)
+                                .tooltip(discard_tip)
                                 .disabled(op_in_flight)
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
+                                    let st_confirm = st_discard.clone();
                                     let tid = tid_discard.clone();
                                     let task_id = task_discard.clone();
-                                    st_discard.update(cx, |s, cx| {
-                                        s.discard_task_worktree(tid, task_id, cx);
+                                    let branch_lbl = branch_confirm.clone();
+                                    let path_lbl = path_confirm.clone();
+                                    window.open_alert_dialog(cx, move |dialog, _, cx| {
+                                        let loc = st_confirm.read(cx).store.active_locale();
+                                        let st_do = st_confirm.clone();
+                                        let tid_do = tid.clone();
+                                        let task_do = task_id.clone();
+                                        let title = match loc {
+                                            Locale::EnUs => {
+                                                format!("Discard worktree \"{branch_lbl}\"?")
+                                            }
+                                            Locale::ZhCn => {
+                                                format!("删除 Worktree「{branch_lbl}」？")
+                                            }
+                                        };
+                                        let detail = match loc {
+                                            Locale::EnUs => format!(
+                                                "This deletes the isolated worktree at {path_lbl}. Uncommitted changes inside it will be lost."
+                                            ),
+                                            Locale::ZhCn => format!(
+                                                "将删除位于 {path_lbl} 的隔离 Worktree，其中未提交的更改将会丢失。"
+                                            ),
+                                        };
+                                        dialog
+                                            .title(title)
+                                            .entrance(DialogEntrance::None)
+                                            .centered()
+                                            .on_ok(|_, _, _| false)
+                                            .child(
+                                                div()
+                                                    .text_size(pal.fonts.sm)
+                                                    .text_color(pal.text_secondary)
+                                                    .child(detail),
+                                            )
+                                            .footer(
+                                                h_flex()
+                                                    .w_full()
+                                                    .justify_end()
+                                                    .gap_2()
+                                                    .child(
+                                                        action_button(
+                                                            "diff-wt-discard-cancel",
+                                                            tr(loc, "Cancel", "取消"),
+                                                            ControlTone::Ghost,
+                                                            ControlSize::Default,
+                                                            &pal,
+                                                        )
+                                                        .on_click(|_, window, cx| {
+                                                            window.close_dialog(cx);
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        action_button(
+                                                            "diff-wt-discard-confirm",
+                                                            tr(
+                                                                loc,
+                                                                "Delete worktree",
+                                                                "删除 Worktree",
+                                                            ),
+                                                            ControlTone::Danger,
+                                                            ControlSize::Default,
+                                                            &pal,
+                                                        )
+                                                        .on_click(move |_, window, cx| {
+                                                            let tid = tid_do.clone();
+                                                            let task_id = task_do.clone();
+                                                            st_do.update(cx, |s, cx| {
+                                                                s.discard_task_worktree(
+                                                                    tid, task_id, cx,
+                                                                );
+                                                            });
+                                                            window.close_dialog(cx);
+                                                        }),
+                                                    ),
+                                            )
                                     });
                                 }),
                             ),

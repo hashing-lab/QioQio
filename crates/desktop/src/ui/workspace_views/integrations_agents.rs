@@ -1,5 +1,16 @@
 use super::*;
 
+fn agent_kind_label(kind: qioqio_contract::api::AgentKind, locale: Locale) -> &'static str {
+    use qioqio_contract::api::AgentKind;
+    match kind {
+        AgentKind::App => tr(locale, "Desktop App", "桌面应用"),
+        AgentKind::Cli => "CLI",
+        AgentKind::Web => tr(locale, "Web", "网页端"),
+        AgentKind::Custom => tr(locale, "Custom", "自定义"),
+        AgentKind::Unknown => tr(locale, "Other", "其他"),
+    }
+}
+
 pub(super) fn render_integrations_agents_tab(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -25,13 +36,22 @@ pub(super) fn render_integrations_agents_tab(
                 .gap_4()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_3()
                         .justify_between()
                         .items_center()
-                        .child(flat_section_heading(
-                            t(int_locale, UiText::AcpAgentsTitle),
-                            Some(t(int_locale, UiText::AcpAgentsSub)),
-                            palette,
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(flat_section_heading(
+                                    t(int_locale, UiText::AcpAgentsTitle),
+                                    Some(t(int_locale, UiText::AcpAgentsSub)),
+                                    palette,
+                                )),
+                        )
                         .child(
                             action_button(
                                 "int-acp-rescan",
@@ -141,24 +161,12 @@ pub(super) fn render_integrations_agents_tab(
                                                                 .text_color(palette.text_primary)
                                                                 .child(b.display_name()),
                                                         )
-                                                        .child(
-                                                            h_flex()
-                                                                .items_center()
-                                                                .gap_1()
-                                                                .child(
-                                                                    div()
-                                                                        .w(px(6.0))
-                                                                        .h(px(6.0))
-                                                                        .rounded_full()
-                                                                        .bg(dot_color),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .text_size(palette.fs(11.5))
-                                                                        .text_color(palette.text_muted)
-                                                                        .child(status_text),
-                                                                ),
-                                                        ),
+                                                        .child(crate::ui::controls::status_label(
+                                                            status_text,
+                                                            palette.text_muted,
+                                                            dot_color,
+                                                            palette,
+                                                        )),
                                                 )
                                         ),
                                 )
@@ -259,21 +267,30 @@ pub(super) fn render_integrations_agents_tab(
                 .gap_4()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_3()
                         .justify_between()
                         .items_center()
-                        .child(flat_section_heading(
-                            tr(
-                                int_locale,
-                                "Observed Local Tools",
-                                "已观测的本地工具",
-                            ),
-                            Some(tr(
-                                int_locale,
-                                "Discovered local CLI, Desktop, and Web AI tools observed by qioqiod.",
-                                "qioqiod 自动探测到的本地 CLI、桌面端与 Web AI 工具。",
-                            )),
-                            palette,
-                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(flat_section_heading(
+                                    tr(
+                                        int_locale,
+                                        "Observed Local Tools",
+                                        "已观测的本地工具",
+                                    ),
+                                    Some(tr(
+                                        int_locale,
+                                        "Discovered local CLI, Desktop, and Web AI tools observed by qioqiod.",
+                                        "qioqiod 自动探测到的本地 CLI、桌面端与 Web AI 工具。",
+                                    )),
+                                    palette,
+                                )),
+                        )
                         .child(
                             action_button(
                                 "int-agents-refresh",
@@ -345,35 +362,28 @@ pub(super) fn render_integrations_agents_tab(
                                         )
                                         .child(
                                             div()
+                                                .truncate()
                                                 .text_size(palette.fs(12.0))
                                                 .text_color(palette.text_muted)
                                                 .child(format!(
-                                                    "{:?}{model_note} · {}",
-                                                    agent.kind, agent.path
+                                                    "{}{model_note} · {}",
+                                                    agent_kind_label(agent.kind, int_locale),
+                                                    agent.path
                                                 )),
                                         ),
                                 )
                                 .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .w(px(6.0))
-                                                .h(px(6.0))
-                                                .rounded_full()
-                                                .bg(if agent.running {
-                                                    palette.success
-                                                } else {
-                                                    palette.text_muted
-                                                }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fs(12.0))
-                                                .text_color(palette.text_secondary)
-                                                .child(state_text),
-                                        ),
+                                    crate::ui::controls::status_label(
+                                        state_text,
+                                        palette.text_secondary,
+                                        if agent.running {
+                                            palette.success
+                                        } else {
+                                            palette.text_muted
+                                        },
+                                        palette,
+                                    )
+                                    .flex_shrink_0(),
                                 )
                         })),
                 ),

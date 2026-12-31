@@ -395,6 +395,7 @@ fn ui_blackboard_empty_state_enables_m04_and_crud_persists_real_jsonl(cx: &mut T
     assert_eq!(layer_after_move, Some(BlackboardLayer::Archive));
 
     ui.click(cx, "bb-del-auth/jwt_policy");
+    ui.click(cx, "bb-del-confirm");
     ui.assert_absent(cx, "bb-entry-card-auth/jwt_policy");
     assert!(ui.store_read(cx, |s| s.active_blackboard_snapshot().entries.is_empty()));
 }

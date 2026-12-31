@@ -18,6 +18,7 @@ pub(super) struct ChildPage {
     _subscription: Subscription,
     _poll_task: Option<gpui_kit::Task<()>>,
     event_count: usize,
+    last_locale: Locale,
 }
 
 impl ChildPage {
@@ -66,6 +67,7 @@ impl ChildPage {
             _subscription: subscription,
             _poll_task: None,
             event_count: initial_count,
+            last_locale: locale,
         };
         page.sync(app, window, cx);
         if accepts_input {
@@ -78,12 +80,32 @@ impl ChildPage {
         self.input.read(cx).focus_handle(cx).is_focused(window)
     }
 
+    pub(super) fn sync_locale(
+        &mut self,
+        locale: Locale,
+        window: &mut Window,
+        cx: &mut Context<DesktopShell>,
+    ) {
+        if self.last_locale != locale {
+            self.last_locale = locale;
+            self.input.update(cx, |input, cx| {
+                input.set_placeholder(
+                    tr(locale, "Message this subagent", "给这个子代理发消息"),
+                    window,
+                    cx,
+                );
+            });
+        }
+    }
+
     pub(super) fn sync(
         &mut self,
         app: &Entity<AppState>,
         window: &mut Window,
         cx: &mut Context<DesktopShell>,
     ) {
+        let locale = app.read(cx).store.active_locale();
+        self.sync_locale(locale, window, cx);
         let Some((count, is_live, ext_running, draft_empty)) =
             app.read(cx).store.children.get(&self.key).map(|child| {
                 let ext_running = child.is_external_running();
@@ -437,12 +459,14 @@ impl ChildPage {
             .when(
                 child.status == ChildStatus::Live || !child.draft.is_empty(),
                 |card| {
-                    card.child(
+                    card.child(crate::ui::context_menu::with_textarea_edit_context_menu(
                         Textarea::new(&self.input)
                             .appearance(false)
                             .bordered(false)
                             .readonly(!editable),
-                    )
+                        &self.input,
+                        app,
+                    ))
                 },
             )
             .child(

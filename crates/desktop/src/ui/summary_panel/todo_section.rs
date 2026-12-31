@@ -5,6 +5,8 @@
 //! 保持无内部滚动条设计：超出视口预算的条目通过手风琴折叠/展开控制高度；
 //! 保留既有元素 ID（`summary-sec-next`、`sum-next-*`、`summary-task-add` 等）兼容自动化 UI 回归。
 
+use std::collections::HashSet;
+
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::InputState;
@@ -12,14 +14,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 
-use crate::domain::{SummaryCompletedTodo, ThreadSummarySnapshot};
+use crate::domain::{SummaryCompletedTodo, TaskSource, ThreadSummarySnapshot};
 use crate::i18n::{Locale, tr};
 use crate::state::{AppState, SummaryQuickAddTarget, SummarySectionKind};
 use crate::theme::DesktopPalette;
+use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
 use crate::ui::controls::inline_label;
 use crate::ui::motion;
 
@@ -42,6 +45,17 @@ pub(super) fn render_todos_section(
     let expanded = store.summary_expand.next_steps_expanded;
     let completed_expanded = store.summary_expand.completed_todos_expanded;
     let adding_task = store.summary_expand.quick_add_target == Some(SummaryQuickAddTarget::Task);
+    let user_task_ids: HashSet<&str> = store
+        .active_thread_id
+        .as_deref()
+        .and_then(|tid| store.thread_tasks.get(tid))
+        .map(|list| {
+            list.iter()
+                .filter(|t| t.source == TaskSource::User)
+                .map(|t| t.id.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
     let st_add = app_state.clone();
     let add_tip = tr(locale, "Add todo", "新增待办");
     let count_badge = if snap.tasks_total > 0 {
@@ -55,7 +69,7 @@ pub(super) fn render_todos_section(
     let add_btn = h_flex()
         .id("summary-task-add")
         .cursor_pointer()
-        .size(px(20.0))
+        .size(palette.controls.compact_h)
         .rounded_sm()
         .items_center()
         .justify_center()
@@ -151,7 +165,7 @@ pub(super) fn render_todos_section(
             && let Some(ref tid) = cur.editable_task_id
         {
             let row_tip = match locale {
-                Locale::EnUs => format!("{} · In Progress (managed by Agent)", cur.title),
+                Locale::EnUs => format!("{} · In progress (managed by Agent)", cur.title),
                 Locale::ZhCn => format!("{} · 进行中（由 Agent 管理）", cur.title),
             };
             body = body.child(
@@ -199,42 +213,111 @@ pub(super) fn render_todos_section(
         };
 
         for step in snap.next_steps.iter().take(pending_limit) {
-            let row_tip = match locale {
-                Locale::EnUs => format!("{} · Pending (managed by Agent)", step.title),
-                Locale::ZhCn => format!("{} · 待办（由 Agent 管理）", step.title),
+            let is_user_todo = step
+                .editable_task_id
+                .as_deref()
+                .is_some_and(|eid| user_task_ids.contains(eid));
+            let row_tip = if is_user_todo {
+                match locale {
+                    Locale::EnUs => format!("{} · Pending (added by you)", step.title),
+                    Locale::ZhCn => format!("{} · 待办（手动添加）", step.title),
+                }
+            } else {
+                match locale {
+                    Locale::EnUs => format!("{} · Pending (managed by Agent)", step.title),
+                    Locale::ZhCn => format!("{} · 待办（由 Agent 管理）", step.title),
+                }
             };
 
-            body = body.child(
-                h_flex()
-                    .id(ElementId::Name(format!("sum-next-{}", step.id).into()))
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
-                    .items_center()
-                    .rounded_md()
-                    .hover(|s| s.bg(palette.bg_row_hover))
-                    .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
+            let mut row = h_flex()
+                .id(ElementId::Name(format!("sum-next-{}", step.id).into()))
+                .w_full()
+                .min_w_0()
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded_md()
+                .hover(|s| s.bg(palette.bg_row_hover))
+                .tooltip(move |window, cx| Tooltip::new(row_tip.clone()).build(window, cx))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .size(px(11.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(palette.border),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(palette.fonts.xs)
+                        .text_color(palette.text_primary)
+                        .child(step.title.clone()),
+                );
+
+            if is_user_todo && let Some(rm_id) = step.editable_task_id.clone() {
+                let st_ctx = app_state.clone();
+                let st_rm = app_state.clone();
+                let rm_id_ctx = rm_id.clone();
+                let rm_id_btn = rm_id;
+                let rm_tip = tr(locale, "Remove todo", "移除待办");
+                row = row
+                    .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+                        let st_del = st_ctx.clone();
+                        let id_del = rm_id_ctx.clone();
+                        let menu = ContextMenuBuilder::new("summary-todo-ctx").item_full(
+                            "sum-todo-ctx-remove",
+                            tr(locale, "Remove todo", "移除待办"),
+                            Some(LucideIcon::Trash),
+                            None,
+                            ContextMenuTone::Danger,
+                            false,
+                            false,
+                            move |_, cx| {
+                                st_del.update(cx, |s, cx| {
+                                    if s.store.remove_task(&id_del) {
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        );
+                        open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                        cx.stop_propagation();
+                    })
                     .child(
-                        div()
+                        h_flex()
+                            .id(ElementId::Name(
+                                format!("sum-user-todo-remove-{}", step.id).into(),
+                            ))
+                            .cursor_pointer()
                             .flex_shrink_0()
-                            .size(px(11.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(palette.border),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(palette.fonts.xs)
-                            .text_color(palette.text_primary)
-                            .child(step.title.clone()),
-                    )
-                    .test_support(),
-            );
+                            .size(palette.controls.compact_h)
+                            .rounded_sm()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(palette.bg_row_active))
+                            .tooltip(move |window, cx| Tooltip::new(rm_tip).build(window, cx))
+                            .on_click(move |_, _, cx| {
+                                st_rm.update(cx, |s, cx| {
+                                    if s.store.remove_task(&rm_id_btn) {
+                                        cx.notify();
+                                    }
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(palette.icon(10.5))
+                                    .text_color(palette.text_muted),
+                            )
+                            .test_support(),
+                    );
+            }
+
+            body = body.child(row.test_support());
         }
 
         if pending_total > budget.preview_limit {
@@ -267,7 +350,17 @@ pub(super) fn render_todos_section(
                 if expanded {
                     let done_limit = budget.expanded_limit.min(completed_total);
                     for item in snap.completed_todos.iter().take(done_limit) {
-                        body = body.child(render_completed_todo_row(item, locale, palette));
+                        let is_user_todo = item
+                            .editable_task_id
+                            .as_deref()
+                            .is_some_and(|eid| user_task_ids.contains(eid));
+                        body = body.child(render_completed_todo_row(
+                            app_state,
+                            item,
+                            is_user_todo,
+                            locale,
+                            palette,
+                        ));
                     }
                     if completed_total > done_limit {
                         let rem = completed_total - done_limit;
@@ -343,7 +436,17 @@ pub(super) fn render_todos_section(
                 if completed_expanded {
                     let cap = budget.expanded_limit.min(6).min(completed_total);
                     for item in snap.completed_todos.iter().take(cap) {
-                        body = body.child(render_completed_todo_row(item, locale, palette));
+                        let is_user_todo = item
+                            .editable_task_id
+                            .as_deref()
+                            .is_some_and(|eid| user_task_ids.contains(eid));
+                        body = body.child(render_completed_todo_row(
+                            app_state,
+                            item,
+                            is_user_todo,
+                            locale,
+                            palette,
+                        ));
                     }
                 }
             }
@@ -480,16 +583,25 @@ fn render_all_done_summary_row(
 }
 
 fn render_completed_todo_row(
+    app_state: &Entity<AppState>,
     item: &SummaryCompletedTodo,
+    is_user_todo: bool,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
-    let row_tip = match locale {
-        Locale::EnUs => format!("{} · Completed (managed by Agent)", item.title),
-        Locale::ZhCn => format!("{} · 已完成（由 Agent 管理）", item.title),
+    let row_tip = if is_user_todo {
+        match locale {
+            Locale::EnUs => format!("{} · Completed (added by you)", item.title),
+            Locale::ZhCn => format!("{} · 已完成（手动添加）", item.title),
+        }
+    } else {
+        match locale {
+            Locale::EnUs => format!("{} · Completed (managed by Agent)", item.title),
+            Locale::ZhCn => format!("{} · 已完成（由 Agent 管理）", item.title),
+        }
     };
 
-    h_flex()
+    let mut row = h_flex()
         .id(ElementId::Name(format!("sum-done-{}", item.id).into()))
         .w_full()
         .min_w_0()
@@ -514,7 +626,40 @@ fn render_completed_todo_row(
                 .text_size(palette.fonts.xs)
                 .text_color(palette.text_muted)
                 .child(item.title.clone()),
-        )
-        .test_support()
-        .into_any_element()
+        );
+
+    if is_user_todo && let Some(rm_id) = item.editable_task_id.clone() {
+        let st_rm = app_state.clone();
+        let rm_tip = tr(locale, "Remove todo", "移除待办");
+        row = row.child(
+            h_flex()
+                .id(ElementId::Name(
+                    format!("sum-user-todo-remove-{}", item.id).into(),
+                ))
+                .cursor_pointer()
+                .flex_shrink_0()
+                .size(palette.controls.compact_h)
+                .rounded_sm()
+                .items_center()
+                .justify_center()
+                .hover(|s| s.bg(palette.bg_row_active))
+                .tooltip(move |window, cx| Tooltip::new(rm_tip).build(window, cx))
+                .on_click(move |_, _, cx| {
+                    st_rm.update(cx, |s, cx| {
+                        if s.store.remove_task(&rm_id) {
+                            cx.notify();
+                        }
+                    });
+                    cx.stop_propagation();
+                })
+                .child(
+                    Icon::new(LucideIcon::X)
+                        .size(palette.icon(10.5))
+                        .text_color(palette.text_muted),
+                )
+                .test_support(),
+        );
+    }
+
+    row.test_support().into_any_element()
 }

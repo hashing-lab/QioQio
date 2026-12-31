@@ -3,23 +3,25 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{
-    CallTraceViewMode, SessionCallTrace, TraceDisplayOptions, TraceSearchIndex,
+    CallTraceItem, CallTraceViewMode, SessionCallTrace, TraceDisplayOptions, TraceSearchIndex,
     TraceSourceKind, format_comma_u64, format_duration_compact, format_trace_tokens,
 };
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, icon_button};
+use crate::ui::context_menu::with_input_edit_context_menu;
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyButton, icon_button, status_label, style_flat_section,
+};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_trace_header(
@@ -44,6 +46,7 @@ pub(super) fn render_trace_header(
 ) -> AnyElement {
     let st_refresh = app_state.clone();
     let st_reveal = app_state.clone();
+    let st_export = app_state.clone();
     let st_rail = app_state.clone();
     let st_search = app_state.clone();
     let st_disp = app_state.clone();
@@ -51,13 +54,30 @@ pub(super) fn render_trace_header(
     let search_in_focus = search_input.clone();
     let tid_copy = tid.to_owned();
     let path_for_copy = copy_path.to_owned();
+    let export_src_path = std::path::PathBuf::from(copy_path);
+    let export_dir = export_src_path
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let export_filename = format!("call-trace-{tid}.jsonl");
+    let export_fallback_lines: Vec<String> = trace
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            CallTraceItem::LlmCall(c) if !c.raw_json.trim().is_empty() => Some(c.raw_json.clone()),
+            CallTraceItem::ExternalEvent(ev) if !ev.raw_json.trim().is_empty() => {
+                Some(ev.raw_json.clone())
+            }
+            CallTraceItem::ToolExecution(t) => serde_json::to_string(&t.arguments).ok(),
+            _ => None,
+        })
+        .collect();
+    let can_export = !trace.items.is_empty();
 
-    let (source_bg, source_fg) = match trace.source_kind {
-        TraceSourceKind::FullLlmTrace => (pal.accent_soft, pal.accent),
-        TraceSourceKind::EventsFallback => (pal.warning_soft, pal.warning),
-        TraceSourceKind::AcpEventsOnly | TraceSourceKind::Empty => {
-            (pal.bg_surface, pal.text_secondary)
-        }
+    let source_fg = match trace.source_kind {
+        TraceSourceKind::FullLlmTrace => pal.accent,
+        TraceSourceKind::EventsFallback => pal.warning,
+        TraceSourceKind::AcpEventsOnly | TraceSourceKind::Empty => pal.text_muted,
     };
 
     let total_tok = trace
@@ -84,34 +104,37 @@ pub(super) fn render_trace_header(
             }
         })
         .unwrap_or_default();
-    let subtitle = match locale {
-        Locale::ZhCn => format!(
-            "{} 次调用 · {} tok{} · {}{}",
-            trace.llm_call_count,
-            format_comma_u64(total_tok),
-            model_suffix,
-            format_duration_compact(trace.total_duration_ms),
-            cache_suffix
-        ),
-        Locale::EnUs => format!(
-            "{} calls · {} tok{} · {}{}",
-            trace.llm_call_count,
-            format_comma_u64(total_tok),
-            model_suffix,
-            format_duration_compact(trace.total_duration_ms),
-            cache_suffix
-        ),
+    let calls_label = match locale {
+        Locale::ZhCn => format!("{} 次调用", trace.llm_call_count),
+        Locale::EnUs if trace.llm_call_count == 1 => "1 call".to_owned(),
+        Locale::EnUs => format!("{} calls", trace.llm_call_count),
+    };
+    let subtitle = format!(
+        "{calls_label} · {} tok{model_suffix} · {}{cache_suffix}",
+        format_comma_u64(total_tok),
+        format_duration_compact(trace.total_duration_ms),
+    );
+    let error_label = match locale {
+        Locale::ZhCn => format!("{} 个错误", trace.error_count),
+        Locale::EnUs if trace.error_count == 1 => "1 error".to_owned(),
+        Locale::EnUs => format!("{} errors", trace.error_count),
     };
 
     let state = app_state.clone();
-    let selected = CallTraceViewMode::ALL.iter().position(|mode| *mode == view_mode).unwrap_or(0);
+    let selected = CallTraceViewMode::ALL
+        .iter()
+        .position(|mode| *mode == view_mode)
+        .unwrap_or(0);
     let view_switcher = crate::ui::controls::segmented_control(
         "trace-view-mode",
-        CallTraceViewMode::ALL.into_iter().map(|mode| crate::ui::controls::SegmentedOption {
-            id: ElementId::Name(format!("trace-view-mode-{mode:?}").into()),
-            label: mode.label_for(locale).into(),
-            icon: None,
-        }).collect(),
+        CallTraceViewMode::ALL
+            .into_iter()
+            .map(|mode| crate::ui::controls::SegmentedOption {
+                id: ElementId::Name(format!("trace-view-mode-{mode:?}").into()),
+                label: mode.label_for(locale).into(),
+                icon: None,
+            })
+            .collect(),
         selected,
         ControlSize::Compact,
         pal,
@@ -127,6 +150,7 @@ pub(super) fn render_trace_header(
 
     v_flex()
         .w_full()
+        .min_w_0()
         .flex_shrink_0()
         .bg(pal.bg_canvas)
         .border_b_1()
@@ -138,13 +162,14 @@ pub(super) fn render_trace_header(
             h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap_3()
+                .gap_2()
                 .child(
                     h_flex()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(160.0))
                         .items_center()
                         .gap_2()
                         .child(
@@ -154,6 +179,7 @@ pub(super) fn render_trace_header(
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_size(pal.fonts.lg)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(pal.text_primary)
@@ -163,19 +189,16 @@ pub(super) fn render_trace_header(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .bg(pal.bg_surface)
-                                .border_1()
-                                .border_color(pal.border_subtle)
-                                .text_size(pal.fonts.micro)
-                                .text_color(pal.text_secondary)
-                                .child(proj_name.to_owned()),
+                                .max_w(px(160.0))
+                                .truncate()
+                                .text_size(pal.fonts.xs)
+                                .text_color(pal.text_muted)
+                                .child(format!("· {proj_name}")),
                         ),
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .flex_shrink_0()
                         .items_center()
                         .gap_1()
@@ -257,6 +280,59 @@ pub(super) fn render_trace_header(
                         )
                         .child(
                             toolbar_icon_btn(
+                                "trace-export-jsonl",
+                                LucideIcon::Download,
+                                false,
+                                tr(locale, "Export .jsonl", "导出 .jsonl"),
+                                pal,
+                            )
+                            .disabled(!can_export)
+                            .on_click(move |_, _, cx| {
+                                let rx = cx.prompt_for_new_path(&export_dir, Some(&export_filename));
+                                let src = export_src_path.clone();
+                                let fallback = export_fallback_lines.clone();
+                                let weak = st_export.downgrade();
+                                cx.spawn(async move |cx| {
+                                    if let Ok(Ok(Some(dest))) = rx.await {
+                                        let dest_bg = dest.clone();
+                                        let write_res = cx
+                                            .background_executor()
+                                            .spawn(async move {
+                                                let content = std::fs::read_to_string(&src)
+                                                    .ok()
+                                                    .filter(|s| !s.trim().is_empty())
+                                                    .unwrap_or_else(|| {
+                                                        let mut buf = fallback.join("\n");
+                                                        if !buf.is_empty() {
+                                                            buf.push('\n');
+                                                        }
+                                                        buf
+                                                    });
+                                                std::fs::write(&dest_bg, content)
+                                            })
+                                            .await;
+                                        let _ = weak.update(cx, |s, cx| {
+                                            match write_res {
+                                                Ok(()) => s.store.push_toast(
+                                                    crate::domain::ToastLevel::Success,
+                                                    tr(locale, "Exported call trace", "已导出调用轨迹"),
+                                                    Some(dest.display().to_string()),
+                                                ),
+                                                Err(err) => s.store.push_toast(
+                                                    crate::domain::ToastLevel::Error,
+                                                    tr(locale, "Export failed", "导出失败"),
+                                                    Some(err.to_string()),
+                                                ),
+                                            }
+                                            cx.notify();
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }),
+                        )
+                        .child(
+                            toolbar_icon_btn(
                                 "trace-reveal-dir",
                                 LucideIcon::FolderOpen,
                                 false,
@@ -296,6 +372,7 @@ pub(super) fn render_trace_header(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .flex_wrap()
                 .items_center()
                 .justify_between()
@@ -308,87 +385,48 @@ pub(super) fn render_trace_header(
                         .gap_2()
                         .child(
                             div()
+                                .min_w_0()
                                 .font_family(pal.mono_font_family)
                                 .text_size(pal.fonts.xs)
                                 .text_color(pal.text_secondary)
                                 .child(subtitle),
                         )
                         .when(trace.error_count > 0, |row| {
-                            row.child(
-                                div()
-                                    .px_1p5()
-                                    .py(px(1.5))
-                                    .rounded_sm()
-                                    .bg(pal.danger_soft)
-                                    .font_family(pal.mono_font_family)
-                                    .text_size(pal.fonts.micro)
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(pal.danger)
-                                    .child(match locale {
-                                        Locale::ZhCn => format!("{} 错误", trace.error_count),
-                                        Locale::EnUs => format!("{} errors", trace.error_count),
-                                    }),
-                            )
+                            row.child(status_label(error_label, pal.danger, pal.danger, pal))
                         }),
                 )
                 .child(
                     h_flex()
-                        .flex_shrink_0()
+                        .flex_wrap()
+                        .min_w_0()
                         .items_center()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
-                            div()
-                                .id("trace-view-source-badge")
-                                .px_2()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .bg(source_bg)
-                                .text_size(pal.fonts.micro)
-                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(source_fg)
-                                .child(trace.source_kind.label_for(locale))
-                                .test_support(),
-                        )
-                        .child(
-                            h_flex()
-                                .id("trace-view-copy-sid")
-                                .cursor_pointer()
-                                .items_center()
-                                .gap_1()
-                                .px_1p5()
-                                .py(px(2.0))
-                                .rounded_md()
-                                .bg(pal.bg_surface)
-                                .hover(|s| s.bg(pal.bg_row_hover))
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        tid_copy.clone(),
-                                    ));
-                                })
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.micro)
-                                        .font_family(pal.mono_font_family)
-                                        .text_color(pal.text_muted)
-                                        .child(tid.to_owned()),
-                                )
-                                .child(
-                                    Icon::new(LucideIcon::Copy)
-                                        .size(pal.icon(10.5))
-                                        .text_color(pal.text_muted),
-                                )
-                                .test_support(),
-                        )
-                        .child(
-                            crate::ui::controls::QuietCopyButton::new(
-                                "trace-view-copy-path",
-                                tr(locale, "Copy path", "复制路径"),
-                                path_for_copy,
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
+                            status_label(
+                                trace.source_kind.label_for(locale),
+                                source_fg,
+                                source_fg,
                                 pal,
-                            ),
-                        ),
+                            )
+                            .id("trace-view-source-badge")
+                            .test_support(),
+                        )
+                        .child(QuietCopyButton::new(
+                            "trace-view-copy-sid",
+                            tid.to_owned(),
+                            tid_copy,
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            pal,
+                        ))
+                        .child(QuietCopyButton::new(
+                            "trace-view-copy-path",
+                            tr(locale, "Copy path", "复制路径"),
+                            path_for_copy,
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            pal,
+                        )),
                 ),
         )
         .when(display_popover_open, |hdr| {
@@ -419,7 +457,9 @@ fn toolbar_icon_btn(
     tooltip: &'static str,
     pal: &DesktopPalette,
 ) -> gpui_kit::component::button::Button {
-    let mut btn = icon_button(id, icon, ControlSize::Compact, pal).tooltip(tooltip);
+    let mut btn = icon_button(id, icon, ControlSize::Compact, pal)
+        .accessibility_label(tooltip)
+        .tooltip(tooltip);
     if active {
         btn = btn.bg(pal.accent_soft).text_color(pal.accent);
     }
@@ -442,17 +482,11 @@ fn render_display_options_strip(
                 .gap_1()
                 .px_2()
                 .py(px(3.0))
-                .rounded_md()
+                .rounded(pal.controls.radius_sm)
                 .bg(if enabled {
                     pal.accent_soft
                 } else {
-                    pal.bg_surface
-                })
-                .border_1()
-                .border_color(if enabled {
-                    pal.accent.opacity(0.4)
-                } else {
-                    pal.border_subtle
+                    gpui_kit::transparent_black()
                 })
                 .text_size(pal.fonts.micro)
                 .font_weight(if enabled {
@@ -476,69 +510,71 @@ fn render_display_options_strip(
                 .test_support()
         };
 
-    h_flex()
-        .id("trace-display-opts-bar")
-        .w_full()
-        .flex_wrap()
-        .items_center()
-        .gap_1p5()
-        .px_2p5()
-        .py_1p5()
-        .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
-        .child(
-            div()
-                .text_size(pal.fonts.micro)
-                .text_color(pal.text_muted)
-                .mr_1()
-                .child(tr(locale, "Show:", "显示项：")),
-        )
-        .child(chip(
-            "trace-opt-thinking",
-            tr(locale, "Thinking", "思考过程"),
-            opts.show_thinking,
-            TraceDisplayOptions {
-                show_thinking: !opts.show_thinking,
-                ..opts
-            },
-        ))
-        .child(chip(
-            "trace-opt-tools",
-            tr(locale, "Tools", "工具调用/结果"),
-            opts.show_tools,
-            TraceDisplayOptions {
-                show_tools: !opts.show_tools,
-                ..opts
-            },
-        ))
-        .child(chip(
-            "trace-opt-sys",
-            tr(locale, "System Prefix", "系统提示词"),
-            opts.show_system_prefix,
-            TraceDisplayOptions {
-                show_system_prefix: !opts.show_system_prefix,
-                ..opts
-            },
-        ))
-        .child(chip(
-            "trace-opt-history",
-            tr(locale, "Full History", "展开全部前置历史"),
-            opts.show_history_context,
-            TraceDisplayOptions {
-                show_history_context: !opts.show_history_context,
-                ..opts
-            },
-        ))
-        .child(chip(
-            "trace-opt-only-hits",
-            tr(locale, "Matched calls only", "仅显示命中调用"),
-            opts.only_matched_calls,
-            TraceDisplayOptions {
-                only_matched_calls: !opts.only_matched_calls,
-                ..opts
-            },
-        ))
-        .test_support()
-        .into_any_element()
+    style_flat_section(
+        h_flex()
+            .id("trace-display-opts-bar")
+            .w_full()
+            .min_w_0()
+            .flex_wrap()
+            .items_center()
+            .gap_1p5()
+            .pt_2(),
+        pal,
+    )
+    .child(
+        div()
+            .text_size(pal.fonts.micro)
+            .text_color(pal.text_muted)
+            .mr_1()
+            .child(tr(locale, "Show:", "显示项：")),
+    )
+    .child(chip(
+        "trace-opt-thinking",
+        tr(locale, "Thinking", "思考过程"),
+        opts.show_thinking,
+        TraceDisplayOptions {
+            show_thinking: !opts.show_thinking,
+            ..opts
+        },
+    ))
+    .child(chip(
+        "trace-opt-tools",
+        tr(locale, "Tools", "工具调用/结果"),
+        opts.show_tools,
+        TraceDisplayOptions {
+            show_tools: !opts.show_tools,
+            ..opts
+        },
+    ))
+    .child(chip(
+        "trace-opt-sys",
+        tr(locale, "System prefix", "系统提示词"),
+        opts.show_system_prefix,
+        TraceDisplayOptions {
+            show_system_prefix: !opts.show_system_prefix,
+            ..opts
+        },
+    ))
+    .child(chip(
+        "trace-opt-history",
+        tr(locale, "Full history", "展开全部前置历史"),
+        opts.show_history_context,
+        TraceDisplayOptions {
+            show_history_context: !opts.show_history_context,
+            ..opts
+        },
+    ))
+    .child(chip(
+        "trace-opt-only-hits",
+        tr(locale, "Matched calls only", "仅显示命中调用"),
+        opts.only_matched_calls,
+        TraceDisplayOptions {
+            only_matched_calls: !opts.only_matched_calls,
+            ..opts
+        },
+    ))
+    .test_support()
+    .into_any_element()
 }
 
 fn render_inline_search_bar(
@@ -563,11 +599,12 @@ fn render_inline_search_bar(
     h_flex()
         .id("trace-search-bar")
         .w_full()
+        .min_w_0()
         .px_2p5()
         .py_1()
         .gap_2()
         .items_center()
-        .rounded_lg()
+        .rounded(pal.controls.radius_md)
         .bg(pal.bg_surface)
         .border_1()
         .border_color(pal.border)
@@ -580,7 +617,11 @@ fn render_inline_search_bar(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Input::new(search_input).small().appearance(false)),
+                .child(with_input_edit_context_menu(
+                    Input::new(search_input).small().appearance(false),
+                    search_input,
+                    app_state,
+                )),
         )
         .child(
             div()
@@ -604,6 +645,7 @@ fn render_inline_search_bar(
                 ControlSize::Compact,
                 pal,
             )
+            .disabled(total == 0)
             .tooltip(tr(locale, "Previous match", "上一个命中"))
             .on_click(move |_, _, cx| {
                 st_prev.update(cx, |s, cx| {
@@ -619,6 +661,7 @@ fn render_inline_search_bar(
                 ControlSize::Compact,
                 pal,
             )
+            .disabled(total == 0)
             .tooltip(tr(locale, "Next match", "下一个命中"))
             .on_click(move |_, _, cx| {
                 st_next.update(cx, |s, cx| {

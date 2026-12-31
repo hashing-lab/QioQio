@@ -942,8 +942,9 @@ fn settings_ui_updates_backend_custom_path_incognito_and_clears_site_data(cx: &m
     ui.click(cx, "web-settings-incognito");
     assert!(ui.store_read(cx, |s| s.config.web_viewer.default_incognito));
 
-    // Clear site data removes persistent profile dir and cached snapshot.
+    // Clear site data asks for confirmation, then removes persistent profile dir and cached snapshot.
     ui.click(cx, "web-settings-clear-data");
+    ui.click(cx, "web-settings-clear-data-confirm");
     assert!(!cookie_file.exists(), "persistent web profile must be cleared");
     assert!(ui.store_read(cx, |s| s.web_tabs[&tab_id].last_snapshot_png.is_none()));
 

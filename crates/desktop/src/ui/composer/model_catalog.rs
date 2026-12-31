@@ -377,8 +377,15 @@ fn push_acp_choices_for_backend(
 pub fn assemble_model_picker_catalog(
     store_snap: &crate::state::DesktopStore,
 ) -> Vec<PickerModelRow> {
+    assemble_model_picker_catalog_for_backend(store_snap, store_snap.active_agent_backend)
+}
+
+/// Computes the ordered unified list of model picker rows for a specific target `live_backend`.
+pub fn assemble_model_picker_catalog_for_backend(
+    store_snap: &crate::state::DesktopStore,
+    live_backend: AgentBackend,
+) -> Vec<PickerModelRow> {
     let locale = store_snap.active_locale();
-    let live_backend = store_snap.active_agent_backend;
     let is_acp = live_backend != AgentBackend::Native;
     let is_dev_mode = store_snap.is_dev_mode();
     let mut seen = std::collections::HashSet::new();

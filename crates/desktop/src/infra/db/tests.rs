@@ -904,3 +904,117 @@ fn v17_to_v18_migration_adds_room_config_and_roundtrips_multi_agent_threads() {
         } if p.member_id == "m-codex"
     ));
 }
+
+#[test]
+fn incremental_timeline_sync_updates_dirty_rows_appends_and_falls_back_on_truncation() {
+    use crate::domain::{SessionStatus, ThinkingBlock};
+
+    let db = DesktopDb::open_in_memory().expect("in-memory db");
+    let snap = build_preset_snapshot(PresetId::IdleWorkspace);
+    db.seed_snapshot(&snap).expect("seed base snapshot");
+    let mut th = snap.threads[0].clone();
+    th.id = "th-inc".into();
+    th.title = "Long Thread".into();
+    th.status = SessionStatus::Streaming;
+
+    let mut items: Vec<TimelineItem> = Vec::new();
+    for i in 0..46 {
+        items.push(TimelineItem::UserMessage {
+            id: format!("u-{i}"),
+            text: format!("Prompt #{i}"),
+            chips: Vec::new(),
+            target_member_handles: Vec::new(),
+            timestamp: "2026-12-31T07:00:00Z".into(),
+        });
+        items.push(TimelineItem::AssistantTurn {
+            id: format!("turn-{i}"),
+            model_id: "glm-5.3-flash".into(),
+            agent_backend: None,
+            participant: None,
+            task_worktree_id: None,
+            thinking: Some(ThinkingBlock {
+                text: format!("reasoning-{i}-{}", "x".repeat(256)),
+                duration_ms: 500,
+                expanded: false,
+                is_active: false,
+            }),
+            work_log: Vec::new(),
+            work_log_collapsed: true,
+            markdown: format!("Answer #{i}"),
+            segments: Vec::new(),
+            is_streaming: i == 45,
+            duration_ms: 200,
+            tokens_in: 100,
+            tokens_out: 20,
+            cached_tokens: 0,
+            cost_usd: 0.0,
+        });
+    }
+    db.commit_thread_and_timeline(&th, &items)
+        .expect("seed 92-item thread");
+
+    // 1. In-place streaming update on only the tail turn (index 91).
+    let tail_idx = items.len() - 1;
+    if let TimelineItem::AssistantTurn { markdown, .. } = &mut items[tail_idx] {
+        markdown.push_str(" + streamed delta");
+    }
+    db.sync_thread_timeline_dirty(&th.id, &items, &[tail_idx])
+        .expect("incremental single-row upsert");
+    let loaded = db.load_workspace().expect("load").expect("snapshot");
+    let tl = &loaded.timelines[&th.id];
+    assert_eq!(tl.len(), 92);
+    assert!(matches!(
+        &tl[tail_idx],
+        TimelineItem::AssistantTurn { markdown, .. } if markdown == "Answer #45 + streamed delta"
+    ));
+    assert!(matches!(
+        &tl[0],
+        TimelineItem::UserMessage { text, .. } if text == "Prompt #0"
+    ));
+
+    // 2. Atomic thread commit + append 2 new rows while collapsing an earlier turn.
+    th.status = SessionStatus::Completed;
+    if let TimelineItem::AssistantTurn { is_streaming, .. } = &mut items[tail_idx] {
+        *is_streaming = false;
+    }
+    items.push(TimelineItem::UserMessage {
+        id: "u-46".into(),
+        text: "Follow-up".into(),
+        chips: Vec::new(),
+        target_member_handles: Vec::new(),
+        timestamp: "2026-12-31T07:10:00Z".into(),
+    });
+    items.push(TimelineItem::AssistantTurn {
+        id: "turn-46".into(),
+        model_id: "glm-5.3-flash".into(),
+        agent_backend: None,
+        participant: None,
+        task_worktree_id: None,
+        thinking: None,
+        work_log: Vec::new(),
+        work_log_collapsed: true,
+        markdown: "Done".into(),
+        segments: Vec::new(),
+        is_streaming: false,
+        duration_ms: 50,
+        tokens_in: 50,
+        tokens_out: 10,
+        cached_tokens: 0,
+        cost_usd: 0.0,
+    });
+    db.commit_thread_and_sync_timeline_dirty(&th, &items, &[tail_idx, 92, 93])
+        .expect("atomic incremental append");
+    let loaded2 = db.load_workspace().expect("load2").expect("snapshot2");
+    assert_eq!(loaded2.timelines[&th.id].len(), 94);
+    assert_eq!(
+        loaded2.threads.iter().find(|t| t.id == th.id).unwrap().status,
+        SessionStatus::Completed
+    );
+
+    // 3. Truncation / rollback falls back atomically to full replacement without stale rows.
+    items.truncate(4);
+    db.sync_thread_timeline_dirty(&th.id, &items, &[3])
+        .expect("truncation fallback");
+    let loaded3 = db.load_workspace().expect("load3").expect("snapshot3");
+    assert_eq!(loaded3.timelines[&th.id].len(), 4);
+}

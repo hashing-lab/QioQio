@@ -30,12 +30,15 @@ pub(super) fn build_effort_popover(
         .align(Align::End)
         .offset(px(6.0))
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let pop_w = (214.0 * scale_f)
+                .min((f32::from(window.viewport_size().width) - 24.0).max(180.0));
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
-                        .w(px(214.0))
+                        .w(px(pop_w))
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                         .child(crate::ui::controls::bubble_section_heading(
@@ -103,8 +106,11 @@ pub(super) fn build_backend_popover(
         .align(Align::Start)
         .offset(px(6.0))
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let pop_w = (240.0 * scale_f)
+                .min((f32::from(window.viewport_size().width) - 24.0).max(200.0));
             let locale = app.read(cx).store.active_locale();
             let has_messages = app.read(cx).store.active_thread_has_messages();
             let st_manage = app.clone();
@@ -125,7 +131,7 @@ pub(super) fn build_backend_popover(
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
-                        .w(px(240.0))
+                        .w(px(pop_w))
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                     .child(crate::ui::controls::bubble_section_heading(
@@ -258,14 +264,16 @@ pub(super) fn build_backend_popover(
                                             .text_color(palette.text_muted),
                                     )
                                     .child(
-                                        div()
-                                            .text_size(palette.fonts.micro)
-                                            .text_color(palette.text_muted)
-                                            .child(tr(
+                                        crate::ui::controls::inline_label(
+                                            tr(
                                                 locale,
-                                                "Switching starts a new session",
-                                                "切换将开启新会话",
-                                            )),
+                                                "Switching starts a new thread",
+                                                "切换将开启新对话",
+                                            ),
+                                            palette.fonts.micro,
+                                            &palette,
+                                        )
+                                        .text_color(palette.text_muted),
                                     ),
                             )
                     })
@@ -300,11 +308,13 @@ pub(super) fn build_backend_popover(
                                 pop_manage.update(cx, |p, cx| p.dismiss(window, cx));
                             })
                             .child(
-                                div()
-                                    .text_size(palette.fonts.xs)
-                                    .font_weight(gpui_kit::FontWeight::NORMAL)
-                                    .text_color(palette.text_secondary)
-                                    .child(t(locale, UiText::AgentSwitchManage)),
+                                crate::ui::controls::inline_label(
+                                    t(locale, UiText::AgentSwitchManage),
+                                    palette.fonts.xs,
+                                    &palette,
+                                )
+                                .font_weight(gpui_kit::FontWeight::NORMAL)
+                                .text_color(palette.text_secondary),
                             )
                             .child(
                                 Icon::new(LucideIcon::ArrowRight)
@@ -398,21 +408,24 @@ pub(super) fn build_mode_popover(
         .align(Align::Start)
         .offset(px(6.0))
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let pop_w = (304.0 * scale_f)
+                .min((f32::from(window.viewport_size().width) - 24.0).max(220.0));
             let st_std = app.clone();
             let st_adapt = app.clone();
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
-                        .w(px(304.0))
+                        .w(px(pop_w))
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                     .child(crate::ui::controls::bubble_section_heading(
                         if locale == Locale::ZhCn {
                             "选择工作模式"
                         } else {
-                            "Work Mode"
+                            "Work mode"
                         },
                         &palette,
                     ))
@@ -573,14 +586,16 @@ pub(super) fn build_mode_popover(
                                                         });
                                                     })
                                                     .child(
-                                                        div()
-                                                            .text_size(palette.fonts.micro)
-                                                            .text_color(if !cur_adaptive {
-                                                                palette.text_primary
-                                                            } else {
-                                                                palette.text_muted
-                                                            })
-                                                            .child(tr(locale, "Standard", "标准")),
+                                                        crate::ui::controls::inline_label(
+                                                            tr(locale, "Standard", "标准"),
+                                                            palette.fonts.micro,
+                                                            &palette,
+                                                        )
+                                                        .text_color(if !cur_adaptive {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_muted
+                                                        }),
                                                     )
                                                     .test_support(),
                                             )
@@ -615,18 +630,16 @@ pub(super) fn build_mode_popover(
                                                             }),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(palette.fonts.micro)
-                                                            .text_color(if cur_adaptive {
-                                                                palette.text_primary
-                                                            } else {
-                                                                palette.text_muted
-                                                            })
-                                                            .child(tr(
-                                                                locale,
-                                                                "Adaptive",
-                                                                "自适应",
-                                                            )),
+                                                        crate::ui::controls::inline_label(
+                                                            tr(locale, "Adaptive", "自适应"),
+                                                            palette.fonts.micro,
+                                                            &palette,
+                                                        )
+                                                        .text_color(if cur_adaptive {
+                                                            palette.text_primary
+                                                        } else {
+                                                            palette.text_muted
+                                                        }),
                                                     )
                                                     .test_support(),
                                             ),

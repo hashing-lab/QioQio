@@ -12,8 +12,8 @@ use crate::domain::{
 
 fn layer_state_label(val: Option<bool>, locale: Locale) -> &'static str {
     match val {
-        Some(true) => tr(locale, "ON", "开启"),
-        Some(false) => tr(locale, "OFF", "关闭"),
+        Some(true) => tr(locale, "On", "开启"),
+        Some(false) => tr(locale, "Off", "关闭"),
         None => tr(locale, "Inherit", "继承"),
     }
 }
@@ -232,6 +232,7 @@ pub(super) fn render_module_inspector(
     scope: ModuleScope,
     target_project_id: Option<String>,
     target_thread_id: Option<String>,
+    inspector_w: gpui_kit::Pixels,
     locale: Locale,
     palette: &DesktopPalette,
     cx: &App,
@@ -254,9 +255,9 @@ pub(super) fn render_module_inspector(
     };
 
     let default_str = if state.baseline_default {
-        tr(locale, "ON", "开启")
+        tr(locale, "On", "开启")
     } else {
-        tr(locale, "OFF", "关闭")
+        tr(locale, "Off", "关闭")
     };
     let options_len = options.len();
     let overridden_opt_count = options.iter().filter(|o| o.is_overridden_in_scope).count();
@@ -273,7 +274,7 @@ pub(super) fn render_module_inspector(
 
     v_flex()
         .id(ElementId::Name(format!("set-mod-detail-{mod_id}").into()))
-        .w(px(380.0))
+        .w(inspector_w)
         .h_full()
         .flex_shrink_0()
         .bg(pal.bg_sidebar)
@@ -526,8 +527,8 @@ pub(super) fn render_module_inspector(
                                                 .text_color(pal.text_primary)
                                                 .child(tr(
                                                     locale,
-                                                    "Capabilities & Parameters",
-                                                    "能力与参数配置",
+                                                    "Parameters",
+                                                    "参数",
                                                 )),
                                         )
                                         .when(options_len > 0, |row| {
@@ -732,12 +733,22 @@ pub(super) fn render_module_inspector(
                                             }),
                                     )
                                     .child(
-                                        div()
-                                            .font_family(pal.mono_font_family)
-                                            .text_size(pal.fonts.micro)
-                                            .line_height(gpui_kit::relative(1.5))
-                                            .text_color(pal.text_secondary)
-                                            .child(preview),
+                                        v_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_x_scrollbar()
+                                            .id(ElementId::Name(
+                                                format!("set-mod-toml-preview-{mod_id}").into(),
+                                            ))
+                                            .children(preview.lines().map(|line| {
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .font_family(pal.mono_font_family)
+                                                    .text_size(pal.fonts.micro)
+                                                    .line_height(gpui_kit::relative(1.5))
+                                                    .text_color(pal.text_secondary)
+                                                    .child(line.to_owned())
+                                            })),
                                     ),
                             )
                         }),

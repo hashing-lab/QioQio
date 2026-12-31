@@ -18,10 +18,12 @@ use crate::ui::code_view::{
     JsonViewerDispatch, JsonViewerStateRef, render_json_card, render_selectable_code_body_compact,
     try_parse_json_structure,
 };
-use crate::ui::controls::{ControlSize, ControlTone, action_button};
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyButton, action_button, empty_state, status_label,
+    style_flat_section,
+};
 
 use super::detail::{kv_inline, meta_chip};
-use super::quiet_copy::QuietCopy;
 
 const MESSAGE_PREVIEW_CHARS: usize = 420;
 
@@ -53,11 +55,12 @@ pub(super) fn render_request_tab(
         col = col.child(
             h_flex()
                 .w_full()
+                .min_w_0()
                 .flex_wrap()
                 .gap_3()
-                .px_3()
-                .py_2()
-                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
+                .py_1p5()
+                .border_b_1()
+                .border_color(pal.border_subtle)
                 .children(params.into_iter().map(|(k, v)| kv_inline(k, v, pal))),
         );
     }
@@ -106,23 +109,31 @@ pub(super) fn render_request_tab(
                                         .text_size(pal.fonts.xs)
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(pal.text_primary)
-                                        .child("System Prefix"),
+                                        .child(tr(locale, "System prefix", "系统提示词")),
                                 )
                                 .child(
                                     div()
                                         .text_size(pal.fonts.micro)
                                         .font_family(pal.mono_font_family)
                                         .text_color(pal.text_muted)
-                                        .child(format!("{char_count} chars")),
+                                        .child(match locale {
+                                            Locale::ZhCn => format!("{char_count} 字符"),
+                                            Locale::EnUs if char_count == 1 => "1 char".to_owned(),
+                                            Locale::EnUs => format!("{char_count} chars"),
+                                        }),
                                 ),
                         )
-                        .child(QuietCopy::new(
-                            "trace-copy-sys-prefix",
-                            &call.id,
-                            prefix_copy,
-                            locale,
-                            pal,
-                        ))
+                        .child(
+                            QuietCopyButton::new(
+                                "trace-copy-sys-prefix",
+                                tr(locale, "Copy", "复制"),
+                                prefix_copy,
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                pal,
+                            )
+                            .with_scope(&call.id),
+                        )
                         .test_support(),
                 )
                 .when(sys_expanded, |card| {
@@ -163,7 +174,10 @@ pub(super) fn render_request_tab(
                     .text_size(pal.fonts.xs)
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(pal.text_primary)
-                    .child(format!("Messages ({msg_len})")),
+                    .child(match locale {
+                        Locale::ZhCn => format!("消息列表 ({msg_len})"),
+                        Locale::EnUs => format!("Messages ({msg_len})"),
+                    }),
             )
             .when(!call.request.messages.is_empty(), |row| {
                 row.child(
@@ -189,18 +203,11 @@ pub(super) fn render_request_tab(
     );
 
     if call.request.messages.is_empty() {
-        col = col.child(
-            div()
-                .p_3()
-                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
-                .text_size(pal.fonts.xs)
-                .text_color(pal.text_muted)
-                .child(tr(
-                    locale,
-                    "No full message payloads captured for this entry.",
-                    "该条目未包含完整消息体原文。",
-                )),
-        );
+        col = col.child(empty_state(tr(
+            locale,
+            "No full message payloads captured for this entry.",
+            "该条目未包含完整消息体原文。",
+        )));
     } else {
         for (idx, msg) in call.request.messages.iter().enumerate() {
             let is_expanded = expand_all_msgs || expanded_msgs.contains(&idx);
@@ -288,16 +295,24 @@ fn render_message_card(
                                 .text_size(pal.fonts.micro)
                                 .font_family(pal.mono_font_family)
                                 .text_color(pal.text_muted)
-                                .child(format!("{char_count} chars")),
+                                .child(match locale {
+                                    Locale::ZhCn => format!("{char_count} 字符"),
+                                    Locale::EnUs if char_count == 1 => "1 char".to_owned(),
+                                    Locale::EnUs => format!("{char_count} chars"),
+                                }),
                         ),
                 )
-                .child(QuietCopy::new(
-                    format!("trace-copy-msg-{idx}"),
-                    call_id,
-                    copy_payload,
-                    locale,
-                    pal,
-                )),
+                .child(
+                    QuietCopyButton::new(
+                        format!("trace-copy-msg-{idx}"),
+                        tr(locale, "Copy", "复制"),
+                        copy_payload,
+                        ControlTone::Ghost,
+                        ControlSize::Compact,
+                        pal,
+                    )
+                    .with_scope(call_id),
+                ),
         )
         .when_some(
             msg.reasoning_content.as_ref().filter(|r| !r.is_empty()),
@@ -314,7 +329,10 @@ fn render_message_card(
                         .text_size(pal.fonts.xs)
                         .font_family(pal.mono_font_family)
                         .text_color(pal.text_muted)
-                        .child(format!("Thinking:\n{reasoning}")),
+                        .child(format!(
+                            "{}\n{reasoning}",
+                            tr(locale, "Thinking:", "思考过程：")
+                        )),
                 )
             },
         )
@@ -347,79 +365,63 @@ fn render_message_card(
             card.child(
                 v_flex()
                     .w_full()
-                    .p_3()
-                    .gap_2()
                     .border_t_1()
                     .border_color(pal.border_subtle)
                     .children(msg.tool_calls.iter().enumerate().map(|(tc_ix, tc)| {
                         let args_str = serde_json::to_string_pretty(&tc.arguments)
                             .unwrap_or_else(|_| tc.arguments.to_string());
                         let copy_args = args_str.clone();
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .rounded_lg()
-                            .bg(ct.bg)
-                            .border_1()
-                            .border_color(ct.border)
-                            .overflow_hidden()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .px_2p5()
-                                    .py_1()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .bg(ct.header_bg)
-                                    .border_b_1()
-                                    .border_color(ct.border)
-                                    .child(
-                                        h_flex()
-                                            .min_w_0()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .child(
-                                                div()
-                                                    .text_size(pal.fonts.micro)
-                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                    .font_family(pal.mono_font_family)
-                                                    .text_color(pal.accent)
-                                                    .truncate()
-                                                    .child(format!(
-                                                        "→ {} ({})",
-                                                        tc.name,
-                                                        tc.call_id.as_str()
-                                                    )),
-                                            )
-                                            .child(meta_chip(
-                                                "JSON",
-                                                pal.accent,
-                                                pal.accent_soft,
-                                                pal,
-                                            )),
-                                    )
-                                    .child(QuietCopy::new(
+                        style_flat_section(
+                            v_flex().w_full().min_w_0().bg(ct.bg).overflow_hidden(),
+                            pal,
+                        )
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_1()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .bg(ct.header_bg)
+                                .border_b_1()
+                                .border_color(ct.border)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(pal.fonts.micro)
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .font_family(pal.mono_font_family)
+                                        .text_color(pal.accent)
+                                        .truncate()
+                                        .child(format!("→ {} ({})", tc.name, tc.call_id.as_str())),
+                                )
+                                .child(
+                                    QuietCopyButton::new(
                                         format!("trace-copy-req-tc-{idx}-{tc_ix}"),
-                                        call_id,
+                                        tr(locale, "Copy", "复制"),
                                         copy_args,
-                                        locale,
+                                        ControlTone::Ghost,
+                                        ControlSize::Compact,
                                         pal,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .px_3()
-                                    .py_2()
-                                    .child(render_selectable_code_body_compact(
-                                        &format!("trace-req-tc-{call_id}-{idx}-{tc_ix}"),
-                                        "json",
-                                        &args_str,
-                                        pal,
-                                    )),
-                            )
+                                    )
+                                    .with_scope(call_id),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px_3()
+                                .py_2()
+                                .child(render_selectable_code_body_compact(
+                                    &format!("trace-req-tc-{call_id}-{idx}-{tc_ix}"),
+                                    "json",
+                                    &args_str,
+                                    pal,
+                                )),
+                        )
                     })),
             )
         })
@@ -478,17 +480,12 @@ pub(super) fn render_tools_tab(
         .collect();
 
     if call.request.tools.is_empty() && call.request.visible_tools.is_empty() {
-        return div()
-            .p_4()
-            .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
-            .text_size(pal.fonts.xs)
-            .text_color(pal.text_muted)
-            .child(tr(
-                locale,
-                "No tools were attached to this model request.",
-                "本次模型请求未附带任何工具定义。",
-            ))
-            .into_any_element();
+        return empty_state(tr(
+            locale,
+            "No tools were attached to this model request.",
+            "本次模型请求未附带任何工具定义。",
+        ))
+        .into_any_element();
     }
 
     let mut col = v_flex().w_full().min_w_0().gap_2p5();
@@ -532,16 +529,14 @@ pub(super) fn render_tools_tab(
             .unwrap_or_else(|_| format!("{:?}", tool.parameters_schema));
 
         col = col.child(
-            v_flex()
-                .w_full()
-                .map(|surface| crate::ui::controls::style_surface_card(surface, pal))
-                .overflow_hidden()
+            style_flat_section(v_flex().w_full().min_w_0().overflow_hidden(), pal)
                 .child(
                     h_flex()
                         .id(ElementId::Name(format!("trace-tool-row-{}", tool.name).into()))
                         .cursor_pointer()
                         .w_full()
-                        .px_3()
+                        .min_w_0()
+                        .px_2()
                         .py_2()
                         .items_center()
                         .justify_between()
@@ -587,18 +582,22 @@ pub(super) fn render_tools_tab(
                                         .child(tool.description.clone()),
                                 ),
                         )
-                        .child(meta_chip(
+                        .child(status_label(
                             if is_visible {
-                                tr(locale, "visible", "可见")
+                                tr(locale, "Visible", "可见")
                             } else {
-                                tr(locale, "deferred", "延迟/隐藏")
+                                tr(locale, "Deferred", "延迟/隐藏")
                             },
                             if is_visible {
                                 pal.success
                             } else {
                                 pal.text_muted
                             },
-                            pal.bg_canvas,
+                            if is_visible {
+                                pal.success
+                            } else {
+                                pal.text_muted
+                            },
                             pal,
                         ))
                         .test_support(),
@@ -607,10 +606,10 @@ pub(super) fn render_tools_tab(
                     card.child(
                         v_flex()
                             .w_full()
-                            .p_3()
-                            .gap_2p5()
-                            .border_t_1()
-                            .border_color(pal.border_subtle)
+                            .min_w_0()
+                            .px_3()
+                            .py_2p5()
+                            .gap_2()
                             .bg(pal.bg_canvas)
                             .child(
                                 div()
@@ -620,7 +619,7 @@ pub(super) fn render_tools_tab(
                             )
                             .child(render_json_card(
                                 &format!("tool-schema-{}-{}", call.id, tool.name),
-                                tr(locale, "Parameters Schema", "参数 Schema"),
+                                tr(locale, "Parameters schema", "参数 Schema"),
                                 &schema_str,
                                 None,
                                 false,

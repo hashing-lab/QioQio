@@ -533,17 +533,20 @@ pub(in crate::ui::messages_timeline) fn render_approval_card(
                         ),
                 )
                 .when_some(resolution, |this, dec| {
+                    let dot_color = match dec {
+                        ApprovalDecision::Deny => palette.danger,
+                        ApprovalDecision::AllowOnce
+                        | ApprovalDecision::AllowSession
+                        | ApprovalDecision::AllowSessionAll
+                        | ApprovalDecision::AllowFullAccess => palette.success,
+                    };
                     this.child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(palette.bg_surface_elevated)
-                            .text_size(palette.fonts.xs)
-                            .text_color(palette.text_secondary)
-                            .child(dec.label_for(locale)),
+                        div().flex_shrink_0().child(status_label(
+                            dec.label_for(locale),
+                            palette.text_secondary,
+                            dot_color,
+                            palette,
+                        )),
                     )
                 }),
         )

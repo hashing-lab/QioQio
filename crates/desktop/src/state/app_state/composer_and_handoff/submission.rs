@@ -188,13 +188,15 @@ impl DesktopStore {
             return None;
         }
 
-        // If already streaming OR compacting, queue the follow-up message so a new turn cannot
-        // race with an in-flight context compaction on the same session log.
+        // If already streaming, compacting, OR rewinding, queue the follow-up message so a new
+        // turn cannot race with an in-flight context mutation on the same session log.
         let compacting_this_thread =
             self.compaction_in_flight.as_deref() == Some(thread_id.as_str());
+        let rewinding_this_thread = self.rewind_in_flight.contains(&thread_id);
         if self.active_thread().is_some_and(|t| t.status.is_active_work())
             || self.is_local_session_busy(&thread_id)
             || compacting_this_thread
+            || rewinding_this_thread
         {
             let queued_chips = std::mem::take(&mut self.composer_chips);
             self.queued_messages
@@ -247,11 +249,12 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
-        auto_collapse_aged_thinking(
+        let mut dirty_indices = auto_collapse_aged_thinking(
             timeline,
             &self.user_toggled_thinking,
             THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
         );
+        dirty_indices.extend(previous_len..timeline.len());
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         self.last_streaming_persist_at.remove(&thread_id);
@@ -271,12 +274,24 @@ impl DesktopStore {
             t.agent_backend = backend;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
-            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+            if let Err(err) =
+                self.db
+                    .commit_thread_and_sync_timeline_dirty(t, timeline, &dirty_indices)
+            {
                 *t = previous_thread;
                 timeline.truncate(previous_len);
                 self.active_turn_timings.remove(&turn_id);
                 self.composer_chips = retry_chips;
-                self.push_toast(ToastLevel::Error, "Message not sent: could not save the turn", Some(err.to_string()));
+                let locale = self.active_locale();
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Message not sent: could not save the turn",
+                        "消息未发送：无法保存当前轮次",
+                    ),
+                    Some(err.to_string()),
+                );
                 return None;
             }
         } else {
@@ -422,11 +437,15 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
-        auto_collapse_aged_thinking(
+        let mut dirty_indices = auto_collapse_aged_thinking(
             timeline,
             &self.user_toggled_thinking,
             THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
         );
+        dirty_indices.extend(previous_len..timeline.len());
+        if let Some((idx, _)) = prev_dismissed {
+            dirty_indices.push(idx);
+        }
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         self.last_streaming_persist_at.remove(&thread_id);
@@ -437,7 +456,10 @@ impl DesktopStore {
             t.agent_backend = backend;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
-            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+            if let Err(err) =
+                self.db
+                    .commit_thread_and_sync_timeline_dirty(t, timeline, &dirty_indices)
+            {
                 *t = previous_thread;
                 timeline.truncate(previous_len);
                 if let Some((idx, old)) = prev_dismissed
@@ -447,9 +469,14 @@ impl DesktopStore {
                     *dismissed = old;
                 }
                 self.active_turn_timings.remove(&turn_id);
+                let locale = self.active_locale();
                 self.push_toast(
                     ToastLevel::Error,
-                    "Retry failed: could not save the turn",
+                    tr(
+                        locale,
+                        "Retry failed: could not save the turn",
+                        "重试失败：无法保存当前轮次",
+                    ),
                     Some(err.to_string()),
                 );
                 return Err("storage");
@@ -521,11 +548,12 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
-        auto_collapse_aged_thinking(
+        let mut dirty_indices = auto_collapse_aged_thinking(
             timeline,
             &self.user_toggled_thinking,
             THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
         );
+        dirty_indices.extend(previous_len..timeline.len());
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
         self.last_streaming_persist_at.remove(thread_id);
@@ -545,11 +573,23 @@ impl DesktopStore {
             t.resume_pending = false;
             t.updated_at = "now".to_string();
             t.last_activity_ms = Utc::now().timestamp_millis();
-            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+            if let Err(err) =
+                self.db
+                    .commit_thread_and_sync_timeline_dirty(t, timeline, &dirty_indices)
+            {
                 *t = previous_thread;
                 timeline.truncate(previous_len);
                 self.active_turn_timings.remove(&turn_id);
-                self.push_toast(ToastLevel::Error, "Scheduled turn not sent: could not save the turn", Some(err.to_string()));
+                let locale = self.active_locale();
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        locale,
+                        "Scheduled turn not sent: could not save the turn",
+                        "定时任务轮次未发送：无法保存当前轮次",
+                    ),
+                    Some(err.to_string()),
+                );
                 return None;
             }
         }
@@ -598,9 +638,11 @@ impl DesktopStore {
 
         let compacting_this_thread =
             self.compaction_in_flight.as_deref() == Some(thread_id);
+        let rewinding_this_thread = self.rewind_in_flight.contains(thread_id);
         if self.threads[target_idx].status.is_active_work()
             || self.is_local_session_busy(thread_id)
             || compacting_this_thread
+            || rewinding_this_thread
         {
             self.queued_messages
                 .entry(thread_id.to_owned())
@@ -650,11 +692,12 @@ impl DesktopStore {
             cached_tokens: 0,
             cost_usd: 0.0,
         });
-        auto_collapse_aged_thinking(
+        let mut dirty_indices = auto_collapse_aged_thinking(
             timeline,
             &self.user_toggled_thinking,
             THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
         );
+        dirty_indices.extend(previous_len..timeline.len());
         self.active_turn_timings
             .insert(turn_id.clone(), ActiveTurnTiming::start_now());
 
@@ -678,7 +721,10 @@ impl DesktopStore {
             if !is_active {
                 t.unread = true;
             }
-            if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+            if let Err(err) =
+                self.db
+                    .commit_thread_and_sync_timeline_dirty(t, timeline, &dirty_indices)
+            {
                 *t = previous_thread;
                 timeline.truncate(previous_len);
                 self.active_turn_timings.remove(&turn_id);
@@ -798,11 +844,12 @@ impl DesktopStore {
                 cached_tokens: 0,
                 cost_usd: 0.0,
             });
-            auto_collapse_aged_thinking(
+            let mut dirty_indices = auto_collapse_aged_thinking(
                 timeline,
                 &self.user_toggled_thinking,
                 THINKING_AUTO_COLLAPSE_AFTER_ITEMS,
             );
+            dirty_indices.extend(previous_len..timeline.len());
             self.active_turn_timings
                 .insert(turn_id.clone(), ActiveTurnTiming::start_now());
             self.last_streaming_persist_at.remove(thread_id);
@@ -813,7 +860,10 @@ impl DesktopStore {
                 t.agent_backend = backend;
                 t.updated_at = "now".to_string();
                 t.last_activity_ms = Utc::now().timestamp_millis();
-                if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
+                if let Err(err) =
+                    self.db
+                        .commit_thread_and_sync_timeline_dirty(t, timeline, &dirty_indices)
+                {
                     *t = previous_thread;
                     timeline.truncate(previous_len);
                     self.active_turn_timings.remove(&turn_id);

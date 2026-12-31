@@ -1,6 +1,8 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 
@@ -16,6 +18,84 @@ use crate::state::app_state::child_transcript::is_async_launch_receipt;
 
 use super::overview_modals::BackgroundInspectInfo;
 pub(super) use super::overview_rows::{render_record_row, render_records, render_top_nav_rows};
+
+const ARTIFACT_IO_CACHE_TTL: Duration = Duration::from_secs(6);
+const ARTIFACT_IO_CACHE_MAX_ENTRIES: usize = 512;
+
+struct CachedBool {
+    value: bool,
+    cached_at: Instant,
+}
+
+struct CachedTitle {
+    title: String,
+    cached_at: Instant,
+}
+
+fn dir_exists_cache() -> &'static Mutex<HashMap<PathBuf, CachedBool>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn artifact_disk_exists_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedBool>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedBool>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn artifact_title_cache() -> &'static Mutex<HashMap<(PathBuf, String), CachedTitle>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), CachedTitle>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_dir_cached(path: &Path) -> bool {
+    let now = Instant::now();
+    if let Ok(guard) = dir_exists_cache().lock()
+        && let Some(entry) = guard.get(path)
+        && now.duration_since(entry.cached_at) < ARTIFACT_IO_CACHE_TTL
+    {
+        return entry.value;
+    }
+    let value = path.is_dir();
+    if let Ok(mut guard) = dir_exists_cache().lock() {
+        if guard.len() >= ARTIFACT_IO_CACHE_MAX_ENTRIES {
+            guard.retain(|_, v| now.duration_since(v.cached_at) < ARTIFACT_IO_CACHE_TTL);
+            if guard.len() >= ARTIFACT_IO_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(path.to_path_buf(), CachedBool { value, cached_at: now });
+    }
+    value
+}
+
+fn is_scoped_disk_file_cached(root: &Path, clean: &Path, rel_str: &str) -> bool {
+    let now = Instant::now();
+    let key = (root.to_path_buf(), rel_str.to_owned());
+    if let Ok(guard) = artifact_disk_exists_cache().lock()
+        && let Some(entry) = guard.get(&key)
+        && now.duration_since(entry.cached_at) < ARTIFACT_IO_CACHE_TTL
+    {
+        return entry.value;
+    }
+    let value = is_dir_cached(root)
+        && root
+            .canonicalize()
+            .ok()
+            .zip(root.join(clean).canonicalize().ok())
+            .is_some_and(|(canon_root, canon_target)| {
+                canon_target.starts_with(&canon_root) && canon_target.is_file()
+            });
+    if let Ok(mut guard) = artifact_disk_exists_cache().lock() {
+        if guard.len() >= ARTIFACT_IO_CACHE_MAX_ENTRIES {
+            guard.retain(|_, v| now.duration_since(v.cached_at) < ARTIFACT_IO_CACHE_TTL);
+            if guard.len() >= ARTIFACT_IO_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(key, CachedBool { value, cached_at: now });
+    }
+    value
+}
 
 /// Default preview row counts inside the scrollable Overview card before showing `See all`.
 pub(super) const SUBAGENT_PREVIEW_LIMIT: usize = 5;
@@ -94,7 +174,7 @@ impl RecordKind {
         match self {
             Self::Subagent => tr(locale, "Subagents", "子代理"),
             Self::Artifact => tr(locale, "Artifacts", "产物"),
-            Self::Background => tr(locale, "Background Tasks", "后台任务"),
+            Self::Background => tr(locale, "Background tasks", "后台任务"),
         }
     }
 }
@@ -116,6 +196,7 @@ pub(super) struct SummaryOverview {
     pub(super) show_plugins: bool,
     pub(super) plugins_count: usize,
     pub(super) research_report: bool,
+    pub(super) research_active: bool,
     pub(super) research_sources: usize,
     pub(super) subagents: Vec<OverviewRecord>,
     pub(super) background_jobs: Vec<OverviewRecord>,
@@ -141,6 +222,7 @@ impl Default for SummaryOverview {
             show_plugins: false,
             plugins_count: 0,
             research_report: false,
+            research_active: false,
             research_sources: 0,
             subagents: Vec::new(),
             background_jobs: Vec::new(),
@@ -150,7 +232,7 @@ impl Default for SummaryOverview {
 }
 
 impl SummaryOverview {
-    pub(super) fn collect(store: &DesktopStore) -> Self {
+    pub(super) fn collect(store: &DesktopStore, locale: Locale) -> Self {
         let Some(thread) = store.active_thread() else {
             return Self::default();
         };
@@ -159,7 +241,7 @@ impl SummaryOverview {
             .as_ref()
             .filter(|(id, _)| *id == thread.id)
             .map(|(_, path)| path.clone());
-        let live_workdir = store.active_workdir().filter(|p| p.is_dir());
+        let live_workdir = store.active_workdir().filter(|p| is_dir_cached(p));
         let workspace_root = scoped_indexed_root.clone().or_else(|| live_workdir.clone());
         let indexed: HashSet<&str> = scoped_indexed_root
             .as_ref()
@@ -255,6 +337,8 @@ impl SummaryOverview {
             show_plugins,
             plugins_count,
             research_report,
+            research_active: store.right_dock_open
+                && store.right_dock_tab == RightDockTab::Research,
             research_sources,
             ..Self::default()
         };
@@ -304,7 +388,7 @@ impl SummaryOverview {
                 } if !matches!(status, PlanStatus::Rejected) => {
                     if seen_plans.insert(id.clone()) {
                         let friendly = clean_plan_title(title, markdown)
-                            .unwrap_or_else(|| "Implementation Plan".to_owned());
+                            .unwrap_or_else(|| tr(locale, "Implementation plan", "实现方案").to_owned());
                         overview.artifacts.push(OverviewRecord {
                             id: format!("plan-{id}"),
                             title: friendly,
@@ -424,7 +508,7 @@ impl SummaryOverview {
                 0,
                 OverviewRecord {
                     id: "research-report".to_owned(),
-                    title: "Research Report".to_owned(),
+                    title: tr(locale, "Research report", "研究报告").to_owned(),
                     subtitle: None,
                     destination: Destination::ResearchReport,
                 },
@@ -645,12 +729,7 @@ fn resolve_artifact_path(raw: &str, root: &Path, indexed: &HashSet<&str>) -> Opt
     if indexed.contains(rel_str.as_str()) {
         return Some(rel_str);
     }
-    if root.is_dir()
-        && let (Ok(canon_root), Ok(canon_target)) =
-            (root.canonicalize(), root.join(&clean).canonicalize())
-        && canon_target.starts_with(&canon_root)
-        && canon_target.is_file()
-    {
+    if is_scoped_disk_file_cached(root, &clean, &rel_str) {
         return Some(rel_str);
     }
     None
@@ -666,19 +745,43 @@ fn extract_friendly_file_title(root: &Path, rel: &str) -> String {
         .extension()
         .and_then(|e| e.to_str())
         .map(str::to_ascii_lowercase);
-    if !matches!(ext.as_deref(), Some("md" | "markdown")) || !root.is_dir() {
+    if !matches!(ext.as_deref(), Some("md" | "markdown")) || !is_dir_cached(root) {
         return fallback;
     }
+    let now = Instant::now();
+    let key = (root.to_path_buf(), rel.to_owned());
+    if let Ok(guard) = artifact_title_cache().lock()
+        && let Some(entry) = guard.get(&key)
+        && now.duration_since(entry.cached_at) < ARTIFACT_IO_CACHE_TTL
+    {
+        return entry.title.clone();
+    }
     let full = root.join(rel);
-    let Ok(mut file) = std::fs::File::open(full) else {
-        return fallback;
-    };
-    let mut buf = [0u8; 2048];
-    let Ok(n) = file.read(&mut buf) else {
-        return fallback;
-    };
-    let text = String::from_utf8_lossy(&buf[..n]);
-    extract_first_markdown_heading(&text).unwrap_or(fallback)
+    let title = std::fs::File::open(full)
+        .ok()
+        .and_then(|mut file| {
+            let mut buf = [0u8; 2048];
+            let n = file.read(&mut buf).ok()?;
+            let text = String::from_utf8_lossy(&buf[..n]);
+            extract_first_markdown_heading(&text)
+        })
+        .unwrap_or(fallback);
+    if let Ok(mut guard) = artifact_title_cache().lock() {
+        if guard.len() >= ARTIFACT_IO_CACHE_MAX_ENTRIES {
+            guard.retain(|_, v| now.duration_since(v.cached_at) < ARTIFACT_IO_CACHE_TTL);
+            if guard.len() >= ARTIFACT_IO_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            key,
+            CachedTitle {
+                title: title.clone(),
+                cached_at: now,
+            },
+        );
+    }
+    title
 }
 
 fn extract_first_markdown_heading(text: &str) -> Option<String> {

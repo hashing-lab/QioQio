@@ -3,15 +3,17 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    div, px,
 };
 
 use crate::domain::{ToastLevel, ToastMessage};
 use crate::i18n::{UiText, t};
 use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, icon_button};
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyIcon, action_button, icon_button, style_floating_bubble,
+};
 use crate::ui::motion;
 
 /// Fixed width of the floating toast notification stack across Workspace and secondary views.
@@ -92,7 +94,6 @@ pub fn render_toast_stack(
     let count = toasts.len();
     let (visible_toasts, hidden_count) = select_visible_toasts(&toasts, MAX_VISIBLE_TOASTS);
     let st_clear = app_state.clone();
-    let card_bg = palette.bg_surface_elevated;
 
     let mut stack = v_flex()
         .id("toast-stack")
@@ -126,15 +127,14 @@ pub fn render_toast_stack(
                         row.child(
                             div()
                                 .id("toast-overflow-badge")
-                                .h(px(22.0))
+                                .h(palette.controls.compact_h)
                                 .px_2()
                                 .flex()
                                 .items_center()
-                                .rounded_full()
-                                .bg(card_bg)
+                                .rounded(palette.controls.radius_sm)
+                                .bg(palette.bg_surface_elevated)
                                 .border_1()
                                 .border_color(palette.border_subtle)
-                                .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
                                 .text_size(palette.fonts.micro)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
@@ -143,33 +143,20 @@ pub fn render_toast_stack(
                         )
                     })
                     .child(
-                        h_flex()
-                            .id("toast-clear-all")
-                            .cursor_pointer()
-                            .h(px(22.0))
-                            .px_2p5()
-                            .gap_1()
-                            .items_center()
-                            .rounded_full()
-                            .bg(card_bg)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .when(!palette.is_dark, gpui_kit::Styled::shadow_sm)
-                            .text_size(palette.fonts.micro)
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .hover(|s| {
-                                s.bg(palette.bg_row_hover)
-                                    .text_color(palette.text_primary)
-                            })
-                            .on_click(move |_, _, cx| {
-                                st_clear.update(cx, |s, cx| {
-                                    s.store.clear_toasts();
-                                    cx.notify();
-                                });
-                            })
-                            .child(format!("{} ({count})", t(locale, UiText::ToastClearAll)))
-                            .test_support(),
+                        action_button(
+                            "toast-clear-all",
+                            format!("{} ({count})", t(locale, UiText::ToastClearAll)),
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .bg(palette.bg_surface_elevated)
+                        .on_click(move |_, _, cx| {
+                            st_clear.update(cx, |s, cx| {
+                                s.store.clear_toasts();
+                                cx.notify();
+                            });
+                        }),
                     ),
             )
         })
@@ -188,11 +175,11 @@ pub fn render_toast_stack(
                 ),
                 ToastLevel::Error => (palette.danger, palette.danger_soft, LucideIcon::CircleX),
             };
-            let card_border = match toast.level {
+            let semantic_border = match toast.level {
                 ToastLevel::Warning | ToastLevel::Error => {
-                    accent.opacity(if palette.is_dark { 0.40 } else { 0.32 })
+                    Some(accent.opacity(if palette.is_dark { 0.40 } else { 0.32 }))
                 }
-                ToastLevel::Info | ToastLevel::Success => palette.border,
+                ToastLevel::Info | ToastLevel::Success => None,
             };
             let tid_dismiss = toast.id.clone();
             let tid_anim = toast.id.clone();
@@ -213,15 +200,14 @@ pub fn render_toast_stack(
             let auto_ms = toast.level.auto_dismiss_ms();
 
             motion::animate_toast_enter(
-                v_flex()
-                    .id(ElementId::Name(format!("toast-{}", toast.id).into()))
-                    .w_full()
-                    .rounded_xl()
-                    .bg(card_bg)
-                    .border_1()
-                    .border_color(card_border)
-                    .when(!palette.is_dark, gpui_kit::Styled::shadow_lg)
-                    .when(palette.is_dark, gpui_kit::Styled::shadow_md)
+                style_floating_bubble(
+                    v_flex()
+                        .id(ElementId::Name(format!("toast-{}", toast.id).into()))
+                        .w_full()
+                        .overflow_hidden(),
+                    palette,
+                )
+                    .when_some(semantic_border, gpui_kit::Styled::border_color)
                     .child(
                         v_flex()
                             .w_full()
@@ -272,10 +258,8 @@ pub fn render_toast_stack(
                                                         .flex_shrink_0()
                                                         .px_1p5()
                                                         .py_0p5()
-                                                        .rounded_full()
+                                                        .rounded(palette.controls.radius_sm)
                                                         .bg(palette.bg_surface)
-                                                        .border_1()
-                                                        .border_color(palette.border_subtle)
                                                         .text_size(palette.fonts.micro)
                                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                                         .text_color(palette.text_muted)
@@ -290,23 +274,12 @@ pub fn render_toast_stack(
                                             .flex_shrink_0()
                                             .when_some(copy_payload, |row, payload| {
                                                 let tid_copy = toast.id.clone();
-                                                row.child(
-                                                    icon_button(
-                                                        ElementId::Name(format!("toast-copy-{tid_copy}").into()),
-                                                        LucideIcon::Copy,
-                                                        ControlSize::Compact,
-                                                        palette,
-                                                    )
-                                                    .accessibility_label(copy_tip)
-                                                    .tooltip(copy_tip)
-                                                    .on_click(move |_, _, cx| {
-                                                            cx.write_to_clipboard(
-                                                                ClipboardItem::new_string(
-                                                                    payload.clone(),
-                                                                ),
-                                                            );
-                                                        }),
-                                                )
+                                                row.child(QuietCopyIcon::new(
+                                                    format!("toast-copy-{tid_copy}"),
+                                                    payload,
+                                                    copy_tip,
+                                                    palette,
+                                                ))
                                             })
                                             .child(
                                                 icon_button(

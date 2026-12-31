@@ -79,19 +79,23 @@ fn insert_trigger_and_open_popup(
 
     composer_input.update(cx, |inp, cx| {
         inp.set_value(next.clone(), window, cx);
-        let end_line = next.split('\n').count().saturating_sub(1);
-        let end_col = next
-            .rsplit('\n')
-            .next()
-            .map_or(0, |last| last.encode_utf16().count());
-        inp.set_cursor_position(
+        let cursor = if trigger == '/' {
+            Position {
+                line: 0,
+                character: 1,
+            }
+        } else {
+            let end_line = next.split('\n').count().saturating_sub(1);
+            let end_col = next
+                .rsplit('\n')
+                .next()
+                .map_or(0, |last| last.encode_utf16().count());
             Position {
                 line: end_line as u32,
                 character: end_col as u32,
-            },
-            window,
-            cx,
-        );
+            }
+        };
+        inp.set_cursor_position(cursor, window, cx);
         inp.focus(window, cx);
     });
 
@@ -139,11 +143,11 @@ pub(super) fn build_add_context_popover(
         ControlSize::Compact,
         &palette,
     )
-    .accessibility_label(tr(locale, "Add context and capabilities", "添加上下文与能力"))
+    .accessibility_label(tr(locale, "Add context", "添加上下文"))
     .tooltip(tr(
         locale,
-        "Add context, mentions, skills, or capabilities",
-        "添加文件、提及、技能或能力",
+        "Add files, mentions, or Skills",
+        "添加文件、引用或 Skill",
     ));
 
     FloatingPopover::new("cmp-add-context-popover")
@@ -151,8 +155,11 @@ pub(super) fn build_add_context_popover(
         .align(Align::Start)
         .offset(px(6.0))
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let menu_w = (244.0 * scale_f)
+                .min((f32::from(window.viewport_size().width) - 24.0).max(200.0));
             let deep_active = research_tier != ResearchTier::Off;
             let research_meta: Option<SharedString> = match research_tier {
                 ResearchTier::Off => None,
@@ -201,17 +208,17 @@ pub(super) fn build_add_context_popover(
                 style_floating_bubble(
                     v_flex()
                         .id("cmp-add-context-menu")
-                        .w(px(244.0))
+                        .w(px(menu_w))
                         .p(px(FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                         .child(bubble_section_heading(
-                            tr(locale, "Add Context", "添加上下文"),
+                            tr(locale, "Add context", "添加上下文"),
                             &palette,
                         ))
                         .child(bubble_menu_row(
                             "cmp-add-files",
                             Some(menu_icon(LucideIcon::Paperclip, false, &palette)),
-                            tr(locale, "Files & images", "添加照片和文件"),
+                            tr(locale, "Files and images", "添加文件或图片"),
                             None,
                             None,
                             false,
@@ -254,9 +261,9 @@ pub(super) fn build_add_context_popover(
                             "cmp-add-mention",
                             Some(menu_icon(LucideIcon::AtSign, false, &palette)),
                             if is_room_thread {
-                                tr(locale, "Mentions (members & files)", "提及成员与文件")
+                                tr(locale, "Mentions", "提及成员或文件")
                             } else {
-                                tr(locale, "Mentions (files & assets)", "引用文件与资产")
+                                tr(locale, "Mentions", "引用文件或资产")
                             },
                             Some("@".into()),
                             None,
@@ -299,7 +306,7 @@ pub(super) fn build_add_context_popover(
                         .child(bubble_menu_row(
                             "cmp-add-command",
                             Some(menu_icon(LucideIcon::SquareTerminal, false, &palette)),
-                            tr(locale, "Actions & commands", "快捷命令"),
+                            tr(locale, "Slash commands", "快捷命令"),
                             Some("/".into()),
                             None,
                             false,
@@ -320,7 +327,7 @@ pub(super) fn build_add_context_popover(
                         .child(bubble_menu_row(
                             "cmp-add-pr",
                             Some(menu_icon(LucideIcon::GitPullRequest, false, &palette)),
-                            tr(locale, "Commits & diffs", "引用提交记录"),
+                            tr(locale, "Git commits", "引用提交记录"),
                             Some("#".into()),
                             None,
                             false,
@@ -340,7 +347,7 @@ pub(super) fn build_add_context_popover(
                         ))
                         .child(bubble_divider(&palette))
                         .child(bubble_section_heading(
-                            tr(locale, "Capabilities", "能力与扩展"),
+                            tr(locale, "Capabilities", "能力"),
                             &palette,
                         ))
                         .child(bubble_menu_row(
@@ -397,7 +404,7 @@ pub(super) fn build_add_context_popover(
                                 session_mod_overrides > 0,
                                 &palette,
                             )),
-                            tr(locale, "Session modules…", "会话模块配置…"),
+                            tr(locale, "Thread modules…", "对话模块配置…"),
                             mods_meta,
                             None,
                             false,
@@ -422,7 +429,7 @@ pub(super) fn build_add_context_popover(
                         .child(bubble_menu_row(
                             "cmp-add-extensions",
                             Some(menu_icon(LucideIcon::SlidersHorizontal, false, &palette)),
-                            tr(locale, "Manage extensions…", "管理扩展与插件…"),
+                            tr(locale, "Manage extensions…", "管理扩展…"),
                             None,
                             None,
                             false,

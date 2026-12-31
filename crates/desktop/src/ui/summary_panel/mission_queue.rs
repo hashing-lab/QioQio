@@ -40,7 +40,7 @@ pub(super) fn ensure_mission_steer_input(
         ))
     });
     let st_sub = app_state.clone();
-    let sub = cx.subscribe(&input, move |inp, ev: &InputEvent, cx| {
+    let sub = window.subscribe(&input, cx, move |inp, ev: &InputEvent, window, cx| {
         if matches!(ev, InputEvent::PressEnter { .. }) {
             let msg = inp.read(cx).value().to_string();
             if !msg.trim().is_empty() {
@@ -55,6 +55,7 @@ pub(super) fn ensure_mission_steer_input(
                     st_sub.update(cx, |s, cx| {
                         s.steer_mission_unit(mission_id, unit_id, msg, cx);
                     });
+                    inp.update(cx, |i, cx| i.set_value("", window, cx));
                 }
             }
         }
@@ -105,7 +106,7 @@ pub(super) fn render_mission_queue_section(
             SummarySectionKind::MissionQueue,
             collapsed,
             LucideIcon::Workflow,
-            tr(locale, "Mission Queue", "任务队列"),
+            tr(locale, "Mission queue", "任务队列"),
             slots_badge,
             None,
             app_state,

@@ -1,6 +1,6 @@
 //! `Report` sub-tab of `RightDockTab::Research`: full-height rendered Markdown viewer for
 //! `.qioqio/research/<session_id>/report.md` with `Copy Markdown`, `Export .md`,
-//! `Maximize2` full-width reader toggle, and clickable `[n]` citation jumps.
+//! full-width reader padding, Markdown table rendering, and clickable `[n]` citation jumps.
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
@@ -17,7 +17,7 @@ use crate::infra::markdown::{MarkdownSegment, split_markdown_preserving_tables};
 use crate::state::{AppState, ResearchPanelSnapshot};
 use crate::theme::DesktopPalette;
 use crate::ui::code_view::render_treesitter_code_card;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, empty_state, inline_label};
 use crate::ui::messages_timeline::render_selectable_markdown_chunk_with_citations_and_paths;
 
 pub(super) fn render_report_tab(
@@ -36,19 +36,12 @@ pub(super) fn render_report_tab(
     let has_report = report_md.as_deref().is_some_and(|s| !s.trim().is_empty());
 
     let st_export = app_state.clone();
-    let st_expand = app_state.clone();
     let copy_body = report_md.clone().unwrap_or_default();
     let export_body = report_md.clone().unwrap_or_default();
     let export_dir = workdir
         .clone()
         .or_else(|| snapshot.research_dir.clone())
         .unwrap_or_else(std::env::temp_dir);
-
-    let expand_tip = if expanded {
-        tr(locale, "Return to split view (Esc)", "返回分栏（Esc）")
-    } else {
-        tr(locale, "Expand report reader", "全宽沉浸阅读")
-    };
 
     v_flex()
         .id("research-report-root")
@@ -59,6 +52,8 @@ pub(super) fn render_report_tab(
         .child(
             h_flex()
                 .w_full()
+                .min_w_0()
+                .flex_wrap()
                 .px_3()
                 .py_2()
                 .gap_2()
@@ -68,6 +63,7 @@ pub(super) fn render_report_tab(
                 .border_color(palette.border_subtle)
                 .child(
                     h_flex()
+                        .flex_1()
                         .min_w_0()
                         .items_center()
                         .gap_1p5()
@@ -125,7 +121,11 @@ pub(super) fn render_report_tab(
                                 let weak = st_export.downgrade();
                                 cx.spawn(async move |cx| {
                                     if let Ok(Ok(Some(dest))) = rx.await {
-                                        let write_res = std::fs::write(&dest, &body);
+                                        let dest_bg = dest.clone();
+                                        let write_res = cx
+                                            .background_executor()
+                                            .spawn(async move { std::fs::write(&dest_bg, &body) })
+                                            .await;
                                         let _ = weak.update(cx, |s, cx| {
                                             match write_res {
                                                 Ok(()) => s.store.push_toast(
@@ -144,26 +144,6 @@ pub(super) fn render_report_tab(
                                     }
                                 })
                                 .detach();
-                            }),
-                        )
-                        .child(
-                            icon_button(
-                                "research-report-expand-btn",
-                                if expanded {
-                                    LucideIcon::Minimize2
-                                } else {
-                                    LucideIcon::Maximize2
-                                },
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .accessibility_label(expand_tip)
-                            .tooltip(expand_tip)
-                            .on_click(move |_, _, cx| {
-                                st_expand.update(cx, |s, cx| {
-                                    s.store.research_expanded = !s.store.research_expanded;
-                                    cx.notify();
-                                });
                             }),
                         ),
                 ),
@@ -184,36 +164,11 @@ pub(super) fn render_report_tab(
                         .when(expanded, |col| col.max_w(px(860.0)).mx_auto())
                         .gap_3p5()
                         .when(!has_report, |col| {
-                            col.child(
-                                v_flex()
-                                    .p_4()
-                                    .gap_1p5()
-                                    .rounded_lg()
-                                    .bg(palette.bg_surface)
-                                    .border_1()
-                                    .border_color(palette.border_subtle)
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.sm)
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .child(tr(
-                                                locale,
-                                                "No deliverable report yet",
-                                                "暂无研究报告",
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.xs)
-                                            .text_color(palette.text_muted)
-                                            .child(tr(
-                                                locale,
-                                                "Deep Research writes its deliverable report to .qioqio/research/<session_id>/report.md and hot-refreshes here across revision turns.",
-                                                "深度研究会在 .qioqio/research/<session_id>/report.md 生成主报告，并在后续追问修订时自动热刷新。",
-                                            )),
-                                    ),
-                            )
+                            col.child(empty_state(tr(
+                                locale,
+                                "No research report yet. Deep Research writes report.md here and refreshes across revisions.",
+                                "暂无研究报告。深度研究会在 .qioqio/research/<session_id>/report.md 生成主报告，并在追问修订时自动刷新。",
+                            )))
                         })
                         .when_some(report_md, |col, md| {
                             let segments = split_markdown_preserving_tables(&md);
@@ -264,7 +219,48 @@ pub(super) fn render_report_tab(
                                             locale,
                                         )
                                     }
-                                    MarkdownSegment::Table { .. } => div().into_any_element(),
+                                    MarkdownSegment::Table { headers, rows } => {
+                                        let mut table_md = String::new();
+                                        if !headers.is_empty() {
+                                            table_md.push_str("| ");
+                                            table_md.push_str(&headers.join(" | "));
+                                            table_md.push_str(" |\n| ");
+                                            table_md.push_str(
+                                                &headers
+                                                    .iter()
+                                                    .map(|_| "---")
+                                                    .collect::<Vec<_>>()
+                                                    .join(" | "),
+                                            );
+                                            table_md.push_str(" |\n");
+                                        }
+                                        for row in rows {
+                                            table_md.push_str("| ");
+                                            table_md.push_str(&row.join(" | "));
+                                            table_md.push_str(" |\n");
+                                        }
+                                        div()
+                                            .id(("research-report-table", idx))
+                                            .w_full()
+                                            .min_w_0()
+                                            .overflow_x_scrollbar()
+                                            .child(
+                                                render_selectable_markdown_chunk_with_citations_and_paths(
+                                                    app_state,
+                                                    &format!("research-report-tbl-{idx}"),
+                                                    table_md,
+                                                    known_sources,
+                                                    report_root.as_deref(),
+                                                    &ws_files,
+                                                    palette.fonts.body,
+                                                    palette.prose_body_fg(),
+                                                    gpui_kit::relative(1.58),
+                                                    palette,
+                                                    locale,
+                                                ),
+                                            )
+                                            .into_any_element()
+                                    }
                                 }
                             }))
                         }),

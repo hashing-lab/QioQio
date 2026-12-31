@@ -284,8 +284,9 @@ fn build_env_popover(
             } else {
                 Vec::new()
             };
-            let primary_w = px(176.0);
-            let sub_w = 344.0_f32.min((viewport_w - 220.0).max(260.0));
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let primary_w = px((176.0 * scale_f).min((viewport_w - 48.0).max(160.0)));
+            let sub_w = (344.0 * scale_f).min((viewport_w - 220.0).max(260.0));
 
             let st_local = app.clone();
             let st_local_hover = app.clone();
@@ -681,8 +682,11 @@ fn build_project_popover(
             });
         })
         .trigger(trigger_btn)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
+            let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+            let proj_pop_w = (280.0 * scale_f)
+                .min((f32::from(window.viewport_size().width) - 24.0).max(220.0));
             let store = &app.read(cx).store;
             let active_proj_id = store.active_project().map(|p| p.id.clone());
             let raw_query = store.project_switcher_query.clone();
@@ -731,7 +735,7 @@ fn build_project_popover(
                 crate::ui::controls::style_floating_bubble(
                     v_flex()
                         .id("cmp-project-panel")
-                        .w(px(280.0))
+                        .w(px(proj_pop_w))
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                         .test_support()
@@ -1060,7 +1064,8 @@ fn build_branch_switcher_popover(
     )
     .tooltip(format!("{} · {branch_label}", tr(locale, "Switch Git branch", "切换 Git 分支")));
 
-    let pop_w = 344.0_f32.min((viewport_w - 24.0).max(280.0));
+    let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+    let pop_w = (344.0 * scale_f).min((viewport_w - 24.0).max(280.0));
 
     FloatingPopover::new("cmp-branch-switcher-popover")
         .placement(Placement::Top)
@@ -1201,16 +1206,16 @@ fn build_branch_switcher_popover(
             let pop_modal = pop.clone();
             let new_branch_for_confirm = new_branch_in.clone();
             let quick_branch_name = trimmed_query.clone();
-            let branch_list_max_h = if is_worktree && has_any_linked_wt {
-                px(58.0)
+            let branch_list_max_h = px((if is_worktree && has_any_linked_wt {
+                58.0
             } else if has_any_linked_wt {
-                px(86.0)
+                86.0
             } else if is_worktree {
-                px(114.0)
+                114.0
             } else {
-                px(168.0)
-            };
-            let prev_wt_max_h = px(88.0);
+                168.0
+            }) * scale_f);
+            let prev_wt_max_h = px(88.0 * scale_f);
 
             motion::animate_popover_for(
                 crate::ui::controls::style_floating_bubble(

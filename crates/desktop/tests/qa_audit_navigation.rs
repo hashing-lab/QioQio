@@ -294,8 +294,7 @@ fn qa_nav_command_palette_lifecycle(cx: &mut gpui_kit::TestAppContext) {
     let ui = launch_en(cx);
     ui.assert_absent(cx, "cmd-palette-card");
 
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     ui.assert_visible(cx, "cmd-pal-back");
     assert!(ui.store_read(cx, |s| s.command_palette_open));
@@ -326,8 +325,7 @@ fn qa_nav_command_palette_lifecycle(cx: &mut gpui_kit::TestAppContext) {
     assert!(!ui.store_read(cx, |s| s.command_palette_open));
 
     // Reopen then close via the back row.
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     ui.click(cx, "cmd-pal-back");
     ui.assert_absent(cx, "cmd-palette-card");
@@ -409,8 +407,7 @@ fn qa_nav_escape_closes_all_overlays(cx: &mut gpui_kit::TestAppContext) {
     let qa = QaCase::start("qa_nav_escape_closes_all_overlays");
     let ui = launch_en(cx);
 
-    ui.click(cx, "sb-project-filter");
-    ui.click(cx, "sb-proj-opt-add");
+    ui.click(cx, "sb-search-toggle");
     ui.assert_visible(cx, "cmd-palette-card");
     // Quick Search is modal; dismiss it before opening a composer picker.
     ui.press(cx, "escape");

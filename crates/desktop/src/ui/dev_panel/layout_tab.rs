@@ -3,11 +3,12 @@ use super::*;
 pub(super) fn render_layout_tab(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
+    system_is_dark: bool,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let is_dark = store.config.theme_mode.resolve_dark(false);
+    let is_dark = store.config.theme_mode.resolve_dark(system_is_dark);
     let is_compact = store.config.density == UiDensity::Compact;
     let sidebar_open = store.sidebar_open;
     let terminal_open = store.terminal_open;
@@ -33,13 +34,16 @@ pub(super) fn render_layout_tab(
     v_flex()
         .gap_3()
         .child(super::showcases::render_theme_and_locale_section(
-            app_state, palette, cx,
+            app_state,
+            palette,
+            system_is_dark,
+            cx,
         ))
         .child(
             v_flex()
                 .gap_2()
                 .child(section_title(
-                    tr(locale, "VISUAL & PANEL TOGGLES", "视觉与面板开关"),
+                    tr(locale, "Visual & panel toggles", "视觉与面板开关"),
                     palette,
                 ))
                 .child(
@@ -47,17 +51,22 @@ pub(super) fn render_layout_tab(
                         .checked(is_dark)
                         .label(tr(
                             locale,
-                            "Dark Theme (QioQio Midnight)",
+                            "Dark theme (QioQio Midnight)",
                             "深色主题（QioQio Midnight）",
                         ))
-                        .on_change(move |_, _, cx| {
+                        .on_change(move |_, window, cx| {
                             let next = st_theme.update(cx, |s, cx| {
                                 s.store.toggle_theme();
                                 let m = s.store.config.theme_mode;
                                 cx.notify();
                                 m
                             });
-                            apply_desktop_theme(next, cx);
+                            let sys_dark = matches!(
+                                window.appearance(),
+                                gpui_kit::WindowAppearance::Dark
+                                    | gpui_kit::WindowAppearance::VibrantDark
+                            );
+                            apply_desktop_theme_resolved(next.resolve(sys_dark), cx);
                         }),
                 )
                 .child(
@@ -129,8 +138,8 @@ pub(super) fn render_layout_tab(
                 .child(section_title(
                     tr(
                         locale,
-                        "QIOQIOD GATEWAY & HARNESS TRANSPORT",
-                        "QIOQIOD 网关与 HARNESS 传输",
+                        "qioqiod Gateway & Harness transport",
+                        "qioqiod 网关与 Harness 传输",
                     ),
                     palette,
                 ))
@@ -240,14 +249,11 @@ pub(super) fn render_layout_tab(
                             action_button(
                                 ElementId::Name(format!("dev-http-{m:?}").into()),
                                 m.label_for(locale),
-                                if m == http_mode {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Secondary
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(m == http_mode)
                             .on_click(move |_, _, cx| {
                                 st.update(cx, |s, cx| s.set_http_mode(m, cx));
                             })

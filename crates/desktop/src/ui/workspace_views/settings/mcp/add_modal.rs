@@ -186,24 +186,45 @@ pub fn render_mcp_add_modal(
         CapabilityScope::Global => 0,
         CapabilityScope::Project => 1,
     };
-    let scope_control = segmented_control(
+    let edit_scope_tip: Option<gpui_kit::SharedString> = is_editing.then(|| {
+        tr(
+            locale,
+            "Scope cannot be changed while editing an existing server",
+            "编辑现有服务器时不可更改写入位置",
+        )
+        .into()
+    });
+    let no_wd_tip: Option<gpui_kit::SharedString> = (!has_workdir).then(|| {
+        tr(
+            locale,
+            "Open a local project workspace to save to Project (.mcp.json)",
+            "请先打开本地项目工作区再写入当前项目 (.mcp.json)",
+        )
+        .into()
+    });
+    let scope_control = segmented_control_with_disabled(
         "mcp-add-scope",
         vec![
-            SegmentedOption {
+            DisabledSegmentedOption {
                 id: "mcp-add-scope-global".into(),
                 label: tr(locale, "Global Config", "全局配置").into(),
-                icon: None,
+                disabled: is_editing,
+                tooltip: edit_scope_tip.clone(),
             },
-            SegmentedOption {
+            DisabledSegmentedOption {
                 id: "mcp-add-scope-project".into(),
                 label: tr(locale, "Project (.mcp.json)", "当前项目 (.mcp.json)").into(),
-                icon: None,
+                disabled: is_editing || !has_workdir,
+                tooltip: edit_scope_tip.or(no_wd_tip),
             },
         ],
         scope_idx,
         ControlSize::Compact,
         palette,
         move |idx, _, cx| {
+            if is_editing {
+                return;
+            }
             let sc = if idx == 1 {
                 CapabilityScope::Project
             } else {
@@ -378,7 +399,7 @@ pub fn render_mcp_add_modal(
                                 .child(if is_editing {
                                     tr(locale, "Edit MCP Server", "编辑 MCP 服务器")
                                 } else {
-                                    tr(locale, "Add / Import MCP Server", "添加 / 导入 MCP 服务器")
+                                    tr(locale, "Add MCP Server", "添加 MCP 服务器")
                                 }),
                         )
                         .child(
@@ -511,6 +532,25 @@ pub fn render_mcp_add_modal(
                                                         "环境变量与凭据（每行 KEY=VALUE，仅存于本机私有存储）",
                                                     )),
                                             )
+                                            .when(
+                                                is_editing && !draft.existing_env_keys.is_empty(),
+                                                |c| {
+                                                    let keys = draft.existing_env_keys.join(", ");
+                                                    c.child(
+                                                        div()
+                                                            .text_size(palette.fonts.micro)
+                                                            .text_color(palette.text_muted)
+                                                            .child(match locale {
+                                                                Locale::ZhCn => format!(
+                                                                    "已保存键：{keys}（留空将自动保留，仅填写需新增或更新的项）"
+                                                                ),
+                                                                Locale::EnUs => format!(
+                                                                    "Existing keys kept if left blank: {keys}"
+                                                                ),
+                                                            }),
+                                                    )
+                                                },
+                                            )
                                             .child(Textarea::new(&env_ta).small()),
                                     )
                                 })
@@ -542,6 +582,25 @@ pub fn render_mcp_add_modal(
                                                         "HTTP Headers (Header: Value per line, stored locally only)",
                                                         "HTTP Headers（每行 Header: Value，仅存于本机私有存储）",
                                                     )),
+                                            )
+                                            .when(
+                                                is_editing && !draft.existing_header_keys.is_empty(),
+                                                |c| {
+                                                    let keys = draft.existing_header_keys.join(", ");
+                                                    c.child(
+                                                        div()
+                                                            .text_size(palette.fonts.micro)
+                                                            .text_color(palette.text_muted)
+                                                            .child(match locale {
+                                                                Locale::ZhCn => format!(
+                                                                    "已保存键：{keys}（留空将自动保留，仅填写需新增或更新的项）"
+                                                                ),
+                                                                Locale::EnUs => format!(
+                                                                    "Existing keys kept if left blank: {keys}"
+                                                                ),
+                                                            }),
+                                                    )
+                                                },
                                             )
                                             .child(Textarea::new(&headers_ta).small()),
                                     )

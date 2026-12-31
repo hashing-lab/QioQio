@@ -1,5 +1,32 @@
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::component::dialog::DialogEntrance;
+
 use crate::ui::thread_confirmation::{ThreadAction, request_thread_action};
 use super::super::*;
+
+fn runtime_phase_label(phase: qioqio_contract::api::RuntimePhase, locale: Locale) -> &'static str {
+    use qioqio_contract::api::RuntimePhase;
+    match phase {
+        RuntimePhase::Stopped => tr(locale, "Stopped", "已停止"),
+        RuntimePhase::ServicesOnly => tr(locale, "Services only", "仅后台服务"),
+        RuntimePhase::Applied => tr(locale, "Applied", "已应用"),
+        RuntimePhase::Active => tr(locale, "Active", "运行中"),
+        RuntimePhase::Stopping => tr(locale, "Stopping", "正在停止"),
+        RuntimePhase::Restored => tr(locale, "Restored", "已恢复"),
+        RuntimePhase::Failed => tr(locale, "Failed", "异常"),
+        RuntimePhase::ExternalChange => tr(locale, "External change", "外部已变更"),
+    }
+}
+
+fn health_state_label(state: qioqio_contract::api::HealthState, locale: Locale) -> &'static str {
+    use qioqio_contract::api::HealthState;
+    match state {
+        HealthState::Ok => tr(locale, "OK", "正常"),
+        HealthState::Degraded => tr(locale, "Degraded", "降级"),
+        HealthState::Down => tr(locale, "Down", "离线"),
+        HealthState::Disabled => tr(locale, "Disabled", "已关闭"),
+    }
+}
 
 fn workspace_sub_heading(
     title: &str,
@@ -114,7 +141,7 @@ pub(super) fn render_settings_git_worktrees_tab(
             Some(tr(
                 locale,
                 "Default preferences for newly created threads and isolated Git worktrees. Changes apply to new threads only.",
-                "新建对话与隔离 Git worktree 的默认偏好；修改后立即保存，仅作用于新建对话，不影响现有会话。",
+                "新建对话与隔离 Git Worktree 的默认偏好；修改后立即保存，仅作用于新建对话，不影响现有对话。",
             )),
             palette,
         ))
@@ -128,8 +155,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .id("set-ws-default-agent-row")
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .py_3()
-                        .gap_4()
+                        .gap_x_4()
+                        .gap_y_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -211,8 +240,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .id("set-ws-default-model-row")
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .py_3()
-                        .gap_4()
+                        .gap_x_4()
+                        .gap_y_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -298,8 +329,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .id("set-ws-default-effort-row")
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .py_3()
-                        .gap_4()
+                        .gap_x_4()
+                        .gap_y_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -350,8 +383,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .id("set-ws-default-mode-row")
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .py_3()
-                        .gap_4()
+                        .gap_x_4()
+                        .gap_y_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -397,8 +432,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .id("set-ws-wt-prefix-row")
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .py_3()
-                        .gap_4()
+                        .gap_x_4()
+                        .gap_y_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -478,8 +515,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                         .id("set-wt-root-row")
                         .w_full()
                         .min_w_0()
+                        .flex_wrap()
                         .py_3()
-                        .gap_3()
+                        .gap_x_3()
+                        .gap_y_2()
                         .items_center()
                         .justify_between()
                         .border_b_1()
@@ -624,6 +663,8 @@ pub(super) fn render_settings_git_worktrees_tab(
                                         .to_string()
                                 });
                                 let short_path = crate::infra::git::shorten_display_path(&wt.path);
+                                let wt_title_confirm = title.clone();
+                                let wt_path_confirm = short_path.clone();
                                 let rm_path = wt.path.clone();
                                 let rm_branch = wt.branch.clone();
                                 let st_rm = app_state.clone();
@@ -663,7 +704,7 @@ pub(super) fn render_settings_git_worktrees_tab(
                                                     .child(short_path),
                                             ),
                                     )
-                                    .child(
+                                    .child({
                                         action_button(
                                             ElementId::Name(format!("set-wt-rm-{idx}").into()),
                                             tr(locale, "Remove", "移除"),
@@ -671,14 +712,100 @@ pub(super) fn render_settings_git_worktrees_tab(
                                             ControlSize::Compact,
                                             palette,
                                         )
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
+                                            if window.has_active_dialog(cx) {
+                                                return;
+                                            }
                                             let p = rm_path.clone();
                                             let b = rm_branch.clone();
-                                            st_rm.update(cx, |s, cx| {
-                                                s.remove_worktree_by_path_live(p, b, cx);
+                                            let st_confirm = st_rm.clone();
+                                            let wt_name = wt_title_confirm.clone();
+                                            let wt_dir = wt_path_confirm.clone();
+                                            window.open_alert_dialog(cx, move |dialog, _, _| {
+                                                let p_run = p.clone();
+                                                let b_run = b.clone();
+                                                let st_run = st_confirm.clone();
+                                                let title_text = match locale {
+                                                    Locale::ZhCn => {
+                                                        format!("移除 Git Worktree「{wt_name}」？")
+                                                    }
+                                                    Locale::EnUs => {
+                                                        format!("Remove Git worktree “{wt_name}”?")
+                                                    }
+                                                };
+                                                dialog
+                                                    .title(title_text)
+                                                    .entrance(DialogEntrance::None)
+                                                    .centered()
+                                                    .on_ok(|_, _, _| false)
+                                                    .child(
+                                                        v_flex()
+                                                            .min_w_0()
+                                                            .gap_2()
+                                                            .child(
+                                                                div()
+                                                                    .font_family(
+                                                                        pal.mono_font_family,
+                                                                    )
+                                                                    .text_size(pal.fonts.micro)
+                                                                    .text_color(pal.text_primary)
+                                                                    .child(wt_dir.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(pal.fonts.xs)
+                                                                    .text_color(pal.text_secondary)
+                                                                    .child(tr(
+                                                                        locale,
+                                                                        "This removes the linked Git worktree directory and any uncommitted files inside it.",
+                                                                        "此操作会删除该隔离 Git Worktree 目录及其内部未提交的修改。",
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .footer(
+                                                        h_flex()
+                                                            .w_full()
+                                                            .justify_end()
+                                                            .gap_2()
+                                                            .child(
+                                                                action_button(
+                                                                    "set-wt-rm-cancel",
+                                                                    tr(locale, "Cancel", "取消"),
+                                                                    ControlTone::Ghost,
+                                                                    ControlSize::Default,
+                                                                    &pal,
+                                                                )
+                                                                .on_click(|_, window, cx| {
+                                                                    window.close_dialog(cx)
+                                                                }),
+                                                            )
+                                                            .child(
+                                                                action_button(
+                                                                    "set-wt-rm-confirm",
+                                                                    tr(
+                                                                        locale,
+                                                                        "Remove Worktree",
+                                                                        "确认移除",
+                                                                    ),
+                                                                    ControlTone::Danger,
+                                                                    ControlSize::Default,
+                                                                    &pal,
+                                                                )
+                                                                .on_click(move |_, window, cx| {
+                                                                    let p_ok = p_run.clone();
+                                                                    let b_ok = b_run.clone();
+                                                                    st_run.update(cx, |s, cx| {
+                                                                        s.remove_worktree_by_path_live(
+                                                                            p_ok, b_ok, cx,
+                                                                        );
+                                                                    });
+                                                                    window.close_dialog(cx);
+                                                                }),
+                                                            ),
+                                                    )
                                             });
-                                        }),
-                                    )
+                                        })
+                                    })
                             }),
                         ),
                     ),
@@ -691,6 +818,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                 .gap_3()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_3()
                         .items_center()
                         .justify_between()
                         .child(workspace_sub_heading(
@@ -837,6 +968,10 @@ pub(super) fn render_settings_git_worktrees_tab(
                 .gap_3()
                 .child(
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .gap_3()
                         .items_center()
                         .justify_between()
                         .child(workspace_sub_heading(
@@ -997,6 +1132,13 @@ pub(super) fn render_settings_storage_toml_tab(
     let diag_running = store.live_diagnostics_running;
     let diag_err = store.live_diagnostics_error.clone();
     let config_path_str = store.config_path.display().to_string();
+    let log_dir_path = crate::infra::config::DesktopConfig::qioqio_home_dir().join("logs");
+    let log_dir_display = crate::infra::git::shorten_display_path(&log_dir_path);
+    let log_dir_full = log_dir_path.display().to_string();
+    let active_turn_running = store
+        .active_thread()
+        .is_some_and(|t| t.status.is_active_work());
+    let pal = *palette;
     let db_label_raw = store.db.path_label();
     let db_label = if db_label_raw == ":memory:" {
         tr(
@@ -1014,19 +1156,30 @@ pub(super) fn render_settings_storage_toml_tab(
         .gap_6()
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_wrap()
+                .gap_3()
                 .justify_between()
                 .items_center()
-                .child(flat_section_heading(
-                    tr(locale, "Advanced", "高级"),
-                    Some(tr(
-                        locale,
-                        "Local diagnostics, storage paths, developer tools, and preference reset.",
-                        "本机与网关诊断、本地存储路径、开发者工具与偏好重置。",
-                    )),
-                    palette,
-                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(flat_section_heading(
+                            tr(locale, "Advanced", "高级"),
+                            Some(tr(
+                                locale,
+                                "Local diagnostics, storage paths, logs, developer tools, and preference reset.",
+                                "本机与网关诊断、本地存储与日志路径、开发者工具与偏好重置。",
+                            )),
+                            palette,
+                        )),
+                )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
+                        .flex_wrap()
                         .gap_2()
                         .child({
                             let st_doc = app_state.clone();
@@ -1063,6 +1216,7 @@ pub(super) fn render_settings_storage_toml_tab(
                                 ControlSize::Default,
                                 palette,
                             )
+                            .disabled(diag_running)
                             .on_click(move |_, _, cx| {
                                     st_diag.update(cx, |s, cx| {
                                         s.run_gateway_diagnostics(cx);
@@ -1102,7 +1256,7 @@ pub(super) fn render_settings_storage_toml_tab(
                         tr(locale, "qioqiod Daemon", "qioqiod 守护进程"),
                         &match locale {
                             Locale::ZhCn => format!(
-                                "{} · {} 个托管会话",
+                                "{} · {} 个托管对话",
                                 doc.daemon_status, doc.hosted_session_count
                             ),
                             Locale::EnUs => format!(
@@ -1158,6 +1312,8 @@ pub(super) fn render_settings_storage_toml_tab(
                         )
                         .children(events.into_iter().rev().take(6).map(|ev| {
                             let eid = ev.event_id.clone();
+                            let ev_summary = format!("[{}] {}", ev.kind, ev.preview);
+                            let ev_summary_confirm = ev_summary.clone();
                             let st_rw = app_state.clone();
                             h_flex()
                                 .py_1()
@@ -1166,13 +1322,12 @@ pub(super) fn render_settings_storage_toml_tab(
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_1()
+                                        .min_w_0()
                                         .text_size(palette.fs(11.5))
                                         .text_color(palette.text_secondary)
                                         .truncate()
-                                        .child(format!(
-                                            "[{}] {}",
-                                            ev.kind, ev.preview
-                                        )),
+                                        .child(ev_summary),
                                 )
                                 .child(
                                     action_button(
@@ -1188,11 +1343,136 @@ pub(super) fn render_settings_storage_toml_tab(
                                         ControlSize::Compact,
                                         palette,
                                     )
-                                    .on_click(move |_, _, cx| {
+                                    .disabled(active_turn_running)
+                                    .when(active_turn_running, |b| {
+                                        b.tooltip(tr(
+                                            locale,
+                                            "Stop the active turn before rewinding the event tree",
+                                            "请先停止当前正在运行的回复，再回退事件树",
+                                        ))
+                                    })
+                                    .on_click(move |_, window, cx| {
+                                        if window.has_active_dialog(cx) {
+                                            return;
+                                        }
+                                        let busy_now = st_rw
+                                            .read(cx)
+                                            .store
+                                            .active_thread()
+                                            .is_some_and(|t| t.status.is_active_work());
+                                        if busy_now {
+                                            return;
+                                        }
                                         let target = eid.clone();
-                                        st_rw.update(cx, |s, cx| {
-                                            s.store.rewind_active_thread_to_event(&target);
-                                            cx.notify();
+                                        let summary = ev_summary_confirm.clone();
+                                        let st_confirm = st_rw.clone();
+                                        window.open_alert_dialog(cx, move |dialog, _, cx| {
+                                            let target_ok = target.clone();
+                                            let st_ok = st_confirm.clone();
+                                            let still_busy = st_confirm
+                                                .read(cx)
+                                                .store
+                                                .active_thread()
+                                                .is_some_and(|t| t.status.is_active_work());
+                                            dialog
+                                                .title(tr(
+                                                    locale,
+                                                    "Rewind conversation to this event?",
+                                                    "将对话回退至此事件节点？",
+                                                ))
+                                                .entrance(DialogEntrance::None)
+                                                .centered()
+                                                .on_ok(|_, _, _| false)
+                                                .child(
+                                                    v_flex()
+                                                        .min_w_0()
+                                                        .gap_2()
+                                                        .child(
+                                                            div()
+                                                                .font_family(pal.mono_font_family)
+                                                                .text_size(pal.fonts.micro)
+                                                                .text_color(pal.text_primary)
+                                                                .child(summary.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(pal.fonts.xs)
+                                                                .text_color(if still_busy {
+                                                                    pal.danger
+                                                                } else {
+                                                                    pal.text_secondary
+                                                                })
+                                                                .child(if still_busy {
+                                                                    tr(
+                                                                        locale,
+                                                                        "Stop the active turn before rewinding.",
+                                                                        "当前对话正在运行中，请先停止后再回退。",
+                                                                    )
+                                                                } else {
+                                                                    tr(
+                                                                        locale,
+                                                                        "Subsequent events after this checkpoint will no longer be in the active branch.",
+                                                                        "回退后，该节点之后的事件将不再处于当前活跃分支中。",
+                                                                    )
+                                                                }),
+                                                        ),
+                                                )
+                                                .footer(
+                                                    h_flex()
+                                                        .w_full()
+                                                        .justify_end()
+                                                        .gap_2()
+                                                        .child(
+                                                            action_button(
+                                                                "ev-rewind-cancel",
+                                                                tr(locale, "Cancel", "取消"),
+                                                                ControlTone::Ghost,
+                                                                ControlSize::Default,
+                                                                &pal,
+                                                            )
+                                                            .on_click(|_, window, cx| {
+                                                                window.close_dialog(cx)
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            action_button(
+                                                                "ev-rewind-confirm",
+                                                                tr(
+                                                                    locale,
+                                                                    "Rewind here",
+                                                                    "确认回退",
+                                                                ),
+                                                                ControlTone::Danger,
+                                                                ControlSize::Default,
+                                                                &pal,
+                                                            )
+                                                            .disabled(still_busy)
+                                                            .on_click(move |_, window, cx| {
+                                                                let t = target_ok.clone();
+                                                                let applied =
+                                                                    st_ok.update(cx, |s, cx| {
+                                                                        if s.store
+                                                                            .active_thread()
+                                                                            .is_some_and(|th| {
+                                                                                th.status
+                                                                                    .is_active_work()
+                                                                            })
+                                                                        {
+                                                                            return false;
+                                                                        }
+                                                                        s.store
+                                                                            .rewind_active_thread_to_event(
+                                                                                &t,
+                                                                            );
+                                                                        cx.notify();
+                                                                        true
+                                                                    });
+                                                                if applied {
+                                                                    window.close_dialog(cx);
+                                                                }
+                                                            }),
+                                                        ),
+                                                )
                                         });
                                     }),
                                 )
@@ -1256,6 +1536,68 @@ pub(super) fn render_settings_storage_toml_tab(
             v_flex()
                 .border_t_1()
                 .border_color(palette.border_subtle)
+                .child({
+                    let open_logs_path = log_dir_path.clone();
+                    h_flex()
+                        .id("set-diag-logs-row")
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .py_3()
+                        .gap_3()
+                        .justify_between()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .text_size(palette.fs(13.5))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .text_color(palette.text_primary)
+                                        .child(tr(locale, "Application logs", "运行日志目录")),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_family(palette.mono_font_family)
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(log_dir_display),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap_1p5()
+                                .child(crate::ui::controls::QuietCopyIcon::new(
+                                    "set-diag-copy-logs-path",
+                                    log_dir_full,
+                                    tr(locale, "Copy log directory path", "复制日志路径"),
+                                    palette,
+                                ))
+                                .child(
+                                    action_button(
+                                        "set-diag-open-logs",
+                                        tr(locale, "Open log directory", "打开日志目录"),
+                                        ControlTone::Secondary,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .icon(Icon::new(LucideIcon::FolderOpen))
+                                    .on_click(move |_, _, _| {
+                                        let _ = std::fs::create_dir_all(&open_logs_path);
+                                        let _ = open::that(&open_logs_path);
+                                    }),
+                                ),
+                        )
+                        .test_support()
+                })
                 .child(super::super::details::Details::new(
                     "set-diag-runtime-paths",
                     tr(locale, "Service & storage details", "服务和存储详情"),
@@ -1265,22 +1607,21 @@ pub(super) fn render_settings_storage_toml_tab(
                         .child(flat_info_row(
                             tr(locale, "Service internals", "服务内部状态"),
                             &match &live_status {
-                                Some(st) => match locale {
-                                    Locale::ZhCn => format!(
-                                        "阶段: {:?} · 网关 :{} · 前端 :{} · 代理: {:?}",
-                                        st.phase,
-                                        st.gateway.port,
-                                        st.frontend.port,
-                                        st.system_proxy.state
-                                    ),
-                                    Locale::EnUs => format!(
-                                        "Phase: {:?} · Gateway :{} · Frontend :{} · Proxy: {:?}",
-                                        st.phase,
-                                        st.gateway.port,
-                                        st.frontend.port,
-                                        st.system_proxy.state
-                                    ),
-                                },
+                                Some(st) => {
+                                    let phase_str = runtime_phase_label(st.phase, locale);
+                                    let proxy_str =
+                                        health_state_label(st.system_proxy.state, locale);
+                                    match locale {
+                                        Locale::ZhCn => format!(
+                                            "阶段: {phase_str} · 网关 :{} · 前端 :{} · 代理: {proxy_str}",
+                                            st.gateway.port, st.frontend.port
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "Phase: {phase_str} · Gateway :{} · Frontend :{} · Proxy: {proxy_str}",
+                                            st.gateway.port, st.frontend.port
+                                        ),
+                                    }
+                                }
                                 None => tr(locale, "Disconnected", "未连接")
                                     .to_owned(),
                             },
@@ -1322,6 +1663,9 @@ pub(super) fn render_settings_storage_toml_tab(
                 .child({
                     let st_reset = app_state.clone();
                     h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .py_3p5()
                         .gap_4()
                         .justify_between()

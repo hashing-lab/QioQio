@@ -21,6 +21,7 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let locale = this.store.active_locale();
                     match result {
                         Ok(resp) => {
                             let level = if resp.ok {
@@ -31,7 +32,14 @@ impl AppState {
                             this.store.last_http_error = None;
                             this.store.push_toast(
                                 level,
-                                format!("HTTP {} ({}ms)", resp.status, resp.latency_ms),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("HTTP {} ({} ms)", resp.status, resp.latency_ms)
+                                    }
+                                    Locale::ZhCn => {
+                                        format!("HTTP {}（{} ms）", resp.status, resp.latency_ms)
+                                    }
+                                },
                                 Some(resp.message.clone()),
                             );
                             this.store.last_http_probe = Some(resp);
@@ -41,7 +49,7 @@ impl AppState {
                             this.store.last_http_error = Some(err.to_string());
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "HTTP Probe Failed",
+                                tr(locale, "HTTP health probe failed", "HTTP 健康检测失败"),
                                 Some(err.to_string()),
                             );
                         }
@@ -206,9 +214,17 @@ impl AppState {
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Failed storing key for '{provider_id}'"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not store key for '{provider_id}'")
+                                    }
+                                    Locale::ZhCn => {
+                                        format!("无法保存供应商「{provider_id}」的密钥")
+                                    }
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -238,9 +254,17 @@ impl AppState {
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Failed clearing key for '{provider_id}'"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not clear key for '{provider_id}'")
+                                    }
+                                    Locale::ZhCn => {
+                                        format!("无法清除供应商「{provider_id}」的密钥")
+                                    }
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -272,11 +296,17 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(()) => this.refresh_gateway_providers(cx),
-                        Err(err) => this.store.push_toast(
-                            ToastLevel::Error,
-                            format!("Failed updating '{provider_id}'"),
-                            Some(err.to_string()),
-                        ),
+                        Err(err) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                match locale {
+                                    Locale::EnUs => format!("Could not update '{provider_id}'"),
+                                    Locale::ZhCn => format!("无法更新供应商「{provider_id}」"),
+                                },
+                                Some(err.to_string()),
+                            );
+                        }
                     }
                     cx.notify();
                 });
@@ -307,11 +337,15 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let locale = this.store.active_locale();
                     match result {
                         Ok(res) => {
                             let ok = res.ok;
                             let detail = res.error.clone().or_else(|| {
-                                res.latency_ms.map(|ms| format!("Latency {:.0} ms", ms))
+                                res.latency_ms.map(|ms| match locale {
+                                    Locale::EnUs => format!("Latency {ms:.0} ms"),
+                                    Locale::ZhCn => format!("延迟 {ms:.0} ms"),
+                                })
                             });
                             this.store.provider_test_results.insert(provider_id.clone(), res);
                             this.store.push_toast(
@@ -321,9 +355,19 @@ impl AppState {
                                     ToastLevel::Warning
                                 },
                                 if ok {
-                                    format!("Provider '{provider_id}' reachable")
+                                    match locale {
+                                        Locale::EnUs => format!("Provider '{provider_id}' reachable"),
+                                        Locale::ZhCn => format!("供应商「{provider_id}」连接正常"),
+                                    }
                                 } else {
-                                    format!("Provider '{provider_id}' test failed")
+                                    match locale {
+                                        Locale::EnUs => {
+                                            format!("Provider '{provider_id}' test failed")
+                                        }
+                                        Locale::ZhCn => {
+                                            format!("供应商「{provider_id}」连接测试失败")
+                                        }
+                                    }
                                 },
                                 detail,
                             );
@@ -332,7 +376,10 @@ impl AppState {
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Provider '{provider_id}' test failed"),
+                                match locale {
+                                    Locale::EnUs => format!("Provider '{provider_id}' test failed"),
+                                    Locale::ZhCn => format!("供应商「{provider_id}」连接测试失败"),
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -449,9 +496,10 @@ impl AppState {
                             this.store.live_capabilities = Some(snap);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Capability scan failed",
+                                tr(locale, "Capability scan failed", "能力扫描失败"),
                                 Some(err.to_string()),
                             );
                         }
@@ -481,9 +529,14 @@ impl AppState {
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Extension pairing action failed",
+                                tr(
+                                    locale,
+                                    "Extension pairing action failed",
+                                    "浏览器扩展配对操作失败",
+                                ),
                                 Some(err.to_string()),
                             );
                         }
@@ -535,9 +588,10 @@ impl AppState {
         let clean_token = token.filter(|t| !t.trim().is_empty());
         if trimmed.starts_with("ssh://") {
             if let Err(err) = qioqio_daemon::SshTarget::parse(&trimmed) {
+                let locale = self.store.active_locale();
                 self.store.push_toast(
                     ToastLevel::Warning,
-                    "Invalid SSH Target",
+                    tr(locale, "Check SSH target format", "请检查 SSH 目标格式"),
                     Some(err.to_string()),
                 );
                 cx.notify();
@@ -555,10 +609,18 @@ impl AppState {
             return;
         }
         if !trimmed.starts_with("ws://") && !trimmed.starts_with("wss://") {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "Invalid Remote Endpoint URL",
-                Some("Expected ssh://user@host/path, ws://..., or wss://...".into()),
+                tr(locale, "Check remote endpoint URL", "请检查远端端点 URL"),
+                Some(
+                    tr(
+                        locale,
+                        "Use ssh://user@host/path, ws://..., or wss://...",
+                        "请使用 ssh://user@host/path、ws://... 或 wss://... 格式",
+                    )
+                    .to_owned(),
+                ),
             );
             cx.notify();
             return;
@@ -620,14 +682,15 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let locale = this.store.active_locale();
                     match result {
                         Ok(_) => {
                             this.store.push_toast(
                                 ToastLevel::Success,
                                 if restore {
-                                    "System proxy restored"
+                                    tr(locale, "System proxy restored", "系统代理已恢复")
                                 } else {
-                                    "System proxy applied"
+                                    tr(locale, "System proxy applied", "系统代理已应用")
                                 },
                                 None,
                             );
@@ -636,7 +699,7 @@ impl AppState {
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "System proxy action failed",
+                                tr(locale, "System proxy action failed", "系统代理操作失败"),
                                 Some(err.to_string()),
                             );
                         }
@@ -661,6 +724,7 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let locale = this.store.active_locale();
                     match result {
                         Ok(res) => {
                             let level = if res.external_change {
@@ -672,14 +736,19 @@ impl AppState {
                             };
                             this.store.push_toast(
                                 level,
-                                format!("Offline Proxy Recovery: {}", res.status),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Offline proxy recovery: {}", res.status)
+                                    }
+                                    Locale::ZhCn => format!("离线代理恢复：{}", res.status),
+                                },
                                 Some(res.detail),
                             );
                         }
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Offline Proxy Recovery failed",
+                                tr(locale, "Offline proxy recovery failed", "离线代理恢复失败"),
                                 Some(err),
                             );
                         }
@@ -743,6 +812,7 @@ impl AppState {
                     }
                     this.store.refresh_discovered_sessions();
                     if !silent {
+                        let locale = this.store.active_locale();
                         this.store.push_toast(
                             if res.ok {
                                 ToastLevel::Success
@@ -750,9 +820,9 @@ impl AppState {
                                 ToastLevel::Warning
                             },
                             if res.ok {
-                                "Local qioqiod connected"
+                                tr(locale, "Local qioqiod connected", "已连接本地 qioqiod 服务")
                             } else {
-                                "Could not start qioqiod"
+                                tr(locale, "Could not start qioqiod", "无法启动本地 qioqiod 服务")
                             },
                             Some(res.detail),
                         );
@@ -1055,6 +1125,7 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let locale = this.store.active_locale();
                     this.store.push_toast(
                         if res.ok {
                             ToastLevel::Success
@@ -1062,9 +1133,9 @@ impl AppState {
                             ToastLevel::Warning
                         },
                         if res.ok {
-                            "Local Root CA Initialized"
+                            tr(locale, "Local root CA initialized", "本地根证书已初始化")
                         } else {
-                            "Root CA Initialization Failed"
+                            tr(locale, "Root CA initialization failed", "本地根证书初始化失败")
                         },
                         Some(res.detail),
                     );
@@ -1075,18 +1146,51 @@ impl AppState {
         .detach();
     }
 
-    /// Restarts the managed background `qioqiod` service (macOS launchd / Linux systemd --user).
+    /// Restarts the local `qioqiod` Gateway service.
+    ///
+    /// Tries the managed OS service first (macOS `launchd` / Linux `systemd --user`), and
+    /// falls back cleanly to graceful local relaunch (`POST /api/shutdown` + verified-PID
+    /// `SIGTERM` + spawning `qioqiod serve --mode unified`) when running unmanaged.
     pub fn restart_local_daemon(&self, cx: &mut Context<Self>) {
         let rt = self.store.runtime.clone();
+        let existing_ep = self.store.http_client.gateway_config();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
-            let res = crate::infra::service::restart_daemon_blocking();
-            let _ = tx.send(res);
+            let managed = crate::infra::service::restart_daemon_blocking();
+            let res = if managed.ok {
+                managed
+            } else if let Some(target_bin) = crate::infra::service::find_qioqiod_bin() {
+                match relaunch_local_qioqiod_blocking(&target_bin, existing_ep.as_ref(), None) {
+                    Ok(detail) => crate::infra::service::DaemonRestartResult {
+                        ok: true,
+                        method: "local_relaunch".to_owned(),
+                        detail,
+                    },
+                    Err(err) => crate::infra::service::DaemonRestartResult {
+                        ok: false,
+                        method: "local_relaunch_failed".to_owned(),
+                        detail: err,
+                    },
+                }
+            } else {
+                managed
+            };
+            let discovered = crate::infra::service::discover_local_gateway_endpoint();
+            let _ = tx.send((res, discovered));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok(res) = rx.await {
+            if let Ok((res, discovered)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let loc = this.store.active_locale();
+                    if let Some(ep) = discovered {
+                        this.store.http_client.configure_gateway(Some(ep));
+                        this.refresh_gateway_providers(cx);
+                        this.refresh_gateway_control(cx);
+                        this.refresh_gateway_integrations(cx);
+                        this.refresh_schedules_from_daemon(cx);
+                    }
+                    this.store.refresh_discovered_sessions();
                     this.store.push_toast(
                         if res.ok {
                             ToastLevel::Success
@@ -1094,9 +1198,9 @@ impl AppState {
                             ToastLevel::Warning
                         },
                         if res.ok {
-                            "Background service restarted"
+                            tr(loc, "Gateway service restarted", "本地网关服务已重启")
                         } else {
-                            "Service restart unavailable"
+                            tr(loc, "Gateway restart failed", "本地网关重启失败")
                         },
                         Some(res.detail),
                     );
@@ -1130,9 +1234,15 @@ impl AppState {
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Toggle rule '{rule_id}' failed"),
+                                match locale {
+                                    Locale::EnUs => format!("Could not toggle rule '{rule_id}'"),
+                                    Locale::ZhCn => {
+                                        format!("无法切换路由规则「{rule_id}」状态")
+                                    }
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -1162,9 +1272,13 @@ impl AppState {
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Delete rule '{rule_id}' failed"),
+                                match locale {
+                                    Locale::EnUs => format!("Could not delete rule '{rule_id}'"),
+                                    Locale::ZhCn => format!("无法删除路由规则「{rule_id}」"),
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -1199,9 +1313,15 @@ impl AppState {
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Update endpoint '{endpoint_id}' failed"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not update endpoint '{endpoint_id}'")
+                                    }
+                                    Locale::ZhCn => format!("无法更新端点「{endpoint_id}」"),
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -1231,9 +1351,15 @@ impl AppState {
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Delete endpoint '{endpoint_id}' failed"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not delete endpoint '{endpoint_id}'")
+                                    }
+                                    Locale::ZhCn => format!("无法删除端点「{endpoint_id}」"),
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -1263,9 +1389,15 @@ impl AppState {
                             this.refresh_gateway_integrations(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Remove bypass '{bypass_id}' failed"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not remove bypass rule '{bypass_id}'")
+                                    }
+                                    Locale::ZhCn => format!("无法移除旁路规则「{bypass_id}」"),
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -1303,9 +1435,14 @@ impl AppState {
                             this.refresh_gateway_control(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Gateway approval decision failed",
+                                tr(
+                                    locale,
+                                    "Gateway approval action failed",
+                                    "网关审批操作失败",
+                                ),
                                 Some(err.to_string()),
                             );
                         }
@@ -1437,9 +1574,14 @@ impl AppState {
             let mut key_saved = false;
             if let Some(ref key) = clean_key {
                 if let Err(err) = client.put_provider_key(&provider_id, key).await {
-                    let _ = tx.send(Err(format!(
-                        "Provider created, but saving API key to OS Keychain failed: {err:#}"
-                    )));
+                    let _ = tx.send(Err(match locale {
+                        Locale::EnUs => format!(
+                            "Provider created, but saving API key to OS keychain failed: {err:#}"
+                        ),
+                        Locale::ZhCn => {
+                            format!("供应商已创建，但将 API Key 存入系统密钥链失败：{err:#}")
+                        }
+                    }));
                     return;
                 }
                 key_saved = true;
@@ -1493,9 +1635,15 @@ impl AppState {
                             if from_add_form {
                                 this.store.add_provider_error = Some(err.clone());
                             }
+                            let loc = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Create provider '{provider_id_ui}' failed"),
+                                match loc {
+                                    Locale::EnUs => {
+                                        format!("Could not create provider '{provider_id_ui}'")
+                                    }
+                                    Locale::ZhCn => format!("无法创建供应商「{provider_id_ui}」"),
+                                },
                                 Some(err),
                             );
                         }
@@ -1554,9 +1702,10 @@ impl AppState {
             if let Some(ref key) = clean_key
                 && let Err(err) = client.put_provider_key(&pid_bg, key).await
             {
-                let _ = tx.send(Err(format!(
-                    "Metadata saved, but Keychain update failed: {err:#}"
-                )));
+                let _ = tx.send(Err(match locale {
+                    Locale::EnUs => format!("Metadata saved, but keychain update failed: {err:#}"),
+                    Locale::ZhCn => format!("供应商配置已保存，但更新密钥链失败：{err:#}"),
+                }));
                 return;
             }
             let test_res = client.test_provider(&pid_bg, None).await.ok();
@@ -1583,9 +1732,15 @@ impl AppState {
                         }
                         Err(err) => {
                             this.store.add_provider_error = Some(err.clone());
+                            let loc = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Update provider '{pid_ui}' failed"),
+                                match loc {
+                                    Locale::EnUs => {
+                                        format!("Could not update provider '{pid_ui}'")
+                                    }
+                                    Locale::ZhCn => format!("无法更新供应商「{pid_ui}」"),
+                                },
                                 Some(err),
                             );
                         }

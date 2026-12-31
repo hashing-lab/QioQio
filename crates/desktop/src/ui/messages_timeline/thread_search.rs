@@ -14,8 +14,7 @@ use gpui_kit::component::{Icon, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Bounds, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, hsla,
-    px,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::i18n::tr;
@@ -24,7 +23,9 @@ use crate::state::app_state::{
 };
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, icon_button};
+use crate::ui::controls::{
+    ControlSize, floating_bubble_border, floating_bubble_shadow, icon_button,
+};
 
 /// Search highlight parameters scoped to a single rendered `TextViewState`.
 #[derive(Clone, Copy)]
@@ -74,18 +75,8 @@ impl<'a> ThreadSearchViewContext<'a> {
 }
 
 pub(crate) fn match_highlight_colors(palette: &DesktopPalette) -> (Hsla, Hsla) {
-    let passive = hsla(
-        48.0 / 360.0,
-        0.96,
-        if palette.is_dark { 0.54 } else { 0.58 },
-        if palette.is_dark { 0.28 } else { 0.36 },
-    );
-    let active = hsla(
-        33.0 / 360.0,
-        0.96,
-        if palette.is_dark { 0.52 } else { 0.54 },
-        if palette.is_dark { 0.62 } else { 0.68 },
-    );
+    let passive = palette.warning.opacity(if palette.is_dark { 0.28 } else { 0.32 });
+    let active = palette.accent.opacity(if palette.is_dark { 0.52 } else { 0.42 });
     (passive, active)
 }
 
@@ -104,6 +95,13 @@ fn highlight_signature(
     hasher.finish()
 }
 
+fn text_content_signature(text: &str) -> (usize, u64) {
+    let mut hasher = DefaultHasher::new();
+    text.len().hash(&mut hasher);
+    text.hash(&mut hasher);
+    (text.len(), hasher.finish())
+}
+
 /// Retrieves/updates the keyed `TextViewState` for a Markdown view and synchronizes its
 /// in-conversation search `RangeHighlight`s and one-shot `reveal_range` requests.
 pub(crate) fn sync_text_view_search_highlights(
@@ -114,26 +112,28 @@ pub(crate) fn sync_text_view_search_highlights(
     window: &mut Window,
     cx: &mut App,
 ) -> Entity<TextViewState> {
+    let md_sig = text_content_signature(rendered_md);
     let state = window.use_keyed_state(
         SharedString::from(format!("{state_key}/state")),
         cx,
         |_, cx| TextViewState::markdown(rendered_md, cx),
     );
-    if state.read(cx).rendered_text().as_str().is_empty() || !rendered_md.is_empty() {
-        state.update(cx, |st, cx| st.set_text(rendered_md, cx));
-    }
-
     let tracker = window.use_keyed_state(
         SharedString::from(format!("{state_key}/search-hl")),
         cx,
-        |_, _| (None::<u64>, 0u64),
+        |_, _| (None::<u64>, 0u64, md_sig),
     );
+
+    if tracker.read(cx).2 != md_sig {
+        state.update(cx, |st, cx| st.set_text(rendered_md, cx));
+        tracker.update(cx, |slot, _| slot.2 = md_sig);
+    }
 
     if let Some(hl) = search {
         let rendered = state.read(cx).rendered_text();
         let text = rendered.as_str();
         let sig = highlight_signature(text, &hl, palette.is_dark);
-        let (last_sig, last_reveal_seq) = *tracker.read(cx);
+        let (last_sig, last_reveal_seq, _) = *tracker.read(cx);
 
         let mut cached_ranges = None;
         if last_sig != Some(sig) {
@@ -254,19 +254,22 @@ pub fn render_thread_search_bar(
     let in_close = search_input.clone();
     let pal = *palette;
 
+    let bar_h = pal.controls.default_h + px(8.0);
+    let bar_w = px((376.0 * (pal.ui_scale / (16.0 / 14.0))).clamp(352.0, 480.0));
+
     h_flex()
         .id("thread-search-bar")
-        .w(px(376.0))
+        .w(bar_w)
         .max_w_full()
-        .h(px(38.0))
+        .h(bar_h)
         .px_2p5()
         .gap_1()
         .items_center()
         .rounded_xl()
         .bg(pal.bg_surface)
         .border_1()
-        .border_color(pal.border)
-        .shadow_lg()
+        .border_color(floating_bubble_border(&pal))
+        .shadow(floating_bubble_shadow(&pal))
         .child(
             Icon::new(LucideIcon::Search)
                 .size(pal.icon(13.5))

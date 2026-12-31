@@ -32,12 +32,12 @@ impl ThreadAction {
 
     pub(crate) fn label(self, locale: Locale, count: usize) -> String {
         match (self, locale, count) {
-            (Self::Archive, _, 1) => tr(locale, "Archive", "归档").into(),
-            (Self::Delete, _, 1) => tr(locale, "Delete", "删除").into(),
-            (Self::Archive, Locale::ZhCn, n) => format!("归档 {n} 条会话"),
-            (Self::Delete, Locale::ZhCn, n) => format!("删除 {n} 条会话"),
-            (Self::Archive, Locale::EnUs, n) => format!("Archive {n} conversations"),
-            (Self::Delete, Locale::EnUs, n) => format!("Delete {n} conversations"),
+            (Self::Archive, _, 1) => tr(locale, "Archive thread", "归档对话").into(),
+            (Self::Delete, _, 1) => tr(locale, "Delete thread", "删除对话").into(),
+            (Self::Archive, Locale::ZhCn, n) => format!("归档 {n} 条对话"),
+            (Self::Delete, Locale::ZhCn, n) => format!("删除 {n} 条对话"),
+            (Self::Archive, Locale::EnUs, n) => format!("Archive {n} threads"),
+            (Self::Delete, Locale::EnUs, n) => format!("Delete {n} threads"),
         }
     }
 }
@@ -80,18 +80,6 @@ pub(crate) fn confirm_thread_action(
         let locale = store.active_locale();
         let count = targets.len();
         let label = action.label(locale, count);
-        let title = if count == 1 {
-            match action {
-                ThreadAction::Archive => {
-                    tr(locale, "Archive conversation?", "归档这条会话？").into()
-                }
-                ThreadAction::Delete => tr(locale, "Delete conversation?", "删除这条会话？").into(),
-            }
-        } else if locale == Locale::ZhCn {
-            format!("{label}？")
-        } else {
-            format!("{label}?")
-        };
         let threads: Vec<_> = targets
             .iter()
             .filter_map(|(id, archived)| {
@@ -101,6 +89,31 @@ pub(crate) fn confirm_thread_action(
                     .find(|thread| thread.id == *id && thread.archived == *archived)
             })
             .collect();
+        let single_name = (count == 1)
+            .then(|| threads.first().map(|t| t.display_title(locale).to_owned()))
+            .flatten();
+        let title = if count == 1 {
+            match (action, single_name.as_deref()) {
+                (ThreadAction::Archive, Some(name)) => match locale {
+                    Locale::EnUs => format!("Archive \"{name}\"?"),
+                    Locale::ZhCn => format!("归档「{name}」？"),
+                },
+                (ThreadAction::Archive, None) => {
+                    tr(locale, "Archive thread?", "归档这条对话？").into()
+                }
+                (ThreadAction::Delete, Some(name)) => match locale {
+                    Locale::EnUs => format!("Delete \"{name}\"?"),
+                    Locale::ZhCn => format!("删除「{name}」？"),
+                },
+                (ThreadAction::Delete, None) => {
+                    tr(locale, "Delete thread?", "删除这条对话？").into()
+                }
+            }
+        } else if locale == Locale::ZhCn {
+            format!("{label}？")
+        } else {
+            format!("{label}?")
+        };
         let changed = threads.len() != count;
         let working = threads.iter().any(|thread| thread.status.is_active_work());
         let can_submit = !changed && threads.iter().all(|thread| action.accepts(thread));
@@ -108,29 +121,29 @@ pub(crate) fn confirm_thread_action(
             tr(
                 locale,
                 "The selection changed. Cancel and select it again.",
-                "所选会话已变化，请取消后重新选择。",
+                "所选对话已变化，请取消后重新选择。",
             )
         } else {
             match (action, working) {
                 (ThreadAction::Archive, false) => tr(
                     locale,
-                    "You can restore archived conversations later.",
+                    "You can restore archived threads later.",
                     "之后可以从「已归档」恢复。",
                 ),
                 (ThreadAction::Archive, true) => tr(
                     locale,
-                    "Active work will stop. You can restore archived conversations later.",
-                    "正在运行的会话会先停止。之后可以从「已归档」恢复。",
+                    "Active work will stop. You can restore archived threads later.",
+                    "正在运行的对话会先停止。之后可以从「已归档」恢复。",
                 ),
                 (ThreadAction::Delete, false) => tr(
                     locale,
                     "Deleted conversation history cannot be recovered here.",
-                    "删除后的会话记录无法在这里恢复。",
+                    "删除后的对话记录无法在这里恢复。",
                 ),
                 (ThreadAction::Delete, true) => tr(
                     locale,
-                    "Stop active work in the selected conversations before deleting them.",
-                    "请先停止所选会话中正在运行的任务，再删除。",
+                    "Stop active work in the selected threads before deleting them.",
+                    "请先停止所选对话中正在运行的任务，再删除。",
                 ),
             }
         };
@@ -170,18 +183,18 @@ pub(crate) fn confirm_thread_action(
         let schedule_warning = match action {
             ThreadAction::Archive if bound_enabled_count > 0 => Some(match locale {
                 Locale::ZhCn => format!(
-                    "关联的 {bound_enabled_count} 条启用中定时计划将自动暂停（恢复归档后可手动重启）。"
+                    "关联的 {bound_enabled_count} 条启用中定时任务将自动暂停（恢复归档后可手动重启）。"
                 ),
                 Locale::EnUs => format!(
-                    "{bound_enabled_count} enabled schedule(s) bound to this conversation will be paused automatically."
+                    "{bound_enabled_count} enabled schedule(s) bound to this thread will be paused automatically."
                 ),
             }),
             ThreadAction::Delete if bound_total_count > 0 => Some(match locale {
                 Locale::ZhCn => format!(
-                    "关联的 {bound_total_count} 条定时计划将自动暂停并解除会话绑定。"
+                    "关联的 {bound_total_count} 条定时任务将自动暂停并解除对话绑定。"
                 ),
                 Locale::EnUs => format!(
-                    "{bound_total_count} schedule(s) bound to this conversation will be paused and unbound."
+                    "{bound_total_count} schedule(s) bound to this thread will be paused and unbound."
                 ),
             }),
             _ => None,

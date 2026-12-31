@@ -110,10 +110,49 @@ fn member_modal_honest_readonly_and_antigravity_official_acp(cx: &mut TestAppCon
     driver.assert_visible(cx, "room-modal-readonly-checkbox");
     driver.assert_absent(cx, "room-modal-acp-readonly-note");
 
-    // Selecting official Antigravity ACP replaces read-only checkbox with honest ACP note.
+    // Selecting official Antigravity ACP replaces read-only checkbox with honest ACP note,
+    // and surfaces a clear model probe hint + refresh action before ACP models have been probed.
     driver.click(cx, "room-modal-backend-AcpAntigravity");
     driver.assert_absent(cx, "room-modal-readonly-checkbox");
     driver.assert_visible(cx, "room-modal-acp-readonly-note");
+    driver.assert_visible(cx, "room-modal-model-refresh");
+    driver.assert_visible(cx, "room-modal-model-status");
+    driver.assert_visible(cx, "room-modal-model-probe-now");
+
+    // Once official local ACP configOptions populate models, all probed models appear in the
+    // picker list and clicking one assigns that model to the member.
+    driver.store_update(cx, |s| {
+        s.acp_config_options.insert(
+            AgentBackend::AcpAntigravity,
+            vec![qioqio_desktop::state::AcpDynamicConfigOption {
+                id: "model".into(),
+                name: "Model".into(),
+                category: Some("model".into()),
+                current_value: Some("gemini-3.1-pro".into()),
+                choices: vec![
+                    qioqio_desktop::state::AcpConfigChoice {
+                        value: "gemini-3.1-pro".into(),
+                        label: "Gemini 3.1 Pro".into(),
+                        description: Some("Official Antigravity ACP model".into()),
+                        group: Some("Antigravity".into()),
+                        meta: Default::default(),
+                    },
+                    qioqio_desktop::state::AcpConfigChoice {
+                        value: "claude-sonnet-4-6".into(),
+                        label: "Claude Sonnet 4.6".into(),
+                        description: None,
+                        group: Some("Antigravity".into()),
+                        meta: Default::default(),
+                    },
+                ],
+            }],
+        );
+    });
+    driver.assert_visible(cx, "room-modal-model-list");
+    driver.assert_visible(cx, "room-modal-model-inherit");
+    driver.assert_visible(cx, "room-modal-model-pick-gemini-3.1-pro");
+    driver.assert_visible(cx, "room-modal-model-pick-claude-sonnet-4-6");
+    driver.click(cx, "room-modal-model-pick-gemini-3.1-pro");
 
     // Saving promotes the 1v1 thread into [Native, AcpAntigravity] with official `acp:antigravity`.
     driver.click(cx, "room-modal-save");
@@ -124,6 +163,7 @@ fn member_modal_honest_readonly_and_antigravity_official_acp(cx: &mut TestAppCon
     assert_eq!(specs.len(), 2);
     assert_eq!(specs[0].executor, "native");
     assert_eq!(specs[1].executor, "acp:antigravity");
+    assert_eq!(specs[1].model_id.as_deref(), Some("gemini-3.1-pro"));
     assert!(!specs[1].read_only);
     assert_eq!(specs[1].provider, None);
 
@@ -298,14 +338,37 @@ fn composer_room_controls_at_autocomplete_and_nonblocking_busy_steer(cx: &mut Te
         );
     });
 
-    driver.set_composer_text(cx, "@coder run targeted tests");
+    // Busy selected @coder -> shows Steer cue even when text mentions @reviewer (typing `@`
+    // in text never hijacks the bottom recipient selector or steer target).
+    driver.set_composer_text(cx, "Ask @reviewer to check auth changes");
     driver.assert_visible(cx, "cmp-room-steer-send");
     driver.assert_absent(cx, "cmp-queue-btn");
+    assert_eq!(
+        driver.store_read(cx, |s| s.default_room_target(&tid).map(|p| p.handle.clone())),
+        Some("coder".to_owned())
+    );
 
-    driver.set_composer_text(cx, "@reviewer audit auth changes");
+    // Explicitly switching the bottom recipient selector to idle @reviewer unblocks Send
+    // immediately, even while @coder is busy and mentioned in the prompt.
+    driver.click(cx, "cmp-room-target-btn");
+    driver.assert_visible(cx, "pop-room-target-member-reviewer");
+    driver.assert_visible(cx, "pop-room-target-all");
+    driver.click(cx, "pop-room-target-member-reviewer");
+    driver.set_composer_text(cx, "Ask @coder to run targeted tests");
     driver.assert_visible(cx, "cmp-send-circle");
     driver.assert_absent(cx, "cmp-room-steer-send");
     driver.assert_absent(cx, "cmp-queue-btn");
+
+    // Explicitly selecting `@all` from the bottom selector enables room-wide broadcast.
+    driver.click(cx, "cmp-room-target-btn");
+    driver.click(cx, "pop-room-target-all");
+    assert!(driver.store_read(cx, |s| {
+        s.threads
+            .iter()
+            .find(|t| t.id == tid)
+            .and_then(|t| t.room_config.as_ref())
+            .is_some_and(qioqio_desktop::domain::RoomConfig::is_broadcast_all_target)
+    }));
 }
 
 #[gpui_kit::test]
@@ -770,7 +833,15 @@ fn member_inspector_matches_normal_chat_with_collapsed_thinking_and_tools(
     driver.assert_visible(cx, "room-insp-dm-dm-1");
     driver.assert_visible(cx, "insp-turn-meta-dm-1");
 
-    // Thinking disclosure and tool group start COLLAPSED by default, matching normal chat.
+    // Completed turn folds [Thinking, ToolGroup] into a single process disclosure matching normal chat.
+    driver.assert_visible(cx, "insp-turn-proc-fold-dm-1");
+    driver.assert_absent(cx, "insp-think-hdr-dm-1");
+    driver.assert_absent(cx, "insp-wl-hdr-dm-1");
+
+    // Expanding the top-level fold and inner process cluster reveals thinking and tool headers collapsed.
+    driver.click(cx, "insp-turn-proc-fold-dm-1");
+    driver.assert_visible(cx, "insp-proc-cluster-dm-1-0");
+    driver.click(cx, "insp-proc-cluster-dm-1-0");
     driver.assert_visible(cx, "insp-think-hdr-dm-1");
     driver.assert_absent(cx, "insp-think-body-dm-1-0");
     driver.assert_visible(cx, "insp-wl-hdr-dm-1");

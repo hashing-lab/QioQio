@@ -130,6 +130,7 @@ pub(super) fn render_member_trace_children(
     public_turns: &[ProjectedPublicTurn],
     private_turns: &[MemberPrivateTurn],
     recent_tools: &[WorkLogEntry],
+    expanded_process_folds: HashSet<String>,
     project_root: Option<&str>,
     expanded_wide: bool,
     highlighter: &SyntaxHighlighter,
@@ -148,7 +149,7 @@ pub(super) fn render_member_trace_children(
         show_fork_action: false,
         max_image_w: max_img_w,
         max_image_h: max_img_h,
-        expanded_process_folds: None,
+        expanded_process_folds: Some(expanded_process_folds),
     };
 
     if !public_turns.is_empty() && !private_turns.is_empty() {

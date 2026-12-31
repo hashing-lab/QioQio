@@ -148,53 +148,54 @@ pub(super) fn render_project_section_bar(
                         .child(bubble_divider(&pal_pop))
                         .child({
                             let pop_add = cx.entity();
-                            h_flex()
-                                .id("sb-proj-opt-add")
-                                .cursor_pointer()
-                                .min_h(pal_pop.controls.compact_h)
-                                .px(px(9.0))
-                                .py(px(4.5))
-                                .gap(px(9.0))
-                                .items_center()
-                                .map(crate::ui::controls::style_menu_row)
-                                .hover(|s| s.bg(pal_pop.action_hover()))
-                                .active(|s| s.bg(pal_pop.bg_row_active))
-                                .on_click(move |_, window, cx| {
-                                    pop_add.update(cx, |p, cx| p.dismiss(window, cx));
-                                    st_add.update(cx, |s, cx| {
-                                        s.store.open_quick_search();
-                                        cx.notify();
-                                    });
-                                })
-                                .child(
+                            bubble_menu_row(
+                                "sb-proj-opt-add",
+                                Some(
                                     Icon::new(LucideIcon::FolderPlus)
                                         .size(pal_pop.icon(13.5))
-                                        .text_color(pal_pop.text_secondary),
-                                )
-                                .child(
-                                    inline_label(
-                                        t(locale, UiText::SidebarAddProject),
-                                        pal_pop.fonts.xs,
-                                        &pal_pop,
-                                    )
-                                    .text_color(pal_pop.text_primary),
-                                )
-                                .test_support()
+                                        .text_color(pal_pop.text_secondary)
+                                        .into_any_element(),
+                                ),
+                                t(locale, UiText::SidebarAddProject),
+                                None,
+                                None,
+                                false,
+                                None,
+                                &pal_pop,
+                                move |window, cx| {
+                                    pop_add.update(cx, |p, cx| p.dismiss(window, cx));
+                                    st_add.update(cx, |s, cx| {
+                                        s.store.new_project_modal =
+                                            crate::state::NewProjectModalState {
+                                                open: true,
+                                                source_location:
+                                                    crate::domain::ExecutionLocationKind::Local,
+                                                source_folder: None,
+                                                remote_host: None,
+                                                error: None,
+                                            };
+                                        cx.notify();
+                                    });
+                                },
+                            )
                         })
                         .child({
                             let pop_m = cx.entity();
-                            h_flex()
-                                .id("sb-proj-opt-manage")
-                                .cursor_pointer()
-                                .min_h(pal_pop.controls.compact_h)
-                                .px(px(9.0))
-                                .py(px(4.5))
-                                .gap(px(9.0))
-                                .items_center()
-                                .map(crate::ui::controls::style_menu_row)
-                                .hover(|s| s.bg(pal_pop.action_hover()))
-                                .active(|s| s.bg(pal_pop.bg_row_active))
-                                .on_click(move |_, window, cx| {
+                            bubble_menu_row(
+                                "sb-proj-opt-manage",
+                                Some(
+                                    Icon::new(LucideIcon::Settings2)
+                                        .size(pal_pop.icon(13.5))
+                                        .text_color(pal_pop.text_secondary)
+                                        .into_any_element(),
+                                ),
+                                t(locale, UiText::SidebarManageProjects),
+                                None,
+                                None,
+                                false,
+                                None,
+                                &pal_pop,
+                                move |window, cx| {
                                     pop_m.update(cx, |p, cx| p.dismiss(window, cx));
                                     st_manage.update(cx, |s, cx| {
                                         s.store.settings_tab = SettingsTab::GitWorktrees;
@@ -205,21 +206,8 @@ pub(super) fn render_project_section_bar(
                                         );
                                         cx.notify();
                                     });
-                                })
-                                .child(
-                                    Icon::new(LucideIcon::Settings2)
-                                        .size(pal_pop.icon(13.5))
-                                        .text_color(pal_pop.text_secondary),
-                                )
-                                .child(
-                                    inline_label(
-                                        t(locale, UiText::SidebarManageProjects),
-                                        pal_pop.fonts.xs,
-                                        &pal_pop,
-                                    )
-                                    .text_color(pal_pop.text_primary),
-                                )
-                                .test_support()
+                                },
+                            )
                         })
                         .test_support(),
                     &pal_pop,
@@ -242,6 +230,7 @@ pub(super) fn render_project_section_bar(
                 palette,
             )
             .text_color(palette.text_muted)
+            .accessibility_label(tr(locale, "Organize & sort", "整理与排序"))
             .tooltip(tr(locale, "Organize & sort", "整理与排序")),
         )
         .content(move |_, _, cx| {
@@ -369,10 +358,15 @@ pub(super) fn render_project_section_bar(
                 palette,
             )
             .text_color(palette.text_muted)
+            .accessibility_label(tr(
+                locale,
+                "New general chat or add project",
+                "新建普通对话或添加项目",
+            ))
             .tooltip(tr(
                 locale,
                 "New general chat or add project",
-                "新建普通会话或添加项目",
+                "新建普通对话或添加项目",
             )),
         )
         .content(move |_, _, cx| {
@@ -396,7 +390,7 @@ pub(super) fn render_project_section_bar(
                         .gap(px(2.0))
                         .child(add_project_menu_row(
                             "sb-add-standalone-chat",
-                            LucideIcon::MessageSquare,
+                            LucideIcon::MessageCircle,
                             tr(locale, "New general chat", "新建普通会话"),
                             Some(tr(
                                 locale,
@@ -510,35 +504,22 @@ fn add_project_menu_row(
     palette: &DesktopPalette,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let pal = *palette;
-    let tip = tooltip_text.map(str::to_owned);
-    h_flex()
-        .id(id)
-        .cursor_pointer()
-        .w_full()
-        .min_h(pal.controls.compact_h)
-        .px(px(9.0))
-        .py(px(4.5))
-        .gap(px(9.0))
-        .items_center()
-        .map(crate::ui::controls::style_menu_row)
-        .hover(move |s| s.bg(pal.action_hover()))
-        .active(move |s| s.bg(pal.bg_row_active))
-        .when_some(tip, |el, tip_text| {
-            el.tooltip(move |window, cx| Tooltip::new(tip_text.clone()).build(window, cx))
-        })
-        .on_click(move |_, window, cx| on_click(window, cx))
-        .child(
+    bubble_menu_row(
+        id,
+        Some(
             Icon::new(icon)
-                .size(pal.icon(13.5))
-                .text_color(pal.text_secondary),
-        )
-        .child(
-            inline_label(label.to_owned(), pal.fonts.xs, &pal)
-                .text_color(pal.text_primary),
-        )
-        .test_support()
-        .into_any_element()
+                .size(palette.icon(13.5))
+                .text_color(palette.text_secondary)
+                .into_any_element(),
+        ),
+        label.to_owned(),
+        None,
+        tooltip_text.map(str::to_owned),
+        false,
+        None,
+        palette,
+        on_click,
+    )
 }
 
 /// Renders the main sidebar thread section:
@@ -867,6 +848,11 @@ pub(super) fn render_project_grouped_threads(
                                     .w(px(22.0))
                                     .h(px(22.0))
                                     .text_color(palette.text_muted)
+                                    .accessibility_label(tr(
+                                        locale,
+                                        "New thread in project",
+                                        "在此项目中新建对话",
+                                    ))
                                     .tooltip(tr(
                                         locale,
                                         "New thread in project",

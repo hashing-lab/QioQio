@@ -550,7 +550,11 @@ fn render_composer_image_card(
                 .child(
                     Icon::new(LucideIcon::X)
                         .size(px(10.0))
-                        .text_color(gpui_kit::white()),
+                        .text_color(if palette.is_dark {
+                            palette.text_primary
+                        } else {
+                            palette.on_accent
+                        }),
                 )
                 .test_support(),
         )
@@ -631,13 +635,11 @@ fn render_composer_file_card(
         })
         .child(icon)
         .child(
-            div()
+            crate::ui::controls::inline_label(chip.label, palette.fonts.xs, palette)
                 .min_w_0()
-                .text_size(palette.fonts.xs)
                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
-                .truncate()
-                .child(chip.label),
+                .truncate(),
         )
         .child(
             div()

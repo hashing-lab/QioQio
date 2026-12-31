@@ -246,6 +246,7 @@ fn real_local_project_shell_git_diff_and_live_harness_subprocess_e2e() {
             workdir: repo.path().to_path_buf(),
             thread_id: tid.clone(),
             turn_id: turn_id.clone(),
+            client_msg_id: None,
             prompt,
             provider: None,
             model_id: None,

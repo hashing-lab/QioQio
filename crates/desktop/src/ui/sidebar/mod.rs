@@ -3,7 +3,7 @@ use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, h_flex, v_flex, window_corner_radii};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement,
@@ -18,9 +18,9 @@ use crate::state::{AppState, PrimaryMode};
 use crate::theme::DesktopPalette;
 use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
 use crate::ui::controls::{
-    ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, FLOATING_BUBBLE_ROW_RADIUS, action_button,
-    bubble_divider, bubble_menu_row, icon_button, inline_label, optical_text_align,
-    row_icon_button, select_menu_row, style_floating_bubble, toolbar_filter_trigger,
+    ControlSize, ControlTone, FLOATING_BUBBLE_PADDING, action_button, bubble_divider,
+    bubble_menu_row, icon_button, inline_label, optical_text_align, row_icon_button,
+    select_menu_row, style_floating_bubble, toolbar_filter_trigger,
 };
 use crate::ui::motion;
 use crate::ui::brand_icons::render_brand_wordmark;
@@ -64,7 +64,6 @@ pub fn project_folder_icon(open: bool, remote: bool, palette: &DesktopPalette) -
 /// - Full-width Settings footer (`⌘,` / `Ctrl+,`)
 pub fn render_sidebar(
     app_state: &Entity<AppState>,
-    _search_input: &Entity<InputState>,
     settings_search_input: &Entity<InputState>,
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
@@ -260,12 +259,18 @@ pub fn render_sidebar(
                     .child(
                         h_flex()
                             .id("rail-mode-Workspace")
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(tr(locale, "Workspace", "工作区"))
                             .cursor_pointer()
                             .items_center()
                             .px_1()
                             .py_1()
                             .rounded_md()
                             .hover(|s| s.bg(palette.bg_row_hover))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tr(locale, "Return to workspace", "返回工作区"))
+                                    .build(window, cx)
+                            })
                             .on_click(move |_, _, cx| {
                                 st_ws.update(cx, |s, cx| {
                                     s.store.primary_mode = PrimaryMode::Workspace;
@@ -287,6 +292,7 @@ pub fn render_sidebar(
                                     palette,
                                     cx,
                                 )
+                                .accessibility_label(search_tooltip)
                                 .tooltip(search_tooltip)
                                 .when(quick_search_open, |b| b.bg(palette.bg_row_active))
                                 .on_click(move |_, _, cx| {
@@ -303,12 +309,10 @@ pub fn render_sidebar(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .disabled(!can_back)
+                                .accessibility_label(tr(locale, "Previous thread", "上一条对话"))
                                 .tooltip(tr(locale, "Previous thread", "上一条对话"))
-                                .text_color(if can_back {
-                                    palette.text_secondary
-                                } else {
-                                    palette.text_muted.opacity(0.4)
-                                })
+                                .text_color(palette.text_secondary)
                                 .on_click(move |_, _, cx| {
                                     st_back.update(cx, |s, cx| {
                                         s.store.navigate_back();
@@ -323,12 +327,10 @@ pub fn render_sidebar(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .disabled(!can_fwd)
+                                .accessibility_label(tr(locale, "Next thread", "下一条对话"))
                                 .tooltip(tr(locale, "Next thread", "下一条对话"))
-                                .text_color(if can_fwd {
-                                    palette.text_secondary
-                                } else {
-                                    palette.text_muted.opacity(0.4)
-                                })
+                                .text_color(palette.text_secondary)
                                 .on_click(move |_, _, cx| {
                                     st_fwd.update(cx, |s, cx| {
                                         s.store.navigate_forward();
@@ -343,6 +345,7 @@ pub fn render_sidebar(
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .accessibility_label(collapse_tooltip)
                                 .tooltip(collapse_tooltip)
                                 .on_click(move |_, _, cx| {
                                     st_collapse.update(cx, |s, cx| {
@@ -368,6 +371,8 @@ pub fn render_sidebar(
                     nav.child(
                         h_flex()
                             .id("sb-search-toggle")
+                            .role(gpui_kit::Role::Button)
+                            .aria_label(search_tooltip)
                             .cursor_pointer()
                             .w_full()
                             .h(palette.controls.default_h)
@@ -524,7 +529,7 @@ pub fn render_sidebar(
                     )
                     .w_full()
                     .px_2p5()
-                    .accessibility_label(tr(locale, "Schedules", "定时计划"))
+                    .accessibility_label(tr(locale, "Schedules", "定时任务"))
                     .selected(sched_active)
                     .child(
                         h_flex()
@@ -542,7 +547,7 @@ pub fn render_sidebar(
                             )
                             .child(
                                 inline_label(
-                                    tr(locale, "Schedules", "定时计划"),
+                                    tr(locale, "Schedules", "定时任务"),
                                     palette.fonts.sm,
                                     palette,
                                 )
@@ -713,6 +718,8 @@ pub fn render_sidebar(
                 .overflow_y_scrollbar()
                 .id("sidebar-scroll-list")
                 .when(!discovered_sessions.is_empty(), |this| {
+                    let total_sessions = discovered_sessions.len();
+                    let extra_sessions = total_sessions.saturating_sub(4);
                     this.child(
                         v_flex()
                             .gap_1()
@@ -735,7 +742,7 @@ pub fn render_sidebar(
                                         div()
                                             .text_size(palette.fonts.micro)
                                             .text_color(palette.text_muted)
-                                            .child(discovered_sessions.len().to_string()),
+                                            .child(total_sessions.to_string()),
                                     ),
                             )
                             .children(discovered_sessions.into_iter().take(4).map(|sess| {
@@ -777,6 +784,7 @@ pub fn render_sidebar(
                                                 ControlSize::Compact,
                                                 palette,
                                             )
+                                            .disabled(is_attached)
                                             .on_click(move |_, _, cx| {
                                                 let session_id = sid.clone();
                                                 let target_str = ipc_target.clone();
@@ -790,7 +798,20 @@ pub fn render_sidebar(
                                             }),
                                         )
                                     })
-                            })),
+                            }))
+                            .when(extra_sessions > 0, |col| {
+                                col.child(
+                                    div()
+                                        .id("sb-live-sessions-overflow")
+                                        .text_size(palette.fonts.micro)
+                                        .text_color(palette.text_muted)
+                                        .child(match locale {
+                                            Locale::EnUs => format!("+{extra_sessions} more"),
+                                            Locale::ZhCn => format!("+{extra_sessions} 个更多"),
+                                        })
+                                        .test_support(),
+                                )
+                            }),
                     )
                 })
                 // Pinned section (shown above Projects only when at least one pinned thread exists)
@@ -914,10 +935,15 @@ pub fn render_sidebar(
                                                         .w(px(22.0))
                                                         .h(px(22.0))
                                                         .text_color(palette.text_muted)
+                                                        .accessibility_label(tr(
+                                                            locale,
+                                                            "New general chat",
+                                                            "新建普通对话",
+                                                        ))
                                                         .tooltip(tr(
                                                             locale,
                                                             "New general chat",
-                                                            "新建普通会话",
+                                                            "新建普通对话",
                                                         ))
                                                         .on_click(move |_, _, cx| {
                                                             st_standalone_new.update(cx, |s, cx| {
@@ -1094,6 +1120,8 @@ pub fn render_sidebar(
                 .child(
                     h_flex()
                         .id("rail-mode-Settings")
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(t(locale, UiText::ModeSettings))
                         .cursor_pointer()
                         .w_full()
                         .min_w_0()

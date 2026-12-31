@@ -33,13 +33,9 @@ fn entries_have_icon_column(entries: &[ContextMenuEntry]) -> bool {
 }
 
 fn menu_highlight(palette: &DesktopPalette) -> gpui_kit::Hsla {
-    // Menus sit on the elevated surface; in some themes the ordinary row-hover
-    // token is that exact same color and would hide both input states.
-    if palette.bg_row_hover == palette.bg_surface_elevated {
-        palette.bg_row_active
-    } else {
-        palette.bg_row_hover
-    }
+    // Menus sit on `bg_surface_elevated`; using a translucent text-ink overlay
+    // always lightens dark menus and darkens light menus instead of inverting.
+    palette.action_hover()
 }
 
 #[allow(clippy::too_many_arguments)]

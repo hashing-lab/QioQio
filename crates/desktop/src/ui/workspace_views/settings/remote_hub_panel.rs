@@ -23,7 +23,7 @@ use crate::state::remote_workspace::DesktopRemoteHubHandle;
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, icon_button, status_label, style_dialog_panel,
-    style_flat_section, style_surface_card,
+    style_surface_card,
 };
 use crate::ui::motion;
 use crate::ui::qr_code::{encode_qr_code, render_qr_code};
@@ -235,7 +235,7 @@ pub fn render_remote_access_modal(
                                         action_button(
                                             "remote-modal-stop",
                                             tr(locale, "Turn Off", "关闭远程"),
-                                            ControlTone::Danger,
+                                            ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,
                                         )
@@ -341,10 +341,11 @@ pub fn render_remote_access_modal(
         ))
 }
 
-/// Renders the unified Remote Access section (used in Settings → Network).
+/// Renders the unified Remote Access section (used in Settings → Network and standalone Remote Access).
 pub(super) fn render_remote_hub_settings_section(
     app_state: &Entity<AppState>,
     relay_url_in: Option<&Entity<InputState>>,
+    standalone: bool,
     palette: &DesktopPalette,
     cx: &App,
 ) -> impl IntoElement {
@@ -367,6 +368,7 @@ pub(super) fn render_remote_hub_settings_section(
             h_flex()
                 .w_full()
                 .min_w_0()
+                .flex_wrap()
                 .justify_between()
                 .items_center()
                 .gap_3()
@@ -377,17 +379,20 @@ pub(super) fn render_remote_hub_settings_section(
                         .gap_0p5()
                         .child(
                             h_flex()
+                                .min_w_0()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .truncate()
                                         .text_size(palette.fs(13.5))
                                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(tr(
                                             locale,
-                                            "Allow Other Devices to Access This Machine (Remote Access)",
+                                            "Allow other devices to access this machine",
                                             "允许其他设备访问本机（远程访问）",
                                         )),
                                 )
@@ -417,7 +422,7 @@ pub(super) fn render_remote_hub_settings_section(
                     action_button(
                         "set-remote-hub-stop",
                         tr(locale, "Turn Off", "关闭远程"),
-                        ControlTone::Danger,
+                        ControlTone::Secondary,
                         ControlSize::Default,
                         palette,
                     )
@@ -428,10 +433,10 @@ pub(super) fn render_remote_hub_settings_section(
                     action_button(
                         "set-remote-hub-start",
                         tr(locale, "Enable Remote Access", "开启远程访问"),
-                        if gw_disconnected {
-                            ControlTone::Secondary
-                        } else {
+                        if standalone || !gw_disconnected {
                             ControlTone::Primary
+                        } else {
+                            ControlTone::Secondary
                         },
                         ControlSize::Default,
                         palette,
@@ -466,14 +471,8 @@ pub(super) fn render_remote_hub_settings_section(
                 palette,
             ))
         })
-        // 4. Collapsed Advanced Settings (flat hairline section)
-        .child(style_flat_section(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .child(render_advanced_card(app_state, relay_url_in, palette, cx)),
-            palette,
-        ))
+        // 4. Collapsed Advanced Settings (render_advanced_card owns its own top hairline)
+        .child(render_advanced_card(app_state, relay_url_in, palette, cx))
 }
 
 fn render_pairing_hero_card(
@@ -648,6 +647,7 @@ fn render_pairing_hero_card(
     h_flex()
         .w_full()
         .min_w_0()
+        .flex_wrap()
         .p_5()
         .gap_6()
         .items_center()
@@ -682,11 +682,15 @@ fn render_pairing_hero_card(
                 .child(
                     h_flex()
                         .w_full()
+                        .min_w_0()
+                        .flex_wrap()
                         .justify_between()
                         .items_center()
                         .gap_2()
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
@@ -698,6 +702,7 @@ fn render_pairing_hero_card(
                         )
                         .child(
                             h_flex()
+                                .flex_shrink_0()
                                 .items_center()
                                 .gap_1()
                                 .child(
@@ -841,7 +846,7 @@ fn render_approval_hero(
                 .child(
                     div()
                         .pt_1()
-                        .text_size(palette.fonts.hero)
+                        .text_size(palette.fonts.lg)
                         .font_family(palette.mono_font_family)
                         .font_weight(gpui_kit::FontWeight::BOLD)
                         .text_color(palette.accent)

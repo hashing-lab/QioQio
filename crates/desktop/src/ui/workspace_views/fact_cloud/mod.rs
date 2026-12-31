@@ -12,10 +12,81 @@ mod drawer;
 mod graph_canvas;
 
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::Hsla;
+use gpui_kit::{AppContext as _, Hsla};
+use qioqio_facts::FactKind;
 
 use super::*;
 use crate::state::FactCloudTab;
+use crate::ui::controls::{empty_state, style_flat_section};
+
+fn open_or_toggle_new_fact_form(
+    app_state: &Entity<AppState>,
+    force_open: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let (locale, need_title, need_claim, need_vault, need_surface) = {
+        let store = &app_state.read(cx).store;
+        let fc = &store.fact_cloud;
+        (
+            store.active_locale(),
+            fc.new_fact_title_input.is_none(),
+            fc.new_fact_claim_input.is_none(),
+            fc.new_fact_vault_input.is_none(),
+            fc.new_fact_surface_input.is_none(),
+        )
+    };
+    let title_in = need_title.then(|| {
+        cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(locale, "Fact title (required)", "事实标题（必填）"))
+        })
+    });
+    let claim_in = need_claim.then(|| {
+        cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                locale,
+                "Claim or observation summary (required)",
+                "核心声明或观察结论（必填）",
+            ))
+        })
+    });
+    let vault_in = need_vault.then(|| {
+        cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr(locale, "Vault (default: global)", "Vault（默认 global）"))
+        })
+    });
+    let surface_in = need_surface.then(|| {
+        cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                locale,
+                "Surface path (optional, e.g. app/auth)",
+                "路径（可选，如 app/auth）",
+            ))
+        })
+    });
+    app_state.update(cx, |s, cx| {
+        if let Some(inp) = title_in {
+            s.store.fact_cloud.new_fact_title_input = Some(inp);
+        }
+        if let Some(inp) = claim_in {
+            s.store.fact_cloud.new_fact_claim_input = Some(inp);
+        }
+        if let Some(inp) = vault_in {
+            s.store.fact_cloud.new_fact_vault_input = Some(inp);
+        }
+        if let Some(inp) = surface_in {
+            s.store.fact_cloud.new_fact_surface_input = Some(inp);
+        }
+        s.store.fact_cloud.new_fact_open = if force_open {
+            true
+        } else {
+            !s.store.fact_cloud.new_fact_open
+        };
+        cx.notify();
+    });
+}
 
 fn render_kpi_pill(
     label: &str,
@@ -160,11 +231,21 @@ fn render_fact_cloud_surface(
         };
 
     let st_refresh = app_state.clone();
+    let st_new_fact_btn = app_state.clone();
     let st_staged = app_state.clone();
     let st_reset = app_state.clone();
     let search_for_reset = search_input.clone();
     let version_for_reset = version_input.clone();
     let m15_enabled = store.is_fact_cloud_enabled_for_active_thread();
+    let is_remote = fc.remote_host.is_some();
+    let new_fact_open = fc.new_fact_open;
+    let new_fact_kind = fc.new_fact_kind.clone();
+    let new_fact_inputs = (
+        fc.new_fact_title_input.clone(),
+        fc.new_fact_claim_input.clone(),
+        fc.new_fact_vault_input.clone(),
+        fc.new_fact_surface_input.clone(),
+    );
 
     let header_title_row = if compact {
         h_flex()
@@ -329,9 +410,9 @@ fn render_fact_cloud_surface(
                     )
                     .child(
                         div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
+                            .px_1p5()
+                            .py(px(1.0))
+                            .rounded_sm()
                             .bg(pal.bg_code_inline)
                             .font_family(pal.mono_font_family)
                             .text_size(pal.fonts.micro)
@@ -386,6 +467,21 @@ fn render_fact_cloud_surface(
                         pal.bg_canvas,
                         palette,
                     ))
+                    .child(
+                        action_button(
+                            "fc-new-fact-btn",
+                            tr(locale, "New fact", "新建事实"),
+                            ControlTone::Secondary,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .icon(Icon::new(LucideIcon::Plus))
+                        .selected(new_fact_open)
+                        .disabled(is_remote)
+                        .on_click(move |_, window, cx| {
+                            open_or_toggle_new_fact_form(&st_new_fact_btn, false, window, cx);
+                        }),
+                    )
                     .child(
                         action_button(
                             "fc-refresh-btn",
@@ -561,15 +657,12 @@ fn render_fact_cloud_surface(
                             .child(
                                 action_button(
                                     "fc-vault-all",
-                                    tr(locale, "All Vaults", "全部 Vault"),
-                                    if selected_vault.is_none() {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Ghost
-                                    },
+                                    tr(locale, "All vaults", "全部 Vault"),
+                                    ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .selected(selected_vault.is_none())
                                 .on_click(move |_, _, cx| {
                                     st_all_v.update(cx, |s, cx| {
                                         s.store.fact_cloud.selected_vault = None;
@@ -584,14 +677,11 @@ fn render_fact_cloud_surface(
                                 action_button(
                                     ElementId::Name(format!("fc-vault-{v_name}").into()),
                                     format!("{v_name} ({cnt})"),
-                                    if is_sel {
-                                        ControlTone::Primary
-                                    } else {
-                                        ControlTone::Ghost
-                                    },
+                                    ControlTone::Ghost,
                                     ControlSize::Compact,
                                     palette,
                                 )
+                                .selected(is_sel)
                                 .on_click(move |_, _, cx| {
                                     let next = v_click.clone();
                                     st_v.update(cx, |s, cx| {
@@ -628,14 +718,11 @@ fn render_fact_cloud_surface(
                             action_button(
                                 ElementId::Name(format!("fc-tab-{tab:?}").into()),
                                 label,
-                                if is_active {
-                                    ControlTone::Primary
-                                } else {
-                                    ControlTone::Ghost
-                                },
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .selected(is_active)
                             .icon(Icon::new(icon))
                             .on_click(move |_, _, cx| {
                                 st_tab.update(cx, |s, cx| {
@@ -646,6 +733,166 @@ fn render_fact_cloud_surface(
                         })),
                 ),
         )
+        // Optional inline "New fact" form (flat hairline section, wired directly to FactStore)
+        .when(new_fact_open && !is_remote, |col| {
+            if let (Some(title_in), Some(claim_in), Some(vault_in), Some(surface_in)) =
+                new_fact_inputs.clone()
+            {
+                let can_save = !title_in.read(cx).value().trim().is_empty()
+                    && !claim_in.read(cx).value().trim().is_empty();
+                let st_cancel = app_state.clone();
+                let st_save = app_state.clone();
+                let t_save = title_in.clone();
+                let c_save = claim_in.clone();
+                let v_save = vault_in.clone();
+                let s_save = surface_in.clone();
+                let kind_save = new_fact_kind.clone();
+                let kinds: [(FactKind, &str, &str); 5] = [
+                    (FactKind::Observation, "Observation", "观察"),
+                    (FactKind::Mechanism, "Mechanism", "机制"),
+                    (FactKind::Invariant, "Invariant", "不变量"),
+                    (FactKind::Hypothesis, "Hypothesis", "假设"),
+                    (FactKind::Constraint, "Constraint", "约束"),
+                ];
+                col.child(
+                    style_flat_section(
+                        v_flex()
+                            .id("fc-new-fact-form")
+                            .w_full()
+                            .when(compact, |el| el.px_3p5().py_2p5().gap_2())
+                            .when(!compact, |el| el.px_5().py_3().gap_2())
+                            .bg(pal.bg_surface)
+                            .border_b_1()
+                            .border_color(pal.border_subtle),
+                        &pal,
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .text_size(pal.fonts.xs)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(pal.text_primary)
+                                    .child(tr(locale, "New fact", "新建事实")),
+                            )
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_wrap()
+                                    .children(kinds.into_iter().map(|(k, en, zh)| {
+                                        let active = new_fact_kind == k;
+                                        let st_k = app_state.clone();
+                                        let k_set = k.clone();
+                                        action_button(
+                                            ElementId::Name(
+                                                format!("fc-new-kind-{}", k.as_str()).into(),
+                                            ),
+                                            tr(locale, en, zh),
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .selected(active)
+                                        .on_click(move |_, _, cx| {
+                                            let next = k_set.clone();
+                                            st_k.update(cx, |s, cx| {
+                                                s.store.fact_cloud.new_fact_kind = next;
+                                                cx.notify();
+                                            });
+                                        })
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(180.0))
+                                    .child(Input::new(&title_in).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(if compact { 140.0 } else { 170.0 }))
+                                    .child(Input::new(&vault_in).small()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(if compact { 160.0 } else { 210.0 }))
+                                    .child(Input::new(&surface_in).small()),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&claim_in).small()),
+                            )
+                            .child(
+                                action_button(
+                                    "fc-new-fact-cancel",
+                                    tr(locale, "Cancel", "取消"),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    st_cancel.update(cx, |s, cx| {
+                                        s.store.fact_cloud.new_fact_open = false;
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(
+                                action_button(
+                                    "fc-new-fact-save",
+                                    tr(locale, "Save fact", "保存事实"),
+                                    ControlTone::Primary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .disabled(!can_save)
+                                .on_click(move |_, window, cx| {
+                                    let title = t_save.read(cx).value().to_string();
+                                    let claim = c_save.read(cx).value().to_string();
+                                    let vault = v_save.read(cx).value().to_string();
+                                    let surface = s_save.read(cx).value().to_string();
+                                    let kind = kind_save.clone();
+                                    let saved = st_save.update(cx, |s, cx| {
+                                        let ok = s
+                                            .store
+                                            .add_local_fact(title, claim, vault, surface, kind)
+                                            .is_ok();
+                                        cx.notify();
+                                        ok
+                                    });
+                                    if saved {
+                                        t_save.update(cx, |i, cx| i.set_value("", window, cx));
+                                        c_save.update(cx, |i, cx| i.set_value("", window, cx));
+                                        s_save.update(cx, |i, cx| i.set_value("", window, cx));
+                                    }
+                                }),
+                            ),
+                    ),
+                )
+            } else {
+                col
+            }
+        })
         // Optional error banner
         .when_some(last_error, |col, err| {
             col.child(
@@ -686,53 +933,47 @@ fn render_fact_cloud_surface(
                 .min_h_0()
                 .overflow_hidden()
                 .child(if !store_initialized {
+                    let st_empty_new = app_state.clone();
                     v_flex()
                         .flex_1()
                         .h_full()
                         .items_center()
                         .justify_center()
+                        .gap_3()
                         .when(compact, gpui_kit::Styled::p_4)
                         .when(!compact, gpui_kit::Styled::p_8)
-                        .child(
-                            v_flex()
-                                .max_w(px(520.0))
-                                .p_6()
-                                .gap_3()
-                                .items_center()
-                                .map(|s| crate::ui::controls::style_surface_card(s, &pal))
-                                .child(
-                                    Icon::new(LucideIcon::Globe)
-                                        .size(pal.icon(28.0))
-                                        .text_color(pal.accent),
+                        .child(empty_state(tr(
+                            locale,
+                            "Local Fact Cloud is not initialized yet",
+                            "本地事实云尚未初始化",
+                        )))
+                        .when(!facts_dir_disp.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .font_family(pal.mono_font_family)
+                                    .text_size(pal.fonts.micro)
+                                    .text_color(pal.text_muted)
+                                    .child(format!(
+                                        "{}: {facts_dir_disp}",
+                                        tr(locale, "Store path", "数据库目录")
+                                    )),
+                            )
+                        })
+                        .when(!is_remote, |col| {
+                            col.child(
+                                action_button(
+                                    "fc-empty-new-fact",
+                                    tr(locale, "Create first fact", "新建第一条事实"),
+                                    ControlTone::Primary,
+                                    ControlSize::Default,
+                                    palette,
                                 )
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.sm)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_primary)
-                                        .child(tr(
-                                            locale,
-                                            "Local Fact Cloud is not initialized yet",
-                                            "本地事实云尚未初始化",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(pal.fonts.xs)
-                                        .text_color(pal.text_muted)
-                                        .child(format!(
-                                            "{}: {facts_dir_disp}",
-                                            tr(locale, "Expected store path", "预期数据库目录")
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_secondary)
-                                        .child("qioqio-harness fact add ...  |  qioqio-harness fact harvest --from-m14 ..."),
-                                ),
-                        )
+                                .icon(Icon::new(LucideIcon::Plus))
+                                .on_click(move |_, window, cx| {
+                                    open_or_toggle_new_fact_form(&st_empty_new, true, window, cx);
+                                }),
+                            )
+                        })
                         .into_any_element()
                 } else {
                     match active_tab {

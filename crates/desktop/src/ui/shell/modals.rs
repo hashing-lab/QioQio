@@ -79,18 +79,21 @@ pub(super) fn render_agent_switch_modal(
                     .on_click(|_, _, cx| cx.stop_propagation()),
                 palette,
             )
-                // Header with visual Agent A -> Agent B badge
+                // Header with calm inline Agent A -> Agent B transition
                 .child(
                     h_flex()
                         .px_5()
                         .pt_4()
                         .pb_3()
-                        .items_center()
+                        .items_start()
                         .justify_between()
+                        .gap_3()
                         .border_b_1()
                         .border_color(palette.border_subtle)
                         .child(
                             v_flex()
+                                .flex_1()
+                                .min_w_0()
                                 .gap_1p5()
                                 .child(
                                     h_flex()
@@ -100,23 +103,19 @@ pub(super) fn render_agent_switch_modal(
                                             h_flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(palette.bg_surface_elevated)
-                                                .border_1()
-                                                .border_color(palette.border_subtle)
                                                 .child(render_agent_runtime_icon(
                                                     pending.from_backend,
                                                     palette.icon(13.5),
                                                     palette,
                                                 ))
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                        .text_color(palette.text_secondary)
-                                                        .child(from_name),
+                                                    crate::ui::controls::inline_label(
+                                                        from_name,
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                                    .text_color(palette.text_secondary),
                                                 ),
                                         )
                                         .child(
@@ -128,23 +127,19 @@ pub(super) fn render_agent_switch_modal(
                                             h_flex()
                                                 .items_center()
                                                 .gap_1p5()
-                                                .px_2()
-                                                .py_0p5()
-                                                .rounded_full()
-                                                .bg(palette.bg_row_active)
-                                                .border_1()
-                                                .border_color(palette.border)
                                                 .child(render_agent_runtime_icon(
                                                     pending.to_backend,
                                                     palette.icon(13.5),
                                                     palette,
                                                 ))
                                                 .child(
-                                                    div()
-                                                        .text_size(palette.fonts.xs)
-                                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                                        .text_color(palette.text_primary)
-                                                        .child(to_name),
+                                                    crate::ui::controls::inline_label(
+                                                        to_name,
+                                                        palette.fonts.xs,
+                                                        palette,
+                                                    )
+                                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                    .text_color(palette.text_primary),
                                                 ),
                                         ),
                                 )
@@ -155,7 +150,7 @@ pub(super) fn render_agent_switch_modal(
                                         .text_color(palette.text_primary)
                                         .child(match locale {
                                             Locale::EnUs => format!("Start a new {to_name} session?"),
-                                            Locale::ZhCn => format!("要开启新的 {to_name} 会话吗？"),
+                                            Locale::ZhCn => format!("要开启新的 {to_name} 对话吗？"),
                                         }),
                                 ),
                         )
@@ -166,6 +161,8 @@ pub(super) fn render_agent_switch_modal(
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .accessibility_label(tr(locale, "Close", "关闭"))
+                            .tooltip(tr(locale, "Close (Esc)", "关闭 (Esc)"))
                             .on_click(move |_, _, cx| {
                                 st_close_x.update(cx, |s, cx| {
                                     s.store.cancel_agent_backend_switch();
@@ -185,14 +182,14 @@ pub(super) fn render_agent_switch_modal(
                             tr(
                                 locale,
                                 "Single-agent session boundary",
-                                "单智能体会话隔离边界",
+                                "单 Agent 对话隔离边界",
                             ),
                             match locale {
                                 Locale::EnUs => format!(
                                     "An active session cannot switch from {from_name} to {to_name} mid-thread because each agent maintains its own runtime state and tool context."
                                 ),
                                 Locale::ZhCn => format!(
-                                    "由于每个智能体都维护独立的运行时状态和工具上下文，进行中的对话无法直接从 {from_name} 中途切换为 {to_name}。"
+                                    "由于每个 Agent 都维护独立的运行时状态和工具上下文，进行中的对话无法直接从 {from_name} 中途切换为 {to_name}。"
                                 ),
                             },
                         ))
@@ -201,7 +198,7 @@ pub(super) fn render_agent_switch_modal(
                             tr(
                                 locale,
                                 "Compress and hand off to new session",
-                                "自动压缩并交接至新会话",
+                                "自动压缩并交接至新对话",
                             ),
                             match locale {
                                 Locale::EnUs => format!(
@@ -209,7 +206,7 @@ pub(super) fn render_agent_switch_modal(
                                     pending.message_count, pending.turn_count
                                 ),
                                 Locale::ZhCn => format!(
-                                    "确认后将在当前工作区新建 {to_name} 会话，自动把当前对话（{} 条消息 / {} 轮）压缩为结构化摘要并立即发送给新会话。",
+                                    "确认后将在当前工作区新建 {to_name} 对话，自动把当前对话（{} 条消息 / {} 轮）压缩为结构化摘要并立即发送给新对话。",
                                     pending.message_count, pending.turn_count
                                 ),
                             },
@@ -219,7 +216,7 @@ pub(super) fn render_agent_switch_modal(
                             tr(
                                 locale,
                                 "Original session preserved",
-                                "原会话将完整保留",
+                                "原对话将完整保留",
                             ),
                             match locale {
                                 Locale::EnUs => format!(
@@ -233,33 +230,29 @@ pub(super) fn render_agent_switch_modal(
                             },
                         ))
                         .child(
-                            v_flex()
-                                .mt_1()
-                                .p_2p5()
-                                .gap_1()
-                                .rounded_xl()
-                                .bg(palette.bg_surface_elevated)
-                                .border_1()
-                                .border_color(palette.border_subtle)
-                                .child(
-                                    div()
-                                        .text_size(palette.fs(10.5))
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.text_muted)
-                                        .child(tr(
-                                            locale,
-                                            "Handoff summary preview",
-                                            "压缩交接内容预览",
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(palette.fs(11.5))
-                                        .text_color(palette.text_secondary)
-                                        .max_h(px(110.0))
-                                        .overflow_hidden()
-                                        .child(preview_lines),
-                                ),
+                            crate::ui::controls::style_flat_section(
+                                v_flex().mt_1().pt_3().gap_1(),
+                                palette,
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.micro)
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.text_muted)
+                                    .child(tr(
+                                        locale,
+                                        "Handoff summary preview",
+                                        "压缩交接内容预览",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(palette.fonts.xs)
+                                    .text_color(palette.text_secondary)
+                                    .max_h(px(110.0))
+                                    .overflow_hidden()
+                                    .child(preview_lines),
+                            ),
                         ),
                 )
                 // Footer actions
@@ -271,7 +264,6 @@ pub(super) fn render_agent_switch_modal(
                         .gap_2()
                         .items_center()
                         .justify_end()
-                        .bg(palette.bg_surface_elevated)
                         .border_t_1()
                         .border_color(palette.border_subtle)
                         .child(
@@ -292,7 +284,7 @@ pub(super) fn render_agent_switch_modal(
                         .child(
                             action_button(
                                 "agent-switch-collaborate",
-                                tr(locale, "Collaborate in this thread", "拉入当前会话协同"),
+                                tr(locale, "Collaborate in this thread", "拉入当前对话协同"),
                                 ControlTone::Secondary,
                                 ControlSize::Default,
                                 palette,
@@ -308,8 +300,8 @@ pub(super) fn render_agent_switch_modal(
                             action_button(
                                 "agent-switch-confirm",
                                 match locale {
-                                    Locale::EnUs => format!("Compress & Start {to_name} Session"),
-                                    Locale::ZhCn => format!("压缩并开启 {to_name} 会话"),
+                                    Locale::EnUs => format!("Compress & start {to_name} session"),
+                                    Locale::ZhCn => format!("压缩并开启 {to_name} 对话"),
                                 },
                                 ControlTone::Primary,
                                 ControlSize::Default,
@@ -344,6 +336,7 @@ pub(super) fn set_textarea_and_focus_end(
         .count() as u32;
     inp.set_value(text, window, cx);
     inp.set_cursor_position(gpui_kit::base::input::Position::new(line, col), window, cx);
+    inp.focus(window, cx);
 }
 
 /// Centered "Confirm Undo" dialog shown before rewinding a conversation turn.
@@ -363,6 +356,8 @@ pub(super) fn render_undo_confirm_modal(
         pending.checkpoint_git_ref.is_some() && !pending.changed_files.is_empty();
     let changed_files = pending.changed_files.clone();
     let attachment_count = pending.attachment_count;
+    let has_acp_context = pending.has_acp_context;
+    let has_worktrees_in_range = pending.has_worktrees_in_range;
 
     let st_backdrop = app_state.clone();
     let st_close = app_state.clone();
@@ -374,7 +369,7 @@ pub(super) fn render_undo_confirm_modal(
     let title_text = if locale == Locale::ZhCn {
         "确认撤回"
     } else {
-        "Confirm Undo"
+        "Confirm undo"
     };
     let desc_text = match (locale, revert_files) {
         (Locale::ZhCn, false) => "仅撤回对话记录，工作区文件将保持不变。",
@@ -445,6 +440,8 @@ pub(super) fn render_undo_confirm_modal(
                                 ControlSize::Compact,
                                 palette,
                             )
+                            .accessibility_label(tr(locale, "Close", "关闭"))
+                            .tooltip(tr(locale, "Close (Esc)", "关闭 (Esc)"))
                             .on_click(move |_, _, cx| {
                                 st_close.update(cx, |s, cx| {
                                     s.store.cancel_pending_undo();
@@ -518,6 +515,8 @@ pub(super) fn render_undo_confirm_modal(
                                             ))
                                             .child(
                                                 div()
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .text_size(palette.fonts.xs)
                                                     .text_color(name_color)
                                                     .truncate()
@@ -542,6 +541,44 @@ pub(super) fn render_undo_confirm_modal(
                                             )
                                     })),
                             ),
+                    )
+                })
+                // Honest scope notices for tracked-file restoration, external ACP session rebuild,
+                // and isolated Task Worktrees.
+                .when(has_file_revert && revert_files, |col| {
+                    col.child(
+                        div()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .child(if locale == Locale::ZhCn {
+                                "仅还原已跟踪文件的变更（自动保存备份 SHA）；新建的未跟踪文件将保留。"
+                            } else {
+                                "Only tracked file edits are restored (with an automatic backup SHA); newly created untracked files are kept."
+                            }),
+                    )
+                })
+                .when(has_acp_context, |col| {
+                    col.child(
+                        div()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .child(if locale == Locale::ZhCn {
+                                "外部 ACP 智能体将重建干净会话并携带回退点之前的历史记录。"
+                            } else {
+                                "External ACP agents will open a clean session seeded with pre-rewind history."
+                            }),
+                    )
+                })
+                .when(has_worktrees_in_range, |col| {
+                    col.child(
+                        div()
+                            .text_size(palette.fonts.xs)
+                            .text_color(palette.text_muted)
+                            .child(if locale == Locale::ZhCn {
+                                "该区间内创建的独立任务工作树（Worktree）分支不会自动删除，可在工作树面板手动清理。"
+                            } else {
+                                "Isolated Task Worktree branches created in this range will not be auto-deleted; remove them manually in the Worktree panel if needed."
+                            }),
                     )
                 })
                 // Attachment restore hint

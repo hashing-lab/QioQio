@@ -7,6 +7,8 @@ mod inspector;
 
 pub use add_modal::render_mcp_add_modal;
 
+use std::collections::HashSet;
+
 use gpui_kit::FontWeight;
 use qioqio_profiles::capabilities::{
     CapabilityScope, CapabilitySourceKind, McpDiscoveryItem, ProjectMcpTrustState,
@@ -15,6 +17,28 @@ use qioqio_profiles::capabilities::{
 use super::super::*;
 use crate::infra::http_client::GatewayMcpSummary;
 use crate::state::{CapabilityScopeFilter, McpAddTab, McpProbeState};
+
+fn localized_gateway_mcp_status(raw: &str, enabled: bool, locale: Locale) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return if enabled {
+            tr(locale, "Enabled", "已启用").to_owned()
+        } else {
+            tr(locale, "Disabled", "已停用").to_owned()
+        };
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "connected" => tr(locale, "Connected", "已连接").to_owned(),
+        "disconnected" => tr(locale, "Disconnected", "未连接").to_owned(),
+        "ready" => tr(locale, "Ready", "已就绪").to_owned(),
+        "online" => tr(locale, "Online", "在线").to_owned(),
+        "active" => tr(locale, "Active", "运行中").to_owned(),
+        "pending" => tr(locale, "Pending", "待处理").to_owned(),
+        "error" | "failed" => tr(locale, "Error", "异常").to_owned(),
+        "disabled" => tr(locale, "Disabled", "已停用").to_owned(),
+        _ => trimmed.to_owned(),
+    }
+}
 
 pub(super) fn friendly_mcp_transport(kind: qioqio_profiles::capabilities::McpTransportKind) -> &'static str {
     use qioqio_profiles::capabilities::McpTransportKind;
@@ -106,6 +130,8 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let pal = *palette;
+    let (pad_x, inspector_w, narrow_hide_empty) =
+        responsive_master_detail_metrics(window, store.sidebar_open);
 
     let query_raw = store.mcp_search_query.trim().to_owned();
     let query = query_raw.to_ascii_lowercase();
@@ -296,7 +322,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
         .min_w_0()
         .min_h_0()
         .h_full()
-        .px_7()
+        .px(pad_x)
         .py_6()
         .overflow_y_scrollbar()
         .id("set-mcp-master-scroll")
@@ -322,6 +348,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                 .child(
                     h_flex()
                         .flex_shrink_0()
+                        .flex_wrap()
                         .items_center()
                         .gap_2()
                         .child(
@@ -598,13 +625,17 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                 .when_some(mcp_search, |row, search_in| {
                     row.child(
                         h_flex()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .max_w(px(300.0))
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
                                     .id("set-mcp-search")
-                                    .w(px(260.0))
-                                    .min_w_0()
+                                    .flex_1()
+                                    .min_w(px(140.0))
+                                    .max_w(px(260.0))
                                     .child(with_input_edit_context_menu(
                                         Input::new(search_in).small().cleanable(true),
                                         search_in,
@@ -701,9 +732,17 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                                 )),
                         )
                     })
-                    .children(filtered_local.into_iter().map(|item| {
-                        let is_selected = active_sel_key.as_deref() == Some(item.key.as_str());
+                    .children({
+                        let mut seen_local_names: HashSet<String> = HashSet::new();
+                        let local_sel_key = active_sel_key.clone();
+                        filtered_local.into_iter().map(move |item| {
+                        let is_selected = local_sel_key.as_deref() == Some(item.key.as_str());
                         let row_key = item.key.clone();
+                        let local_row_id = if seen_local_names.insert(item.config.name.clone()) {
+                            format!("set-mcp-local-row-{}", item.config.name)
+                        } else {
+                            format!("set-mcp-local-row-{}", item.key)
+                        };
                         let srv_name = item.config.name.clone();
                         let st_select = app_state.clone();
                         let st_toggle = app_state.clone();
@@ -714,7 +753,14 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                                 palette.warning,
                             )),
                             Some(McpProbeState::Ok(p)) => Some((
-                                format!("{} tools · {}ms", p.tools.len(), p.latency_ms),
+                                match locale {
+                                    Locale::ZhCn => {
+                                        format!("{} 个工具 · {}ms", p.tools.len(), p.latency_ms)
+                                    }
+                                    Locale::EnUs => {
+                                        format!("{} tools · {}ms", p.tools.len(), p.latency_ms)
+                                    }
+                                },
                                 palette.success,
                             )),
                             Some(McpProbeState::Err(_)) => Some((
@@ -725,14 +771,12 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                         };
                         let ep = item.config.endpoint_display();
                         let row_bg = if is_selected {
-                            palette.accent_soft
+                            palette.bg_row_active
                         } else {
                             gpui_kit::Hsla::transparent_black()
                         };
                         h_flex()
-                            .id(ElementId::Name(
-                                format!("set-mcp-local-row-{}", item.config.name).into(),
-                            ))
+                            .id(ElementId::Name(local_row_id.into()))
                             .w_full()
                             .min_w_0()
                             .px_2p5()
@@ -740,7 +784,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                             .gap_2p5()
                             .rounded_md()
                             .bg(row_bg)
-                            .hover(|s| s.bg(palette.bg_surface_elevated))
+                            .when(!is_selected, |row| row.hover(|s| s.bg(palette.bg_row_hover)))
                             .cursor_pointer()
                             .items_center()
                             .justify_between()
@@ -831,8 +875,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                             .child(
                                 h_flex()
                                     .id(ElementId::Name(
-                                        format!("set-mcp-local-actions-{}", item.config.name)
-                                            .into(),
+                                        format!("set-mcp-local-actions-{}", item.key).into(),
                                     ))
                                     .flex_shrink_0()
                                     .items_center()
@@ -849,12 +892,7 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                                     .when_some(item.scope, |r, scope| {
                                         r.child(
                                             Switch::new(ElementId::Name(
-                                                format!(
-                                                    "set-mcp-toggle-{}-{}",
-                                                    scope.as_str(),
-                                                    item.config.name
-                                                )
-                                                .into(),
+                                                format!("set-mcp-toggle-{}", item.key).into(),
                                             ))
                                             .checked(enabled)
                                             .small()
@@ -868,7 +906,8 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                                     }),
                             )
                             .test_support()
-                    })),
+                        })
+                    }),
             )
             // Gateway-discovered MCP list (preserving `set-mcp-row-<id>`)
             .child(
@@ -923,13 +962,11 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                             srv.config_enabled,
                             palette,
                         );
-                        let status_text = if !srv.connection_status.trim().is_empty() {
-                            srv.connection_status.clone()
-                        } else if srv.config_enabled {
-                            tr(locale, "Enabled", "已启用").to_owned()
-                        } else {
-                            tr(locale, "Disabled", "已停用").to_owned()
-                        };
+                        let status_text = localized_gateway_mcp_status(
+                            &srv.connection_status,
+                            srv.config_enabled,
+                            locale,
+                        );
                         let trp_label = friendly_mcp_transport_str(&srv.transport);
                         let endpoint_meta = if trp_label.trim().is_empty() {
                             srv.command_or_url.clone()
@@ -947,11 +984,11 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                             .gap_3()
                             .rounded_md()
                             .bg(if is_selected {
-                                palette.accent_soft
+                                palette.bg_row_active
                             } else {
                                 gpui_kit::Hsla::transparent_black()
                             })
-                            .hover(|s| s.bg(palette.bg_surface_elevated))
+                            .when(!is_selected, |row| row.hover(|s| s.bg(palette.bg_row_hover)))
                             .cursor_pointer()
                             .justify_between()
                             .items_center()
@@ -1005,30 +1042,30 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
                                     }),
                             )
                             .child(
-                                h_flex()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().size(px(6.5)).rounded_full().bg(tone))
-                                    .child(
-                                        div()
-                                            .text_size(palette.fonts.xs)
-                                            .text_color(tone)
-                                            .child(status_text),
-                                    ),
+                                crate::ui::controls::status_label(
+                                    status_text,
+                                    tone,
+                                    tone,
+                                    palette,
+                                )
+                                .flex_shrink_0(),
                             )
                             .test_support()
                     })),
             )
         });
 
-    let inspector_pane = inspector::render_mcp_inspector(
-        app_state,
-        selected_target.as_ref(),
-        palette,
-        window,
-        cx,
-    );
+    let hide_empty_inspector = narrow_hide_empty && selected_target.is_none();
+    let inspector_pane = (!hide_empty_inspector).then(|| {
+        inspector::render_mcp_inspector(
+            app_state,
+            selected_target.as_ref(),
+            inspector_w,
+            palette,
+            window,
+            cx,
+        )
+    });
 
     h_flex()
         .flex_1()
@@ -1036,6 +1073,6 @@ pub(in crate::ui::workspace_views::settings) fn render_settings_mcp_tab(
         .min_h_0()
         .h_full()
         .child(master_pane)
-        .child(inspector_pane)
+        .when_some(inspector_pane, gpui_kit::ParentElement::child)
         .into_any_element()
 }

@@ -102,13 +102,13 @@ pub(crate) fn upsert_thinking_segment(
     segments: &mut Vec<TurnSegment>,
     cleaned_text: String,
     duration_ms: u64,
-) {
+) -> bool {
     if let Some(TurnSegment::Thinking(tb)) = segments.last_mut()
         && tb.is_active
     {
         tb.text = cleaned_text;
         tb.duration_ms = duration_ms;
-        return;
+        return false;
     }
     segments.push(TurnSegment::Thinking(ThinkingBlock {
         text: cleaned_text,
@@ -116,6 +116,30 @@ pub(crate) fn upsert_thinking_segment(
         expanded: true,
         is_active: true,
     }));
+    true
+}
+
+/// Appends a streaming thinking delta directly onto the active thinking segment in amortized
+/// `O(|delta|)` time once initial heartbeat prefixes have already been stripped.
+pub(crate) fn append_thinking_segment_delta(
+    segments: &mut Vec<TurnSegment>,
+    delta: &str,
+    duration_ms: u64,
+) -> bool {
+    if let Some(TurnSegment::Thinking(tb)) = segments.last_mut()
+        && tb.is_active
+    {
+        tb.text.push_str(delta);
+        tb.duration_ms = duration_ms;
+        return false;
+    }
+    segments.push(TurnSegment::Thinking(ThinkingBlock {
+        text: delta.to_owned(),
+        duration_ms,
+        expanded: true,
+        is_active: true,
+    }));
+    true
 }
 
 /// Marks any currently streaming thinking block as finished (`is_active = false`) and stamps
@@ -197,25 +221,35 @@ pub(crate) fn auto_collapse_aged_thinking_segments(
 
 /// Auto-collapses finished, non-user-toggled thinking blocks across a thread's entire timeline
 /// once at least `after_items` subsequent content items (segments or later timeline entries)
-/// have been emitted after them.
+/// have been emitted after them. Returns the timeline indices whose collapse state changed.
 pub(crate) fn auto_collapse_aged_thinking(
     items: &mut [TimelineItem],
     user_toggled: &HashSet<(String, Option<usize>)>,
     after_items: usize,
-) {
+) -> Vec<usize> {
+    let has_interaction_cards = items.iter().any(|item| {
+        matches!(
+            item,
+            TimelineItem::ApprovalCard { .. } | TimelineItem::AskUserCard { .. }
+        )
+    });
     let mut anchored_ids: HashSet<String> = HashSet::new();
-    for item in items.iter() {
-        if let TimelineItem::AssistantTurn { segments, .. } = item {
-            for seg in segments {
-                if let TurnSegment::Interaction { item_id } = seg {
-                    anchored_ids.insert(item_id.clone());
+    if has_interaction_cards {
+        for item in items.iter() {
+            if let TimelineItem::AssistantTurn { segments, .. } = item {
+                for seg in segments {
+                    if let TurnSegment::Interaction { item_id } = seg {
+                        anchored_ids.insert(item_id.clone());
+                    }
                 }
             }
         }
     }
 
+    let mut changed_indices = Vec::new();
     let mut following = 0usize;
-    for item in items.iter_mut().rev() {
+    for (item_idx, item) in items.iter_mut().enumerate().rev() {
+        let mut item_changed = false;
         match item {
             TimelineItem::AssistantTurn {
                 id,
@@ -237,6 +271,7 @@ pub(crate) fn auto_collapse_aged_thinking(
                                     && !user_toggled.contains(&(id.clone(), None))
                                 {
                                     tb.expanded = false;
+                                    item_changed = true;
                                 }
                                 if latest_tb_expanded.is_none() {
                                     latest_tb_expanded = Some(tb.expanded);
@@ -264,13 +299,17 @@ pub(crate) fn auto_collapse_aged_thinking(
                     }
                     if let Some(top) = thinking.as_mut() {
                         if let Some(exp) = latest_tb_expanded {
-                            top.expanded = exp;
+                            if top.expanded != exp {
+                                top.expanded = exp;
+                                item_changed = true;
+                            }
                         } else if !top.is_active
                             && top.expanded
                             && following >= after_items
                             && !user_toggled.contains(&(id.clone(), None))
                         {
                             top.expanded = false;
+                            item_changed = true;
                         }
                     }
                 } else {
@@ -287,6 +326,7 @@ pub(crate) fn auto_collapse_aged_thinking(
                             && !user_toggled.contains(&(id.clone(), None))
                         {
                             tb.expanded = false;
+                            item_changed = true;
                         }
                         if !sanitize_thinking_text(&tb.text).is_empty() {
                             following += 1;
@@ -309,7 +349,11 @@ pub(crate) fn auto_collapse_aged_thinking(
                 }
             }
         }
+        if item_changed {
+            changed_indices.push(item_idx);
+        }
     }
+    changed_indices
 }
 
 pub(crate) fn upsert_work_log_and_segment(

@@ -5,7 +5,7 @@
 //! templates + edge rules), with reusable templates saved under
 //! `$QIOQIO_HOME/asset-import-templates/*.json`.
 
-use gpui_kit::{FontWeight, PathPromptOptions};
+use gpui_kit::{FontWeight, MouseButton, PathPromptOptions};
 use qioqio_assets::{
     AssetKind, AssetScope, EdgeMappingSpec, LinkState, NodeMappingSpec, Sensitivity,
     UpsertMatchPolicy,
@@ -139,17 +139,21 @@ pub fn render_structured_import_modal(
         StructuredImportMode::MultiNodeGraph => 1,
     };
     let st_mode = app_state.clone();
+    let vp = window.viewport_size();
+    let modal_w = (vp.width - px(32.0)).min(px(760.0)).max(px(360.0));
+    let modal_max_h = (vp.height - px(32.0)).min(px(710.0)).max(px(300.0));
 
     motion::animate_modal_backdrop(
         div()
             .id("assets-import-wizard-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(pal.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 st_bg.update(cx, |s, cx| {
                     s.store.close_structured_import_wizard();
                     cx.notify();
@@ -158,11 +162,11 @@ pub fn render_structured_import_modal(
             .child(motion::animate_modal_card(
                 v_flex()
                     .id("assets-import-wizard-modal")
-                    .w(px(760.0))
-                    .max_h(px(710.0))
+                    .w(modal_w)
+                    .max_h(modal_max_h)
                     .map(|surface| style_dialog_panel(surface, palette))
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         h_flex()
@@ -284,12 +288,20 @@ pub fn render_structured_import_modal(
                                                             .child(file_disp.to_owned()),
                                                     )
                                                     .when(has_rows, |r| {
-                                                        r.child(badge_pill(
-                                                            &format!(
+                                                        let rows_lbl = match locale {
+                                                            Locale::ZhCn => format!(
+                                                                "{} 行 · {} 列",
+                                                                wiz.table.rows.len(),
+                                                                wiz.table.columns.len()
+                                                            ),
+                                                            Locale::EnUs => format!(
                                                                 "{} rows · {} cols",
                                                                 wiz.table.rows.len(),
                                                                 wiz.table.columns.len()
                                                             ),
+                                                        };
+                                                        r.child(badge_pill(
+                                                            &rows_lbl,
                                                             pal.accent,
                                                             pal.accent_soft,
                                                             &pal,
@@ -323,14 +335,11 @@ pub fn render_structured_import_modal(
                                                                     .into(),
                                                                 ),
                                                                 scope_label(sc, locale),
-                                                                if wiz.scope == sc {
-                                                                    ControlTone::Primary
-                                                                } else {
-                                                                    ControlTone::Ghost
-                                                                },
+                                                                ControlTone::Ghost,
                                                                 ControlSize::Compact,
                                                                 palette,
                                                             )
+                                                            .selected(wiz.scope == sc)
                                                             .disabled(!avail)
                                                             .on_click(move |_, _, cx| {
                                                                 st_sc.update(cx, |s, cx| {
@@ -513,11 +522,9 @@ pub fn render_structured_import_modal(
                                         col.child(
                                             v_flex()
                                                 .w_full()
-                                                .p_3()
+                                                .pt_3()
                                                 .gap_2p5()
-                                                .rounded_lg()
-                                                .bg(pal.bg_canvas)
-                                                .border_1()
+                                                .border_t_1()
                                                 .border_color(pal.border_subtle)
                                                 .child(
                                                     h_flex()
@@ -549,14 +556,11 @@ pub fn render_structured_import_modal(
                                                                         .into(),
                                                                     ),
                                                                     kind_label(k, locale),
-                                                                    if wiz.simple_kind == k {
-                                                                        ControlTone::Primary
-                                                                    } else {
-                                                                        ControlTone::Ghost
-                                                                    },
+                                                                    ControlTone::Ghost,
                                                                     ControlSize::Compact,
                                                                     palette,
                                                                 )
+                                                                .selected(wiz.simple_kind == k)
                                                                 .on_click(move |_, _, cx| {
                                                                     st_k.update(cx, |s, cx| {
                                                                         if let Some(w) = s
@@ -602,14 +606,11 @@ pub fn render_structured_import_modal(
                                                                                         .into(),
                                                                                 ),
                                                                                 c.clone(),
-                                                                                if wiz.simple_title_col == *c {
-                                                                                    ControlTone::Primary
-                                                                                } else {
-                                                                                    ControlTone::Ghost
-                                                                                },
+                                                                                ControlTone::Ghost,
                                                                                 ControlSize::Compact,
                                                                                 palette,
                                                                             )
+                                                                            .selected(wiz.simple_title_col == *c)
                                                                             .on_click(move |_, _, cx| {
                                                                                 let val = cc.clone();
                                                                                 st_c.update(cx, |s, cx| {
@@ -1120,7 +1121,7 @@ pub fn render_structured_import_modal(
                             .child(
                                 action_button(
                                     "assets-import-wizard-run",
-                                    tr(locale, "Run Import", "开始导入"),
+                                    tr(locale, "Run import", "开始导入"),
                                     ControlTone::Primary,
                                     ControlSize::Default,
                                     palette,

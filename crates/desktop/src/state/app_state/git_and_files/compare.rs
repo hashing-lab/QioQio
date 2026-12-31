@@ -6,10 +6,18 @@ impl AppState {
     pub fn spawn_parallel_worktree_compare(&mut self, raw_prompt: String, cx: &mut Context<Self>) {
         let prompt = raw_prompt.trim().to_owned();
         if prompt.is_empty() {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Info,
-                "Usage: /compare <prompt>",
-                Some("Dispatches one prompt in parallel across 2 isolated Git worktree threads.".into()),
+                crate::i18n::tr(locale, "Usage: /compare <prompt>", "用法：/compare <提示词>"),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Dispatches one prompt in parallel across 2 isolated Git Worktree threads.",
+                        "在 2 个独立的 Git Worktree 对话中并行执行同一提示词。",
+                    )
+                    .to_owned(),
+                ),
             );
             cx.notify();
             return;
@@ -19,19 +27,43 @@ impl AppState {
             detect_git_branch(&d)?;
             Some((p.id.clone(), p.name.clone(), d))
         }) else {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "Open a local Git project first",
-                Some("Parallel Worktree compare requires a local Git repository.".into()),
+                crate::i18n::tr(
+                    locale,
+                    "Open a local Git project first",
+                    "请先打开本地 Git 项目",
+                ),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Parallel Worktree compare requires a local Git repository.",
+                        "并行 Worktree 对比需要在本地 Git 仓库中运行。",
+                    )
+                    .to_owned(),
+                ),
             );
             cx.notify();
             return;
         };
         let Some(harness_bin) = find_qioqio_harness_bin() else {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Error,
-                "qioqio-harness binary not found",
-                None,
+                crate::i18n::tr(
+                    locale,
+                    "qioqio-harness binary not found",
+                    "未找到 qioqio-harness 执行程序",
+                ),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Check Settings → Environment to verify the local runtime.",
+                        "请在「设置 → 环境」检查本地运行时状态。",
+                    )
+                    .to_owned(),
+                ),
             );
             cx.notify();
             return;
@@ -64,9 +96,18 @@ impl AppState {
             let wt_res = git_worktree_add(&repo_dir, &branch, &wt_path);
             let Ok(created_wt) = wt_res else {
                 if let Err(err) = wt_res {
+                    let locale = self.store.active_locale();
+                    let backend_label = backend.short_label();
                     self.store.push_toast(
                         ToastLevel::Error,
-                        format!("Worktree setup failed ({})", backend.short_label()),
+                        match locale {
+                            crate::i18n::Locale::EnUs => {
+                                format!("Worktree setup failed ({backend_label})")
+                            }
+                            crate::i18n::Locale::ZhCn => {
+                                format!("Worktree 创建失败（{backend_label}）")
+                            }
+                        },
                         Some(err),
                     );
                 }
@@ -203,6 +244,7 @@ impl AppState {
                     thread_id: tid,
                     turn_id,
                     prompt: prompt.clone(),
+                    client_msg_id: None,
                     provider: race_provider,
                     model_id: race_model_id,
                     effort: race_effort,
@@ -239,14 +281,27 @@ impl AppState {
             .detach();
         }
 
+        let locale = self.store.active_locale();
+        let first_label = first.short_label();
+        let second_label = second.short_label();
         self.store.push_toast(
             ToastLevel::Success,
-            format!(
-                "Parallel Compare Launched: {} vs {}",
-                first.short_label(),
-                second.short_label()
+            match locale {
+                crate::i18n::Locale::EnUs => {
+                    format!("Parallel compare started: {first_label} vs {second_label}")
+                }
+                crate::i18n::Locale::ZhCn => {
+                    format!("已启动并行对比：{first_label} vs {second_label}")
+                }
+            },
+            Some(
+                crate::i18n::tr(
+                    locale,
+                    "Switch between the 2 Worktree threads to compare changes and merge the winner.",
+                    "在 2 个 Worktree 对话间切换即可查看变更并合并较优结果。",
+                )
+                .to_owned(),
             ),
-            Some("Switch between the 2 Worktree threads to compare Diffs and merge the winner.".into()),
         );
         cx.notify();
     }

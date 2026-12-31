@@ -340,13 +340,14 @@ impl DesktopStore {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
-            for item in items {
+            for item in items.iter_mut() {
                 if let TimelineItem::ApprovalCard { id, resolution, .. } = item
                     && id == card_id
                 {
                     *resolution = Some(decision);
                 }
             }
+            let _ = self.db.replace_thread_timeline(&tid, items);
         }
         if decision == ApprovalDecision::AllowFullAccess {
             self.set_active_thread_work_mode_only(WorkMode::FullAccess);
@@ -445,7 +446,7 @@ impl DesktopStore {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
-            for item in items {
+            for item in items.iter_mut() {
                 if let TimelineItem::AskUserCard {
                     id,
                     options,
@@ -477,6 +478,7 @@ impl DesktopStore {
                     *submitted = true;
                 }
             }
+            let _ = self.db.replace_thread_timeline(&tid, items);
         }
         if card_id.starts_with("hitl-")
             && let Some(bridge) = &self.active_harness_bridge
@@ -706,22 +708,18 @@ impl DesktopStore {
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
-            for item in items {
-                if let TimelineItem::ProposedPlanCard {
-                    id, status, steps, ..
-                } = item
+            for item in items.iter_mut() {
+                if let TimelineItem::ProposedPlanCard { id, status, .. } = item
                     && id == card_id
                 {
-                    if approve {
-                        *status = PlanStatus::Approved;
-                        for step in steps {
-                            step.completed = true;
-                        }
+                    *status = if approve {
+                        PlanStatus::Approved
                     } else {
-                        *status = PlanStatus::Rejected;
-                    }
+                        PlanStatus::Rejected
+                    };
                 }
             }
+            let _ = self.db.replace_thread_timeline(&tid, items);
         }
         if approve {
             self.set_active_thread_work_mode_only(WorkMode::Act);
@@ -761,6 +759,7 @@ impl DesktopStore {
         let parent_backend = self.thread_agent_backend(&src_tid);
         forked.agent_backend = parent_backend;
         let _ = self.db.upsert_thread(&forked);
+        let _ = self.db.replace_thread_timeline(&new_tid, &forked_items);
         self.threads.insert(0, forked);
         self.timelines.insert(new_tid.clone(), forked_items);
         self.thread_backends.insert(new_tid.clone(), parent_backend);

@@ -99,7 +99,7 @@ impl DesktopShell {
             RightDockTab::Research => Some((
                 "dock-research-expand-toggle",
                 research_expanded,
-                tr(locale, "Expand Research reader", "全宽阅读研究面板"),
+                tr(locale, "Expand research reader", "全宽阅读研究面板"),
             )),
             // `RightDockTab::Web` owns a dedicated single fullscreen button (`web-toolbar-expand`)
             // inside its own toolbar, so do not render a duplicate toggle in the dock tab strip.

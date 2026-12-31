@@ -351,10 +351,21 @@ impl AppState {
                 .filter(|s| !s.is_empty())
             else {
                 self.store.importing_credential_id = None;
+                let locale = self.store.active_locale();
                 self.store.push_toast(
                     ToastLevel::Error,
-                    format!("Cannot import '{}'", cred.display_name),
-                    Some("No OAuth access token found in credential file.".to_owned()),
+                    match locale {
+                        Locale::EnUs => format!("Could not import '{}'", cred.display_name),
+                        Locale::ZhCn => format!("无法导入「{}」", cred.display_name),
+                    },
+                    Some(
+                        tr(
+                            locale,
+                            "No OAuth access token found in credential file.",
+                            "凭据文件中未找到 OAuth 访问令牌。",
+                        )
+                        .to_owned(),
+                    ),
                 );
                 cx.notify();
                 return;
@@ -434,19 +445,35 @@ impl AppState {
                 if let Ok(result) = rx.await {
                     let _ = weak.update(cx, |this, cx| {
                         this.store.importing_credential_id = None;
+                        let locale = this.store.active_locale();
                         match result {
                             Ok(()) => {
                                 this.store.push_toast(
                                     ToastLevel::Success,
-                                    format!("Imported OAuth subscription '{label_ui}'"),
-                                    Some("Ready on local /v1/chat/completions & /v1/messages proxy.".to_owned()),
+                                    match locale {
+                                        Locale::EnUs => {
+                                            format!("Imported OAuth subscription '{label_ui}'")
+                                        }
+                                        Locale::ZhCn => format!("已导入 OAuth 订阅「{label_ui}」"),
+                                    },
+                                    Some(
+                                        tr(
+                                            locale,
+                                            "Ready on local /v1/chat/completions and /v1/messages proxy.",
+                                            "已就绪，可通过本地 /v1/chat/completions 与 /v1/messages 代理调用。",
+                                        )
+                                        .to_owned(),
+                                    ),
                                 );
                                 this.refresh_gateway_providers(cx);
                             }
                             Err(err) => {
                                 this.store.push_toast(
                                     ToastLevel::Error,
-                                    format!("Import '{label_ui}' failed"),
+                                    match locale {
+                                        Locale::EnUs => format!("Could not import '{label_ui}'"),
+                                        Locale::ZhCn => format!("导入「{label_ui}」失败"),
+                                    },
                                     Some(err),
                                 );
                             }
@@ -496,9 +523,14 @@ impl AppState {
             .cloned()
             .collect();
         if pending.is_empty() {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Info,
-                "All detected credentials are already imported",
+                tr(
+                    locale,
+                    "All detected credentials are already imported",
+                    "检测到的凭据已全部导入",
+                ),
                 None,
             );
             cx.notify();
@@ -631,22 +663,50 @@ impl AppState {
             if let Ok((succeeded, total, failures)) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
                     this.store.importing_credential_id = None;
+                    let locale = this.store.active_locale();
                     if failures.is_empty() {
                         this.store.push_toast(
                             ToastLevel::Success,
-                            format!("Imported {succeeded}/{total} local credentials"),
-                            Some("Ready in OS Keychain and local /v1 proxy.".to_owned()),
+                            match locale {
+                                Locale::EnUs => {
+                                    format!("Imported {succeeded}/{total} local credentials")
+                                }
+                                Locale::ZhCn => {
+                                    format!("已导入 {succeeded}/{total} 项本地凭据")
+                                }
+                            },
+                            Some(
+                                tr(
+                                    locale,
+                                    "Ready in OS keychain and local /v1 proxy.",
+                                    "已存入系统密钥链并通过本地 /v1 代理生效。",
+                                )
+                                .to_owned(),
+                            ),
                         );
                     } else if succeeded > 0 {
+                        let fail_count = failures.len();
                         this.store.push_toast(
                             ToastLevel::Warning,
-                            format!("Imported {succeeded}/{total} credentials ({} failed)", failures.len()),
+                            match locale {
+                                Locale::EnUs => {
+                                    format!("Imported {succeeded}/{total} credentials ({fail_count} failed)")
+                                }
+                                Locale::ZhCn => {
+                                    format!("已导入 {succeeded}/{total} 项凭据（{fail_count} 项失败）")
+                                }
+                            },
                             Some(failures.into_iter().take(2).collect::<Vec<_>>().join("; ")),
                         );
                     } else {
                         this.store.push_toast(
                             ToastLevel::Error,
-                            format!("Import All failed ({total} items)"),
+                            match locale {
+                                Locale::EnUs => {
+                                    format!("Could not import credentials ({total} items)")
+                                }
+                                Locale::ZhCn => format!("批量导入凭据失败（共 {total} 项）"),
+                            },
                             Some(failures.into_iter().take(2).collect::<Vec<_>>().join("; ")),
                         );
                     }
@@ -772,9 +832,10 @@ impl AppState {
                                 flow.busy = false;
                                 flow.error = Some(err.clone());
                             }
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Start OAuth login failed",
+                                tr(locale, "Could not start OAuth sign-in", "无法启动 OAuth 登录"),
                                 Some(err),
                             );
                         }
@@ -794,8 +855,16 @@ impl AppState {
         let is_device = flow.auth_method == "device_auth";
         let (code_opt, state_opt) = parse_oauth_callback_input(&raw_code_input, &flow.state);
         if !is_device && code_opt.is_none() {
+            let locale = self.store.active_locale();
             if let Some(ref mut f) = self.store.pending_oauth_flow {
-                f.error = Some("Paste the authorization code or callback URL first.".to_owned());
+                f.error = Some(
+                    tr(
+                        locale,
+                        "Paste the authorization code or callback URL first.",
+                        "请先粘贴授权码或回调链接。",
+                    )
+                    .to_owned(),
+                );
             }
             cx.notify();
             return;
@@ -837,6 +906,7 @@ impl AppState {
                 let _ = weak.update(cx, |this, cx| {
                     match result {
                         Ok(val) => {
+                            let locale = this.store.active_locale();
                             let status = val
                                 .get("status")
                                 .and_then(|v| v.as_str())
@@ -844,12 +914,26 @@ impl AppState {
                             if status == "pending" || status == "slow_down" {
                                 if let Some(ref mut f) = this.store.pending_oauth_flow {
                                     f.busy = false;
-                                    f.error = Some("Still waiting for browser confirmation… click Poll Status again after approving.".to_owned());
+                                    f.error = Some(
+                                        tr(
+                                            locale,
+                                            "Still waiting for browser confirmation. Click Poll device status again after approving.",
+                                            "仍在等待浏览器确认，请完成授权后再点击「轮询授权状态」。",
+                                        )
+                                        .to_owned(),
+                                    );
                                 }
                             } else if status == "expired" || status == "denied" {
                                 if let Some(ref mut f) = this.store.pending_oauth_flow {
                                     f.busy = false;
-                                    f.error = Some(format!("OAuth flow {status}. Start again."));
+                                    f.error = Some(match locale {
+                                        Locale::EnUs => {
+                                            format!("OAuth sign-in {status}. Start again.")
+                                        }
+                                        Locale::ZhCn => {
+                                            format!("OAuth 授权状态为 {status}，请重新开始。")
+                                        }
+                                    });
                                 }
                             } else {
                                 this.store.pending_oauth_flow = None;
@@ -858,8 +942,20 @@ impl AppState {
                                 }
                                 this.store.push_toast(
                                     ToastLevel::Success,
-                                    format!("Connected '{label_ui}' OAuth account"),
-                                    Some("Available on local /v1/chat/completions & /v1/messages proxy.".to_owned()),
+                                    match locale {
+                                        Locale::EnUs => {
+                                            format!("Connected '{label_ui}' OAuth account")
+                                        }
+                                        Locale::ZhCn => format!("已连接「{label_ui}」OAuth 账号"),
+                                    },
+                                    Some(
+                                        tr(
+                                            locale,
+                                            "Available on local /v1/chat/completions and /v1/messages proxy.",
+                                            "可通过本地 /v1/chat/completions 与 /v1/messages 代理使用。",
+                                        )
+                                        .to_owned(),
+                                    ),
                                 );
                                 this.refresh_gateway_providers(cx);
                             }
@@ -893,11 +989,17 @@ impl AppState {
                         Ok(_acc) => {
                             this.refresh_gateway_providers(cx);
                         }
-                        Err(err) => this.store.push_toast(
-                            ToastLevel::Error,
-                            format!("Refresh '{id}' failed"),
-                            Some(err),
-                        ),
+                        Err(err) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                match locale {
+                                    Locale::EnUs => format!("Could not refresh '{id}'"),
+                                    Locale::ZhCn => format!("刷新「{id}」令牌失败"),
+                                },
+                                Some(err),
+                            );
+                        }
                     }
                     cx.notify();
                 });
@@ -926,11 +1028,19 @@ impl AppState {
                         Ok(_acc) => {
                             this.refresh_gateway_providers(cx);
                         }
-                        Err(err) => this.store.push_toast(
-                            ToastLevel::Error,
-                            format!("Discover models for '{id}' failed"),
-                            Some(err),
-                        ),
+                        Err(err) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not discover models for '{id}'")
+                                    }
+                                    Locale::ZhCn => format!("发现「{id}」可用模型失败"),
+                                },
+                                Some(err),
+                            );
+                        }
                     }
                     cx.notify();
                 });
@@ -954,11 +1064,17 @@ impl AppState {
                         Ok(()) => {
                             this.refresh_gateway_providers(cx);
                         }
-                        Err(err) => this.store.push_toast(
-                            ToastLevel::Error,
-                            format!("Remove '{id}' failed"),
-                            Some(err),
-                        ),
+                        Err(err) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Error,
+                                match locale {
+                                    Locale::EnUs => format!("Could not remove '{id}'"),
+                                    Locale::ZhCn => format!("移除「{id}」失败"),
+                                },
+                                Some(err),
+                            );
+                        }
                     }
                     cx.notify();
                 });
@@ -989,9 +1105,15 @@ impl AppState {
                             this.refresh_gateway_providers(cx);
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Delete provider '{provider_id}' failed"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not delete provider '{provider_id}'")
+                                    }
+                                    Locale::ZhCn => format!("删除供应商「{provider_id}」失败"),
+                                },
                                 Some(err.to_string()),
                             );
                         }
@@ -1046,9 +1168,14 @@ impl AppState {
                 }
                 Err(err) => {
                     let _ = weak.update(cx, |this, cx| {
+                        let locale = this.store.active_locale();
                         this.store.push_toast(
                             ToastLevel::Error,
-                            "Harness Attach Failed",
+                            tr(
+                                locale,
+                                "Could not attach Harness session",
+                                "无法连接 Harness 会话",
+                            ),
                             Some(err.to_string()),
                         );
                         cx.notify();
@@ -1175,9 +1302,10 @@ impl AppState {
                             );
                         }
                         Err(err) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
                                 ToastLevel::Warning,
-                                "Git Checkpoint Unavailable",
+                                tr(locale, "Git checkpoint unavailable", "无法创建 Git 检查点"),
                                 Some(err),
                             );
                         }
@@ -1198,10 +1326,18 @@ impl AppState {
         cx: &mut Context<Self>,
     ) {
         let Some(workdir) = self.store.active_workdir() else {
+            let locale = self.store.active_locale();
             self.store.push_toast(
                 ToastLevel::Warning,
-                "No local Git project attached",
-                Some(format!("Cannot restore checkpoint #{turn_index} ({git_ref}) without a real workspace.")),
+                tr(locale, "No local Git project attached", "未关联本地 Git 项目"),
+                Some(match locale {
+                    Locale::EnUs => format!(
+                        "Cannot restore checkpoint #{turn_index} ({git_ref}) without a local workspace."
+                    ),
+                    Locale::ZhCn => {
+                        format!("未关联本地工作区，无法恢复检查点 #{turn_index}（{git_ref}）。")
+                    }
+                }),
             );
             cx.notify();
             return;
@@ -1216,16 +1352,26 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(res) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let locale = this.store.active_locale();
                     match res {
                         Ok(backup_sha) => {
                             this.store.diff_scope = DiffScope::Checkpoint(turn_index);
-                            let detail = match backup_sha {
-                                Some(b) => format!("Checked out {git_ref} (pre-restore backup: {b})"),
-                                None => format!("Checked out {git_ref}"),
+                            let detail = match (locale, backup_sha) {
+                                (Locale::EnUs, Some(b)) => {
+                                    format!("Checked out {git_ref} (pre-restore backup: {b})")
+                                }
+                                (Locale::EnUs, None) => format!("Checked out {git_ref}"),
+                                (Locale::ZhCn, Some(b)) => {
+                                    format!("已检出 {git_ref}（恢复前备份：{b}）")
+                                }
+                                (Locale::ZhCn, None) => format!("已检出 {git_ref}"),
                             };
                             this.store.push_toast(
                                 ToastLevel::Success,
-                                format!("Restored checkpoint #{turn_index}"),
+                                match locale {
+                                    Locale::EnUs => format!("Restored checkpoint #{turn_index}"),
+                                    Locale::ZhCn => format!("已恢复检查点 #{turn_index}"),
+                                },
                                 Some(detail),
                             );
                             this.refresh_live_git_diff(cx);
@@ -1233,7 +1379,12 @@ impl AppState {
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                format!("Checkpoint #{turn_index} Restore Failed"),
+                                match locale {
+                                    Locale::EnUs => {
+                                        format!("Could not restore checkpoint #{turn_index}")
+                                    }
+                                    Locale::ZhCn => format!("恢复检查点 #{turn_index} 失败"),
+                                },
                                 Some(err),
                             );
                         }
@@ -1357,11 +1508,12 @@ impl AppState {
                     if let Ok(res) = rx.await {
                         let _ = weak.update(cx, |this, cx| {
                             this.store.env_fix_busy_id = None;
+                            let locale = this.store.active_locale();
                             match res {
                                 Ok(msg) => {
                                     this.store.push_toast(
                                         ToastLevel::Success,
-                                        "Credentials Migrated",
+                                        tr(locale, "Credentials migrated", "凭据已迁移"),
                                         Some(msg),
                                     );
                                     this.refresh_gateway_providers(cx);
@@ -1369,7 +1521,7 @@ impl AppState {
                                 Err(err) => {
                                     this.store.push_toast(
                                         ToastLevel::Error,
-                                        "Migration Failed",
+                                        tr(locale, "Credential migration failed", "凭据迁移失败"),
                                         Some(err),
                                     );
                                 }
@@ -1383,10 +1535,21 @@ impl AppState {
             }
             EnvFixAction::InstallNpmPackage { package, binary } => {
                 self.store.env_fix_busy_id = Some(item_id);
+                let locale = self.store.active_locale();
                 self.store.push_toast(
                     ToastLevel::Info,
-                    format!("Installing {package}…"),
-                    Some("Running `npm install -g` in background".to_owned()),
+                    match locale {
+                        Locale::EnUs => format!("Installing {package}…"),
+                        Locale::ZhCn => format!("正在安装 {package}…"),
+                    },
+                    Some(
+                        tr(
+                            locale,
+                            "Running `npm install -g` in background.",
+                            "正在后台执行 `npm install -g`。",
+                        )
+                        .to_owned(),
+                    ),
                 );
                 cx.notify();
                 let rt = self.store.runtime.clone();
@@ -1400,18 +1563,25 @@ impl AppState {
                     if let Ok(res) = rx.await {
                         let _ = weak.update(cx, |this, cx| {
                             this.store.env_fix_busy_id = None;
+                            let locale = this.store.active_locale();
                             match res {
                                 Ok(msg) => {
                                     this.store.push_toast(
                                         ToastLevel::Success,
-                                        format!("Installed {package}"),
+                                        match locale {
+                                            Locale::EnUs => format!("Installed {package}"),
+                                            Locale::ZhCn => format!("已安装 {package}"),
+                                        },
                                         Some(msg),
                                     );
                                 }
                                 Err(err) => {
                                     this.store.push_toast(
                                         ToastLevel::Error,
-                                        format!("Install {package} Failed"),
+                                        match locale {
+                                            Locale::EnUs => format!("Could not install {package}"),
+                                            Locale::ZhCn => format!("安装 {package} 失败"),
+                                        },
                                         Some(err),
                                     );
                                 }

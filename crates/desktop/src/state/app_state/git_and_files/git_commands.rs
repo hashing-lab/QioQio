@@ -184,12 +184,26 @@ impl AppState {
 
     /// Executes a real `git commit -m <message>` on a local Git repo (auto-staging all changes
     /// if nothing is currently staged), or preserves mock toast behavior on virtual demo presets.
+    /// Rejects empty commit messages instead of silently synthesizing a placeholder commit.
     pub fn commit_active_project_live(&mut self, raw_message: String, cx: &mut Context<Self>) {
-        let title = if raw_message.trim().is_empty() {
-            "feat(desktop): workspace update".to_string()
-        } else {
-            raw_message.trim().to_string()
-        };
+        let locale = self.store.active_locale();
+        let title = raw_message.trim().to_string();
+        if title.is_empty() {
+            self.store.push_toast(
+                ToastLevel::Warning,
+                tr(locale, "Commit message required", "请填写提交信息"),
+                Some(
+                    tr(
+                        locale,
+                        "Enter a commit message before committing.",
+                        "请先输入提交信息再执行提交。",
+                    )
+                    .to_owned(),
+                ),
+            );
+            cx.notify();
+            return;
+        }
         let maybe_real = self
             .store
             .active_project()
@@ -200,7 +214,7 @@ impl AppState {
             self.store.git_modal_open = false;
             self.store.push_toast(
                 ToastLevel::Success,
-                "Committed (demo preset)",
+                tr(locale, "Committed (demo preset)", "已提交（演示预设）"),
                 Some(title),
             );
             cx.notify();
@@ -218,12 +232,16 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             if let Ok(result) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
+                    let loc = this.store.active_locale();
                     match result {
                         Ok(sha) => {
                             this.store.git_modal_open = false;
                             this.store.push_toast(
                                 ToastLevel::Success,
-                                format!("Committed {sha}"),
+                                match loc {
+                                    Locale::EnUs => format!("Committed {sha}"),
+                                    Locale::ZhCn => format!("已提交 {sha}"),
+                                },
                                 Some(title),
                             );
                             this.refresh_live_git_diff(cx);
@@ -231,7 +249,7 @@ impl AppState {
                         Err(err) => {
                             this.store.push_toast(
                                 ToastLevel::Error,
-                                "Git commit failed",
+                                tr(loc, "Git commit failed", "Git 提交失败"),
                                 Some(err),
                             );
                         }

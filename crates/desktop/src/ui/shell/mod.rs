@@ -105,7 +105,6 @@ pub struct DesktopShell {
     terminal_scroll: ScrollHandle,
     trace_stream_scroll: ScrollHandle,
     composer_popup_scroll: ScrollHandle,
-    sidebar_search_input: Entity<InputState>,
     settings_search_input: Entity<InputState>,
     composer_input: Entity<TextareaState>,
     speech_state: Entity<gpui_kit::component::speech::SpeechState>,
@@ -807,6 +806,7 @@ impl Render for DesktopShell {
                     &self.thread_search_input,
                     &self.timeline_scroll,
                     timeline_scrolling_to_bottom,
+                    self.timeline_smooth_scroll.is_some(),
                     timeline_alpha,
                     &palette,
                     window,
@@ -1133,7 +1133,6 @@ impl Render for DesktopShell {
                         .child(v_flex().size_full().min_h_0().overflow_hidden().opacity(sidebar_alpha).child(
                             render_sidebar(
                                 &self.app_state,
-                                &self.sidebar_search_input,
                                 &self.settings_search_input,
                                 timeline_scroll_y,
                                 &palette,

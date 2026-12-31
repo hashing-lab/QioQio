@@ -7,11 +7,12 @@
 use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement as _,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use qioqio_core::{BlackboardEntry, BlackboardLayer};
@@ -28,8 +29,12 @@ use crate::ui::code_view::render_selectable_code_body_compact;
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
 use super::composer_and_locks::{render_entry_composer, render_intent_locks_banner};
-use super::{BlackboardInputs, kind_visual, layer_visual, render_soft_pill, render_subtab_empty_card};
+use super::{
+    BlackboardInputs, kind_visual, layer_visual, render_soft_pill, render_subtab_empty_card,
+    render_truncation_footer,
+};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn render_state_view(
     app_state: &Entity<AppState>,
     snapshot: &BlackboardSnapshot,
@@ -38,6 +43,7 @@ pub(super) fn render_state_view(
     _expanded_wide: bool,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> AnyElement {
     let now = Utc::now();
     let query = ui.search_query.trim().to_ascii_lowercase();
@@ -79,7 +85,7 @@ pub(super) fn render_state_view(
         // 1. Inline Composer / Edit card (when toggled open)
         .when(ui.composer_open || ui.editing_key.is_some(), |col| {
             col.child(render_entry_composer(
-                app_state, ui, inputs, locale, palette,
+                app_state, ui, inputs, locale, palette, cx,
             ))
         })
         // 2. Active Intent Locks banner (only when locks exist)
@@ -123,12 +129,16 @@ pub(super) fn render_state_view(
                 palette,
             )
         } else {
+            let total_filtered = filtered.len();
             v_flex()
                 .w_full()
                 .gap_2()
                 .children(filtered.into_iter().take(80).map(|entry| {
                     render_entry_card(app_state, entry, ui, inputs, now, locale, palette)
                 }))
+                .when(total_filtered > 80, |col| {
+                    col.child(render_truncation_footer(80, total_filtered, locale, palette))
+                })
                 .into_any_element()
         })
         .into_any_element()
@@ -610,15 +620,94 @@ fn render_entry_card(
                                                 format!("bb-del-{}", entry.key).into(),
                                             ),
                                             tr(locale, "Delete", "删除"),
-                                            ControlTone::Danger,
+                                            ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
                                         )
                                         .icon(Icon::new(LucideIcon::Trash))
-                                        .on_click(move |_, _, cx| {
-                                            st_del.update(cx, |s, cx| {
-                                                s.remove_blackboard_entry_live(&key_del, cx);
-                                            });
+                                        .on_click({
+                                            let pal = *palette;
+                                            move |_, window, cx| {
+                                                if window.has_active_dialog(cx) {
+                                                    return;
+                                                }
+                                                let st_confirm = st_del.clone();
+                                                let key_confirm = key_del.clone();
+                                                window.open_alert_dialog(cx, move |dialog, _, cx| {
+                                                    let loc =
+                                                        st_confirm.read(cx).store.active_locale();
+                                                    let st_do = st_confirm.clone();
+                                                    let k_do = key_confirm.clone();
+                                                    let title = match loc {
+                                                        Locale::EnUs => {
+                                                            format!("Delete \"{key_confirm}\"?")
+                                                        }
+                                                        Locale::ZhCn => {
+                                                            format!("删除黑板条目「{key_confirm}」？")
+                                                        }
+                                                    };
+                                                    let detail = tr(
+                                                        loc,
+                                                        "This removes the entry from the active Blackboard store.",
+                                                        "此操作将从当前共享黑板存储中移除该条目。",
+                                                    );
+                                                    dialog
+                                                        .title(title)
+                                                        .entrance(DialogEntrance::None)
+                                                        .centered()
+                                                        .on_ok(|_, _, _| false)
+                                                        .child(
+                                                            div()
+                                                                .text_size(pal.fonts.sm)
+                                                                .text_color(pal.text_secondary)
+                                                                .child(detail),
+                                                        )
+                                                        .footer(
+                                                            h_flex()
+                                                                .w_full()
+                                                                .justify_end()
+                                                                .gap_2()
+                                                                .child(
+                                                                    action_button(
+                                                                        "bb-del-cancel",
+                                                                        tr(loc, "Cancel", "取消"),
+                                                                        ControlTone::Ghost,
+                                                                        ControlSize::Default,
+                                                                        &pal,
+                                                                    )
+                                                                    .on_click(|_, window, cx| {
+                                                                        window.close_dialog(cx);
+                                                                    }),
+                                                                )
+                                                                .child(
+                                                                    action_button(
+                                                                        "bb-del-confirm",
+                                                                        tr(
+                                                                            loc,
+                                                                            "Delete entry",
+                                                                            "删除条目",
+                                                                        ),
+                                                                        ControlTone::Danger,
+                                                                        ControlSize::Default,
+                                                                        &pal,
+                                                                    )
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            st_do.update(
+                                                                                cx,
+                                                                                |s, cx| {
+                                                                                    s.remove_blackboard_entry_live(
+                                                                                        &k_do, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                            window.close_dialog(cx);
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        )
+                                                });
+                                            }
                                         }),
                                     ),
                             ),

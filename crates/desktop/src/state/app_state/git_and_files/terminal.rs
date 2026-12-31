@@ -20,6 +20,9 @@ impl AppState {
         let remote_target = remote_pair
             .map(|(host, cwd)| self.build_remote_ssh_turn_target(host, cwd, cx));
         let started = self.store.terminals.get_mut(idx).and_then(|term| {
+            if !matches!(term.pty_status(), PtyStatus::Idle) {
+                return None;
+            }
             let term_id = term.id.clone();
             let rx = match remote_target {
                 Some(target) => term.start_remote_pty_session(&rt, target),
@@ -157,6 +160,12 @@ impl AppState {
         if trimmed == "clear" || trimmed == "cls" {
             self.clear_active_terminal(cx);
             return;
+        }
+        let idx = self.store.active_terminal_idx;
+        if let Some(term) = self.store.terminals.get_mut(idx)
+            && matches!(term.pty_status(), PtyStatus::Exited { .. } | PtyStatus::Failed { .. })
+        {
+            term.stop_pty();
         }
         self.ensure_active_terminal_pty(cx);
         self.store.terminal_selection = None;

@@ -75,7 +75,7 @@ fn build_member_context_menu(
             Some(LucideIcon::Pencil),
             move |_, cx| {
                 st_edit.update(cx, |s, cx| {
-                    s.store.open_edit_room_member_modal(&tid_edit, &mid_edit);
+                    s.open_edit_room_member_modal_and_probe(&tid_edit, &mid_edit, cx);
                     cx.notify();
                 });
             },
@@ -83,9 +83,9 @@ fn build_member_context_menu(
         .item(
             "toggle-lead",
             if was_lead {
-                tr(locale, "Remove Lead role", "取消 Lead 角色")
+                tr(locale, "Remove lead role", "取消主控角色")
             } else {
-                tr(locale, "Set as Room Lead", "设为房间 Lead")
+                tr(locale, "Set as room lead", "设为主控")
             },
             Some(LucideIcon::Crown),
             move |_, cx| {
@@ -156,7 +156,9 @@ pub fn render_member_strip(
             return None;
         }
         let tid = thread.id.clone();
-        let default_id = cfg.default_target().map(|p| p.id.clone());
+        let default_id = (!cfg.is_broadcast_all_target())
+            .then(|| cfg.default_target().map(|p| p.id.clone()))
+            .flatten();
         let selected_id = store
             .selected_room_inspector
             .as_ref()
@@ -267,14 +269,14 @@ pub fn render_member_strip(
             let pill_bg = if is_selected {
                 accent.bg
             } else {
-                palette.bg_surface
+                gpui_kit::transparent_black()
             };
             let pill_border = if is_selected {
-                accent.fg
+                accent.fg.opacity(0.6)
             } else if state != RoomMemberState::Idle {
                 accent.border
             } else {
-                palette.border_subtle
+                gpui_kit::transparent_black()
             };
 
             let edit_tip = tr(locale, "Edit member", "编辑成员");
@@ -290,11 +292,11 @@ pub fn render_member_strip(
                 .pr_1p5()
                 .gap_1p5()
                 .items_center()
-                .rounded_full()
+                .rounded(palette.controls.radius_md)
                 .bg(pill_bg)
                 .border_1()
                 .border_color(pill_border)
-                .hover(|s| s.border_color(accent.fg).bg(accent.bg))
+                .hover(|s| s.border_color(accent.border).bg(accent.bg))
                 .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                 .on_click(move |_, _, cx| {
                     st_click.update(cx, |s, cx| {
@@ -352,20 +354,6 @@ pub fn render_member_strip(
                             .text_color(palette.warning),
                     )
                 })
-                .when(is_default, |pill| {
-                    pill.child(
-                        Icon::new(LucideIcon::AtSign)
-                            .size(palette.icon(11.0))
-                            .text_color(palette.accent),
-                    )
-                })
-                .when(is_ro, |pill| {
-                    pill.child(
-                        Icon::new(LucideIcon::Eye)
-                            .size(palette.icon(10.5))
-                            .text_color(palette.text_muted),
-                    )
-                })
                 .when_some(activity_hint, |pill, hint| {
                     pill.child(
                         div()
@@ -395,7 +383,7 @@ pub fn render_member_strip(
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             st_edit.update(cx, |s, cx| {
-                                s.store.open_edit_room_member_modal(&tid_edit, &mid_edit);
+                                s.open_edit_room_member_modal_and_probe(&tid_edit, &mid_edit, cx);
                                 cx.notify();
                             });
                         })

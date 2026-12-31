@@ -4,11 +4,11 @@ use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
 };
 use qioqio_core::{BlackboardEntryKind, BlackboardLayer, IntentClaim};
 
@@ -18,7 +18,9 @@ use crate::state::{AppState, BlackboardUiState};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 
-use super::{BlackboardInputs, kind_visual, layer_visual, render_soft_pill};
+use super::{
+    BlackboardInputs, kind_visual, layer_visual, render_soft_pill, render_truncation_footer,
+};
 
 pub(super) fn render_entry_composer(
     app_state: &Entity<AppState>,
@@ -26,8 +28,10 @@ pub(super) fn render_entry_composer(
     inputs: BlackboardInputs<'_>,
     locale: Locale,
     palette: &DesktopPalette,
+    cx: &App,
 ) -> AnyElement {
     let is_editing = ui.editing_key.is_some();
+    let can_save = !inputs.key_input.read(cx).value().trim().is_empty();
     let st_save = app_state.clone();
     let st_cancel = app_state.clone();
     let key_in = inputs.key_input.clone();
@@ -69,9 +73,9 @@ pub(super) fn render_entry_composer(
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(if is_editing {
-                            tr(locale, "Edit Blackboard Entry", "编辑黑板条目")
+                            tr(locale, "Edit blackboard entry", "编辑黑板条目")
                         } else {
-                            tr(locale, "New Blackboard Entry", "新建黑板条目")
+                            tr(locale, "New blackboard entry", "新建黑板条目")
                         }),
                 )
                 .child(
@@ -174,7 +178,19 @@ pub(super) fn render_entry_composer(
                     Input::new(&key_in).small(),
                     &key_in,
                     app_state,
-                )),
+                ))
+                .when(!can_save, |col| {
+                    col.child(
+                        div()
+                            .text_size(palette.fonts.micro)
+                            .text_color(palette.text_muted)
+                            .child(tr(
+                                locale,
+                                "Key is required before saving.",
+                                "请先填写键名后再写入黑板。",
+                            )),
+                    )
+                }),
         )
         // Value input
         .child(
@@ -203,15 +219,19 @@ pub(super) fn render_entry_composer(
                         if is_editing {
                             tr(locale, "Update", "保存修改")
                         } else {
-                            tr(locale, "Save Entry", "写入黑板")
+                            tr(locale, "Save entry", "写入黑板")
                         },
                         ControlTone::Primary,
                         ControlSize::Compact,
                         palette,
                     )
                     .icon(Icon::new(LucideIcon::Check))
+                    .disabled(!can_save)
                     .on_click(move |_, window, cx| {
                         let key_str = key_in_sub.read(cx).value().to_string();
+                        if key_str.trim().is_empty() {
+                            return;
+                        }
                         let val_str = val_in_sub.read(cx).value().to_string();
                         let ok = st_save.update(cx, |s, cx| {
                             s.save_blackboard_entry_live(
@@ -269,7 +289,7 @@ pub(super) fn render_intent_locks_banner(
                                 .text_color(palette.text_primary)
                                 .child(match locale {
                                     Locale::EnUs => {
-                                        format!("Active Intent Locks ({})", intents.len())
+                                        format!("Active intent locks ({})", intents.len())
                                     }
                                     Locale::ZhCn => {
                                         format!("活跃意图租约锁 ({})", intents.len())
@@ -284,7 +304,7 @@ pub(super) fn render_intent_locks_banner(
                         .child(tr(locale, "Exclusive leases", "排他租约")),
                 ),
         )
-        .children(intents.iter().take(8).map(|claim| {
+        .children(intents.iter().take(8).enumerate().map(|(idx, claim)| {
             let (rem_secs, ratio) = intent_remaining_ttl(claim, now);
             let expired = rem_secs <= 0;
             let st_rel = app_state.clone();
@@ -294,13 +314,11 @@ pub(super) fn render_intent_locks_banner(
 
             v_flex()
                 .w_full()
-                .px_2p5()
-                .py_2()
-                .gap_1p5()
-                .rounded_md()
-                .bg(palette.bg_surface)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .py_1p5()
+                .gap_1()
+                .when(idx > 0, |row| {
+                    row.border_t_1().border_color(palette.warning.opacity(0.22))
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -394,5 +412,8 @@ pub(super) fn render_intent_locks_banner(
                         ),
                 )
         }))
+        .when(intents.len() > 8, |col| {
+            col.child(render_truncation_footer(8, intents.len(), locale, palette))
+        })
         .into_any_element()
 }

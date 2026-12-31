@@ -1,7 +1,9 @@
 //! Native pinned right-hand Fact Detail Drawer with curation mutations and one-click
 //! "Insert into Chat" handoff directly into the active thread's GPUI composer.
 
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::TextareaState;
+use gpui_kit::component::WindowExt as _;
 use qioqio_facts::{LifecycleState, ReviseAction};
 
 use super::super::*;
@@ -132,6 +134,7 @@ pub(super) fn render_fact_detail_drawer(
     let id_verify = f.id.clone();
     let id_promote = f.id.clone();
     let id_retract = f.id.clone();
+    let title_retract = f.title.clone();
     let citation_block = format!(
         "[Fact {} | {} | {}] {}\nClaim: {}{}",
         &f.id[..f.id.len().min(8)],
@@ -286,7 +289,7 @@ pub(super) fn render_fact_detail_drawer(
                             ))
                         })
                         .child(section_block(
-                            tr(locale, "Scope & Addressing", "作用域与寻址"),
+                            tr(locale, "Scope", "作用域"),
                             scope_text,
                             true,
                             &pal,
@@ -304,7 +307,7 @@ pub(super) fn render_fact_detail_drawer(
                         .child(section_block(
                             &format!(
                                 "{} ({})",
-                                tr(locale, "Relation Edges", "关系边"),
+                                tr(locale, "Relation edges", "关系边"),
                                 detail.edges.len()
                             ),
                             edges_text,
@@ -325,7 +328,7 @@ pub(super) fn render_fact_detail_drawer(
                 .child(
                     action_button(
                         "fc-drawer-insert-chat",
-                        tr(locale, "Insert Citation into Current Chat", "插入当前对话输入框"),
+                        tr(locale, "Insert citation into chat", "插入当前对话输入框"),
                         ControlTone::Primary,
                         ControlSize::Compact,
                         palette,
@@ -358,7 +361,7 @@ pub(super) fn render_fact_detail_drawer(
                             row.child(
                                 action_button(
                                     "fc-drawer-approve",
-                                    tr(locale, "Approve & Verify", "入库确认"),
+                                    tr(locale, "Approve & verify", "入库确认"),
                                     ControlTone::Secondary,
                                     ControlSize::Compact,
                                     palette,
@@ -425,19 +428,80 @@ pub(super) fn render_fact_detail_drawer(
                             action_button(
                                 "fc-drawer-retract",
                                 tr(locale, "Retract", "撤回"),
-                                ControlTone::Danger,
+                                ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
                             )
-                            .on_click(move |_, _, cx| {
+                            .on_click(move |_, window, cx| {
+                                if window.has_active_dialog(cx) {
+                                    return;
+                                }
                                 let id = id_retract.clone();
-                                st_retract.update(cx, |s, cx| {
-                                    s.curate_fact_cloud_live(
-                                        &id,
-                                        ReviseAction::Retract,
-                                        "Retracted from Desktop Fact Cloud Explorer",
-                                        cx,
+                                let fact_title = title_retract.clone();
+                                let st_confirm = st_retract.clone();
+                                window.open_alert_dialog(cx, move |dialog, _, cx| {
+                                    let loc = st_confirm.read(cx).store.active_locale();
+                                    let st_do = st_confirm.clone();
+                                    let id_do = id.clone();
+                                    let title = match loc {
+                                        Locale::EnUs => format!("Retract \"{fact_title}\"?"),
+                                        Locale::ZhCn => format!("撤回事实「{fact_title}」？"),
+                                    };
+                                    let detail = tr(
+                                        loc,
+                                        "The fact will be marked retracted and archived from active queries.",
+                                        "该事实将被标记为已撤回并移出活跃查询结果。",
                                     );
+                                    dialog
+                                        .title(title)
+                                        .entrance(DialogEntrance::None)
+                                        .centered()
+                                        .on_ok(|_, _, _| false)
+                                        .child(
+                                            div()
+                                                .text_size(pal.fonts.sm)
+                                                .text_color(pal.text_secondary)
+                                                .child(detail),
+                                        )
+                                        .footer(
+                                            h_flex()
+                                                .w_full()
+                                                .justify_end()
+                                                .gap_2()
+                                                .child(
+                                                    action_button(
+                                                        "fc-retract-cancel",
+                                                        tr(loc, "Cancel", "取消"),
+                                                        ControlTone::Ghost,
+                                                        ControlSize::Default,
+                                                        &pal,
+                                                    )
+                                                    .on_click(|_, window, cx| {
+                                                        window.close_dialog(cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    action_button(
+                                                        "fc-retract-confirm",
+                                                        tr(loc, "Retract fact", "撤回事实"),
+                                                        ControlTone::Danger,
+                                                        ControlSize::Default,
+                                                        &pal,
+                                                    )
+                                                    .on_click(move |_, window, cx| {
+                                                        let id_run = id_do.clone();
+                                                        st_do.update(cx, |s, cx| {
+                                                            s.curate_fact_cloud_live(
+                                                                &id_run,
+                                                                ReviseAction::Retract,
+                                                                "Retracted from Desktop Fact Cloud Explorer",
+                                                                cx,
+                                                            );
+                                                        });
+                                                        window.close_dialog(cx);
+                                                    }),
+                                                ),
+                                        )
                                 });
                             }),
                         ),

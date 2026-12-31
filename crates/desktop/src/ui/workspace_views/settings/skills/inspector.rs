@@ -1,5 +1,9 @@
 //! Pinned right-hand Skill Inspector for `Settings → Skill`.
 
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
 use gpui_kit::FontWeight;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use qioqio_profiles::capabilities::{
@@ -8,9 +12,45 @@ use qioqio_profiles::capabilities::{
 
 use super::super::super::*;
 
+struct CachedSkillMarkdown {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    len: u64,
+    content: String,
+}
+
+static SKILL_MD_CACHE: OnceLock<Mutex<Option<CachedSkillMarkdown>>> = OnceLock::new();
+
+fn read_skill_markdown_cached(path: &Path) -> String {
+    let (mtime, len) = match std::fs::metadata(path) {
+        Ok(m) => (m.modified().ok(), m.len()),
+        Err(_) => (None, 0),
+    };
+    let cache = SKILL_MD_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.path == path
+        && entry.mtime == mtime
+        && entry.len == len
+    {
+        return entry.content.clone();
+    }
+    let content = read_skill_markdown(path).unwrap_or_default();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedSkillMarkdown {
+            path: path.to_path_buf(),
+            mtime,
+            len,
+            content: content.clone(),
+        });
+    }
+    content
+}
+
 pub(super) fn render_skill_inspector(
     app_state: &Entity<AppState>,
     selected: Option<&SkillEntry>,
+    inspector_w: gpui_kit::Pixels,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &mut App,
@@ -29,7 +69,7 @@ pub(super) fn render_skill_inspector(
 
     let Some(entry) = selected else {
         return v_flex()
-            .w(px(372.0))
+            .w(inspector_w)
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -60,7 +100,7 @@ pub(super) fn render_skill_inspector(
 
     let entry = entry.clone();
     let markdown_preview = if !is_editing {
-        read_skill_markdown(&entry.path).unwrap_or_default()
+        read_skill_markdown_cached(&entry.path)
     } else {
         String::new()
     };
@@ -101,7 +141,7 @@ pub(super) fn render_skill_inspector(
         .is_some_and(|(sc, sl, _)| Some(*sc) == entry.scope && sl == &entry.slug);
 
     v_flex()
-        .w(px(372.0))
+        .w(inspector_w)
         .flex_shrink_0()
         .h_full()
         .min_h_0()
@@ -218,6 +258,7 @@ pub(super) fn render_skill_inspector(
                     }),
                 )
                 .when(!entry.read_only && !is_editing, |row| {
+                    let edit_key = entry.key.clone();
                     row.child(
                         action_button(
                             "skill-edit-btn",
@@ -227,8 +268,9 @@ pub(super) fn render_skill_inspector(
                             palette,
                         )
                         .on_click(move |_, _, cx| {
+                            let k = edit_key.clone();
                             st_edit.update(cx, |s, cx| {
-                                s.store.start_editing_selected_skill();
+                                s.store.start_editing_skill_by_key(&k);
                                 cx.notify();
                             });
                         }),
@@ -250,7 +292,7 @@ pub(super) fn render_skill_inspector(
                             .child(tr(
                                 locale,
                                 "External or workspace skill is read-only. Copy it into QioQio to edit or track independently.",
-                                "外部或工作区来源的 Skill 保持严格只读。可一键复制为 QioQio 自有副本以便编辑与独立管理。",
+                                "外部或工作区来源的 Skill 保持严格只读，可复制为 QioQio 自有副本以便编辑与独立管理。",
                             )),
                     )
                     .child(
@@ -309,7 +351,7 @@ pub(super) fn render_skill_inspector(
                             .text_size(palette.fonts.xs)
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
-                            .child(tr(locale, "Source & Updates", "来源与更新")),
+                            .child(tr(locale, "Source", "来源")),
                     )
                     .child(
                         div()
@@ -549,15 +591,19 @@ pub(super) fn render_skill_inspector(
                         )
                     })
                     .when(is_confirming_this_delete, |c| {
+                        let del_target_name = entry.name.clone();
                         c.child(
                             div()
                                 .text_size(palette.fonts.xs)
                                 .text_color(palette.danger)
-                                .child(tr(
-                                    locale,
-                                    "Permanently delete this QioQio skill directory?",
-                                    "确定永久删除该 QioQio Skill 目录？",
-                                )),
+                                .child(match locale {
+                                    Locale::ZhCn => {
+                                        format!("确定永久删除 QioQio Skill「${del_target_name}」及其目录？")
+                                    }
+                                    Locale::EnUs => format!(
+                                        "Permanently delete QioQio skill “${del_target_name}” and its directory?"
+                                    ),
+                                }),
                         )
                         .child(
                             h_flex()

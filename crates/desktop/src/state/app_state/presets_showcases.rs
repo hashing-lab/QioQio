@@ -1095,6 +1095,8 @@ impl DesktopStore {
                 },
             ],
             revert_files: true,
+            has_acp_context: false,
+            has_worktrees_in_range: false,
         });
     }
 }

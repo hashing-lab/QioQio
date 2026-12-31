@@ -21,7 +21,7 @@ use crate::state::{AppState, BlackboardSnapshot, BlackboardUiState};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
-use super::{render_soft_pill, render_subtab_empty_card};
+use super::{render_soft_pill, render_subtab_empty_card, render_truncation_footer};
 
 pub(super) fn render_lineage_view(
     app_state: &Entity<AppState>,
@@ -39,7 +39,7 @@ pub(super) fn render_lineage_view(
             tr(
                 locale,
                 "As facts, attempts, deliverables, and intent claims link via from_facts or reopens, their causal flow appears here and can be exported as an interactive HTML DAG.",
-                "当事实、尝试记录与交付物通过 from_facts / reopens 建立因果关联后，可在此交互式追踪上下游脉络，并一键导出独立 HTML 因果图。",
+                "当事实、尝试记录与交付物通过 from_facts / reopens 建立因果关联后，可在此交互式追踪上下游脉络，并导出独立 HTML 因果图。",
             ),
             palette,
         );
@@ -70,7 +70,7 @@ pub(super) fn render_lineage_view(
 
     let col_facts = render_lineage_column(
         app_state,
-        tr(locale, "1 · Facts & State", "1 · 事实与状态"),
+        tr(locale, "1 · Facts & state", "1 · 事实与状态"),
         LucideIcon::Database,
         palette.accent,
         &fact_nodes,
@@ -184,8 +184,14 @@ pub(super) fn render_lineage_view(
         )
         // Active causal edges trail strip (when a node is selected or edges exist)
         .when(!active_edges.is_empty(), |col| {
+            let total_edges = if selected_id.is_some() {
+                active_edges.len()
+            } else {
+                snapshot.dag_edges.len()
+            };
             col.child(render_edge_trail_strip(
                 &active_edges,
+                total_edges,
                 selected_id.is_some(),
                 locale,
                 palette,
@@ -214,7 +220,7 @@ pub(super) fn render_lineage_view(
         .when(!other_nodes.is_empty(), |col| {
             col.child(render_lineage_column(
                 app_state,
-                tr(locale, "Intent Locks & Other", "意图租约及其他"),
+                tr(locale, "Intent locks & other", "意图租约及其他"),
                 LucideIcon::Lock,
                 palette.purple,
                 &other_nodes,
@@ -260,10 +266,12 @@ fn compute_connected_lineage<'a>(
 
 fn render_edge_trail_strip(
     edges: &[&BlackboardDagEdge],
+    total_edges: usize,
     is_filtered: bool,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
+    let shown = edges.len().min(8);
     v_flex()
         .w_full()
         .p_2p5()
@@ -282,9 +290,9 @@ fn render_edge_trail_strip(
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.text_muted)
                 .child(if is_filtered {
-                    tr(locale, "Focused Causal Path", "聚焦因果链路")
+                    tr(locale, "Focused causal path", "聚焦因果链路")
                 } else {
-                    tr(locale, "Causal Relations", "因果关系预览")
+                    tr(locale, "Causal relations", "因果关系预览")
                 }),
         )
         .children(edges.iter().take(8).map(|edge| {
@@ -329,6 +337,9 @@ fn render_edge_trail_strip(
                         .child(edge.to.clone()),
                 )
         }))
+        .when(total_edges > shown, |col| {
+            col.child(render_truncation_footer(shown, total_edges, locale, palette))
+        })
         .into_any_element()
 }
 
@@ -500,5 +511,8 @@ fn render_lineage_column(
                     )
                 })
         }))
+        .when(nodes.len() > 24, |col| {
+            col.child(render_truncation_footer(24, nodes.len(), locale, palette))
+        })
         .into_any_element()
 }

@@ -80,13 +80,13 @@ pub(crate) fn render_web_panel(
                     .child(tr(
                         locale,
                         "No web page open in this conversation.",
-                        "当前会话尚未打开网页标签页。",
+                        "当前对话尚未打开网页标签页。",
                     )),
             )
             .child(
                 action_button(
                     "web-empty-new-tab",
-                    tr(locale, "New Web Tab", "新建网页标签"),
+                    tr(locale, "New web tab", "新建网页标签"),
                     ControlTone::Primary,
                     ControlSize::Default,
                     palette,
@@ -275,7 +275,7 @@ fn render_blocked_banner(
                 .w_full()
                 .p_4()
                 .gap_2()
-                .rounded_xl()
+                .rounded(palette.controls.radius_lg)
                 .bg(palette.danger_soft)
                 .border_1()
                 .border_color(palette.danger.opacity(0.4))
@@ -295,7 +295,7 @@ fn render_blocked_banner(
                                 .text_color(palette.danger)
                                 .child(tr(
                                     locale,
-                                    "Blocked URL Scheme",
+                                    "Blocked URL scheme",
                                     "已拦截不安全的 URL 协议",
                                 )),
                         ),
@@ -364,7 +364,7 @@ fn render_missing_browser_card(
                                 .text_color(palette.text_primary)
                                 .child(tr(
                                     locale,
-                                    "Compatible Chromium Browser Not Found",
+                                    "Compatible Chromium browser not found",
                                     "未检测到兼容的 Chromium 浏览器",
                                 )),
                         ),
@@ -382,7 +382,7 @@ fn render_missing_browser_card(
                         .child(
                             action_button(
                                 "web-fallback-static-reader",
-                                tr(locale, "Load Static Reader", "以静态阅读器加载"),
+                                tr(locale, "Load static reader", "以静态阅读器加载"),
                                 ControlTone::Primary,
                                 ControlSize::Default,
                                 palette,
@@ -405,7 +405,7 @@ fn render_missing_browser_card(
                         .child(
                             action_button(
                                 "web-fallback-external",
-                                tr(locale, "Open in External Browser", "在系统浏览器中打开"),
+                                tr(locale, "Open in system browser", "在系统浏览器中打开"),
                                 ControlTone::Secondary,
                                 ControlSize::Default,
                                 palette,
@@ -444,7 +444,7 @@ fn render_static_reader_view(
         .child(
             action_button(
                 "web-static-retry",
-                tr(locale, "Retry Live", "重试实时浏览"),
+                tr(locale, "Reload live", "重新实时加载"),
                 ControlTone::Ghost,
                 ControlSize::Compact,
                 palette,
@@ -459,7 +459,7 @@ fn render_static_reader_view(
         .child(
             action_button(
                 "web-static-external",
-                tr(locale, "System Browser", "外部打开"),
+                tr(locale, "System browser", "外部打开"),
                 ControlTone::Ghost,
                 ControlSize::Compact,
                 palette,
@@ -545,7 +545,7 @@ fn render_error_card(
                                 .text_size(palette.fonts.sm)
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child(tr(locale, "Page Failed to Load", "页面加载失败")),
+                                .child(tr(locale, "Page failed to load", "页面加载失败")),
                         ),
                 )
                 .child(
@@ -561,7 +561,7 @@ fn render_error_card(
                         .child(
                             action_button(
                                 "web-error-retry",
-                                tr(locale, "Retry", "重试"),
+                                tr(locale, "Reload page", "重新加载"),
                                 ControlTone::Primary,
                                 ControlSize::Compact,
                                 palette,
@@ -574,7 +574,7 @@ fn render_error_card(
                         .child(
                             action_button(
                                 "web-fallback-static-reader",
-                                tr(locale, "Load Static Reader", "静态阅读器"),
+                                tr(locale, "Load static reader", "静态阅读器"),
                                 ControlTone::Secondary,
                                 ControlSize::Compact,
                                 palette,
@@ -596,7 +596,7 @@ fn render_error_card(
                         .child(
                             action_button(
                                 "web-fallback-external",
-                                tr(locale, "Open External", "系统浏览器打开"),
+                                tr(locale, "Open in system browser", "系统浏览器打开"),
                                 ControlTone::Ghost,
                                 ControlSize::Compact,
                                 palette,
@@ -623,9 +623,9 @@ fn render_hibernated_card(
     let st_resume = app_state.clone();
     let id_resume = tab.id.clone();
     let badge = if tab.lifecycle == WebLifecycleState::Dormant {
-        tr(locale, "Lazy Restore · Dormant", "延迟恢复 · 未唤醒")
+        tr(locale, "Paused until opened", "待打开时加载")
     } else {
-        tr(locale, "Hibernated (LRU Pool)", "已休眠（LRU 池）")
+        tr(locale, "Paused to save memory", "已暂停以节省内存")
     };
 
     v_flex()
@@ -1073,7 +1073,14 @@ fn render_cdp_stream_viewport(
             if !fh_key_down.is_focused(window) {
                 return;
             }
-            if ev.keystroke.key == "escape" {
+            let mods_raw = ev.keystroke.modifiers;
+            let primary_mod = mods_raw.platform || mods_raw.control;
+            let is_global_shortcut = ev.keystroke.key == "escape"
+                || (primary_mod
+                    && !mods_raw.alt
+                    && matches!(ev.keystroke.key.as_str(), "k" | "," | "b" | "j"))
+                || (primary_mod && mods_raw.shift && ev.keystroke.key == "d");
+            if is_global_shortcut {
                 return;
             }
             let (key, code, text) = map_keystroke(&ev.keystroke);

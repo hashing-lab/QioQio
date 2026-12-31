@@ -21,7 +21,9 @@ use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
 use crate::state::{AppState, PrimaryMode, SettingsTab};
 use crate::theme::DesktopPalette;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, bubble_divider, inline_label};
+use crate::ui::controls::{
+    ControlSize, ControlTone, QuietCopyButton, action_button, bubble_divider, inline_label,
+};
 
 use super::overview::{OverviewRecord, RecordKind, render_record_row};
 
@@ -83,8 +85,8 @@ pub(super) fn open_acp_plugins_dialog(
 ) {
     let app = app.clone();
     let title = match locale {
-        Locale::ZhCn => format!("{} · 插件与扩展", backend.display_name()),
-        Locale::EnUs => format!("{} · Plugins & Extensions", backend.display_name()),
+        Locale::ZhCn => format!("{} · 插件", backend.display_name()),
+        Locale::EnUs => format!("{} · Plugins", backend.display_name()),
     };
     window.open_dialog(cx, move |dialog, window, cx| {
         let store = &app.read(cx).store;
@@ -127,7 +129,7 @@ pub(super) fn open_acp_plugins_dialog(
                                     .gap_1p5()
                                     .child(section_title_with_count(
                                         LucideIcon::BookOpen,
-                                        tr(locale, "Skills (SKILL.md)", "技能（SKILL.md）"),
+                                        tr(locale, "Skills (SKILL.md)", "Skill（SKILL.md）"),
                                         local_skills.len(),
                                         &palette,
                                     ))
@@ -136,7 +138,7 @@ pub(super) fn open_acp_plugins_dialog(
                                             tr(
                                                 locale,
                                                 "No local skills discovered for this workspace.",
-                                                "当前工作区未发现本地技能。",
+                                                "当前工作区未发现本地 Skill。",
                                             ),
                                             &palette,
                                         ))
@@ -192,7 +194,7 @@ pub(super) fn open_acp_plugins_dialog(
                                     .gap_1p5()
                                     .child(section_title_with_count(
                                         LucideIcon::Puzzle,
-                                        tr(locale, "MCP Servers", "MCP 服务器"),
+                                        tr(locale, "MCP servers", "MCP 服务器"),
                                         mcps.len(),
                                         &palette,
                                     ))
@@ -271,7 +273,7 @@ pub(super) fn open_acp_plugins_dialog(
                                         .gap_1p5()
                                         .child(section_title_with_count(
                                             LucideIcon::SlidersHorizontal,
-                                            tr(locale, "ACP Session Capabilities", "ACP 会话能力"),
+                                            tr(locale, "ACP session capabilities", "ACP 对话能力"),
                                             acp_opts.len(),
                                             &palette,
                                         ))
@@ -346,7 +348,7 @@ pub(super) fn open_acp_plugins_dialog(
                                     .child(
                                         action_button(
                                             "summary-acp-plugins-open-settings",
-                                            tr(locale, "Skills Settings →", "Skill 设置 →"),
+                                            tr(locale, "Skill settings →", "Skill 设置 →"),
                                             ControlTone::Secondary,
                                             ControlSize::Compact,
                                             &palette,
@@ -369,7 +371,7 @@ pub(super) fn open_acp_plugins_dialog(
                                     .child(
                                         action_button(
                                             "summary-acp-plugins-open-mcp",
-                                            tr(locale, "MCP Settings →", "MCP 设置 →"),
+                                            tr(locale, "MCP settings →", "MCP 设置 →"),
                                             ControlTone::Secondary,
                                             ControlSize::Compact,
                                             &palette,
@@ -523,8 +525,20 @@ pub(super) fn open_subagent_detail_dialog(
                     .child(
                         h_flex()
                             .w_full()
-                            .justify_end()
+                            .items_center()
+                            .justify_between()
                             .gap_2()
+                            .child(
+                                QuietCopyButton::new(
+                                    "summary-subagent-copy-output",
+                                    tr(locale, "Copy output", "复制输出"),
+                                    output_body.clone(),
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    &palette,
+                                )
+                                .with_scope(&info.turn_id),
+                            )
                             .child(
                                 action_button(
                                     "summary-subagent-jump-timeline",
@@ -597,7 +611,7 @@ pub(super) fn open_background_job_dialog(
     }
 
     let app = app.clone();
-    let dialog_title = format!("{} · {}", tr(locale, "Background Task", "后台任务"), info.job_id);
+    let dialog_title = format!("{} · {}", tr(locale, "Background task", "后台任务"), info.job_id);
     window.open_dialog(cx, move |dialog, window, cx| {
         let store = &app.read(cx).store;
         let live_job = store
@@ -759,7 +773,7 @@ pub(super) fn open_background_job_dialog(
                                     .font_family(palette.mono_font_family)
                                     .text_size(palette.fonts.xs)
                                     .text_color(palette.text_primary)
-                                    .child(output_text),
+                                    .child(output_text.clone()),
                             ),
                     )
                     .child(
@@ -772,6 +786,17 @@ pub(super) fn open_background_job_dialog(
                                 h_flex()
                                     .items_center()
                                     .gap_1p5()
+                                    .child(
+                                        QuietCopyButton::new(
+                                            "summary-bg-job-copy-output",
+                                            tr(locale, "Copy log", "复制日志"),
+                                            output_text,
+                                            ControlTone::Ghost,
+                                            ControlSize::Compact,
+                                            &palette,
+                                        )
+                                        .with_scope(&info.job_id),
+                                    )
                                     .when(can_control, |row| {
                                         row.child(
                                             action_button(
@@ -845,7 +870,7 @@ pub(super) fn open_background_job_dialog(
                                 row.child(
                                     action_button(
                                         "summary-bg-job-kill",
-                                        tr(locale, "Stop Task", "停止任务"),
+                                        tr(locale, "Stop task", "停止任务"),
                                         ControlTone::Danger,
                                         ControlSize::Compact,
                                         &palette,

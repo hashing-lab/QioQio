@@ -213,9 +213,9 @@ impl ScheduleScope {
     #[must_use]
     pub const fn label_for(self, locale: Locale) -> &'static str {
         match self {
-            Self::DedicatedThread => tr(locale, "Dedicated thread", "新建专属持久会话"),
-            Self::ExistingThread => tr(locale, "Existing thread", "绑定已有会话"),
-            Self::NewThreadEachRun => tr(locale, "New thread each run", "每次新建会话"),
+            Self::DedicatedThread => tr(locale, "Dedicated thread", "新建专属持久对话"),
+            Self::ExistingThread => tr(locale, "Existing thread", "绑定已有对话"),
+            Self::NewThreadEachRun => tr(locale, "New thread each run", "每次新建对话"),
         }
     }
 }
@@ -911,7 +911,7 @@ impl DesktopStore {
     pub fn upsert_local_schedule(&mut self, task: ScheduledTask) {
         if let Err(err) = self.db.upsert_scheduled_task(&task) {
             let locale = self.active_locale();
-            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "计划未保存"), Some(err.to_string()));
+            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "定时任务未保存"), Some(err.to_string()));
             return;
         }
         self.scheduled_tasks.retain(|existing| existing.id != task.id);
@@ -922,7 +922,7 @@ impl DesktopStore {
     pub fn remove_local_schedule(&mut self, id: &str) {
         if let Err(err) = self.db.delete_scheduled_task(id) {
             let locale = self.active_locale();
-            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not deleted locally", "未能删除本地计划"), Some(err.to_string()));
+            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not deleted locally", "未能删除本地定时任务"), Some(err.to_string()));
             return;
         }
         self.scheduled_tasks.retain(|s| s.id != id);
@@ -1047,7 +1047,7 @@ impl DesktopStore {
         if let Err(err) = self.db.update_local_schedule_states(&changes, origin) {
             self.scheduled_tasks = self.db.load_owned_schedules(None, false).unwrap_or(before);
             let locale = self.active_locale();
-            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule state was not saved", "调度状态未保存"), Some(err.to_string()));
+            self.push_toast(ToastLevel::Warning, tr(locale, "Schedule state was not saved", "定时任务状态未保存"), Some(err.to_string()));
             return false;
         }
         if changes.iter().any(|(prior, next)| {
@@ -1190,7 +1190,7 @@ impl DesktopStore {
                     return Err(tr(
                         self.active_locale(),
                         "Select an existing single-agent conversation, or choose Dedicated thread.",
-                        "请选择一个已有的单人会话，或改选「新建专属持久会话」。",
+                        "请选择一个已有的单人对话，或改选「新建专属持久对话」。",
                     )
                     .to_owned());
                 };
@@ -1513,12 +1513,12 @@ impl AppState {
         if let Some(gateway) = self.store.http_client.gateway_config() {
             let endpoint = gateway.base_url.trim_end_matches('/');
             if let Err(err) = self.store.db.save_daemon_schedule_cache(endpoint, &task, true) {
-                self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "计划未保存"), Some(err.to_string()));
+                self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "定时任务未保存"), Some(err.to_string()));
                 return;
             }
             self.store.offline_dirty_schedule_ids.insert(task.id.clone());
         } else if let Err(err) = self.store.db.upsert_scheduled_task(&task) {
-            self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "计划未保存"), Some(err.to_string()));
+            self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "定时任务未保存"), Some(err.to_string()));
             return;
         }
         self.store.scheduled_tasks.retain(|item| item.id != task.id);
@@ -1546,7 +1546,7 @@ impl AppState {
                         this.store.cache_authoritative_schedule(updated);
                     } else {
                         let locale = this.store.active_locale();
-                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule change not confirmed", "计划修改未确认"), None);
+                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule change not confirmed", "定时任务修改未确认"), None);
                     }
                     cx.notify();
                 });
@@ -1652,7 +1652,7 @@ impl AppState {
                         this.store.remove_local_schedule(&id);
                     } else {
                         let locale = this.store.active_locale();
-                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule deletion not confirmed", "计划删除未确认"), None);
+                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule deletion not confirmed", "定时任务删除未确认"), None);
                     }
                     cx.notify();
                 });
@@ -1699,7 +1699,7 @@ impl AppState {
                         let locale = this.store.active_locale();
                         this.store.push_toast(
                             ToastLevel::Warning,
-                            tr(locale, "Schedule start not confirmed", "运行未确认"),
+                            tr(locale, "Schedule start not confirmed", "定时任务启动未确认"),
                             Some(tr(locale, "Check the daemon run history before trying again.", "请先核对后台运行记录再试，避免重复执行。").into()),
                         );
                         cx.notify();
@@ -2295,7 +2295,7 @@ impl AppState {
                     Err(err) => {
                         self.store.push_toast(
                             ToastLevel::Warning,
-                            tr(locale, "Invalid /schedule syntax", "/schedule 语法错误"),
+                            tr(locale, "Check /schedule syntax", "请检查 /schedule 语法"),
                             Some(err),
                         );
                         cx.notify();
@@ -2339,10 +2339,14 @@ impl AppState {
             "help" => {
                 self.store.push_toast(
                     ToastLevel::Info,
-                    "/schedule",
+                    tr(locale, "/schedule usage", "/schedule 用法"),
                     Some(
-                        "Usage: /schedule | /schedule <自然语言描述> | /schedule add in 10m <prompt> | /schedule add every 30m <prompt> | /schedule add cron \"0 9 * * 1-5\" <prompt>"
-                            .to_owned(),
+                        tr(
+                            locale,
+                            "Try: /schedule | /schedule <natural language> | /schedule add in 10m <prompt> | /schedule add every 30m <prompt> | /schedule add cron \"0 9 * * 1-5\" <prompt>",
+                            "示例：/schedule | /schedule <自然语言描述> | /schedule add in 10m <提示词> | /schedule add every 30m <提示词> | /schedule add cron \"0 9 * * 1-5\" <提示词>",
+                        )
+                        .to_owned(),
                     ),
                 );
                 cx.notify();

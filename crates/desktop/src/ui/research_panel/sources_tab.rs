@@ -1,5 +1,5 @@
-//! `Sources` sub-tab of `RightDockTab::Research`: deduplicated `[1]..[N]` source cards,
-//! `M08` verification badges (`Verified` / `Contradicted` / `Unverified`), search/status filter,
+//! `Sources` sub-tab of `RightDockTab::Research`: deduplicated `[1]..[N]` source rows,
+//! verification status labels (`Verified` / `Contradicted` / `Unverified`), search/status filter,
 //! expandable local snapshot excerpts, citation jump highlight, and external browser launch.
 
 use gpui_kit::assets::IconName as LucideIcon;
@@ -10,7 +10,7 @@ use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClipboardItem, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement as _, StatefulInteractiveElement as _, Styled as _, div, px,
+    ParentElement as _, Pixels, Point, StatefulInteractiveElement as _, Styled as _, Window, div,
 };
 
 use crate::domain::OpenWebTabMode;
@@ -19,8 +19,13 @@ use crate::state::{
     AppState, CitationVerificationStatus, ResearchPanelSnapshot, ResearchSourceCard,
 };
 use crate::theme::DesktopPalette;
-use crate::ui::context_menu::{ContextMenuBuilder, open_context_menu};
-use crate::ui::controls::{ControlSize, ControlTone, action_button, inline_label};
+use crate::ui::context_menu::{
+    ContextMenuBuilder, open_context_menu, with_input_edit_context_menu,
+};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, empty_state, inline_label, status_label,
+    style_flat_section,
+};
 
 pub(super) fn render_sources_tab(
     app_state: &Entity<AppState>,
@@ -68,7 +73,7 @@ pub(super) fn render_sources_tab(
                 .gap_2()
                 .border_b_1()
                 .border_color(palette.border_subtle)
-                .child(
+                .child(with_input_edit_context_menu(
                     Input::new(search_input)
                         .id("research-source-search")
                         .small()
@@ -78,7 +83,9 @@ pub(super) fn render_sources_tab(
                                 .text_color(palette.text_muted),
                         )
                         .cleanable(true),
-                )
+                    search_input,
+                    app_state,
+                ))
                 .child(
                     h_flex()
                         .flex_wrap()
@@ -118,33 +125,19 @@ pub(super) fn render_sources_tab(
                 .p_3()
                 .gap_2()
                 .when(filtered.is_empty(), |col| {
-                    col.child(
-                        v_flex()
-                            .p_4()
-                            .gap_1()
-                            .rounded_lg()
-                            .bg(palette.bg_surface)
-                            .border_1()
-                            .border_color(palette.border_subtle)
-                            .child(
-                                div()
-                                    .text_size(palette.fonts.xs)
-                                    .text_color(palette.text_muted)
-                                    .child(if snapshot.sources.is_empty() {
-                                        tr(
-                                            locale,
-                                            "No persisted research sources yet. Fetched pages and evidence ledger entries appear here live.",
-                                            "暂无已落盘的研究来源。检索抓取的网页与账本证据将在此实时呈现。",
-                                        )
-                                    } else {
-                                        tr(
-                                            locale,
-                                            "No sources match the current search or filter.",
-                                            "当前筛选条件下没有匹配的来源。",
-                                        )
-                                    }),
-                            ),
-                    )
+                    col.child(empty_state(if snapshot.sources.is_empty() {
+                        tr(
+                            locale,
+                            "No persisted research sources yet. Fetched pages and evidence entries appear here live.",
+                            "暂无已落盘的研究来源。检索抓取的网页与账本证据将在此实时呈现。",
+                        )
+                    } else {
+                        tr(
+                            locale,
+                            "No sources match the current search or filter.",
+                            "当前筛选条件下没有匹配的来源。",
+                        )
+                    }))
                 })
                 .children(filtered.into_iter().map(|src| {
                     render_source_card(
@@ -161,6 +154,73 @@ pub(super) fn render_sources_tab(
         .test_support()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn open_source_context_menu(
+    app_state: &Entity<AppState>,
+    idx: usize,
+    title: &str,
+    url: &str,
+    can_open_url: bool,
+    locale: Locale,
+    position: Point<Pixels>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let reference = if url.trim().is_empty() {
+        format!("[{idx}] {title}")
+    } else {
+        format!("[{idx}] {title} — {url}")
+    };
+    let mut menu = ContextMenuBuilder::new("research-source-menu");
+    if can_open_url {
+        let st_web = app_state.clone();
+        let href_web = url.to_owned();
+        let href_sys = url.to_owned();
+        let href_copy = url.to_owned();
+        menu = menu
+            .item(
+                "src-open-web",
+                tr(locale, "Open in web tab", "在内置网页标签中打开"),
+                Some(LucideIcon::Globe),
+                move |_, cx| {
+                    st_web.update(cx, |s, cx| {
+                        let _ = s.store.open_web_url(
+                            &href_web,
+                            OpenWebTabMode::ReuseMatchingUrl,
+                        );
+                        cx.notify();
+                    });
+                },
+            )
+            .item(
+                "src-open-system",
+                tr(locale, "Open in system browser", "在系统浏览器中打开"),
+                Some(LucideIcon::ExternalLink),
+                move |_, cx| {
+                    cx.open_url(&href_sys);
+                },
+            )
+            .separator()
+            .item(
+                "src-copy-url",
+                tr(locale, "Copy URL", "复制 URL"),
+                Some(LucideIcon::Copy),
+                move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(href_copy.clone()));
+                },
+            );
+    }
+    menu = menu.item(
+        "src-copy-ref",
+        tr(locale, "Copy reference", "复制引用"),
+        Some(LucideIcon::Copy),
+        move |_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(reference.clone()));
+        },
+    );
+    open_context_menu(app_state, position, menu, window, cx);
+}
+
 fn render_source_card(
     app_state: &Entity<AppState>,
     src: &ResearchSourceCard,
@@ -171,19 +231,17 @@ fn render_source_card(
 ) -> impl IntoElement {
     let idx = src.index;
     let url = src.url.clone();
+    let title = src.title.clone();
     let can_open_url = url.starts_with("https://") || url.starts_with("http://");
     let st_toggle = app_state.clone();
+    let st_row_ctx = app_state.clone();
+    let row_title = title.clone();
+    let row_url = url.clone();
 
-    let (badge_bg, badge_fg) = match src.verification {
-        CitationVerificationStatus::Verified => (palette.success_soft, palette.success),
-        CitationVerificationStatus::Contradicted => (palette.warning_soft, palette.warning),
-        CitationVerificationStatus::Unverified => (palette.bg_row_hover, palette.text_muted),
-    };
-
-    let border_col = if highlighted {
-        palette.accent
-    } else {
-        palette.border_subtle
+    let status_fg = match src.verification {
+        CitationVerificationStatus::Verified => palette.success,
+        CitationVerificationStatus::Contradicted => palette.warning,
+        CitationVerificationStatus::Unverified => palette.text_muted,
     };
 
     v_flex()
@@ -191,16 +249,30 @@ fn render_source_card(
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .p_2p5()
+        .py_2p5()
+        .px_2()
         .gap_1p5()
-        .rounded_lg()
-        .bg(if highlighted {
-            palette.accent_soft.opacity(if palette.is_dark { 0.45 } else { 0.55 })
-        } else {
-            palette.bg_surface
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .when(highlighted, |el| {
+            el.bg(palette.accent_soft.opacity(if palette.is_dark { 0.4 } else { 0.5 }))
+                .border_l_2()
+                .border_color(palette.accent)
         })
-        .border_1()
-        .border_color(border_col)
+        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
+            cx.stop_propagation();
+            open_source_context_menu(
+                &st_row_ctx,
+                idx,
+                &row_title,
+                &row_url,
+                can_open_url,
+                locale,
+                ev.position,
+                window,
+                cx,
+            );
+        })
         .child(
             h_flex()
                 .id(ElementId::Name(format!("research-source-hdr-{idx}").into()))
@@ -229,17 +301,10 @@ fn render_source_card(
                         .items_start()
                         .gap_1p5()
                         .child(
-                            div()
+                            inline_label(format!("[{idx}]"), palette.fonts.micro, palette)
                                 .flex_shrink_0()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_sm()
-                                .bg(palette.accent_soft)
-                                .child(
-                                    inline_label(format!("[{idx}]"), palette.fonts.micro, palette)
-                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                        .text_color(palette.accent),
-                                ),
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(palette.accent),
                         )
                         .child(
                             div()
@@ -248,26 +313,15 @@ fn render_source_card(
                                 .text_size(palette.fonts.xs)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
-                                .child(src.title.clone()),
+                                .child(title),
                         ),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px_1p5()
-                        .py(px(1.0))
-                        .rounded_sm()
-                        .bg(badge_bg)
-                        .child(
-                            inline_label(
-                                src.verification.label_for(locale),
-                                palette.fonts.micro,
-                                palette,
-                            )
-                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                            .text_color(badge_fg),
-                        ),
-                ),
+                .child(status_label(
+                    src.verification.label_for(locale),
+                    status_fg,
+                    status_fg,
+                    palette,
+                )),
         )
         .child(
             h_flex()
@@ -311,6 +365,7 @@ fn render_source_card(
                     let open_href = url.clone();
                     let st_open = app_state.clone();
                     let st_ctx = app_state.clone();
+                    let ctx_title = src.title.clone();
                     let ctx_href = url.clone();
                     row.child(
                         action_button(
@@ -323,45 +378,17 @@ fn render_source_card(
                         .icon(Icon::new(LucideIcon::Globe))
                         .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
                             cx.stop_propagation();
-                            let st_web = st_ctx.clone();
-                            let href_web = ctx_href.clone();
-                            let href_sys = ctx_href.clone();
-                            let href_copy = ctx_href.clone();
-                            let menu = ContextMenuBuilder::new("research-source-menu")
-                                .item(
-                                    "src-open-web",
-                                    tr(locale, "Open in Web Tab", "在内置网页标签中打开"),
-                                    Some(LucideIcon::Globe),
-                                    move |_, cx| {
-                                        st_web.update(cx, |s, cx| {
-                                            let _ = s.store.open_web_url(
-                                                &href_web,
-                                                OpenWebTabMode::ReuseMatchingUrl,
-                                            );
-                                            cx.notify();
-                                        });
-                                    },
-                                )
-                                .item(
-                                    "src-open-system",
-                                    tr(locale, "Open in System Browser", "在系统浏览器中打开"),
-                                    Some(LucideIcon::ExternalLink),
-                                    move |_, cx| {
-                                        cx.open_url(&href_sys);
-                                    },
-                                )
-                                .separator()
-                                .item(
-                                    "src-copy-url",
-                                    tr(locale, "Copy URL", "复制链接"),
-                                    Some(LucideIcon::Copy),
-                                    move |_, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            href_copy.clone(),
-                                        ));
-                                    },
-                                );
-                            open_context_menu(&st_ctx, ev.position, menu, window, cx);
+                            open_source_context_menu(
+                                &st_ctx,
+                                idx,
+                                &ctx_title,
+                                &ctx_href,
+                                true,
+                                locale,
+                                ev.position,
+                                window,
+                                cx,
+                            );
                         })
                         .on_click(move |ev, _, cx| {
                             if ev.modifiers().platform || ev.modifiers().control {
@@ -381,16 +408,12 @@ fn render_source_card(
         )
         .when(expanded, |col| {
             col.child(
-                v_flex()
-                    .pt_1p5()
-                    .gap_1p5()
-                    .border_t_1()
-                    .border_color(palette.border_subtle)
+                style_flat_section(v_flex().pt_1p5().gap_1p5(), palette)
                     .when(!src.contradicts.is_empty(), |c| {
                         c.child(
                             div()
                                 .p_2()
-                                .rounded_md()
+                                .rounded(palette.controls.radius_md)
                                 .bg(palette.warning_soft)
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.warning)
@@ -405,7 +428,7 @@ fn render_source_card(
                         c.child(
                             div()
                                 .p_2()
-                                .rounded_md()
+                                .rounded(palette.controls.radius_md)
                                 .bg(palette.bg_sidebar)
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.text_secondary)

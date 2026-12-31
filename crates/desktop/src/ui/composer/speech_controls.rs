@@ -4,7 +4,7 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
-use gpui_kit::component::button::ButtonRounded;
+use gpui_kit::component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::component::speech::{SpeechState, SpeechStatus};
@@ -14,11 +14,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, Focusable as _, Hsla, InteractiveElement as _, IntoElement,
     MouseButton, ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
-    rgb, rgba,
 };
 
 use crate::domain::{
-    LocalSttModelId, ResolvedTheme, SpeechBackendKind, SpeechDownloadPhase, SpeechDownloadProgress,
+    LocalSttModelId, SpeechBackendKind, SpeechDownloadPhase, SpeechDownloadProgress,
 };
 use crate::i18n::{Locale, tr};
 use crate::infra::speech::{EffectiveSpeechEngine, is_model_installed};
@@ -217,7 +216,7 @@ pub(super) fn build_speech_popover(
             }
         })
         .trigger(trigger)
-        .content(move |_, _, cx| {
+        .content(move |_, window, cx| {
             let pop = cx.entity();
             motion::animate_popover_for(
                 build_speech_setup_popover(
@@ -225,7 +224,9 @@ pub(super) fn build_speech_popover(
                     &speech_content,
                     pop,
                     timeline_scroll_y,
+                    true,
                     &pal,
+                    window,
                     cx,
                 ),
                 "anim-pop-speech",
@@ -234,30 +235,71 @@ pub(super) fn build_speech_popover(
         })
 }
 
-/// Theme-harmonized sky-blue pill fill, hover fill, and crisp foreground ink matching
-/// the compact translucent-blue voice waveform pill across Light, Night, Cream, and Midnight.
+/// Direct model-picker popover surfaced in the narrow-width `More` overflow menu so users can
+/// switch local/system speech models without needing to right-click a hidden microphone button.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_speech_model_picker_popover(
+    app_state: &Entity<AppState>,
+    composer_input: &Entity<TextareaState>,
+    speech_state: &Entity<SpeechState>,
+    timeline_scroll_y: f32,
+    palette: &DesktopPalette,
+) -> FloatingPopover {
+    let app_toggle = app_state.clone();
+    let composer_on_close = composer_input.clone();
+    let app_content = app_state.clone();
+    let speech_content = speech_state.clone();
+    let pal = *palette;
+
+    FloatingPopover::new("cmp-speech-model-popover")
+        .placement(Placement::Top)
+        .align(Align::End)
+        .offset(px(6.0))
+        .on_open_change(move |open, window, cx| {
+            app_toggle.update(cx, |s, cx| {
+                s.store.speech_popover_open = *open;
+                cx.notify();
+            });
+            if !*open {
+                composer_on_close.update(cx, |ta, cx| {
+                    ta.focus_handle(cx).focus(window, cx);
+                });
+            }
+        })
+        .trigger(
+            Button::new("cmp-speech-model-anchor")
+                .ghost()
+                .p_0()
+                .w(px(1.0))
+                .h(px(1.0)),
+        )
+        .content(move |_, window, cx| {
+            let pop = cx.entity();
+            motion::animate_popover_for(
+                build_speech_setup_popover(
+                    &app_content,
+                    &speech_content,
+                    pop,
+                    timeline_scroll_y,
+                    false,
+                    &pal,
+                    window,
+                    cx,
+                ),
+                "anim-pop-speech-model",
+                Placement::Top,
+            )
+        })
+}
+
+/// Theme-harmonized pill fill, hover fill, and crisp foreground ink derived strictly from
+/// `DesktopPalette` semantic tokens across Light, Night, Cream, and Midnight.
 fn speech_pill_colors(palette: &DesktopPalette) -> (Hsla, Hsla, Hsla) {
-    match palette.theme {
-        ResolvedTheme::Light => (
-            rgb(0xE0F2FE).into(),
-            rgb(0xCFEAFB).into(),
-            rgb(0x0284C7).into(),
-        ),
-        ResolvedTheme::QioQioCream => (
-            rgb(0xE1F0FB).into(),
-            rgb(0xD0E6F7).into(),
-            rgb(0x0284C7).into(),
-        ),
-        ResolvedTheme::Night => (
-            rgba(0x38BDF824).into(),
-            rgba(0x38BDF833).into(),
-            rgb(0x38BDF8).into(),
-        ),
-        ResolvedTheme::QioQioMidnight => (
-            rgba(0x78B4E526).into(),
-            rgba(0x78B4E536).into(),
-            rgb(0x63B3ED).into(),
-        ),
+    let ink = palette.status_running;
+    if palette.is_dark {
+        (ink.opacity(0.16), ink.opacity(0.24), ink)
+    } else {
+        (ink.opacity(0.14), ink.opacity(0.22), ink)
     }
 }
 
@@ -296,11 +338,11 @@ pub(super) fn render_active_waveform_pill(
     } else {
         match locale {
             Locale::EnUs => format!(
-                "Listening ({timer_label} · {}) — click to stop, Esc to cancel",
+                "Listening ({timer_label} · {}) · click to stop, Esc to cancel",
                 engine.short_badge()
             ),
             Locale::ZhCn => format!(
-                "正在聆听（{timer_label} · {}）— 点击停止，Esc 取消",
+                "正在聆听（{timer_label} · {}）· 点击停止，Esc 取消",
                 engine.short_badge()
             ),
         }
@@ -416,12 +458,15 @@ fn compute_pill_bar_heights(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_speech_setup_popover(
     app_state: &Entity<AppState>,
     speech_state: &Entity<SpeechState>,
     popover: Entity<gpui_kit::base::PopoverState>,
     timeline_scroll_y: f32,
+    auto_start_on_select: bool,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -433,12 +478,15 @@ fn build_speech_setup_popover(
 
     let st_settings = app_state.clone();
     let pop_settings = popover.clone();
+    let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+    let card_w =
+        (336.0 * scale_f).min((f32::from(window.viewport_size().width) - 24.0).max(240.0));
 
     let mut body = style_floating_bubble(
         v_flex()
             .id("cmp-speech-setup-card")
             .test_support()
-            .w(px(336.0))
+            .w(px(card_w))
             .p(px(FLOATING_BUBBLE_PADDING))
             .gap_1p5(),
         palette,
@@ -462,7 +510,7 @@ fn build_speech_setup_popover(
                     )
                     .child(
                         inline_label(
-                            tr(locale, "Local Voice Input", "本地离线语音输入"),
+                            tr(locale, "Local voice input", "本地离线语音输入"),
                             palette.fonts.sm,
                             palette,
                         )
@@ -553,7 +601,9 @@ fn build_speech_setup_popover(
                             cx.notify();
                         });
                         pop_row.update(cx, |p, cx| p.dismiss(window, cx));
-                        speech_row.update(cx, SpeechState::start);
+                        if auto_start_on_select {
+                            speech_row.update(cx, SpeechState::start);
+                        }
                     } else if !is_downloading {
                         st_row.update(cx, |s, cx| {
                             s.start_speech_model_download(model, cx);
@@ -604,11 +654,9 @@ fn build_speech_setup_popover(
                                 .text_color(palette.accent),
                         )
                         .child(
-                            div()
-                                .text_size(palette.fonts.micro)
+                            inline_label(tr(locale, "Ready", "已就绪"), palette.fonts.micro, palette)
                                 .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                .text_color(palette.accent)
-                                .child(tr(locale, "Ready", "已就绪")),
+                                .text_color(palette.accent),
                         )
                         .into_any_element()
                 } else {
@@ -659,7 +707,7 @@ fn build_speech_setup_popover(
                 .child(
                     action_button(
                         "cmp-speech-use-system",
-                        tr(locale, "Use System", "使用系统听写"),
+                        tr(locale, "Use system", "使用系统听写"),
                         ControlTone::Ghost,
                         ControlSize::Compact,
                         palette,
@@ -671,7 +719,9 @@ fn build_speech_setup_popover(
                             cx.notify();
                         });
                         pop_sys.update(cx, |p, cx| p.dismiss(window, cx));
-                        speech_sys.update(cx, SpeechState::start);
+                        if auto_start_on_select {
+                            speech_sys.update(cx, SpeechState::start);
+                        }
                     }),
                 ),
         );

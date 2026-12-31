@@ -753,10 +753,36 @@ impl DesktopStore {
             }
             return Err(msg);
         };
-        let store = AssetStore::open(&dir, wiz.scope).map_err(|e| e.to_string())?;
-        let report = store
-            .import_structured_table(&wiz.table, &spec)
-            .map_err(|e| e.to_string())?;
+        let store = match AssetStore::open(&dir, wiz.scope) {
+            Ok(s) => s,
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(w) = self.assets.import_wizard.as_mut() {
+                    w.last_error = Some(msg.clone());
+                }
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Structured import failed", "结构化导入失败"),
+                    Some(msg.clone()),
+                );
+                return Err(msg);
+            }
+        };
+        let report = match store.import_structured_table(&wiz.table, &spec) {
+            Ok(r) => r,
+            Err(err) => {
+                let msg = err.to_string();
+                if let Some(w) = self.assets.import_wizard.as_mut() {
+                    w.last_error = Some(msg.clone());
+                }
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(locale, "Structured import failed", "结构化导入失败"),
+                    Some(msg.clone()),
+                );
+                return Err(msg);
+            }
+        };
         if let Some(w) = self.assets.import_wizard.as_mut() {
             w.last_report = Some(report.clone());
             w.last_error = None;

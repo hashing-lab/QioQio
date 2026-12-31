@@ -1005,7 +1005,7 @@ pub fn rem_size_for_ui_font(font_size_ui: f32) -> Pixels {
     px((gentle_rem * 2.0).round() / 2.0)
 }
 
-/// Synchronizes `gpui-kit 0.11.0`'s native global `Theme` tokens with the active resolved theme
+/// Synchronizes `gpui-kit 1.2.0`'s native global `Theme` tokens with the active resolved theme
 /// (`QioQioCream`, `QioQioMidnight`, `Light`, or `Night`).
 pub fn apply_desktop_theme(mode: ThemePreference, cx: &mut App) {
     apply_desktop_theme_resolved(mode.resolve(false), cx);
@@ -1144,7 +1144,11 @@ pub fn apply_desktop_theme_resolved(resolved: ResolvedTheme, cx: &mut App) {
         theme.colors.button_primary_active = primary_active;
         theme.colors.button_primary_foreground = p.on_accent;
         theme.colors.list = p.bg_surface_elevated;
-        theme.colors.list_hover = p.bg_row_hover;
+        theme.colors.list_hover = if p.is_dark {
+            secondary_bg
+        } else {
+            p.bg_row_hover
+        };
         theme.colors.list_active = p.bg_row_active;
         theme.colors.list_active_border = p.border_subtle;
         theme.colors.switch = switch_off;

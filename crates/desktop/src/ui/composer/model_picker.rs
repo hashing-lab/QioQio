@@ -42,7 +42,8 @@ pub(super) fn build_model_popover(
         render_brand_icon(model_brand, palette.icon(14.5), &palette)
     };
     let trigger_label = active_model_label.to_string();
-    let pop_w = 376.0_f32.min((viewport_w - 24.0).max(280.0));
+    let scale_f = (palette.ui_scale / (16.0 / 14.0)).clamp(0.95, 1.35);
+    let pop_w = (376.0 * scale_f).min((viewport_w - 24.0).max(280.0));
 
     let st_trigger_probe = app_state.clone();
     let trailing_badge = if is_active_model_mock {
@@ -53,12 +54,10 @@ pub(super) fn build_model_popover(
                 .py(px(1.0))
                 .rounded_sm()
                 .bg(palette.warning_soft)
-                .border_1()
-                .border_color(palette.warning)
                 .text_size(palette.fs(9.5))
                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(palette.warning)
-                .child(tr(trigger_locale, "MOCK", "模拟"))
+                .child(tr(trigger_locale, "Mock", "模拟"))
                 .test_support()
                 .into_any_element(),
         )
@@ -74,8 +73,6 @@ pub(super) fn build_model_popover(
                     .py(px(1.0))
                     .rounded_sm()
                     .bg(palette.bg_sidebar)
-                    .border_1()
-                    .border_color(palette.border_subtle)
                     .text_size(palette.fs(9.5))
                     .text_color(palette.text_muted)
                     .child(tag.to_owned())
@@ -320,10 +317,10 @@ pub(super) fn build_model_popover(
                 let is_mock = row.is_mock;
                 let tip_text = row.tooltip_detail.clone();
                 let source_tag = show_source_tag.then(|| row.source_tag.clone()).flatten();
-                let mock_badge_text = if locale == Locale::ZhCn { "模拟" } else { "MOCK" };
+                let mock_badge_text = if locale == Locale::ZhCn { "模拟" } else { "Mock" };
 
                 if let Some(switch_label) = row.agent_switch_label(locale) {
-                    let accessible_label = format!("{} — {switch_label}", row.label);
+                    let accessible_label = format!("{} · {switch_label}", row.label);
                     return crate::ui::controls::control_button(ElementId::Name(format!("{prefix}-{local_idx}").into()), crate::ui::controls::ControlTone::Ghost, crate::ui::controls::ControlSize::Compact, &palette)
                         .w_full()
                         .h(px(row_h))
@@ -424,19 +421,16 @@ pub(super) fn build_model_popover(
                         r.bg(if selected {
                             palette.warning_soft
                         } else {
-                            palette.warning_soft.opacity(0.28)
+                            palette.warning_soft.opacity(0.24)
                         })
-                        .border_1()
-                        .border_color(if selected || kbd_focused {
-                            palette.warning
-                        } else {
-                            palette.warning.opacity(0.42)
+                        .when(selected || kbd_focused, |r| {
+                            r.border_1().border_color(palette.warning.opacity(0.75))
                         })
                         .hover(move |s| {
                             s.bg(if selected {
                                 palette.warning_soft
                             } else {
-                                palette.warning_soft.opacity(0.55)
+                                palette.warning_soft.opacity(0.48)
                             })
                         })
                     })
@@ -513,8 +507,6 @@ pub(super) fn build_model_popover(
                                         .py(px(0.5))
                                         .rounded_sm()
                                         .bg(palette.warning_soft)
-                                        .border_1()
-                                        .border_color(palette.warning)
                                         .text_size(palette.fs(9.0))
                                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                         .text_color(palette.warning)
@@ -534,8 +526,6 @@ pub(super) fn build_model_popover(
                                         .py(px(1.0))
                                         .rounded_md()
                                         .bg(palette.bg_sidebar)
-                                        .border_1()
-                                        .border_color(palette.border_subtle)
                                         .text_size(palette.fs(10.0))
                                         .text_color(palette.text_muted)
                                         .child(tag),
@@ -1451,12 +1441,6 @@ pub(super) fn build_model_popover(
                                                                     .bg(palette
                                                                         .warning_soft
                                                                         .opacity(0.65))
-                                                                    .border_1()
-                                                                    .border_color(
-                                                                        palette
-                                                                            .warning
-                                                                            .opacity(0.5),
-                                                                    )
                                                                     .items_center()
                                                                     .gap_1p5()
                                                                     .child(
@@ -1469,23 +1453,19 @@ pub(super) fn build_model_popover(
                                                                             ),
                                                                     )
                                                                     .child(
-                                                                        div()
-                                                                            .text_size(
-                                                                                palette.fs(10.0),
-                                                                            )
-                                                                            .font_weight(
-                                                                                gpui_kit::FontWeight::SEMIBOLD,
-                                                                            )
-                                                                            .text_color(
-                                                                                palette.warning,
-                                                                            )
-                                                                            .child(if locale
-                                                                                == Locale::ZhCn
-                                                                            {
+                                                                        crate::ui::controls::inline_label(
+                                                                            if locale == Locale::ZhCn {
                                                                                 "静态 Mock · 仅开发者模式"
                                                                             } else {
-                                                                                "Static Mock · Dev Mode"
-                                                                            }),
+                                                                                "Static mock · dev mode"
+                                                                            },
+                                                                            palette.fs(10.0),
+                                                                            &palette,
+                                                                        )
+                                                                        .font_weight(
+                                                                            gpui_kit::FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .text_color(palette.warning),
                                                                     )
                                                                     .test_support(),
                                                             )
@@ -1563,8 +1543,8 @@ pub(super) fn build_model_popover(
                                                                                 "mdl-empty-open-providers",
                                                                                 tr(
                                                                                     locale,
-                                                                                    "Configure Providers",
-                                                                                    "配置 Providers",
+                                                                                    "Configure providers",
+                                                                                    "配置供应商",
                                                                                 ),
                                                                                 ControlTone::Secondary,
                                                                                 ControlSize::Compact,

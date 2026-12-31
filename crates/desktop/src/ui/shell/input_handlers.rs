@@ -1,12 +1,13 @@
 //! Composer and picker subscriptions kept in the order the shell registers them.
 
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{
     Context, Entity, EntityInputHandler as _, FocusHandle, Focusable as _, ScrollHandle,
     Subscription, Window,
 };
 
-use crate::state::{AppState, ComposerPopupKind, PrimaryMode};
+use crate::state::{AppState, ComposerPopupKind, DesktopStore, PrimaryMode};
 use crate::theme::{UiFontRole, build_font_picker_sections, cached_font_inventory};
 use crate::ui::composer::popup_items::{
     build_popup_items, commit_composer_popup_item, detect_composer_popup_trigger,
@@ -17,6 +18,48 @@ use crate::ui::composer::popup_items::{
 use super::consistency_banner::is_runtime_consistency_modal_open;
 use super::modals::set_textarea_and_focus_end;
 use super::{DesktopShell, expanded_workspace_dock};
+
+fn has_blocking_approval_context(s: &DesktopStore) -> bool {
+    s.active_context_menu.is_some()
+        || s.command_palette_open
+        || s.git_modal_open
+        || s.remote_ssh_modal.open
+        || s.remote_access_modal_open
+        || s.new_project_modal.open
+        || s.feedback_modal.open
+        || s.onboarding_open
+        || s.add_provider_open
+        || s.editing_provider_id.is_some()
+        || s.credential_scan_modal_open
+        || s.delete_confirm_modal.is_some()
+        || s.assets.pending_large_import.is_some()
+        || s.assets.editor_modal.is_some()
+        || s.assets.import_wizard.is_some()
+        || s.capabilities_ui.skill_add_modal.is_some()
+        || s.capabilities_ui.mcp_add_modal.is_some()
+        || s.attachment_preview.is_some()
+        || s.modules_popup_target.is_some()
+        || s.modules_active_popover.is_some()
+        || s.room_member_modal.is_some()
+        || s.pending_agent_switch.is_some()
+        || s.pending_undo_confirm.is_some()
+        || is_runtime_consistency_modal_open(s)
+        || s.model_picker_open
+        || s.branch_switcher_open
+        || s.project_switcher_open
+        || s.env_switcher_open
+        || s.ui_font_picker_target.is_some()
+        || s.context_popover_open
+        || s.speech_popover_open
+        || s.composer_popup.is_some()
+        || s.summary_expand.narrow_overlay_expanded
+        || s.summary_expand.quick_add_target.is_some()
+        || s.thread_search.open
+        || s.thread_rename.is_some()
+        || s.terminal_open
+        || s.active_child().is_some()
+        || expanded_workspace_dock(s, s.file_preview_expansion()).is_some()
+}
 
 pub(super) fn subscribe_composer(
     app_state: &Entity<AppState>,
@@ -41,19 +84,18 @@ pub(super) fn subscribe_composer(
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
+        let shell_or_none_focused =
+            window.focused(cx).is_none() || shell_focus_key.is_focused(window);
         if !composer_focused_for_appr
+            && shell_or_none_focused
             && !mods.control
             && !mods.platform
             && !mods.alt
             && !mods.shift
         {
-            let can_resolve_approval = {
+            let can_resolve_approval = !window.has_active_dialog(cx) && {
                 let s = &st_popup_key.read(cx).store;
-                s.primary_mode == PrimaryMode::Workspace
-                    && s.active_context_menu.is_none()
-                    && !s.command_palette_open
-                    && !s.git_modal_open
-                    && !s.onboarding_open
+                s.primary_mode == PrimaryMode::Workspace && !has_blocking_approval_context(s)
             };
             if can_resolve_approval {
                 let handled = st_popup_key.update(cx, |state, cx| {

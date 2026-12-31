@@ -2,7 +2,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, Selectable as _, TitleBar, h_flex, window_paddings};
+use gpui_kit::component::{Disableable as _, Icon, Selectable as _, TitleBar, h_flex, window_paddings};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement,
@@ -16,7 +16,10 @@ use crate::state::{AppState, PrimaryMode, ThreadRenameSurface};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_brand_wordmark;
 use crate::ui::context_menu::open_context_menu;
-use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
+use crate::ui::controls::{
+    ControlSize, ControlTone, action_button, control_button, icon_button, inline_label,
+    status_label,
+};
 use crate::ui::sidebar::project_folder_icon;
 use crate::ui::summary_panel::build_summary_context_menu;
 use crate::ui::window_drag::use_unified_top_titlebar;
@@ -52,7 +55,7 @@ impl gpui_kit::RenderOnce for InlineThreadRenameInput {
         } = self;
 
         let st_sub = app_state.clone();
-        let placeholder = tr(locale, "Conversation title…", "输入会话标题…");
+        let placeholder = tr(locale, "Conversation title…", "输入对话标题…");
         let keyed = window.use_keyed_state(
             ElementId::Name(format!("{element_key}-state").into()),
             cx,
@@ -121,7 +124,7 @@ impl gpui_kit::RenderOnce for InlineThreadRenameInput {
             .flex_1()
             .min_w(px(96.0))
             .max_w(px(360.0))
-            .h(px(24.0))
+            .h(palette.controls.compact_h)
             .flex()
             .items_center()
             .px_1p5()
@@ -206,9 +209,9 @@ pub fn render_chat_header(
 
     let right_dock_open = store.right_dock_open;
     let right_dock_tip = if right_dock_open {
-        tr(locale, "Hide Right Sidebar", "隐藏右侧栏")
+        tr(locale, "Hide right sidebar", "隐藏右侧栏")
     } else {
-        tr(locale, "Show Right Sidebar", "显示右侧栏")
+        tr(locale, "Show right sidebar", "显示右侧栏")
     };
     let terminal_open = store.terminal_open;
     let summary_mode = store.config.summary_panel_mode;
@@ -388,6 +391,8 @@ pub fn render_chat_header(
                             this.child(
                                 h_flex()
                                     .id("hdr-brand-wordmark")
+                                    .role(gpui_kit::Role::Button)
+                                    .aria_label(tr(locale, "Workspace", "工作区"))
                                     .flex_shrink_0()
                                     .cursor_pointer()
                                     .items_center()
@@ -395,6 +400,14 @@ pub fn render_chat_header(
                                     .py_0p5()
                                     .rounded_md()
                                     .hover(|s| s.bg(palette.bg_row_hover))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tr(
+                                            locale,
+                                            "Return to workspace",
+                                            "返回工作区",
+                                        ))
+                                        .build(window, cx)
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })
@@ -409,86 +422,54 @@ pub fn render_chat_header(
                             )
                             .when(primary_mode == PrimaryMode::Workspace, |row| {
                                 row.child(
-                                    h_flex()
-                                        .id("hdr-toggle-sb")
-                                        .cursor_pointer()
-                                        .size(px(26.0))
-                                        .rounded_md()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| s.bg(palette.bg_row_hover))
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            st_sb.update(cx, |s, cx| {
-                                                s.store.sidebar_open = !s.store.sidebar_open;
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::PanelLeft)
-                                                .size(palette.icon(15.0))
-                                                .text_color(palette.text_secondary),
-                                        )
-                                        .test_support(),
+                                    icon_button(
+                                        "hdr-toggle-sb",
+                                        LucideIcon::PanelLeft,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(sb_toggle_tip)
+                                    .tooltip(sb_toggle_tip)
+                                    .on_click(move |_, _, cx| {
+                                        st_sb.update(cx, |s, cx| {
+                                            s.store.sidebar_open = !s.store.sidebar_open;
+                                            cx.notify();
+                                        });
+                                    }),
                                 )
                                 .child(
-                                    h_flex()
-                                        .id("hdr-nav-back")
-                                        .cursor_pointer()
-                                        .size(px(24.0))
-                                        .rounded_md()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(can_back, |s| s.hover(|h| h.bg(palette.bg_row_hover)))
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            st_back.update(cx, |s, cx| {
-                                                s.store.navigate_back();
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::ArrowLeft)
-                                                .size(palette.icon(14.0))
-                                                .text_color(if can_back {
-                                                    palette.text_secondary
-                                                } else {
-                                                    palette.text_muted.opacity(0.4)
-                                                }),
-                                        ),
+                                    icon_button(
+                                        "hdr-nav-back",
+                                        LucideIcon::ArrowLeft,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .disabled(!can_back)
+                                    .accessibility_label(tr(locale, "Previous thread", "上一条对话"))
+                                    .tooltip(tr(locale, "Previous thread", "上一条对话"))
+                                    .on_click(move |_, _, cx| {
+                                        st_back.update(cx, |s, cx| {
+                                            s.store.navigate_back();
+                                            cx.notify();
+                                        });
+                                    }),
                                 )
                                 .child(
-                                    h_flex()
-                                        .id("hdr-nav-fwd")
-                                        .test_support()
-                                        .cursor_pointer()
-                                        .size(px(24.0))
-                                        .rounded_md()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(can_fwd, |s| s.hover(|h| h.bg(palette.bg_row_hover)))
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            st_fwd.update(cx, |s, cx| {
-                                                s.store.navigate_forward();
-                                                cx.notify();
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::ArrowRight)
-                                                .size(palette.icon(14.0))
-                                                .text_color(if can_fwd {
-                                                    palette.text_secondary
-                                                } else {
-                                                    palette.text_muted.opacity(0.4)
-                                                }),
-                                        ),
+                                    icon_button(
+                                        "hdr-nav-fwd",
+                                        LucideIcon::ArrowRight,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .disabled(!can_fwd)
+                                    .accessibility_label(tr(locale, "Next thread", "下一条对话"))
+                                    .tooltip(tr(locale, "Next thread", "下一条对话"))
+                                    .on_click(move |_, _, cx| {
+                                        st_fwd.update(cx, |s, cx| {
+                                            s.store.navigate_forward();
+                                            cx.notify();
+                                        });
+                                    }),
                                 )
                             })
                             .child(
@@ -729,12 +710,12 @@ pub fn render_chat_header(
                             )
                         })
                         .when_some(remote_hub_badge, |actions, (label, has_pending, relay_online)| {
-                            let (bg, fg) = if has_pending {
-                                (palette.warning_soft, palette.warning)
+                            let (dot, fg) = if has_pending {
+                                (palette.warning, palette.warning)
                             } else if relay_online {
-                                (palette.success_soft, palette.success)
+                                (palette.success, palette.text_secondary)
                             } else {
-                                (palette.accent_soft, palette.accent)
+                                (palette.accent, palette.text_secondary)
                             };
                             let tip = tr(
                                 locale,
@@ -742,36 +723,23 @@ pub fn render_chat_header(
                                 "远程访问 · 点击扫码连接或管理设备",
                             );
                             actions.child(
-                                h_flex()
-                                    .id("hdr-remote-hub-status")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .items_center()
-                                    .gap_1()
-                                    .px_2()
-                                    .py_0p5()
-                                    .rounded_full()
-                                    .bg(bg)
-                                    .border_1()
-                                    .border_color(fg.opacity(0.28))
-                                    .hover(|s| s.opacity(0.88))
-                                    .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        st_remote_hub.update(cx, |s, cx| {
-                                            s.store.remote_access_modal_open = true;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(div().size(px(6.0)).rounded_full().bg(fg))
-                                    .child(
-                                        inline_label(label, palette.fonts.xs, palette)
-                                            .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                            .text_color(fg),
-                                    )
-                                    .test_support(),
+                                control_button(
+                                    "hdr-remote-hub-status",
+                                    ControlTone::Ghost,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .flex_shrink_0()
+                                .px_2()
+                                .accessibility_label(tip)
+                                .tooltip(tip)
+                                .on_click(move |_, _, cx| {
+                                    st_remote_hub.update(cx, |s, cx| {
+                                        s.store.remote_access_modal_open = true;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(status_label(label, fg, dot, palette)),
                             )
                         })
                         .when(offscreen_approvals > 0, |row| {
@@ -813,6 +781,8 @@ pub fn render_chat_header(
                             );
                             h_flex()
                                 .id("hdr-feedback-btn")
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(fb_tip)
                                 .cursor_pointer()
                                 .flex_shrink_0()
                                 .h(palette.controls.compact_h)
@@ -869,7 +839,7 @@ pub fn render_chat_header(
                             )
                         })
                         .when(show_header_add_collaborator, |row| {
-                            let collab_tip = tr(locale, "Add Collaborator", "添加协作成员");
+                            let collab_tip = tr(locale, "Add collaborator", "添加协作成员");
                             let tid_opt = active_thread_id.clone();
                             row.child(
                                 icon_button(

@@ -5,9 +5,10 @@
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -17,12 +18,14 @@ use gpui_kit::{
 use crate::domain::{
     RoomParticipant, catalog_models, default_handle_for_backend, unique_room_handle,
 };
-use crate::i18n::tr;
+use crate::i18n::{Locale, tr};
 use crate::infra::service::AgentBackend;
 use crate::state::AppState;
 use crate::state::app_state::RoomMemberModalState;
 use crate::theme::DesktopPalette;
-use crate::ui::composer::clean_model_display_label;
+use crate::ui::composer::{
+    assemble_model_picker_catalog_for_backend, clean_model_display_label,
+};
 use crate::ui::context_menu::{with_input_edit_context_menu, with_textarea_edit_context_menu};
 use crate::ui::controls::{
     ControlSize, ControlTone, action_button, icon_button, style_dialog_panel,
@@ -30,8 +33,8 @@ use crate::ui::controls::{
 use crate::ui::motion;
 
 use super::member_modal_fields::{
-    render_backend_selector_section, render_field_label, render_model_section,
-    render_presets_section, render_role_toggles_section,
+    MemberModelChoice, MemberModelSectionState, render_backend_selector_section,
+    render_field_label, render_model_section, render_presets_section, render_role_toggles_section,
 };
 
 struct MemberModalInputs {
@@ -43,24 +46,60 @@ struct MemberModalInputs {
     _subs: Vec<Subscription>,
 }
 
-fn collect_quick_models(
+fn collect_member_model_choices(
     store: &crate::state::DesktopStore,
     backend: AgentBackend,
-) -> Vec<(String, String)> {
+) -> Vec<MemberModelChoice> {
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     if backend == AgentBackend::Native {
-        for m in store.live_model_catalog.iter().filter(|m| m.enabled).take(5) {
-            out.push((m.id.clone(), clean_model_display_label(&m.label, &m.id)));
+        for row in assemble_model_picker_catalog_for_backend(store, AgentBackend::Native) {
+            if row.requires_agent_switch.is_some() || !seen.insert(row.id.clone()) {
+                continue;
+            }
+            out.push(MemberModelChoice {
+                id: row.id,
+                label: row.label,
+                source_tag: row.source_tag,
+                tooltip: row.tooltip_detail,
+            });
         }
         if out.is_empty() {
-            for m in catalog_models().into_iter().take(5) {
-                out.push((m.id, m.short_badge));
+            for m in catalog_models() {
+                if seen.insert(m.id.clone()) {
+                    out.push(MemberModelChoice {
+                        tooltip: format!("{} ({}) · {}", m.display_name, m.id, m.provider),
+                        id: m.id,
+                        label: m.display_name,
+                        source_tag: Some(m.provider),
+                    });
+                }
             }
         }
     } else {
-        for choice in store.dynamic_acp_models_for_backend(backend).into_iter().take(5) {
+        for choice in store.dynamic_acp_models_for_backend(backend) {
+            if !seen.insert(choice.value.clone()) {
+                continue;
+            }
             let label = clean_model_display_label(&choice.label, &choice.value);
-            out.push((choice.value, label));
+            let mut tip_lines = vec![label.clone()];
+            if choice.value != label {
+                tip_lines.push(choice.value.clone());
+            }
+            if let Some(desc) = choice
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                tip_lines.push(desc.to_owned());
+            }
+            out.push(MemberModelChoice {
+                id: choice.value,
+                label,
+                source_tag: choice.group.filter(|g| !g.trim().is_empty()),
+                tooltip: tip_lines.join("\n"),
+            });
         }
     }
     out
@@ -75,7 +114,7 @@ pub fn render_room_member_modal(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let (locale, existing_participants, quick_models) = {
+    let (locale, existing_participants, model_choices, is_probing_acp, acp_probe_error) = {
         let store = &app_state.read(cx).store;
         let participants = store
             .threads
@@ -83,10 +122,17 @@ pub fn render_room_member_modal(
             .find(|t| t.id == modal.thread_id)
             .map(|t| t.room_participants().to_vec())
             .unwrap_or_default();
+        let probing =
+            modal.backend != AgentBackend::Native && store.acp_probe_in_flight.contains(&modal.backend);
+        let probe_err = (modal.backend != AgentBackend::Native)
+            .then(|| store.acp_probe_errors.get(&modal.backend).cloned())
+            .flatten();
         (
             store.active_locale(),
             participants,
-            collect_quick_models(store, modal.backend),
+            collect_member_model_choices(store, modal.backend),
+            probing,
+            probe_err,
         )
     };
     let is_editing = modal.editing_member_id.is_some();
@@ -132,10 +178,11 @@ pub fn render_room_member_modal(
         subs.push(cx.subscribe_in(&model_id, window, move |_, inp, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 let val = inp.read(cx).value().trim().to_owned();
-                st_m.update(cx, |s, _| {
+                st_m.update(cx, |s, cx| {
                     if let Some(m) = s.store.room_member_modal.as_mut() {
                         m.model_id = (!val.is_empty()).then_some(val);
                     }
+                    cx.notify();
                 });
             }
         }));
@@ -200,7 +247,7 @@ pub fn render_room_member_modal(
         model_in.update(cx, |i, cx| {
             i.set_placeholder(
                 if modal.backend == AgentBackend::Native {
-                    tr(locale, "Inherit thread model (optional)", "继承会话模型（可选）")
+                    tr(locale, "Inherit thread model (optional)", "继承对话模型（可选）")
                 } else {
                     tr(locale, "Agent default model (optional)", "外部 Agent 默认模型（可选）")
                 },
@@ -247,12 +294,22 @@ pub fn render_room_member_modal(
     let model_for_save = model_in.clone();
     let role_for_save = role_in.clone();
 
+    let vp = window.viewport_size();
+    let card_w = (vp.width - px(32.0)).min(px(560.0)).max(px(320.0));
+    let card_max_h = (vp.height - px(32.0)).min(px(760.0)).max(px(300.0));
+    let existing_count = existing_participants.len();
+    let member_label_for_remove = if !modal.display_name.trim().is_empty() {
+        format!("@{} ({})", modal.handle.trim(), modal.display_name.trim())
+    } else {
+        format!("@{}", modal.handle.trim())
+    };
+    let pal_copy = *palette;
+
     let card = style_dialog_panel(
         v_flex()
             .id("room-member-modal")
-            .w(px(560.0))
-            .max_w(px(600.0))
-            .max_h(px(760.0))
+            .w(card_w)
+            .max_h(card_max_h)
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -285,9 +342,9 @@ pub fn render_room_member_modal(
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
                             .child(if is_editing {
-                                tr(locale, "Edit Room Member", "编辑协作成员")
+                                tr(locale, "Edit room member", "编辑协作成员")
                             } else {
-                                tr(locale, "Add Collaborator", "添加协作成员")
+                                tr(locale, "Add collaborator", "添加协作成员")
                             }),
                     ),
             )
@@ -314,8 +371,8 @@ pub fn render_room_member_modal(
             .min_h_0()
             .overflow_y_scrollbar()
             .px_5()
-            .py_4()
-            .gap_3p5()
+            .py_3p5()
+            .gap_3()
             // Quick Team Presets (when upgrading a single-agent thread)
             .when(show_presets, |body| {
                 body.child(render_presets_section(
@@ -382,7 +439,7 @@ pub fn render_room_member_modal(
                             .min_w_0()
                             .gap_1()
                             .child(render_field_label(
-                                tr(locale, "Display Name", "显示名称"),
+                                tr(locale, "Display name", "显示名称"),
                                 palette,
                             ))
                             .child(
@@ -399,13 +456,19 @@ pub fn render_room_member_modal(
                             ),
                     ),
             )
-            // Optional Model override + quick catalog picks
+            // Optional Model override + searchable / probed model catalog
             .child(render_model_section(
                 app_state,
                 &model_in,
-                &current_model_val,
-                quick_models,
-                locale,
+                MemberModelSectionState {
+                    backend: current_backend,
+                    current_model_val: &current_model_val,
+                    choices: model_choices,
+                    is_probing_acp,
+                    acp_probe_error: acp_probe_error.as_deref(),
+                    compact_list: show_presets,
+                    locale,
+                },
                 palette,
             ))
             // Optional Role Prompt
@@ -415,7 +478,7 @@ pub fn render_room_member_modal(
                     .min_w_0()
                     .gap_1()
                     .child(render_field_label(
-                        tr(locale, "Role Prompt (Optional)", "角色说明（可选）"),
+                        tr(locale, "Role prompt (optional)", "角色说明（可选）"),
                         palette,
                     ))
                     .child(
@@ -494,7 +557,7 @@ pub fn render_room_member_modal(
                     left.child(
                         action_button(
                             "room-modal-reset-member",
-                            tr(locale, "Reset Context", "重置上下文"),
+                            tr(locale, "Reset context", "重置上下文"),
                             ControlTone::Ghost,
                             ControlSize::Compact,
                             palette,
@@ -511,17 +574,109 @@ pub fn render_room_member_modal(
                         action_button(
                             "room-modal-remove-member",
                             tr(locale, "Remove", "移除"),
-                            ControlTone::Danger,
+                            ControlTone::Ghost,
                             ControlSize::Compact,
                             palette,
                         )
                         .icon(Icon::new(LucideIcon::Trash))
-                        .on_click(move |_, _, cx| {
-                            st_remove.update(cx, |s, cx| {
-                                if s.store.remove_room_member(&tid_d, &mid_d).is_ok() {
-                                    s.store.close_room_member_modal();
-                                }
-                                cx.notify();
+                        .on_click(move |_, window, cx| {
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let st_confirm = st_remove.clone();
+                            let tid_confirm = tid_d.clone();
+                            let mid_confirm = mid_d.clone();
+                            let member_lbl = member_label_for_remove.clone();
+                            let dissolves_room = existing_count <= 2;
+                            let is_last_member = existing_count <= 1;
+                            window.open_alert_dialog(cx, move |dialog, _, cx| {
+                                let loc = st_confirm.read(cx).store.active_locale();
+                                let st_do = st_confirm.clone();
+                                let tid_do = tid_confirm.clone();
+                                let mid_do = mid_confirm.clone();
+                                let title = match loc {
+                                    Locale::EnUs => format!("Remove {member_lbl}?"),
+                                    Locale::ZhCn => format!("移除成员 {member_lbl}？"),
+                                };
+                                let detail = if is_last_member {
+                                    tr(
+                                        loc,
+                                        "Removing the last member will dissolve this multi-agent Room.",
+                                        "移除最后一位成员将解散当前多智能体协作房间。",
+                                    )
+                                } else if dissolves_room {
+                                    tr(
+                                        loc,
+                                        "Only one member will remain, which will dissolve the multi-agent Room and return to a single-agent conversation.",
+                                        "移除后仅剩 1 位成员，将解散多智能体协作房间并退回单 Agent 对话。",
+                                    )
+                                } else {
+                                    tr(
+                                        loc,
+                                        "This member will be removed from the Room roster and their private session context will no longer be routed.",
+                                        "该成员将从协作房间花名册中移除，后续消息不再路由给该成员。",
+                                    )
+                                };
+                                dialog
+                                    .title(title)
+                                    .entrance(DialogEntrance::None)
+                                    .centered()
+                                    .on_ok(|_, _, _| false)
+                                    .child(
+                                        div()
+                                            .text_size(pal_copy.fonts.sm)
+                                            .text_color(pal_copy.text_secondary)
+                                            .child(detail),
+                                    )
+                                    .footer(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                action_button(
+                                                    "room-modal-remove-cancel",
+                                                    tr(loc, "Cancel", "取消"),
+                                                    ControlTone::Ghost,
+                                                    ControlSize::Default,
+                                                    &pal_copy,
+                                                )
+                                                .on_click(|_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                }),
+                                            )
+                                            .child(
+                                                action_button(
+                                                    "room-modal-remove-confirm",
+                                                    tr(loc, "Remove member", "移除成员"),
+                                                    ControlTone::Danger,
+                                                    ControlSize::Default,
+                                                    &pal_copy,
+                                                )
+                                                .on_click(move |_, window, cx| {
+                                                    st_do.update(cx, |s, cx| {
+                                                        match s.store.remove_room_member(
+                                                            &tid_do, &mid_do,
+                                                        ) {
+                                                            Ok(()) => {
+                                                                s.store.close_room_member_modal();
+                                                            }
+                                                            Err(err) => {
+                                                                if let Some(m) = s
+                                                                    .store
+                                                                    .room_member_modal
+                                                                    .as_mut()
+                                                                {
+                                                                    m.error = Some(err);
+                                                                }
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    });
+                                                    window.close_dialog(cx);
+                                                }),
+                                            ),
+                                    )
                             });
                         }),
                     )
@@ -550,9 +705,9 @@ pub fn render_room_member_modal(
                         action_button(
                             "room-modal-save",
                             if is_editing {
-                                tr(locale, "Save Changes", "保存修改")
+                                tr(locale, "Save changes", "保存修改")
                             } else {
-                                tr(locale, "Add Member", "添加成员")
+                                tr(locale, "Add member", "添加成员")
                             },
                             ControlTone::Primary,
                             ControlSize::Default,
@@ -622,6 +777,7 @@ pub fn render_room_member_modal(
         .id("room-member-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

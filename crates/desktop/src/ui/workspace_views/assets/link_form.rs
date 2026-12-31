@@ -159,14 +159,11 @@ pub(super) fn render_add_link_form(
                                         action_button(
                                             ElementId::Name(format!("assets-link-dst-{cid}").into()),
                                             ctitle.clone(),
-                                            if active {
-                                                ControlTone::Primary
-                                            } else {
-                                                ControlTone::Ghost
-                                            },
+                                            ControlTone::Ghost,
                                             ControlSize::Compact,
                                             palette,
                                         )
+                                        .selected(active)
                                         .on_click(move |_, _, cx| {
                                             let next = cid_click.clone();
                                             ts.update(cx, |v, cx| {

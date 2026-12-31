@@ -1,5 +1,87 @@
 use super::*;
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn populate_and_open_provider_edit(
+    p: &GatewayProviderSummary,
+    edit_name_in: &Entity<InputState>,
+    edit_url_in: &Entity<InputState>,
+    edit_key_in: &Entity<InputState>,
+    edit_model_in: &Entity<InputState>,
+    edit_limits: &crate::ui::provider_modal::LimitInputs,
+    app_state: &Entity<AppState>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    edit_name_in.update(cx, |i, cx| {
+        i.set_value(p.display_name(), window, cx);
+    });
+    edit_url_in.update(cx, |i, cx| {
+        i.set_value(&p.base_url, window, cx);
+    });
+    edit_key_in.update(cx, |i, cx| {
+        i.set_value("", window, cx);
+    });
+    let initial_model = p
+        .discovered_models
+        .as_ref()
+        .and_then(|ms| ms.iter().find(|m| !m.trim().is_empty()).cloned())
+        .unwrap_or_else(|| {
+            crate::ui::provider_modal::default_test_model_for_provider(
+                &p.id,
+                &p.protocol,
+                &p.base_url,
+            )
+            .to_owned()
+        });
+    let initial_model = p.model_limits.keys().next().cloned().unwrap_or(initial_model);
+    edit_limits.load(
+        p.model_limits
+            .get(&initial_model)
+            .copied()
+            .unwrap_or_default(),
+        window,
+        cx,
+    );
+    edit_model_in.update(cx, |i, cx| {
+        i.set_value(initial_model, window, cx);
+    });
+    app_state.update(cx, |s, cx| {
+        s.store.editing_provider_id = Some(p.id.clone());
+        s.store.provider_modal_tab = if p.is_local() {
+            ProviderModalTab::LocalServer
+        } else {
+            ProviderModalTab::ApiKey
+        };
+        s.store.add_provider_protocol = p.protocol.clone();
+        s.store.invalidate_provider_probe();
+        s.store.provider_key_origin = None;
+        s.store.add_provider_open = true;
+        cx.notify();
+    });
+}
+
+fn subscription_auth_status_display(
+    status: qioqio_contract::api::SubscriptionAuthStatus,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> (&'static str, gpui_kit::Hsla) {
+    use qioqio_contract::api::SubscriptionAuthStatus;
+    match status {
+        SubscriptionAuthStatus::Active => (tr(locale, "Active", "正常"), palette.success),
+        SubscriptionAuthStatus::Expiring => {
+            (tr(locale, "Expiring soon", "即将过期"), palette.warning)
+        }
+        SubscriptionAuthStatus::Pending => (tr(locale, "Pending", "待验证"), palette.warning),
+        SubscriptionAuthStatus::Expired => (tr(locale, "Expired", "已过期"), palette.danger),
+        SubscriptionAuthStatus::ReauthRequired => {
+            (tr(locale, "Re-auth required", "需重新登录"), palette.danger)
+        }
+        SubscriptionAuthStatus::Revoked => (tr(locale, "Revoked", "已吊销"), palette.danger),
+        SubscriptionAuthStatus::Error => (tr(locale, "Error", "异常"), palette.danger),
+        SubscriptionAuthStatus::Disabled => (tr(locale, "Disabled", "已停用"), palette.text_muted),
+    }
+}
+
 pub(super) fn render_providers_tab(
     app_state: &Entity<AppState>,
     inputs: &WorkspaceViewInputs<'_>,
@@ -499,75 +581,55 @@ pub(super) fn render_providers_tab(
                                                 palette,
                                             )
                                             .on_click(move |_, window, cx| {
-                                                let p = prov_for_edit.clone();
-                                                edit_name_in.update(cx, |i, cx| {
-                                                    i.set_value(p.display_name(), window, cx);
-                                                });
-                                                edit_url_in.update(cx, |i, cx| {
-                                                    i.set_value(&p.base_url, window, cx);
-                                                });
-                                                edit_key_in.update(cx, |i, cx| {
-                                                    i.set_value("", window, cx);
-                                                });
-                                                let initial_model = p
-                                                    .discovered_models
-                                                    .as_ref()
-                                                    .and_then(|ms| {
-                                                        ms.iter()
-                                                            .find(|m| !m.trim().is_empty())
-                                                            .cloned()
-                                                    })
-                                                    .unwrap_or_else(|| {
-                                                        crate::ui::provider_modal::default_test_model_for_provider(
-                                                            &p.id,
-                                                            &p.protocol,
-                                                            &p.base_url,
-                                                        )
-                                                        .to_owned()
-                                                    });
-                                                let initial_model = p.model_limits.keys().next().cloned().unwrap_or(initial_model);
-                                                edit_limits.load(p.model_limits.get(&initial_model).copied().unwrap_or_default(), window, cx);
-                                                edit_model_in.update(cx, |i, cx| {
-                                                    i.set_value(initial_model, window, cx);
-                                                });
-                                                st_edit_row.update(cx, |s, cx| {
-                                                    s.store.editing_provider_id =
-                                                        Some(p.id.clone());
-                                                    s.store.provider_modal_tab = if p.is_local() {
-                                                        ProviderModalTab::LocalServer
-                                                    } else {
-                                                        ProviderModalTab::ApiKey
-                                                    };
-                                                    s.store.add_provider_protocol =
-                                                        p.protocol.clone();
-                                                    s.store.invalidate_provider_probe();
-                                                    s.store.provider_key_origin = None;
-                                                    s.store.add_provider_open = true;
-                                                    cx.notify();
-                                                });
+                                                populate_and_open_provider_edit(
+                                                    &prov_for_edit,
+                                                    &edit_name_in,
+                                                    &edit_url_in,
+                                                    &edit_key_in,
+                                                    &edit_model_in,
+                                                    &edit_limits,
+                                                    &st_edit_row,
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         )
-                                        .child(
-                                            icon_button(
-                                                ElementId::Name(
-                                                    format!("res-prov-del-{}", prov.id).into(),
-                                                ),
-                                                LucideIcon::Trash,
-                                                ControlSize::Compact,
-                                                palette,
-                                            )
-                                            .tooltip(t(locale, UiText::ProvidersDelete))
-                                            .on_click(move |_, _, cx| {
-                                                let id = pid_del.clone();
-                                                let name = pname_del.clone();
-                                                st_del_row.update(cx, |s, cx| {
-                                                    s.store.delete_confirm_modal = Some(
-                                                        DeleteConfirmTarget::Provider { id, name },
-                                                    );
-                                                    cx.notify();
-                                                });
-                                            }),
-                                        ),
+                                        .child({
+                                            let del_id = ElementId::Name(
+                                                format!("res-prov-del-{}", prov.id).into(),
+                                            );
+                                            let del_btn = if is_selected {
+                                                crate::ui::controls::row_icon_button(
+                                                    del_id,
+                                                    LucideIcon::Trash,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                    cx,
+                                                )
+                                            } else {
+                                                icon_button(
+                                                    del_id,
+                                                    LucideIcon::Trash,
+                                                    ControlSize::Compact,
+                                                    palette,
+                                                )
+                                            };
+                                            del_btn
+                                                .tooltip(t(locale, UiText::ProvidersDelete))
+                                                .on_click(move |_, _, cx| {
+                                                    let id = pid_del.clone();
+                                                    let name = pname_del.clone();
+                                                    st_del_row.update(cx, |s, cx| {
+                                                        s.store.delete_confirm_modal = Some(
+                                                            DeleteConfirmTarget::Provider {
+                                                                id,
+                                                                name,
+                                                            },
+                                                        );
+                                                        cx.notify();
+                                                    });
+                                                })
+                                        }),
                                 ),
                         )
                 }))
@@ -595,7 +657,7 @@ pub(super) fn render_providers_tab(
                         .child(
                             v_flex()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(220.0))
                                 .gap(px(1.0))
                                 .child(
                                     div()
@@ -732,12 +794,16 @@ pub(super) fn render_providers_tab(
                                                 .text_color(palette.text_primary)
                                                 .child(sub.label),
                                         )
-                                        .child(
-                                            div()
-                                                .text_size(palette.fonts.micro)
-                                                .text_color(palette.success)
-                                                .child(format!("{:?}", sub.auth_status)),
-                                        )
+                                        .child({
+                                            let (lbl, col) = subscription_auth_status_display(
+                                                sub.auth_status,
+                                                locale,
+                                                palette,
+                                            );
+                                            crate::ui::controls::status_label(
+                                                lbl, col, col, palette,
+                                            )
+                                        })
                                         .when(model_cnt > 0, |r| {
                                             r.child(
                                                 div()

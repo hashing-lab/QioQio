@@ -3,8 +3,9 @@
 //! - Collapsible Advanced Settings (Allowed Workspace Folders + Optional Custom Server Address)
 
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::input::{Input, InputState};
-use gpui_kit::component::{Icon, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -62,6 +63,7 @@ pub(super) fn render_devices_card(
                         ),
                 )
                 .when(count > 0, |row| {
+                    let pal_confirm = *palette;
                     row.child(
                         action_button(
                             "set-remote-hub-kill-all",
@@ -70,8 +72,68 @@ pub(super) fn render_devices_card(
                             ControlSize::Compact,
                             palette,
                         )
-                        .on_click(move |_, _, cx| {
-                            st_kill.update(cx, AppState::revoke_all_mobile_devices);
+                        .on_click(move |_, window, cx| {
+                            if window.has_active_dialog(cx) {
+                                return;
+                            }
+                            let st_confirm = st_kill.clone();
+                            window.open_alert_dialog(cx, move |dialog, _, _| {
+                                let st_ok = st_confirm.clone();
+                                let title = match locale {
+                                    Locale::ZhCn => format!("移除全部 {count} 台已连接设备？"),
+                                    Locale::EnUs => {
+                                        format!("Remove all {count} connected device(s)?")
+                                    }
+                                };
+                                let detail = tr(
+                                    locale,
+                                    "All paired phones and browsers will be disconnected immediately and must pair again with a new QR code.",
+                                    "所有已配对的手机与浏览器将立即断开连接，后续需重新扫码配对。",
+                                );
+                                dialog
+                                    .title(title)
+                                    .entrance(DialogEntrance::None)
+                                    .centered()
+                                    .on_ok(|_, _, _| false)
+                                    .child(
+                                        div()
+                                            .text_size(pal_confirm.fonts.xs)
+                                            .text_color(pal_confirm.text_secondary)
+                                            .child(detail),
+                                    )
+                                    .footer(
+                                        h_flex()
+                                            .w_full()
+                                            .justify_end()
+                                            .gap_2()
+                                            .child(
+                                                action_button(
+                                                    "remote-hub-kill-all-cancel",
+                                                    tr(locale, "Cancel", "取消"),
+                                                    ControlTone::Ghost,
+                                                    ControlSize::Default,
+                                                    &pal_confirm,
+                                                )
+                                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                                            )
+                                            .child(
+                                                action_button(
+                                                    "remote-hub-kill-all-confirm",
+                                                    tr(locale, "Remove All", "全部移除"),
+                                                    ControlTone::Danger,
+                                                    ControlSize::Default,
+                                                    &pal_confirm,
+                                                )
+                                                .on_click(move |_, window, cx| {
+                                                    st_ok.update(
+                                                        cx,
+                                                        AppState::revoke_all_mobile_devices,
+                                                    );
+                                                    window.close_dialog(cx);
+                                                }),
+                                            ),
+                                    )
+                            });
                         }),
                     )
                 }),
@@ -150,6 +212,7 @@ pub(super) fn render_advanced_card(
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let expanded = store.remote_hub_advanced_open;
+    let is_live = store.desktop_remote_hub.is_some();
     let allowed_roots = store.config.remote_hub.allowed_browse_roots.clone();
     let has_custom_server = store
         .config
@@ -354,6 +417,7 @@ pub(super) fn render_advanced_card(
                                 h_flex()
                                     .w_full()
                                     .min_w_0()
+                                    .flex_wrap()
                                     .items_center()
                                     .gap_2()
                                     .child(
@@ -369,7 +433,11 @@ pub(super) fn render_advanced_card(
                                     .child(
                                         action_button(
                                             "set-remote-relay-connect",
-                                            tr(locale, "Save", "保存并重连"),
+                                            if is_live {
+                                                tr(locale, "Save & reconnect", "保存并重连")
+                                            } else {
+                                                tr(locale, "Save", "保存")
+                                            },
                                             ControlTone::Secondary,
                                             ControlSize::Compact,
                                             palette,

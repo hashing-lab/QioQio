@@ -24,6 +24,7 @@ use crate::theme::DesktopPalette;
 use crate::ui::composer::attachments::{
     format_file_size, resolve_attachment_path, sniff_image_dimensions,
 };
+use crate::ui::controls::inline_label;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ExtractedToolImage {
@@ -209,7 +210,10 @@ pub(crate) fn render_inline_image_card(
     let Some(path) = resolved else {
         return h_flex()
             .id(ElementId::Name(element_id.into()))
+            .w_full()
+            .min_w_0()
             .max_w(px(max_w))
+            .max_w_full()
             .items_center()
             .gap_2()
             .px_3()
@@ -284,7 +288,9 @@ pub(crate) fn render_inline_image_card(
 
     v_flex()
         .id(ElementId::Name(element_id.into()))
-        .max_w(px(max_w.max(disp_w + 2.0)))
+        .w(px((disp_w + 2.0).min(max_w + 2.0)))
+        .max_w_full()
+        .min_w_0()
         .overflow_hidden()
         .rounded_xl()
         .bg(palette.bg_surface)
@@ -303,6 +309,7 @@ pub(crate) fn render_inline_image_card(
         .child(
             div()
                 .w(px(disp_w))
+                .max_w_full()
                 .h(px(disp_h))
                 .bg(palette.bg_canvas)
                 .flex()
@@ -312,6 +319,7 @@ pub(crate) fn render_inline_image_card(
                 .child(
                     img(path)
                         .w(px(disp_w))
+                        .max_w_full()
                         .h(px(disp_h))
                         .object_fit(ObjectFit::Contain)
                         .with_fallback(move || {
@@ -350,16 +358,15 @@ pub(crate) fn render_inline_image_card(
                         .child(
                             Icon::new(LucideIcon::FileImage)
                                 .size(palette.icon(12.0))
-                                .text_color(palette.text_muted),
+                                .text_color(palette.text_muted)
+                                .flex_shrink_0(),
                         )
                         .child(
-                            div()
+                            inline_label(display_caption, palette.fonts.xs, palette)
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(palette.fonts.xs)
                                 .text_color(palette.text_secondary)
-                                .truncate()
-                                .child(display_caption),
+                                .truncate(),
                         ),
                 )
                 .child(

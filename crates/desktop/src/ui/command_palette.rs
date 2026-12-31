@@ -10,7 +10,7 @@ use gpui_kit::{
     PathPromptOptions, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
-use crate::domain::{PresetId, RightDockTab, SessionStatus, Thread, TimelineItem};
+use crate::domain::{PresetId, RightDockTab, SessionStatus, Thread, TimelineItem, ToastLevel};
 use crate::i18n::{LanguagePreference, Locale, UiText, t, tr};
 use crate::infra::config::DesktopConfig;
 use crate::state::{AppState, DesktopStore, PrimaryMode, SettingsTab};
@@ -54,6 +54,7 @@ enum QuickSearchAction {
     OpenNewProjectModal,
     OpenFeedbackModal,
     CloneGitRepo(String),
+    PromptGitCloneUrl,
     OpenModels,
     OpenSkills,
     OpenMcp,
@@ -164,8 +165,9 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
 
     let mut entries: Vec<QuickSearchEntry> = Vec::new();
 
-    // 1. Quick Actions — concise default (2 primary items matching ChatGPT/Codex), expanded dynamically on search
-    if !query.is_empty() && looks_like_git_target(raw_query) {
+    // 1. Quick Actions — keep `act-new-thread` (index 0) and `src-local` (index 1) first, expanded dynamically on search
+    let has_live_git_target = !query.is_empty() && looks_like_git_target(raw_query);
+    if has_live_git_target {
         entries.push(QuickSearchEntry {
             id: "src-git-url".to_owned(),
             section: QuickSearchSection::Actions,
@@ -197,19 +199,6 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
         ),
         (
             QuickSearchEntry {
-                id: "act-new-standalone-thread".to_owned(),
-                section: QuickSearchSection::Actions,
-                leading: RowLeading::Icon(LucideIcon::MessageSquare),
-                title: tr(locale, "New general chat", "新建普通会话").into(),
-                trailing: Some(tr(locale, "Clean dir", "独立目录").into()),
-                trailing_is_shortcut: false,
-                action: QuickSearchAction::NewStandaloneThread,
-            },
-            "general standalone scratch no project chat 普通会话 独立目录 无项目",
-            true,
-        ),
-        (
-            QuickSearchEntry {
                 id: "src-local".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::FolderOpen),
@@ -219,6 +208,19 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 action: QuickSearchAction::OpenFolder,
             },
             "open folder project add local directory 打开文件夹 添加项目 本地目录",
+            true,
+        ),
+        (
+            QuickSearchEntry {
+                id: "act-new-standalone-thread".to_owned(),
+                section: QuickSearchSection::Actions,
+                leading: RowLeading::Icon(LucideIcon::MessageSquare),
+                title: tr(locale, "New general chat", "新建普通对话").into(),
+                trailing: Some(tr(locale, "Clean dir", "独立目录").into()),
+                trailing_is_shortcut: false,
+                action: QuickSearchAction::NewStandaloneThread,
+            },
+            "general standalone scratch no project chat 普通对话 普通会话 独立目录 无项目",
             true,
         ),
         (
@@ -234,29 +236,25 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
             "new create project workspace 新建项目 创建项目",
             false,
         ),
-        (
+    ];
+    if !has_live_git_target {
+        action_candidates.push((
             QuickSearchEntry {
                 id: "src-git-url".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::Link),
-                title: tr(locale, "Clone Git URL / GitHub repo", "克隆 Git 仓库").into(),
-                trailing: None,
+                title: tr(locale, "Clone Git repo", "克隆 Git 仓库").into(),
+                trailing: Some(
+                    tr(locale, "Paste URL or owner/repo", "粘贴 URL 或 owner/repo").into(),
+                ),
                 trailing_is_shortcut: false,
-                action: {
-                    let trimmed = raw_query.trim();
-                    let looks_like_repo = trimmed.contains("://")
-                        || trimmed.starts_with("git@")
-                        || (trimmed.contains('/') && !trimmed.contains(char::is_whitespace));
-                    if looks_like_repo {
-                        QuickSearchAction::CloneGitRepo(trimmed.to_owned())
-                    } else {
-                        QuickSearchAction::OpenNewProjectModal
-                    }
-                },
+                action: QuickSearchAction::PromptGitCloneUrl,
             },
             "clone git url github repo 克隆仓库",
             false,
-        ),
+        ));
+    }
+    action_candidates.extend([
         (
             QuickSearchEntry {
                 id: "act-models".to_owned(),
@@ -353,7 +351,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 id: "act-diff".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::Diff),
-                title: tr(locale, "Toggle diff panel", "切换代码差异面板").into(),
+                title: tr(locale, "Toggle diff panel", "切换变更面板").into(),
                 trailing: Some(format!("{mod_key}D").into()),
                 trailing_is_shortcut: true,
                 action: QuickSearchAction::ToggleDiff,
@@ -392,7 +390,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
                 id: "act-schedules".to_owned(),
                 section: QuickSearchSection::Actions,
                 leading: RowLeading::Icon(LucideIcon::CalendarClock),
-                title: tr(locale, "Manage schedules", "管理定时计划 (Schedule)").into(),
+                title: tr(locale, "Manage schedules", "管理定时任务").into(),
                 trailing: None,
                 trailing_is_shortcut: false,
                 action: QuickSearchAction::ManageSchedules,
@@ -543,7 +541,7 @@ fn build_quick_search_entries(store: &DesktopStore) -> Vec<QuickSearchEntry> {
             "welcome onboarding setup 欢迎 引导",
             false,
         ),
-    ];
+    ]);
 
     if DesktopConfig::dev_mock_enabled() || store.is_dev_mode() {
         action_candidates.push((
@@ -736,6 +734,25 @@ fn execute_quick_search_action(
             app_state.update(cx, |s, cx| {
                 s.store.close_quick_search();
                 s.clone_git_repo_live(raw, cx);
+                cx.notify();
+            });
+        }
+        QuickSearchAction::PromptGitCloneUrl => {
+            app_state.update(cx, |s, cx| {
+                let locale = s.store.active_locale();
+                s.store.close_quick_search();
+                s.store.push_toast(
+                    ToastLevel::Info,
+                    tr(locale, "Paste a Git URL to clone", "请粘贴 Git URL 后克隆"),
+                    Some(
+                        tr(
+                            locale,
+                            "Paste https://..., git@..., or owner/repo directly into Quick Search to clone it.",
+                            "在快捷搜索中直接粘贴 https://...、git@... 或 owner/repo 即可克隆仓库。",
+                        )
+                        .to_owned(),
+                    ),
+                );
                 cx.notify();
             });
         }

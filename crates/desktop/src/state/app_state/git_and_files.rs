@@ -26,6 +26,26 @@ impl AppState {
         }
     }
 
+    /// Opens the Edit Room Member modal and automatically probes official local ACP models when
+    /// the member uses an external ACP runtime (so model suggestions populate without manual refresh).
+    pub fn open_edit_room_member_modal_and_probe(
+        &mut self,
+        thread_id: &str,
+        member_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.store.open_edit_room_member_modal(thread_id, member_id);
+        if let Some(backend) = self
+            .store
+            .room_member_modal
+            .as_ref()
+            .map(|m| m.backend)
+            .filter(|b| *b != AgentBackend::Native)
+        {
+            self.probe_acp_models_for_backend(backend, false, cx);
+        }
+    }
+
     /// Probes live ACP `session/new` `configOptions` (including available models & default)
     /// for `backend` in the background so the model picker reflects ONLY real models offered by
     /// the installed ACP adapter (never static fallbacks).
@@ -87,24 +107,6 @@ impl AppState {
             });
         })
         .detach();
-    }
-
-    /// Confirms and executes the pending Undo operation, restoring the prompt + attachments to the
-    /// composer and optionally restoring tracked Git files back to the pre-turn checkpoint.
-    pub fn confirm_pending_undo(&mut self, cx: &mut Context<Self>) -> Option<RevertedPrompt> {
-        let pending = self.store.pending_undo_confirm.take()?;
-        if self.store.active_thread_id.as_deref() != Some(pending.thread_id.as_str()) {
-            self.store.select_thread(&pending.thread_id);
-        }
-        let reverted = self.store.revert_thread_to_user_message(&pending.msg_id);
-        if pending.revert_files
-            && let (Some(turn_idx), Some(git_ref)) =
-                (pending.checkpoint_turn, pending.checkpoint_git_ref)
-        {
-            self.restore_checkpoint_live(turn_idx, git_ref, cx);
-        }
-        cx.notify();
-        reverted
     }
 
     pub fn confirm_agent_switch_handoff(&mut self, cx: &mut Context<Self>) {
@@ -247,24 +249,42 @@ impl AppState {
             .store
             .active_project()
             .and_then(|p| resolve_existing_dir(&p.root_path));
+        let default_branch_hint = self
+            .store
+            .active_project()
+            .map(|p| p.default_branch.clone())
+            .unwrap_or_default();
+        let diff_scope = self.store.diff_scope.clone();
         let session_dir = self.store.thread_session_dir(&tid);
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
-            let snap = inspect_workspace_git(&dir);
+            let snap = match &diff_scope {
+                DiffScope::BranchVsMain => {
+                    inspect_branch_vs_main_git(&dir, &default_branch_hint)
+                }
+                DiffScope::TaskWorktree { path, .. } => resolve_existing_dir(path)
+                    .map(|wt_dir| inspect_workspace_git(&wt_dir))
+                    .unwrap_or_else(|| inspect_workspace_git(&dir)),
+                DiffScope::Uncommitted | DiffScope::Checkpoint(_) => inspect_workspace_git(&dir),
+            };
             let files = list_workspace_files(&dir, 500);
             let session_touched =
                 super::session_files::load_session_touched_files(&session_dir, Some(&dir));
             let branches = git_list_branches(&dir);
             let wt_probe_dir = repo_root_hint.as_deref().unwrap_or(&dir);
             let worktrees = git_list_worktrees(wt_probe_dir);
-            let _ = tx.send((snap, files, session_touched, branches, worktrees, dir));
+            let _ = tx.send((snap, files, session_touched, branches, worktrees, dir, diff_scope));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok((snap, files, session_touched, branches, worktrees, dir)) = rx.await {
+            if let Ok((snap, files, session_touched, branches, worktrees, dir, scope_used)) =
+                rx.await
+            {
                 let _ = weak.update(cx, |this, cx| {
-                    this.store.apply_git_snapshot(&tid, snap);
+                    if this.store.diff_scope == scope_used {
+                        this.store.apply_git_snapshot(&tid, snap);
+                    }
                     if let Some(main_branch) = worktrees
                         .iter()
                         .find(|wt| wt.is_main)
@@ -393,6 +413,81 @@ impl AppState {
 
 }
 
+fn git_ref_exists(dir: &std::path::Path, rev: &str) -> bool {
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn detect_default_base_branch(dir: &std::path::Path, hint: &str) -> Option<String> {
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        .output()
+        && out.status.success()
+    {
+        let remote_ref = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if let Some(local) = remote_ref.strip_prefix("origin/")
+            && !local.is_empty()
+            && git_ref_exists(dir, local)
+        {
+            return Some(local.to_owned());
+        }
+        if !remote_ref.is_empty() && git_ref_exists(dir, &remote_ref) {
+            return Some(remote_ref);
+        }
+    }
+    for candidate in ["main", "master", "origin/main", "origin/master"] {
+        if git_ref_exists(dir, candidate) {
+            return Some(candidate.to_owned());
+        }
+    }
+    let trimmed = hint.trim();
+    if !trimmed.is_empty() && git_ref_exists(dir, trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    None
+}
+
+fn inspect_branch_vs_main_git(dir: &std::path::Path, default_branch_hint: &str) -> WorkspaceGitSnapshot {
+    let Some(branch) = detect_git_branch(dir) else {
+        return WorkspaceGitSnapshot::default();
+    };
+    let Some(base_branch) = detect_default_base_branch(dir, default_branch_hint) else {
+        return WorkspaceGitSnapshot {
+            is_git_repo: true,
+            branch,
+            files: Vec::new(),
+            total_added: 0,
+            total_removed: 0,
+        };
+    };
+    let range = format!("{base_branch}...HEAD");
+    let diff_out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", &range, "-U3", "--no-color"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    let files = diff_out
+        .map(|o| crate::infra::git::parse_unified_diff(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    let total_added = files.iter().map(|f| f.added).sum();
+    let total_removed = files.iter().map(|f| f.removed).sum();
+    WorkspaceGitSnapshot {
+        is_git_repo: true,
+        branch,
+        files,
+        total_added,
+        total_removed,
+    }
+}
+
 mod turn_dispatch;
 
 mod compare;
@@ -402,3 +497,5 @@ mod worktrees;
 mod git_commands;
 
 mod terminal;
+
+mod undo;

@@ -25,7 +25,7 @@ use crate::state::{AppState, BlackboardSnapshot, BlackboardUiState};
 use crate::theme::DesktopPalette;
 use crate::ui::controls::{ControlSize, ControlTone, action_button};
 
-use super::{render_soft_pill, render_subtab_empty_card};
+use super::{render_soft_pill, render_subtab_empty_card, render_truncation_footer};
 
 pub(super) fn render_frontier_view(
     app_state: &Entity<AppState>,
@@ -423,7 +423,7 @@ fn render_matrix_cell_tile(
                 palette.success,
                 palette.success.opacity(0.35),
                 Some(LucideIcon::Check),
-                tr(locale, "OK", "验证").to_owned(),
+                tr(locale, "Verified", "已验证").to_owned(),
             ),
             FrontierCellState::HardClosed { .. } => (
                 palette.bg_surface_elevated,
@@ -536,13 +536,13 @@ fn render_cell_inspector(
             Some(evidence_event_id.clone()),
         ),
         FrontierCellState::HardClosed { evidence_event_id } => (
-            tr(locale, "HardClosed (ruled out)", "硬关闭（已排除）").to_owned(),
+            tr(locale, "Hard closed (ruled out)", "硬关闭（已排除）").to_owned(),
             Some(evidence_event_id.clone()),
         ),
         FrontierCellState::InProgress { claimed_by, .. } => (
             match claimed_by.as_deref() {
-                Some(owner) => format!("InProgress · {owner}"),
-                None => "InProgress".to_owned(),
+                Some(owner) => format!("{} · {owner}", tr(locale, "In progress", "进行中")),
+                None => tr(locale, "In progress", "进行中").to_owned(),
             },
             None,
         ),
@@ -555,9 +555,10 @@ fn render_cell_inspector(
             let scope_list: Vec<&str> = scopes.iter().map(String::as_str).collect();
             (
                 format!(
-                    "ScopedTried ({attempts}×) · [{}]",
+                    "{} ({attempts}×) · [{}]",
+                    tr(locale, "Scoped tried", "限定尝试"),
                     if scope_list.is_empty() {
-                        "default".to_owned()
+                        tr(locale, "default", "默认").to_owned()
                     } else {
                         scope_list.join(", ")
                     }
@@ -569,17 +570,26 @@ fn render_cell_inspector(
             reason,
             prior_scopes,
         } => (
-            format!(
-                "ReopenCandidate · {reason} (prior: {})",
-                prior_scopes.len()
-            ),
+            match locale {
+                Locale::EnUs => format!(
+                    "Reopen candidate · {reason} (prior: {})",
+                    prior_scopes.len()
+                ),
+                Locale::ZhCn => format!(
+                    "待重开 · {reason}（先前范围：{}）",
+                    prior_scopes.len()
+                ),
+            },
             None,
         ),
         FrontierCellState::EnvError {
             retries,
             last_event_id,
         } => (
-            format!("EnvError (retries={retries})"),
+            match locale {
+                Locale::EnUs => format!("Environment error (retries={retries})"),
+                Locale::ZhCn => format!("环境异常（重试 {retries} 次）"),
+            },
             last_event_id.clone(),
         ),
         FrontierCellState::Uncovered => (tr(locale, "Uncovered", "未覆盖").to_owned(), None),
@@ -632,7 +642,7 @@ fn render_cell_inspector(
                         .gap_1()
                         .when(cell.circuit_broken, |r| {
                             r.child(render_soft_pill(
-                                tr(locale, "3-Strike Locked", "已熔断"),
+                                tr(locale, "3-strike locked", "已熔断"),
                                 palette.danger_soft,
                                 palette.danger,
                                 palette.danger.opacity(0.32),
@@ -683,11 +693,9 @@ fn render_cell_inspector(
             |card, detail| {
                 card.child(
                     div()
-                        .px_2()
-                        .py_1p5()
-                        .rounded_md()
-                        .bg(palette.bg_surface)
-                        .border_1()
+                        .pl_2()
+                        .py_0p5()
+                        .border_l_2()
                         .border_color(palette.border_subtle)
                         .text_size(palette.fonts.micro)
                         .text_color(palette.text_muted)
@@ -701,7 +709,7 @@ fn render_cell_inspector(
                 h_flex().justify_end().child(
                     action_button(
                         "bb-cell-jump-evidence",
-                        format!("{} {short_ev}", tr(locale, "Inspect Event", "跳转证据事件")),
+                        format!("{} {short_ev}", tr(locale, "Inspect event", "跳转证据事件")),
                         ControlTone::Secondary,
                         ControlSize::Compact,
                         palette,
@@ -749,24 +757,22 @@ fn render_governance_strip(
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(match locale {
-                            Locale::EnUs => format!("Asset Leases ({})", assets.len()),
+                            Locale::EnUs => format!("Asset leases ({})", assets.len()),
                             Locale::ZhCn => format!("资产租约 ({})", assets.len()),
                         }),
                 ),
         )
-        .children(assets.iter().take(8).map(|asset| {
+        .children(assets.iter().take(8).enumerate().map(|(idx, asset)| {
             let active = asset.status == AssetStatus::Active;
             h_flex()
                 .w_full()
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .px_2()
                 .py_1p5()
-                .rounded_md()
-                .bg(palette.bg_sidebar)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .when(idx > 0, |row| {
+                    row.border_t_1().border_color(palette.border_subtle)
+                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -826,12 +832,15 @@ fn render_governance_strip(
                     },
                     palette,
                 ))
-        }));
+        }))
+        .when(assets.len() > 8, |col| {
+            col.child(render_truncation_footer(8, assets.len(), locale, palette))
+        });
 
     let damping_card = v_flex()
         .w_full()
         .p_2p5()
-        .gap_2()
+        .gap_1p5()
         .rounded_lg()
         .bg(palette.bg_surface)
         .border_1()
@@ -851,23 +860,21 @@ fn render_governance_strip(
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(palette.text_primary)
                         .child(match locale {
-                            Locale::EnUs => format!("Isomorphic Damping ({})", damping.len()),
+                            Locale::EnUs => format!("Isomorphic damping ({})", damping.len()),
                             Locale::ZhCn => format!("同构子树阻尼 ({})", damping.len()),
                         }),
                 ),
         )
-        .children(damping.iter().take(8).map(|rec| {
+        .children(damping.iter().take(8).enumerate().map(|(idx, rec)| {
             h_flex()
                 .w_full()
                 .justify_between()
                 .items_center()
                 .gap_2()
-                .px_2()
                 .py_1p5()
-                .rounded_md()
-                .bg(palette.bg_sidebar)
-                .border_1()
-                .border_color(palette.border_subtle)
+                .when(idx > 0, |row| {
+                    row.border_t_1().border_color(palette.border_subtle)
+                })
                 .child(
                     div()
                         .flex_1()
@@ -887,7 +894,14 @@ fn render_governance_strip(
                                 .font_family(palette.mono_font_family)
                                 .text_size(palette.fonts.micro)
                                 .text_color(palette.text_muted)
-                                .child(format!("{} hits", rec.consecutive_identical_count)),
+                                .child(match locale {
+                                    Locale::EnUs => {
+                                        format!("{} hits", rec.consecutive_identical_count)
+                                    }
+                                    Locale::ZhCn => {
+                                        format!("{} 次命中", rec.consecutive_identical_count)
+                                    }
+                                }),
                         )
                         .child(render_soft_pill(
                             format!("{:.1}x", rec.weight_multiplier),
@@ -909,7 +923,10 @@ fn render_governance_strip(
                             palette,
                         )),
                 )
-        }));
+        }))
+        .when(damping.len() > 8, |col| {
+            col.child(render_truncation_footer(8, damping.len(), locale, palette))
+        });
 
     if expanded_wide && !assets.is_empty() && !damping.is_empty() {
         h_flex()

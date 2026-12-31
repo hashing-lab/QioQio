@@ -323,13 +323,20 @@ pub(super) fn with_shell_actions(
         .on_action(cx.listener(|this, _: &FindInView, window, cx| {
             trigger_find_in_view(this, window, cx);
         }))
-        .on_action(cx.listener(|this, _: &NewThread, _, cx| {
+        .on_action(cx.listener(|this, _: &NewThread, window, cx| {
             this.app_state.update(cx, |s, cx| {
                 s.store.primary_mode = PrimaryMode::Workspace;
                 let project = s.store.sidebar_project_filter.clone();
                 s.store.create_thread(project, None);
+                s.probe_acp_models_for_backend(
+                    s.store.active_agent_backend,
+                    false,
+                    cx,
+                );
                 cx.notify();
             });
+            this.composer_input
+                .update(cx, |input, cx| input.focus(window, cx));
         }))
         .on_action(cx.listener(|this, _: &CycleWorkModeAction, _, cx| {
             if this.app_state.read(cx).store.command_palette_open {
@@ -468,6 +475,23 @@ pub(super) fn with_shell_actions(
                     });
                     return;
                 }
+                let fact_cloud_drawer_open = {
+                    let store = &this.app_state.read(cx).store;
+                    let showing_fact_cloud = store.primary_mode == PrimaryMode::FactCloud
+                        || (store.primary_mode == PrimaryMode::Workspace
+                            && store.right_dock_open
+                            && store.right_dock_tab == RightDockTab::FactCloud);
+                    showing_fact_cloud
+                        && (store.fact_cloud.selected_fact_id.is_some()
+                            || store.fact_cloud.selected_detail.is_some())
+                };
+                if fact_cloud_drawer_open {
+                    this.app_state.update(cx, |s, cx| {
+                        s.store.select_fact_cloud_fact(None);
+                        cx.notify();
+                    });
+                    return;
+                }
                 // Return from the foreground preview before changing sidebar selection.
                 if dock_review_expanded {
                     this.app_state.update(cx, |s, cx| {
@@ -522,15 +546,7 @@ pub(super) fn with_shell_actions(
                 }
                 if this.app_state.read(cx).store.primary_mode == PrimaryMode::Assets {
                     let handled = this.app_state.update(cx, |s, cx| {
-                        if s.store.assets.import_wizard.is_some() {
-                            s.store.close_structured_import_wizard();
-                            cx.notify();
-                            true
-                        } else if s.store.assets.editor_modal.is_some() {
-                            s.store.close_asset_editor_modal();
-                            cx.notify();
-                            true
-                        } else if s.store.assets.creating_asset_open {
+                        if s.store.assets.creating_asset_open {
                             s.store.assets.creating_asset_open = false;
                             cx.notify();
                             true
@@ -604,8 +620,12 @@ pub(super) fn with_shell_actions(
                 s.store.credential_scan_modal_open = false;
                 s.store.delete_confirm_modal = None;
                 s.store.assets.pending_large_import = None;
-                s.store.assets.editor_modal = None;
-                s.store.assets.import_wizard = None;
+                if s.store.assets.editor_modal.is_some() {
+                    s.store.close_asset_editor_modal();
+                }
+                if s.store.assets.import_wizard.is_some() {
+                    s.store.close_structured_import_wizard();
+                }
                 s.store.attachment_preview = None;
                 s.store.modules_popup_target = None;
                 s.store.modules_active_popover = None;

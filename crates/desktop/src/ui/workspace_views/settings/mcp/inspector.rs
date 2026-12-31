@@ -15,6 +15,7 @@ use crate::state::{ACP_TARGET_AGENT_OPTIONS, McpProbeState};
 pub(super) fn render_mcp_inspector(
     app_state: &Entity<AppState>,
     selected: Option<&SelectedMcpTarget>,
+    inspector_w: gpui_kit::Pixels,
     palette: &DesktopPalette,
     window: &mut Window,
     cx: &mut App,
@@ -29,7 +30,7 @@ pub(super) fn render_mcp_inspector(
 
     let Some(target) = selected else {
         return v_flex()
-            .w(px(384.0))
+            .w(inspector_w)
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -100,7 +101,7 @@ pub(super) fn render_mcp_inspector(
             );
 
             v_flex()
-                .w(px(384.0))
+                .w(inspector_w)
                 .flex_shrink_0()
                 .h_full()
                 .min_h_0()
@@ -263,7 +264,14 @@ pub(super) fn render_mcp_inspector(
                                     .text_size(palette.fonts.xs)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child(format!("Tools ({})", gw.declared_tools.len())),
+                                    .child(match locale {
+                                        Locale::ZhCn => {
+                                            format!("工具 ({})", gw.declared_tools.len())
+                                        }
+                                        Locale::EnUs => {
+                                            format!("Tools ({})", gw.declared_tools.len())
+                                        }
+                                    }),
                             )
                             .children(gw.declared_tools.iter().map(|t| {
                                 v_flex()
@@ -356,7 +364,7 @@ pub(super) fn render_mcp_inspector(
             let rec_copy_p = item.config.clone();
 
             v_flex()
-                .w(px(384.0))
+                .w(inspector_w)
                 .flex_shrink_0()
                 .h_full()
                 .min_h_0()
@@ -544,15 +552,26 @@ pub(super) fn render_mcp_inspector(
                                     .text_size(palette.fonts.xs)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.success)
-                                    .child(format!(
-                                        "{} {} · {}ms ({} tools, {} resources, {} prompts)",
-                                        probe.server_name,
-                                        probe.server_version,
-                                        probe.latency_ms,
-                                        probe.tools.len(),
-                                        probe.resources.len(),
-                                        probe.prompts.len()
-                                    )),
+                                    .child(match locale {
+                                        Locale::ZhCn => format!(
+                                            "{} {} · {}ms（{} 个工具 · {} 项资源 · {} 个提示）",
+                                            probe.server_name,
+                                            probe.server_version,
+                                            probe.latency_ms,
+                                            probe.tools.len(),
+                                            probe.resources.len(),
+                                            probe.prompts.len()
+                                        ),
+                                        Locale::EnUs => format!(
+                                            "{} {} · {}ms ({} tools, {} resources, {} prompts)",
+                                            probe.server_name,
+                                            probe.server_version,
+                                            probe.latency_ms,
+                                            probe.tools.len(),
+                                            probe.resources.len(),
+                                            probe.prompts.len()
+                                        ),
+                                    }),
                             )
                             .children(probe.tools.iter().take(24).map(|t| {
                                 v_flex()
@@ -824,15 +843,19 @@ pub(super) fn render_mcp_inspector(
                                 )
                             })
                             .when(is_confirming_del, |c| {
+                                let del_srv_name = item.config.name.clone();
                                 c.child(
                                     div()
                                         .text_size(palette.fonts.xs)
                                         .text_color(palette.danger)
-                                        .child(tr(
-                                            locale,
-                                            "Remove this MCP server and its stored local secrets?",
-                                            "确定删除此 MCP 服务器及其本机私有凭据？",
-                                        )),
+                                        .child(match locale {
+                                            Locale::ZhCn => format!(
+                                                "确定删除 MCP 服务器「{del_srv_name}」及其本机私有凭据？"
+                                            ),
+                                            Locale::EnUs => format!(
+                                                "Remove MCP server “{del_srv_name}” and its stored local secrets?"
+                                            ),
+                                        }),
                                 )
                                 .child(
                                     h_flex()

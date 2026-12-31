@@ -42,6 +42,15 @@ pub fn render_new_project_modal(
         ))
     });
     let was_open = window.use_keyed_state("new-proj-was-open", cx, |_, _| false);
+    let was_open_obs = was_open.clone();
+    let _close_obs = window.use_keyed_state("new-proj-close-observer", cx, move |_, cx| {
+        cx.observe(app_state, move |_obs: &mut (), state, cx| {
+            if !state.read(cx).store.new_project_modal.open && *was_open_obs.read(cx) {
+                was_open_obs.update(cx, |v, _| *v = false);
+            }
+        })
+        .detach();
+    });
     if !*was_open.read(cx) {
         name_input.update(cx, |i, cx| {
             i.set_value("", window, cx);
@@ -66,15 +75,21 @@ pub fn render_new_project_modal(
     let was_open_close = was_open.clone();
     let was_open_cancel = was_open.clone();
     let was_open_submit = was_open.clone();
+    let was_open_remote = was_open.clone();
     let name_for_pick = name_input.clone();
     let name_for_submit = name_input.clone();
     let source_folder_submit = modal.source_folder.clone();
     let remote_host_submit = modal.remote_host.clone();
 
+    let vp = window.viewport_size();
+    let card_w = (vp.width - px(32.0)).min(px(500.0)).max(px(300.0));
+    let card_max_h = (vp.height - px(32.0)).max(px(280.0));
+
     let card = style_dialog_panel(
         v_flex()
             .id("new-proj-modal-card")
-            .w(px(500.0))
+            .w(card_w)
+            .max_h(card_max_h)
             .p_5()
             .gap_4()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -93,7 +108,7 @@ pub fn render_new_project_modal(
                     .text_size(palette.fonts.lg)
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(tr(locale, "Create Project", "创建项目")),
+                    .child(tr(locale, "Create project", "创建项目")),
             )
             .child(
                 icon_button(
@@ -123,7 +138,7 @@ pub fn render_new_project_modal(
                     .text_size(palette.fonts.xs)
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(tr(locale, "Project Name", "项目名称")),
+                    .child(tr(locale, "Project name", "项目名称")),
             )
             .child(
                 h_flex()
@@ -174,13 +189,13 @@ pub fn render_new_project_modal(
                     .text_size(palette.fonts.xs)
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(tr(locale, "Source Folder", "源文件夹")),
+                    .child(tr(locale, "Source folder", "源文件夹")),
             )
             .child(
                 v_flex()
                     .w_full()
                     .min_w_0()
-                    .p_4()
+                    .p_3p5()
                     .gap_3()
                     .items_center()
                     .rounded_xl()
@@ -198,12 +213,9 @@ pub fn render_new_project_modal(
                             h_flex()
                                 .w_full()
                                 .min_w_0()
-                                .px_3()
-                                .py_2()
                                 .gap_2p5()
                                 .items_center()
                                 .justify_between()
-                                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                                 .child(
                                     h_flex()
                                         .flex_1()
@@ -325,6 +337,7 @@ pub fn render_new_project_modal(
                                 .icon(Icon::new(LucideIcon::FolderPlus))
                                 .on_click(move |_, window, cx| {
                                     if is_remote {
+                                        was_open_remote.update(cx, |v, _| *v = false);
                                         st_pick.update(cx, |s, cx| {
                                             s.store.new_project_modal.open = false;
                                             s.open_remote_ssh_modal(cx);
@@ -393,7 +406,7 @@ pub fn render_new_project_modal(
             .child(tr(
                 locale,
                 "Attach a local or SSH folder (Git repository optional) to group threads and files.",
-                "可绑定本地或远程 SSH 目录（不强制 Git 仓库），用于归类会话与工作区文件。",
+                "可绑定本地或远程 SSH 目录（不强制 Git 仓库），用于归类对话与工作区文件。",
             )),
     )
     // Validation error (if any)
@@ -440,7 +453,7 @@ pub fn render_new_project_modal(
             .child(
                 action_button(
                     "new-proj-submit",
-                    tr(locale, "Create Project", "创建项目"),
+                    tr(locale, "Create project", "创建项目"),
                     ControlTone::Primary,
                     ControlSize::Default,
                     palette,
@@ -478,6 +491,7 @@ pub fn render_new_project_modal(
         .id("new-proj-modal-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(palette.modal_scrim())
         .flex()
         .items_center()

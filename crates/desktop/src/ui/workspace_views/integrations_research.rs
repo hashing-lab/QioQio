@@ -9,15 +9,15 @@ use crate::infra::config::{
 fn provider_display_label(slug: &str, locale: Locale) -> &'static str {
     match slug {
         "auto" => tr(locale, "Auto (API first -> Browser -> Academic)", "自动（API 优先 → 浏览器 → 学术源）"),
-        "deepseek" => "DeepSeek Search & Fetch API",
+        "deepseek" => tr(locale, "DeepSeek Search & Fetch API", "DeepSeek 搜索与抓取 API"),
         "tavily" => "Tavily Search API",
         "brave" => "Brave Search API",
         "exa" => "Exa Search API",
-        "searxng" => "SearXNG (Self-hosted)",
+        "searxng" => tr(locale, "SearXNG (Self-hosted)", "SearXNG（自建）"),
         "custom_json" => tr(locale, "Custom JSON Endpoint", "自定义 JSON 搜索端点"),
         "browser_extension" => tr(locale, "Browser Extension", "浏览器扩展"),
         "public_academic" => tr(locale, "Public Academic (arXiv / OpenAlex / Wikipedia)", "公开学术源（免密钥）"),
-        _ => "Auto",
+        _ => tr(locale, "Auto", "自动"),
     }
 }
 
@@ -234,6 +234,7 @@ pub(super) fn render_web_research_settings_section(
                             "DeepSeek 搜索 Base URL（可选覆写）",
                         ),
                         &inp,
+                        app_state,
                         palette,
                     ))
                 })
@@ -241,6 +242,7 @@ pub(super) fn render_web_research_settings_section(
                     col.child(labeled_url_field(
                         tr(locale, "SearXNG URL", "SearXNG 服务地址"),
                         &inp,
+                        app_state,
                         palette,
                     ))
                 })
@@ -248,6 +250,7 @@ pub(super) fn render_web_research_settings_section(
                     col.child(labeled_url_field(
                         tr(locale, "Custom JSON Search URL", "自定义 JSON 搜索端点"),
                         &inp,
+                        app_state,
                         palette,
                     ))
                 })
@@ -259,6 +262,7 @@ pub(super) fn render_web_research_settings_section(
                             "研究拦截域名黑名单（逗号分隔）",
                         ),
                         &inp,
+                        app_state,
                         palette,
                     ))
                 })
@@ -335,7 +339,7 @@ pub(super) fn render_web_research_settings_section(
                     tr(
                         locale,
                         "Allow research sessions to fall back to collapsed background browser tabs for JS-rendered pages and SERP extraction.",
-                        "允许研究会话在动态网页或零密钥场景下使用后台折叠标签组执行检索与正文提取。",
+                        "允许研究对话在动态网页或零密钥场景下使用后台折叠标签组执行检索与正文提取。",
                     ),
                     "ext-research-browser-toggle",
                     wr.browser_research_enabled,
@@ -358,7 +362,7 @@ pub(super) fn render_web_research_settings_section(
                     tr(
                         locale,
                         "Query selected logged-in Web AI tabs as secondary discovery leads (never modifies your foreground draft).",
-                        "按需在独立后台标签中调用已勾选的网页端 AI 站点获取二级线索（不干扰前台会话）。",
+                        "按需在独立后台标签中调用已勾选的网页端 AI 站点获取二级线索（不干扰前台对话）。",
                     ),
                     "ext-research-webai-toggle",
                     wr.browser_web_ai_enabled,
@@ -431,6 +435,7 @@ pub(super) fn render_web_research_settings_section(
                             h_flex()
                                 .flex_wrap()
                                 .gap_1p5()
+                                .when(!wr.browser_web_ai_enabled, |row| row.opacity(0.48))
                                 .children(selectable_sites.into_iter().map(|site| {
                                     let enabled =
                                         wr.allowed_web_ai_sites.iter().any(|s| s == site);
@@ -530,6 +535,7 @@ pub(super) fn render_web_research_settings_section(
 fn labeled_url_field(
     label: &str,
     input: &Entity<InputState>,
+    app_state: &Entity<AppState>,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
     v_flex()
@@ -541,5 +547,9 @@ fn labeled_url_field(
                 .text_color(palette.text_secondary)
                 .child(label.to_owned()),
         )
-        .child(Input::new(input).small())
+        .child(with_input_edit_context_menu(
+            Input::new(input).small(),
+            input,
+            app_state,
+        ))
 }

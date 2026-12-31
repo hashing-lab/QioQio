@@ -414,17 +414,42 @@ impl AppState {
             let _ = self.store.db.upsert_thread(&clone);
         }
 
-        let extra_env = self.store.live_turn_env_overrides.clone();
+        let thread_snapshot = self
+            .store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .cloned();
+        let compact_profile = thread_snapshot
+            .as_ref()
+            .and_then(|t| t.scenario_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(crate::domain::normalize_desktop_scenario_id);
+        let (compact_provider, compact_model, mut extra_env) = match thread_snapshot.as_ref() {
+            Some(t) if t.agent_backend == AgentBackend::Native => {
+                let route = self.store.resolve_native_harness_route(&t.model_id);
+                (route.provider, route.model_id, route.extra_env)
+            }
+            _ => (None, None, Vec::new()),
+        };
+        extra_env.extend(self.store.live_turn_env_overrides.iter().cloned());
         self.store.compaction_in_flight = Some(tid.clone());
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
+            let routing = crate::state::HarnessCompactRouting {
+                profile: compact_profile.as_deref(),
+                provider: compact_provider.as_deref(),
+                model: compact_model.as_deref(),
+            };
             let _ = tx.send(run_harness_compact_blocking(
                 &harness_bin,
                 &session_dir,
                 &workdir,
                 target_tokens,
                 Some(request_id.as_str()),
+                routing,
                 &extra_env,
             ));
         });

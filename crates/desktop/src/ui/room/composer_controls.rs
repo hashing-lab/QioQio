@@ -13,15 +13,14 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    MemberRuntimeView, RoomConfig, RoomTaskIsolation, participant_accent_slot,
+    MemberRuntimeView, ROOM_TARGET_ALL, RoomConfig, RoomTaskIsolation, participant_accent_slot,
 };
 use crate::i18n::{Locale, tr};
-use crate::state::app_state::parse_room_mentions;
 use crate::state::{AppState, DesktopStore};
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_agent_runtime_icon;
 use crate::ui::controls::{
-    bubble_menu_row, bubble_section_heading, inline_label, style_floating_bubble,
+    bubble_divider, bubble_menu_row, bubble_section_heading, inline_label, style_floating_bubble,
     toolbar_select_trigger,
 };
 use crate::ui::motion;
@@ -29,9 +28,10 @@ use crate::ui::popover::FloatingPopover;
 
 use super::accents::room_accent_colors;
 
-/// Returns `Some(handle)` when the current Room composer draft explicitly (or via default target)
-/// routes to a single participant that is currently executing active work, signaling a non-blocking
-/// `Steer` cue on the composer send button.
+/// Returns `Some(handle)` when the explicitly selected Room composer recipient is a single
+/// participant that is currently executing active work, signaling a non-blocking `Steer` cue on
+/// the composer send button. Inline `@handle` mentions in `draft` NEVER override the selected
+/// recipient.
 #[must_use]
 pub fn resolve_room_busy_steer_target(
     store: &DesktopStore,
@@ -43,81 +43,48 @@ pub fn resolve_room_busy_steer_target(
     if trimmed.is_empty() || trimmed.starts_with('/') {
         return None;
     }
-    let parsed = parse_room_mentions(trimmed, &cfg.participants);
-    let targets: Vec<(&str, &str)> = if !parsed.member_ids.is_empty() {
-        parsed
-            .member_ids
-            .iter()
-            .zip(parsed.handles.iter())
-            .map(|(id, h)| (id.as_str(), h.as_str()))
-            .collect()
-    } else {
-        cfg.default_target()
-            .map(|p| vec![(p.id.as_str(), p.handle.as_str())])
-            .unwrap_or_default()
-    };
+    let targets = cfg.selected_targets();
     if targets.len() == 1 {
-        let (mid, handle) = targets[0];
+        let target = targets[0];
         let busy = store
-            .room_member_view(thread_id, mid)
+            .room_member_view(thread_id, &target.id)
             .is_some_and(MemberRuntimeView::is_active_work);
         if busy {
-            return Some(handle.to_owned());
+            return Some(target.handle.clone());
         }
     }
     None
 }
 
-/// Compact routing target selector (`→ @lead` / `→ @coder` / `→ @all`) in the Composer footer.
-/// Dynamically reflects any explicit `@handle` / `@all` mentions in `draft`, while clicking the
-/// pill still opens the popover to change the session's default routing target.
-pub fn build_room_target_popover(
-    app_state: &Entity<AppState>,
-    thread_id: String,
-    cfg: RoomConfig,
-    draft: &str,
+fn room_target_trigger_presentation(
+    cfg: &RoomConfig,
+    is_all: bool,
     locale: Locale,
-    palette: DesktopPalette,
-) -> FloatingPopover {
-    let parsed = parse_room_mentions(draft.trim(), &cfg.participants);
-    let (label, leading, accent, trigger_tip) = if parsed.broadcast_all {
+    palette: &DesktopPalette,
+) -> (
+    String,
+    Option<gpui_kit::AnyElement>,
+    super::accents::RoomAccentColors,
+    String,
+) {
+    if is_all {
         let count = cfg.participants.len();
-        let accent = room_accent_colors(0, &palette);
-        let tip = tr(
-            locale,
-            "This message will broadcast to @all members (click to change default target)",
-            "本次消息将同时发送给 @all 全员（点击可切换默认路由目标）",
-        )
-        .to_owned();
-        (format!("→ @all ({count})"), None, accent, tip)
-    } else if !parsed.member_ids.is_empty() {
-        let first_id = &parsed.member_ids[0];
-        let first_idx = cfg.participant_index(first_id).unwrap_or(0);
-        let first_member = cfg.participants.get(first_idx);
-        let accent = room_accent_colors(participant_accent_slot(first_idx), &palette);
-        let leading = first_member.map(|m| {
-            render_agent_runtime_icon(m.backend, palette.controls.icon_sm, &palette)
-                .into_any_element()
-        });
-        let label = if parsed.handles.len() == 1 {
-            format!("→ @{}", parsed.handles[0])
-        } else {
-            format!("→ @{} +{}", parsed.handles[0], parsed.handles.len() - 1)
-        };
-        let joined: String = parsed
-            .handles
-            .iter()
-            .map(|h| format!("@{h}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let tip = match locale {
-            Locale::EnUs => {
-                format!("Sending to {joined} (click to change default target)")
-            }
-            Locale::ZhCn => {
-                format!("本次将发送给 {joined}（点击可切换默认路由目标）")
-            }
-        };
+        let accent = room_accent_colors(0, palette);
+        let leading = Some(
+            Icon::new(LucideIcon::Users)
+                .size(palette.controls.icon_sm)
+                .text_color(accent.fg)
+                .into_any_element(),
+        );
+        let label = format!("→ @all ({count})");
+        let tip = format!(
+            "{label} · {}",
+            tr(
+                locale,
+                "Sending to all members (typing @ in text only mentions members without changing this)",
+                "发送给全体成员（输入 @ 仅在消息中提及成员，不会切换此处目标）",
+            )
+        );
         (label, leading, accent, tip)
     } else {
         let default_member = cfg.default_target().cloned();
@@ -125,25 +92,40 @@ pub fn build_room_target_popover(
             .as_ref()
             .and_then(|m| cfg.participant_index(&m.id))
             .unwrap_or(0);
-        let accent = room_accent_colors(participant_accent_slot(default_idx), &palette);
+        let accent = room_accent_colors(participant_accent_slot(default_idx), palette);
         let label = default_member
             .as_ref()
             .map(|m| format!("→ @{}", m.handle))
             .unwrap_or_else(|| "→ @all".to_owned());
         let leading = default_member.as_ref().map(|m| {
-            render_agent_runtime_icon(m.backend, palette.controls.icon_sm, &palette)
+            render_agent_runtime_icon(m.backend, palette.controls.icon_sm, palette)
                 .into_any_element()
         });
         let tip = format!(
             "{label} · {}",
             tr(
                 locale,
-                "Default recipient when no member is mentioned",
-                "未 @ 指定成员时的默认接收人",
+                "Current recipient (typing @ in text only mentions members without changing this)",
+                "当前发送目标（输入 @ 仅在消息中提及成员，不会切换此处目标）",
             )
         );
         (label, leading, accent, tip)
-    };
+    }
+}
+
+/// Compact explicit recipient selector (`→ @lead` / `→ @coder` / `→ @all`) in the Composer footer.
+/// Stays strictly decoupled from inline `@handle` mentions typed in the composer draft so users
+/// can instruct the current recipient to delegate work to another member without hijacking routing.
+pub fn build_room_target_popover(
+    app_state: &Entity<AppState>,
+    thread_id: String,
+    cfg: RoomConfig,
+    locale: Locale,
+    palette: DesktopPalette,
+) -> FloatingPopover {
+    let is_all = cfg.is_broadcast_all_target();
+    let (label, leading, accent, trigger_tip) =
+        room_target_trigger_presentation(&cfg, is_all, locale, &palette);
 
     let trigger_btn = toolbar_select_trigger(
         "cmp-room-target-btn",
@@ -166,7 +148,17 @@ pub fn build_room_target_popover(
         .trigger(trigger_btn)
         .content(move |_, _, cx| {
             let pop = cx.entity();
-            let current_default_id = cfg.default_target().map(|p| p.id.clone());
+            let current_default_id = (!is_all)
+                .then(|| cfg.default_target().map(|p| p.id.clone()))
+                .flatten();
+            let member_count = cfg.participants.len();
+            let st_all = app.clone();
+            let tid_all = thread_id.clone();
+            let pop_all = pop.clone();
+            let all_meta: gpui_kit::SharedString = match locale {
+                Locale::EnUs => format!("All ({member_count})").into(),
+                Locale::ZhCn => format!("全员 ({member_count})").into(),
+            };
             motion::animate_popover_for(
                 style_floating_bubble(
                     v_flex()
@@ -174,7 +166,7 @@ pub fn build_room_target_popover(
                         .p(px(crate::ui::controls::FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
                         .child(bubble_section_heading(
-                            tr(locale, "Default Routing Target", "默认路由成员"),
+                            tr(locale, "Send To", "发送给"),
                             &palette,
                         ))
                         .children(cfg.participants.iter().map(|member| {
@@ -209,7 +201,32 @@ pub fn build_room_target_popover(
                                     pop_close.update(cx, |p, cx| p.dismiss(window, cx));
                                 },
                             )
-                        })),
+                        }))
+                        .child(bubble_divider(&palette))
+                        .child(bubble_menu_row(
+                            "pop-room-target-all",
+                            Some(
+                                Icon::new(LucideIcon::Users)
+                                    .size(palette.controls.icon_sm)
+                                    .text_color(palette.text_secondary)
+                                    .into_any_element(),
+                            ),
+                            ROOM_TARGET_ALL,
+                            Some(all_meta),
+                            None,
+                            is_all,
+                            Some(palette.mono_font_family),
+                            &palette,
+                            move |window, cx| {
+                                st_all.update(cx, |s, cx| {
+                                    let _ = s
+                                        .store
+                                        .set_default_room_target(&tid_all, Some(ROOM_TARGET_ALL));
+                                    cx.notify();
+                                });
+                                pop_all.update(cx, |p, cx| p.dismiss(window, cx));
+                            },
+                        )),
                     &palette,
                 ),
                 "anim-pop-room-target",

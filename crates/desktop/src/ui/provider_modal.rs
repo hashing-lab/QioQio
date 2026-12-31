@@ -12,7 +12,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
@@ -204,6 +204,14 @@ pub struct BlockedAbuseChannel {
 }
 
 impl BlockedAbuseChannel {
+    #[must_use]
+    pub fn title_for(&self, locale: Locale) -> &'static str {
+        match (self.id, locale) {
+            ("antigravity-reverse-proxy", Locale::ZhCn) => "Antigravity（反向代理）",
+            _ => self.title,
+        }
+    }
+
     #[must_use]
     pub fn official_reason_for(&self, locale: Locale) -> &'static str {
         match locale {
@@ -424,11 +432,12 @@ pub fn render_provider_modal(
             .id("add-prov-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(palette.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 st_bg.update(cx, |s, cx| {
                     s.store.add_provider_open = false;
                     s.store.editing_provider_id = None;
@@ -444,7 +453,7 @@ pub fn render_provider_modal(
                     .max_h(max_height)
                     .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Modal Header
                     .child(
                         h_flex()
@@ -1139,7 +1148,7 @@ pub fn render_provider_modal(
                                                     if submitting {
                                                         t(locale, UiText::ProvidersSaving)
                                                     } else if is_editing {
-                                                        tr(locale, "Save Changes", "保存更改")
+                                                        tr(locale, "Save changes", "保存更改")
                                                     } else {
                                                         t(locale, UiText::ProvidersAddProvider)
                                                     },
@@ -1165,6 +1174,17 @@ pub fn render_provider_modal(
                                                         let effective_url = raw_url.trim().to_owned();
                                                         let clean_name = raw_name.trim().to_owned();
                                                         let id = slugify_provider_id(&clean_name, fallback_id);
+                                                        if crate::infra::env_check::is_forbidden_abuse_provider_id(&id)
+                                                            || crate::infra::env_check::is_forbidden_abuse_provider_id(&clean_name)
+                                                            || crate::infra::env_check::is_forbidden_abuse_provider_id(&effective_url)
+                                                        {
+                                                            st_submit.update(cx, |s, cx| {
+                                                                s.store.add_provider_error =
+                                                                    Some(ANTI_ABUSE_TOOLTIP.to_owned());
+                                                                cx.notify();
+                                                            });
+                                                            return;
+                                                        }
                                                         if edit_id_for_sub.is_none()
                                                             && st_submit.read(cx).store.live_providers.iter().any(|p| p.id == id)
                                                         {
@@ -1235,9 +1255,12 @@ pub fn render_provider_modal(
 pub fn render_credential_scan_modal(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
+    let vp = window.viewport_size();
+    let scan_w = (vp.width - px(32.0)).min(px(620.0)).max(px(320.0));
+    let scan_max_h = (vp.height - px(32.0)).min(px(680.0)).max(px(280.0));
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let scanning = store.scanning_local_credentials;
@@ -1273,11 +1296,12 @@ pub fn render_credential_scan_modal(
             .id("cred-scan-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(palette.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 st_bg.update(cx, |s, cx| {
                     s.store.credential_scan_modal_open = false;
                     cx.notify();
@@ -1286,11 +1310,11 @@ pub fn render_credential_scan_modal(
             .child(motion::animate_modal_card(
                 v_flex()
                     .id("cred-scan-modal")
-                    .w(px(620.0))
-                    .max_h(px(680.0))
+                    .w(scan_w)
+                    .max_h(scan_max_h)
                     .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Two-row Header so title + actions never clip at 18px / 20px font scale
                     .child(
                         v_flex()
@@ -1321,7 +1345,7 @@ pub fn render_credential_scan_modal(
                                                     format!("本机凭据 ({})", detected.len())
                                                 }
                                                 Locale::EnUs => {
-                                                    format!("Local Credentials ({})", detected.len())
+                                                    format!("Local credentials ({})", detected.len())
                                                 }
                                             }),
                                     )
@@ -1872,7 +1896,7 @@ pub fn render_delete_confirm_modal(
             ..
         } => tr(locale, "Delete with source files", "删除并移除原文件"),
         DeleteConfirmTarget::Asset { .. } | DeleteConfirmTarget::AssetsBatch { .. } => {
-            tr(locale, "Confirm Delete", "确认删除")
+            tr(locale, "Confirm delete", "确认删除")
         }
         DeleteConfirmTarget::Provider { .. } => tr(locale, "Delete", "删除"),
         DeleteConfirmTarget::ResetConfig => tr(locale, "Reset", "恢复默认"),
@@ -1885,21 +1909,22 @@ pub fn render_delete_confirm_modal(
             Locale::EnUs => format!("Delete {name}?"),
         },
         DeleteConfirmTarget::ResetConfig => {
-            tr(locale, "Reset Desktop Preferences?", "恢复默认偏好？").to_owned()
+            tr(locale, "Reset desktop preferences?", "恢复默认偏好？").to_owned()
         }
         DeleteConfirmTarget::RestoreProxy => {
-            tr(locale, "Restore System Proxy?", "立即恢复系统代理？").to_owned()
+            tr(locale, "Restore system proxy?", "立即恢复系统代理？").to_owned()
         }
         _ => format!("{modal_heading_prefix} · {subject}"),
     };
+    let is_non_destructive_reset = matches!(
+        target,
+        DeleteConfirmTarget::ResetConfig | DeleteConfirmTarget::RestoreProxy
+    );
     let confirm_btn_label = match target {
-        DeleteConfirmTarget::Provider { .. } if provider_has_stored_key => {
-            tr(locale, "Delete Provider & Key", "删除配置和密钥")
-        }
-        DeleteConfirmTarget::Provider { .. } => tr(locale, "Delete Provider", "删除供应商"),
-        DeleteConfirmTarget::Subscription { .. } => tr(locale, "Remove Account", "移除账号"),
-        DeleteConfirmTarget::ResetConfig => tr(locale, "Reset Preferences", "恢复默认偏好"),
-        DeleteConfirmTarget::RestoreProxy => tr(locale, "Restore Proxy", "立即恢复代理"),
+        DeleteConfirmTarget::Provider { .. } => tr(locale, "Delete provider", "删除供应商"),
+        DeleteConfirmTarget::Subscription { .. } => tr(locale, "Remove account", "移除账号"),
+        DeleteConfirmTarget::ResetConfig => tr(locale, "Reset preferences", "恢复默认偏好"),
+        DeleteConfirmTarget::RestoreProxy => tr(locale, "Restore proxy", "立即恢复代理"),
         DeleteConfirmTarget::Asset {
             storage_mode: qioqio_assets::StorageMode::ExternalRef,
             delete_source_file: false,
@@ -1934,11 +1959,12 @@ pub fn render_delete_confirm_modal(
             .id("delete-confirm-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(palette.modal_scrim())
             .flex()
             .items_center()
             .justify_center()
-            .on_click(move |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 st_bg.update(cx, |s, cx| {
                     s.store.delete_confirm_modal = None;
                     cx.notify();
@@ -1948,9 +1974,11 @@ pub fn render_delete_confirm_modal(
                 v_flex()
                     .id("delete-confirm-modal")
                     .w(px(420.0))
+                    .max_w(gpui_kit::relative(0.92))
+                    .max_h(gpui_kit::relative(0.90))
                     .map(|surface| crate::ui::controls::style_dialog_panel(surface, palette))
                     .overflow_hidden()
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         v_flex()
                             .p_5()
@@ -1960,9 +1988,17 @@ pub fn render_delete_confirm_modal(
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        Icon::new(LucideIcon::TriangleAlert)
-                                            .size(palette.icon(16.0))
-                                            .text_color(palette.danger),
+                                        Icon::new(if is_non_destructive_reset {
+                                            LucideIcon::RotateCcw
+                                        } else {
+                                            LucideIcon::TriangleAlert
+                                        })
+                                        .size(palette.icon(16.0))
+                                        .text_color(if is_non_destructive_reset {
+                                            palette.accent
+                                        } else {
+                                            palette.danger
+                                        }),
                                     )
                                     .child(
                                         div()
@@ -2138,14 +2174,24 @@ pub fn render_delete_confirm_modal(
                                 action_button(
                                     "delete-confirm-ok",
                                     confirm_btn_label,
-                                    ControlTone::Danger,
+                                    if is_non_destructive_reset {
+                                        ControlTone::Primary
+                                    } else {
+                                        ControlTone::Danger
+                                    },
                                     ControlSize::Default,
                                     palette,
                                 )
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                         let tgt = target_ok.clone();
-                                        st_ok.update(cx, |s, cx| {
+                                        let system_is_dark = matches!(
+                                            window.appearance(),
+                                            gpui_kit::WindowAppearance::Dark
+                                                | gpui_kit::WindowAppearance::VibrantDark
+                                        );
+                                        let apply_theme = st_ok.update(cx, |s, cx| {
                                             s.store.delete_confirm_modal = None;
+                                            let mut reset_resolved = None;
                                             match tgt {
                                                 DeleteConfirmTarget::Provider { id, .. } => {
                                                     s.delete_gateway_provider(id, cx);
@@ -2208,6 +2254,12 @@ pub fn render_delete_confirm_modal(
                                                 DeleteConfirmTarget::ResetConfig => {
                                                     s.store.config = Default::default();
                                                     s.store.save_config();
+                                                    reset_resolved = Some(
+                                                        s.store
+                                                            .config
+                                                            .theme_mode
+                                                            .resolve(system_is_dark),
+                                                    );
                                                     s.store.push_toast(
                                                         ToastLevel::Info,
                                                         tr(
@@ -2223,7 +2275,11 @@ pub fn render_delete_confirm_modal(
                                                 }
                                             }
                                             cx.notify();
+                                            reset_resolved
                                         });
+                                        if let Some(resolved) = apply_theme {
+                                            crate::theme::apply_desktop_theme_resolved(resolved, cx);
+                                        }
                                     }),
                             ),
                     )

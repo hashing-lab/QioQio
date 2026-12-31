@@ -190,8 +190,8 @@ pub(super) fn render_schedule_history(
                             .text_size(palette.fonts.sm)
                             .text_color(palette.text_primary)
                             .child(match locale {
-                                Locale::ZhCn => format!("计划：{title}"),
-                                Locale::EnUs => format!("Plan: {title}"),
+                                Locale::ZhCn => format!("定时任务：{title}"),
+                                Locale::EnUs => format!("Schedule: {title}"),
                             }),
                     )
                     .child(
@@ -333,8 +333,8 @@ pub(super) fn render_schedule_history(
                             } else if scope.is_some() {
                                 tr(
                                     locale,
-                                    "No run records for this plan.",
-                                    "这条计划没有可用的运行记录。",
+                                    "No run records for this schedule.",
+                                    "此定时任务没有可用的运行记录。",
                                 )
                             } else {
                                 tr(locale, "No runs yet.", "还没有运行记录。")
@@ -489,12 +489,12 @@ pub(super) fn render_schedule_history(
                                                 action_button(
                                                     format!("sched-review-{}", record.id),
                                                     if link.checkpoint.is_some() {
-                                                        tr(locale, "Review changes", "查看本次差异")
+                                                        tr(locale, "Review changes", "查看本次变更")
                                                     } else {
                                                         tr(
                                                             locale,
                                                             "Open run conversation",
-                                                            "在会话查看",
+                                                            "在对话查看",
                                                         )
                                                     },
                                                     ControlTone::Ghost,
@@ -548,7 +548,7 @@ pub(super) fn render_schedule_history(
                                         h_flex().items_center().gap_2().child(
                                             action_button(
                                                 format!("sched-run-open-thread-{}", record.id),
-                                                tr(locale, "Open conversation", "打开会话"),
+                                                tr(locale, "Open conversation", "打开对话"),
                                                 ControlTone::Ghost,
                                                 ControlSize::Compact,
                                                 palette,

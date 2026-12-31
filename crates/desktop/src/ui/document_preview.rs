@@ -226,11 +226,14 @@ impl RenderOnce for DocumentPreview {
                 &palette,
             ));
         }
+        let loaded_bytes = content.len() as u64;
+        let loaded_lines = content.lines().count();
         let body = if rendered {
             let view = if html {
                 TextView::html((document.clone(), "html"), content)
             } else {
                 let pal = palette;
+                let tbl_scope = format!("{surface}-doc-md");
                 TextView::markdown((document.clone(), "markdown"), content)
                     .style(crate::ui::messages_timeline::code_block::markdown_text_view_style(&palette))
                     .inline_code_style(
@@ -245,7 +248,7 @@ impl RenderOnce for DocumentPreview {
                     .line_height(gpui_kit::relative(1.58))
                     .table_actions(move |table, window, cx| {
                         crate::ui::messages_timeline::table_scroll::render_markdown_table_footer(
-                            table, None, &pal, window, cx,
+                            &tbl_scope, table, None, &pal, window, cx,
                         )
                     })
             };
@@ -374,17 +377,26 @@ impl RenderOnce for DocumentPreview {
                             locale,
                             "Complex document · truncated source",
                             "文档较复杂，仅展示部分源码",
-                        ),
+                        )
+                        .to_owned(),
                         (true, _) => tr(
                             locale,
                             "Complex document · source only",
                             "文档较复杂，仅显示源码",
-                        ),
-                        _ => tr(
-                            locale,
-                            "Preview limited to 64 KB or 400 lines",
-                            "仅预览前 64 KB 或 400 行",
-                        ),
+                        )
+                        .to_owned(),
+                        _ => {
+                            let size_label =
+                                crate::ui::composer::attachments::format_file_size(loaded_bytes);
+                            match locale {
+                                Locale::EnUs => format!(
+                                    "Preview truncated at {size_label} ({loaded_lines} lines shown)"
+                                ),
+                                Locale::ZhCn => format!(
+                                    "预览已截断，当前显示前 {size_label}（共 {loaded_lines} 行）"
+                                ),
+                            }
+                        }
                     })
                     .test_support(),
             )

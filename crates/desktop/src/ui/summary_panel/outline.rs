@@ -137,6 +137,7 @@ fn collect_markdown_headings(
 /// Mirrors `messages_timeline::turns` and `process_fold::plan_turn_segment_display` 1:1 so
 /// folded reasoning/tool/intermediate segments are excluded and `chunk_idx` matches rendered
 /// heading elements exactly.
+#[cfg(test)]
 #[must_use]
 pub(crate) fn extract_latest_reply_outline(
     visible_items: &[TimelineItem],
@@ -144,7 +145,21 @@ pub(crate) fn extract_latest_reply_outline(
     expanded_folds: &HashSet<String>,
     locale: Locale,
 ) -> Option<ReplyOutline> {
-    for (visible_scroll_idx, item) in visible_items.iter().enumerate().rev() {
+    let refs: Vec<&TimelineItem> = visible_items.iter().collect();
+    let anchored_ids: HashSet<&str> = anchored_interactions.keys().map(String::as_str).collect();
+    extract_latest_reply_outline_from_refs(&refs, &anchored_ids, expanded_folds, locale)
+}
+
+/// Zero-clone variant of [`extract_latest_reply_outline`] operating directly on borrowed timeline
+/// item references so long histories never clone off-screen turns just to compute the tail outline.
+#[must_use]
+pub(crate) fn extract_latest_reply_outline_from_refs(
+    visible_items: &[&TimelineItem],
+    anchored_interaction_ids: &HashSet<&str>,
+    expanded_folds: &HashSet<String>,
+    locale: Locale,
+) -> Option<ReplyOutline> {
+    for (visible_scroll_idx, item) in visible_items.iter().copied().enumerate().rev() {
         match item {
             TimelineItem::UserMessage { .. } => break,
             TimelineItem::AssistantTurn {
@@ -159,9 +174,10 @@ pub(crate) fn extract_latest_reply_outline(
                 let mut has_result_markdown = false;
 
                 if !segments.is_empty() {
-                    let visible_segments: Vec<(usize, TurnSegment)> = segments
+                    let work_log_ids: HashSet<&str> =
+                        work_log.iter().map(|e| e.id.as_str()).collect();
+                    let visible_segments: Vec<(usize, &TurnSegment)> = segments
                         .iter()
-                        .cloned()
                         .enumerate()
                         .filter(|(_, seg)| match seg {
                             TurnSegment::Thinking(tb) => {
@@ -169,10 +185,10 @@ pub(crate) fn extract_latest_reply_outline(
                             }
                             TurnSegment::ToolGroup { entry_ids, .. } => entry_ids
                                 .iter()
-                                .any(|eid| work_log.iter().any(|e| e.id == *eid)),
+                                .any(|eid| work_log_ids.contains(eid.as_str())),
                             TurnSegment::Markdown { text, .. } => !text.trim().is_empty(),
                             TurnSegment::Interaction { item_id } => {
-                                anchored_interactions.contains_key(item_id)
+                                anchored_interaction_ids.contains(item_id.as_str())
                             }
                         })
                         .collect();

@@ -17,12 +17,6 @@ impl DesktopShell {
         let code_font_stepper_focus = cx.focus_handle();
 
         let initial_locale = app_state.read(cx).store.active_locale();
-        let sidebar_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::t(
-                initial_locale,
-                crate::i18n::UiText::SidebarSearchPlaceholder,
-            ))
-        });
         let settings_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
@@ -99,7 +93,7 @@ impl DesktopShell {
             InputState::new(window, cx).masked(true).placeholder(tr(
                 initial_locale,
                 "Paste API key (stored in OS Keychain)",
-                "粘贴 API Key（安全存入本机密钥库）",
+                "粘贴 API Key（安全存入本机密钥链）",
             ))
         });
         let provider_search_input = cx.new(|cx| {
@@ -293,7 +287,7 @@ impl DesktopShell {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
                 "Search in conversation...",
-                "在当前会话中搜索…",
+                "在当前对话中搜索…",
             ))
         });
         let fact_cloud_search_input = cx.new(|cx| {
@@ -369,8 +363,8 @@ impl DesktopShell {
         let branch_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Search branches or worktrees...",
-                "搜索分支或工作树…",
+                "Search branches or Worktrees...",
+                "搜索分支或 Worktree…",
             ))
         });
         let new_branch_input = cx.new(|cx| {
@@ -467,21 +461,6 @@ impl DesktopShell {
                 },
             ));
         }
-
-        let st_search = app_state.clone();
-        subs.push(cx.subscribe_in(
-            &sidebar_search_input,
-            window,
-            move |_, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let val = input.read(cx).value().to_string();
-                    st_search.update(cx, |s, cx| {
-                        s.store.sidebar_search = val;
-                        cx.notify();
-                    });
-                }
-            },
-        ));
 
         let st_set_search = app_state.clone();
         subs.push(cx.subscribe_in(
@@ -1055,7 +1034,6 @@ impl DesktopShell {
             terminal_scroll: ScrollHandle::new(),
             trace_stream_scroll: ScrollHandle::new(),
             composer_popup_scroll,
-            sidebar_search_input,
             settings_search_input,
             composer_input,
             speech_state,

@@ -4,14 +4,23 @@ use super::*;
 pub(super) fn render_provider_inspector(
     app_state: &Entity<AppState>,
     prov: GatewayProviderSummary,
+    inputs: &WorkspaceViewInputs<'_>,
     key_input: &Entity<InputState>,
     key_has_input: bool,
     gw_disconnected: bool,
     test_res: Option<qioqio_contract::api::ProviderTestResult>,
+    inspector_w: gpui_kit::Pixels,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> impl IntoElement {
     let pid_close = app_state.clone();
+    let prov_for_edit = prov.clone();
+    let st_edit = app_state.clone();
+    let edit_name_in = inputs.provider_name.clone();
+    let edit_url_in = inputs.provider_url.clone();
+    let edit_key_in = inputs.add_provider_key.clone();
+    let edit_model_in = inputs.provider_test_model.clone();
+    let edit_limits = inputs.provider_limits.clone();
     let pid_toggle = prov.id.clone();
     let st_toggle = app_state.clone();
     let pid_save_key = prov.id.clone();
@@ -54,7 +63,7 @@ pub(super) fn render_provider_inspector(
     };
 
     v_flex()
-        .w(px(368.0))
+        .w(inspector_w)
         .h_full()
         .min_h_0()
         .flex_shrink_0()
@@ -107,19 +116,47 @@ pub(super) fn render_provider_inspector(
                         ),
                 )
                 .child(
-                    icon_button(
-                        "prov-insp-close",
-                        LucideIcon::X,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .on_click(move |_, _, cx| {
-                        pid_close.update(cx, |s, cx| {
-                            s.store.selected_provider_id = None;
-                            s.store.provider_confirm_remove_id = None;
-                            cx.notify();
-                        });
-                    }),
+                    h_flex()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            action_button(
+                                "prov-insp-edit",
+                                t(locale, UiText::ProvidersEdit),
+                                ControlTone::Secondary,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, window, cx| {
+                                super::resources_providers::populate_and_open_provider_edit(
+                                    &prov_for_edit,
+                                    &edit_name_in,
+                                    &edit_url_in,
+                                    &edit_key_in,
+                                    &edit_model_in,
+                                    &edit_limits,
+                                    &st_edit,
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(
+                            icon_button(
+                                "prov-insp-close",
+                                LucideIcon::X,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .on_click(move |_, _, cx| {
+                                pid_close.update(cx, |s, cx| {
+                                    s.store.selected_provider_id = None;
+                                    s.store.provider_confirm_remove_id = None;
+                                    cx.notify();
+                                });
+                            }),
+                        ),
                 ),
         )
         .child(
@@ -206,8 +243,13 @@ pub(super) fn render_provider_inspector(
                                             palette,
                                         )),
                                 )
-                                .child(
+                                .child({
+                                    let url_tip = prov.base_url.clone();
                                     div()
+                                        .id("prov-insp-base-url")
+                                        .w_full()
+                                        .min_w_0()
+                                        .truncate()
                                         .px_2p5()
                                         .py_1p5()
                                         .rounded_md()
@@ -217,8 +259,11 @@ pub(super) fn render_provider_inspector(
                                         .font_family(palette.mono_font_family)
                                         .text_size(palette.fonts.micro)
                                         .text_color(palette.text_primary)
-                                        .child(prov.base_url.clone()),
-                                ),
+                                        .tooltip(move |window, cx| {
+                                            Tooltip::new(url_tip.clone()).build(window, cx)
+                                        })
+                                        .child(prov.base_url.clone())
+                                }),
                         ),
                 )
                 // Section 2: Credentials (OS Keychain)
@@ -343,7 +388,7 @@ pub(super) fn render_provider_inspector(
                                 .text_size(palette.fs(12.5))
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_color(palette.text_primary)
-                                .child(tr(locale, "Connectivity & Models", "连通性与模型")),
+                                .child(tr(locale, "Connection", "连接")),
                         )
                         .child(
                             h_flex()

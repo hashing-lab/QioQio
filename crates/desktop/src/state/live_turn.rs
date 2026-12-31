@@ -336,6 +336,17 @@ impl LiveTurnHandle {
                 .is_ok()
     }
 
+    pub fn rewind_room(&self, request_id: String, target_seq: u64) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomRewind {
+                    request_id,
+                    target_seq,
+                })
+                .is_ok()
+    }
+
     pub fn close_room(&self) -> bool {
         self.is_room && self.input.send(LocalSessionInput::RoomClose).is_ok()
     }
@@ -551,6 +562,7 @@ pub struct LiveTurnRequest {
     pub thread_id: String,
     pub turn_id: String,
     pub prompt: String,
+    pub client_msg_id: Option<String>,
     pub provider: Option<String>,
     pub model_id: Option<String>,
     pub effort: Option<String>,
