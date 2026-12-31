@@ -378,6 +378,7 @@ pub fn patch_provider(
         {
             meta.name = name.trim().to_string();
         }
+        let prev_base_url = meta.base_url.clone();
         if let Some(ref url) = patch.base_url
             && !url.trim().is_empty()
         {
@@ -388,6 +389,17 @@ pub fn patch_provider(
         }
         if let Some(ref hosts) = patch.hosts {
             meta.hosts = hosts.clone();
+        } else if meta.base_url != prev_base_url
+            && let Ok((new_host, _, _)) = parse_http_url(&meta.base_url)
+        {
+            if let Ok((old_host, _, _)) = parse_http_url(&prev_base_url)
+                && !old_host.eq_ignore_ascii_case(&new_host)
+            {
+                meta.hosts.retain(|h| !h.eq_ignore_ascii_case(&old_host));
+            }
+            if !meta.hosts.iter().any(|h| h.eq_ignore_ascii_case(&new_host)) {
+                meta.hosts.push(new_host);
+            }
         }
         if let Some(local) = patch.local {
             meta.local = local;
@@ -1462,5 +1474,87 @@ mod tests {
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
         );
         assert!(gem_headers.contains(&("x-goog-api-key".to_string(), "AIza-test".to_string())));
+    }
+
+    #[test]
+    fn patch_provider_syncs_derived_host_when_base_url_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "qioqio-provider-host-sync-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let providers_path = dir.join("providers.json");
+        let plane = PolicyPlane::new(
+            BypassConfig::empty(),
+            OrderedRuleStore::new(),
+            EndpointRegistry::builtin(),
+        )
+        .with_providers(ProviderRegistry::empty());
+
+        let created = create_provider(
+            ProviderMeta {
+                id: "custom-tunnel".into(),
+                name: "Custom Tunnel".into(),
+                base_url: "https://old-tunnel.trycloudflare.com/v1".into(),
+                protocol: ProviderProtocol::OpenaiCompat,
+                ..ProviderMeta::default()
+            },
+            &plane,
+            &providers_path,
+            1000.0,
+        )
+        .unwrap();
+        assert_eq!(created.hosts, vec!["old-tunnel.trycloudflare.com"]);
+
+        // Updating base_url without explicit hosts replaces the old derived host.
+        let updated = patch_provider(
+            "custom-tunnel",
+            ProviderPatchInput {
+                base_url: Some("https://new-tunnel.trycloudflare.com/v1".into()),
+                ..ProviderPatchInput::default()
+            },
+            &plane,
+            &providers_path,
+            2000.0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(updated.base_url, "https://new-tunnel.trycloudflare.com/v1");
+        assert_eq!(updated.hosts, vec!["new-tunnel.trycloudflare.com"]);
+
+        // Extra manual hosts are preserved while replacing only the previous base_url host.
+        let _ = patch_provider(
+            "custom-tunnel",
+            ProviderPatchInput {
+                hosts: Some(vec![
+                    "new-tunnel.trycloudflare.com".into(),
+                    "alias.internal.example".into(),
+                ]),
+                ..ProviderPatchInput::default()
+            },
+            &plane,
+            &providers_path,
+            2500.0,
+        )
+        .unwrap();
+        let updated2 = patch_provider(
+            "custom-tunnel",
+            ProviderPatchInput {
+                base_url: Some("https://third-tunnel.trycloudflare.com/v1".into()),
+                ..ProviderPatchInput::default()
+            },
+            &plane,
+            &providers_path,
+            3000.0,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            updated2.hosts,
+            vec!["alias.internal.example", "third-tunnel.trycloudflare.com"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
