@@ -262,9 +262,23 @@ async fn read_tool_survives_hostile_files_and_arguments() {
 
     // Pagination boundaries never overflow or slice mid-line.
     put(ws, "pages.txt", (1..=2500).map(|i| format!("line {i}\n")).collect::<String>());
+    let out = read("pages.txt", json!({"limit": 200})).await.unwrap();
+    assert_eq!(out.metadata.get("truncated"), Some(&json!(true)));
+    assert_eq!(out.metadata.get("byte_capped"), Some(&json!(false)));
+    assert!(out.content.contains("line 200") && !out.content.contains("line 201\n"));
     let out = read("pages.txt", json!({"limit": 2000})).await.unwrap();
     assert_eq!(out.metadata.get("truncated"), Some(&json!(true)));
-    assert!(out.content.contains("line 2000") && !out.content.contains("line 2001\n"));
+    assert_eq!(out.metadata.get("byte_capped"), Some(&json!(true)));
+    let end_line = out
+        .metadata
+        .get("end_line")
+        .and_then(Value::as_u64)
+        .expect("end_line metadata present");
+    assert!((1..2000).contains(&end_line), "unexpected end_line={end_line}");
+    assert!(
+        out.content.contains(&format!("line {end_line}"))
+            && !out.content.contains(&format!("line {}\n", end_line + 1))
+    );
     let out = read("pages.txt", json!({"offset": 2500, "limit": 2000})).await.unwrap();
     assert!(out.content.contains("2500:") && !out.content.contains("2499:"), "{}", out.content);
     let out = read("pages.txt", json!({"offset": 2501, "limit": 10})).await.unwrap();

@@ -22,6 +22,7 @@ use tokio::sync::Mutex;
 
 use crate::error::ToolError;
 use crate::fs_tools::build_object_schema;
+use crate::mux_session::kill_unix_process_group;
 
 const DEFAULT_SESSION_ID: &str = "default";
 const DEFAULT_TIMEOUT_MS: u64 = 15_000;
@@ -163,6 +164,13 @@ impl WorkerProc {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        for (k, _) in std::env::vars() {
+            if qioqio_sandbox::should_strip_secret_env_key(&k) {
+                cmd.env_remove(&k);
+            }
+        }
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let mut child = cmd
             .spawn()
@@ -189,6 +197,9 @@ impl WorkerProc {
     }
 
     async fn kill_now(&mut self) {
+        if let Some(pid) = self.child.id() {
+            kill_unix_process_group(pid);
+        }
         let _ = self.child.kill().await;
         let _ = self.child.wait().await;
     }
@@ -224,6 +235,15 @@ impl WorkerProc {
         tokio::time::timeout(timeout, fut)
             .await
             .map_err(|_| EvalFailure::TimedOut)?
+    }
+}
+
+impl Drop for WorkerProc {
+    fn drop(&mut self) {
+        if let Some(pid) = self.child.id() {
+            kill_unix_process_group(pid);
+        }
+        let _ = self.child.start_kill();
     }
 }
 
@@ -369,6 +389,13 @@ impl Tool for PythonReplTool {
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         if ctx.is_cancelled() {
             return Err(ToolError::Cancelled.into());
+        }
+        if ctx.read_only {
+            return Err(ToolError::ContextReadOnlyViolation {
+                tool: "python_repl".to_owned(),
+                action: "execute Python code".to_owned(),
+            }
+            .into());
         }
         if !self.allow_local_process {
             return Err(ToolError::Sandbox(
@@ -608,5 +635,41 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("strict sandbox"));
+    }
+
+    #[tokio::test]
+    async fn python_repl_enforces_read_only_and_strips_secret_env() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ro_ctx = test_ctx(tmp.path()).with_read_only(true);
+        let tool = PythonReplTool::new().with_allow_local_process(true);
+        let err = tool
+            .execute(json!({"code": "1 + 1"}), &ro_ctx)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("read-only") || err.to_string().contains("read_only"),
+            "unexpected error: {err}"
+        );
+
+        let rw_ctx = test_ctx(tmp.path());
+        let res = tool
+            .execute(
+                json!({
+                    "code": "import json, os\njson.dumps(sorted(os.environ.keys()))"
+                }),
+                &rw_ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!res.is_error, "env probe failed: {}", res.content);
+        let leaked: Vec<String> = std::env::vars()
+            .filter(|(k, _)| qioqio_sandbox::should_strip_secret_env_key(k))
+            .filter(|(k, _)| res.content.contains(&format!("\"{k}\"")))
+            .map(|(k, _)| k)
+            .collect();
+        assert!(
+            leaked.is_empty(),
+            "secret env vars must be stripped from python_repl worker: {leaked:?}"
+        );
     }
 }

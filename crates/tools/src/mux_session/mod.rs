@@ -26,6 +26,7 @@ pub use background_jobs::{
     AutoDetachConfig, BackgroundJobSnapshot, BashRunOrDetach, pin_persistent_background_pid,
     unpin_persistent_background_pid, validate_tool_env_overrides,
 };
+pub(crate) use builtin::kill_unix_process_group;
 use builtin::{BuiltinSession, BuiltinWriter, spawn_builtin_session, write_builtin_keys};
 use rmux_backend::RmuxBackend;
 use rmux_sdk::RmuxEndpoint;

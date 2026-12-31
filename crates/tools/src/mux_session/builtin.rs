@@ -206,7 +206,7 @@ impl BuiltinOutput {
 }
 
 #[cfg(unix)]
-fn kill_unix_process_group(pid: u32) {
+pub(crate) fn kill_unix_process_group(pid: u32) {
     if pid <= 1 {
         return;
     }
@@ -219,7 +219,7 @@ fn kill_unix_process_group(pid: u32) {
 }
 
 #[cfg(not(unix))]
-fn kill_unix_process_group(_pid: u32) {}
+pub(crate) fn kill_unix_process_group(_pid: u32) {}
 
 pub(super) enum BuiltinWriter {
     Pty(Arc<AsyncMutex<PtyWriter>>),
@@ -262,7 +262,9 @@ impl ReapedBuiltinHandles {
             Some(BuiltinProcess::Pty(child_lock)) => {
                 let taken = child_lock.lock().ok().and_then(|mut g| g.take());
                 if let Some(mut child) = taken {
+                    let pid = child.id();
                     let _ = child.cancel(Default::default()).await;
+                    kill_unix_process_group(pid);
                 }
             }
             Some(BuiltinProcess::Pipe(child_lock)) => {
@@ -286,14 +288,24 @@ impl Drop for BuiltinSession {
         for task in self.reader_tasks.drain(..) {
             task.abort();
         }
-        if let BuiltinProcess::Pipe(child_lock) = &self.process
-            && let Ok(mut guard) = child_lock.try_lock()
-            && let Some(child) = guard.as_mut()
-        {
-            if let Some(pid) = child.id() {
-                kill_unix_process_group(pid);
+        match &self.process {
+            BuiltinProcess::Pty(child_lock) => {
+                if let Ok(mut guard) = child_lock.try_lock()
+                    && let Some(child) = guard.take()
+                {
+                    kill_unix_process_group(child.id());
+                }
             }
-            let _ = child.start_kill();
+            BuiltinProcess::Pipe(child_lock) => {
+                if let Ok(mut guard) = child_lock.try_lock()
+                    && let Some(child) = guard.as_mut()
+                {
+                    if let Some(pid) = child.id() {
+                        kill_unix_process_group(pid);
+                    }
+                    let _ = child.start_kill();
+                }
+            }
         }
     }
 }
@@ -370,7 +382,9 @@ impl BuiltinSession {
             BuiltinProcess::Pty(child_lock) => {
                 let taken = child_lock.lock().ok().and_then(|mut g| g.take());
                 if let Some(mut child) = taken {
+                    let pid = child.id();
                     let _ = child.cancel(Default::default()).await;
+                    kill_unix_process_group(pid);
                 }
             }
             BuiltinProcess::Pipe(child_lock) => {
