@@ -200,7 +200,9 @@ fn scan_host_env(env: &ScannerEnv, report: &mut ScanReport) {
             && let Some(secret) = clean_secret(Some(raw))
         {
             let prefix = var.trim_end_matches("_API_KEY");
-            if !prefix.is_empty() {
+            if !prefix.is_empty()
+                && !super::scanner_zcode::is_forbidden_antigravity_provider(prefix)
+            {
                 report.credentials.push(ScannedCredential {
                     provider: canonical_provider_name(prefix),
                     source: CredSourceKind::Env,
@@ -284,6 +286,7 @@ pub fn scan_acp_adapters(
         ("codebuddy", "CodeBuddy ACP", "codebuddy", false, false),
         ("gemini-cli", "Gemini CLI", "gemini", false, has_gemini_cred),
         ("opencode", "OpenCode CLI", "opencode", false, has_opencode_cred),
+        ("agy", "Antigravity ACP", "antigravity", false, false),
     ];
 
     specs
@@ -381,6 +384,7 @@ pub(crate) fn parse_aider_conf_file(
         };
         for item in items {
             if let Some((prov, key)) = item.split_once('=')
+                && !super::scanner_zcode::is_forbidden_antigravity_provider(prov)
                 && let Some(secret) = clean_secret(Some(key))
             {
                 out.push(ScannedCredential {
@@ -417,6 +421,11 @@ pub(crate) fn parse_pi_models_store_file(
     for (prov, pval) in root {
         let Some(pobj) = pval.as_object() else { continue };
         let prov_id = canonical_provider_name(prov);
+        if super::scanner_zcode::is_forbidden_antigravity_provider(prov)
+            || super::scanner_zcode::is_forbidden_antigravity_provider(&prov_id)
+        {
+            continue;
+        }
         let Some(arr) = pobj.get("models").and_then(Value::as_array) else {
             continue;
         };

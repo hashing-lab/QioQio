@@ -6,6 +6,7 @@ pub mod model_discovery;
 pub mod scanner;
 mod scanner_agents;
 mod scanner_zcode;
+pub(crate) use scanner_zcode::is_forbidden_antigravity_provider;
 pub mod store;
 #[cfg(test)]
 mod tests_auth;

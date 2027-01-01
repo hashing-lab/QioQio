@@ -32,7 +32,7 @@ use crate::interactive::rewind::RewindMode;
 use crate::interactive::slash::{SlashCommand, execute_slash_command};
 use crate::policy::{SecretRedactor, collect_workspace_env_secrets};
 use crate::wiring::{
-    apply_env_profile_defaults, is_offline_env, load_effective_profile_5layer, resolve_profiles_dir,
+    apply_env_profile_defaults, is_offline_env, resolve_profiles_dir,
 };
 
 enum PendingHitlReply {
@@ -518,13 +518,14 @@ fn load_daemon_profile(
         disable_scaffolds: args.disable_scaffolds.then_some(true),
         ..CliOverrides::default()
     };
-    let (loaded, has_overlays) = load_effective_profile_5layer(
+    let (loaded, has_overlays) = super::profile::load_effective_profile_5layer_for_repo(
         &profiles_dir,
         &args.workdir,
         args.model_profile.as_deref(),
         Some(&args.profile),
         &args.profile_overlays,
         Some(&overrides),
+        args.untrusted_repo,
     )?;
     let mut profile = loaded.profile;
     apply_env_profile_defaults(
@@ -601,7 +602,7 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         user_aux: Some(user_aux),
         backend_hook: hook,
         untrusted_repo: args.untrusted_repo,
-        explicit_profile: args.profile != "software-dev" || !args.profile_overlays.is_empty(),
+        explicit_profile: args.profile != "minimal" || !args.profile_overlays.is_empty(),
         session_id: args
             .session_id
             .as_deref()
@@ -679,10 +680,8 @@ pub async fn exec_daemon(mut args: DaemonArgs) -> anyhow::Result<()> {
         }
     };
     let _ = backend_shutdown.shutdown().await;
+    let _ = exit_triggered;
     wait_outcome?;
-    if exit_triggered && args.stdio {
-        std::process::exit(0);
-    }
     Ok(())
 }
 

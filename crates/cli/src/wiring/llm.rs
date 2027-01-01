@@ -56,6 +56,16 @@ fn genai_config_for_provider(
     stored_auth: Option<ResolvedAuth>,
 ) -> Result<GenaiProviderConfig> {
     let provider_lower = canonical_provider_name(provider);
+    if crate::auth::is_forbidden_antigravity_provider(&provider_lower)
+        || stored_auth
+            .as_ref()
+            .and_then(|a| a.base_url.as_deref())
+            .is_some_and(crate::auth::is_forbidden_antigravity_provider)
+    {
+        bail!(
+            "antigravity reverse-proxy / API pool routing is forbidden (use official `agy acp` only)"
+        );
+    }
     let provider_key = match provider_lower.as_str() {
         "openai_resp" => Some("OPENAI_API_KEY"),
         "xai" => Some("XAI_API_KEY"),

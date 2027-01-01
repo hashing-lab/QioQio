@@ -43,7 +43,7 @@ use super::llm::build_llm_for_role;
 use super::plugin_configs::build_sandbox_provider;
 use super::profile::{
     apply_env_profile_defaults, build_cli_overrides, is_offline_env,
-    load_effective_profile_5layer, resolve_profiles_dir,
+    resolve_profiles_dir,
 };
 use super::stream_json::StreamJson;
 
@@ -332,13 +332,14 @@ pub(super) async fn exec_run_inner(
     let progress_enabled = args.effective_progress();
     let profiles_dir = resolve_profiles_dir(args.profiles_dir.as_deref());
     let overrides = build_cli_overrides(&args)?;
-    let (loaded, has_overlays) = load_effective_profile_5layer(
+    let (loaded, has_overlays) = super::profile::load_effective_profile_5layer_for_repo(
         &profiles_dir,
         &args.workdir,
         args.model_profile.as_deref(),
         Some(&args.profile),
         &args.profile_overlays,
         Some(&overrides),
+        args.untrusted_repo,
     )?;
     let mut profile = loaded.profile;
     let explicit_ctx_window = args.context_window.is_some()

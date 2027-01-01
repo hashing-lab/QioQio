@@ -77,6 +77,9 @@ pub enum UiAction {
     /// Answers a pending [`AskUserPrompt`] (see `UiViewSnapshot::active_ask_user`).
     /// An empty answer falls back to the prompt's default option when present.
     ResolveAskUser { id: u64, answer: String },
+    /// Declines/dismisses a single pending [`AskUserPrompt`] without cancelling
+    /// the entire active turn.
+    CancelAskUser { id: u64 },
     /// Answers a pending [`ConfirmPrompt`] (see `UiViewSnapshot::active_confirm`):
     /// `accept` drives the confirm leg, rejection drops the pending payload.
     ResolveConfirm { id: u64, accept: bool },

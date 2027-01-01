@@ -479,7 +479,17 @@ async fn spawn_controller_with_role_llms(
     if let Some(m02) = &progressive_skills {
         m02.set_untrusted_repo(untrusted_repo);
         if hosted.is_none() {
-            m02.set_builtin_skill_roots(crate::wiring::profile::resolve_builtin_skills_dir().into_iter().collect());
+            let mut roots: Vec<std::path::PathBuf> =
+                crate::wiring::profile::resolve_builtin_skills_dir()
+                    .into_iter()
+                    .collect();
+            if let Some(gen_dir) = crate::wiring::profile::resolve_builtin_skills_dir()
+                .and_then(|d| d.parent().map(|p| p.join("skills-general")))
+                .filter(|d| d.is_dir())
+            {
+                roots.push(gen_dir);
+            }
+            m02.set_builtin_skill_roots(roots);
         }
     }
     if let Some(m10) = &safety_guard {

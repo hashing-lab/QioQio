@@ -17,11 +17,14 @@ max_steps = 20
 max_tokens = 100000
 max_wall_secs = 900
 
+[scenario]
+driver = "session"
+
 [plugins]
-"$unset" = ["m08_clean_critic"]
+"$unset" = ["enabled[m08_clean_critic]", "enabled[m14_frontier_ledger]"]
 
 [plugins.enabled]
-"$append" = ["m06_sandbox_isolation"]
+"$append" = ["m04_state_blackboard", "m06_sandbox_isolation"]
 
 [plugins.config.m06_sandbox_isolation]
 auto_provision = true

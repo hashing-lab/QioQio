@@ -125,6 +125,7 @@ fn child_command(
         .arg(&child.report_path)
         .args(["--format", "json"])
         .args(opts.disable_scaffolds.then_some("--disable-scaffolds"))
+        .args(opts.compare_deletion.then_some("--compare-deletion"))
         .env(ENV_SKILLS_DIR, &child.stage)
         .env(ENV_SKILL_VARIANT, &child.variant)
         .env_remove(ENV_MERGE_DIR)
@@ -253,9 +254,13 @@ async fn spawn_children(
     for variant in selected_variants(spec) {
         let stage = stage_skills(staging.path(), &variant, &variant.without)?;
         if parallelism == 1 {
+            let report_path = artifact_dir.join(&variant.id).join(REPORT_FILE);
+            if resume && report_path.is_file() {
+                continue;
+            }
             children.push(ChildSpec {
                 label: format!("variant {}", variant.id),
-                report_path: artifact_dir.join(&variant.id).join(REPORT_FILE),
+                report_path,
                 stage,
                 variant: variant.id.clone(),
                 task: None,
@@ -363,19 +368,21 @@ pub async fn run_skill_ablation(
             "no variant produced a report".to_owned(),
         ));
     };
-    let Some(base) = reports
+    let rep_tasks: Vec<_> = reports
         .iter()
-        .find(|r| r.variant.as_deref() == Some(representative.id.as_str()))
-    else {
+        .filter(|r| r.variant.as_deref() == Some(representative.id.as_str()))
+        .flat_map(|r| r.tasks.iter().cloned())
+        .collect();
+    if rep_tasks.is_empty() {
         return Err(EvalError::Execution(format!(
             "no report found for variant '{}'",
             representative.id
         )));
-    };
+    }
     let mut merged = EvalSuiteReport::from_tasks(
         suite.suite_name.clone(),
         opts.disable_scaffolds,
-        base.tasks.clone(),
+        rep_tasks,
     );
     merged.audit = Some(representative.summary.clone());
     merged.skill_ablation = Some(ablation);

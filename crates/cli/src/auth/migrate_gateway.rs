@@ -296,7 +296,20 @@ fn apply_migration_inner(
 ) -> Result<(), String> {
     for entry_plan in &plan.import {
         let id = &entry_plan.provider_id;
-        let legacy_entry = creds.providers.get(id);
+        if super::scanner_zcode::is_forbidden_antigravity_provider(id) {
+            outcome.skipped.push(SkippedEntry {
+                provider_id: id.clone(),
+                reason: "antigravity reverse-proxy / token import is forbidden".to_owned(),
+            });
+            continue;
+        }
+        let legacy_entry = creds.providers.get(id).or_else(|| {
+            creds
+                .providers
+                .iter()
+                .find(|(k, _)| crate::auth::canonical_provider_name(k) == *id)
+                .map(|(_, v)| v)
+        });
         let api_key = legacy_entry
             .and_then(|e| e.api_key.as_deref())
             .map(str::trim)
@@ -433,10 +446,14 @@ pub(super) fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(),
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| format!("mkdir failed: {err}"))?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!(
+        "json.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     {
         let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;

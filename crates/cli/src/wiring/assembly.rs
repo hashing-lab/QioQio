@@ -451,6 +451,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
 
     let mut deferred_plugin_opt: Option<Arc<DeferredToolsPlugin>> = None;
     let mut safety_guard_opt: Option<Arc<SafetyGuardPlugin>> = None;
+    let mut sandbox_isolation_opt: Option<Arc<dyn HarnessPlugin>> = None;
     let mut progressive_skills_opt: Option<Arc<ProgressiveSkillsPlugin>> = None;
     let mut blackboard_plugin_opt: Option<Arc<StateBlackboardPlugin>> = None;
     let mut frontier_ledger_opt: Option<Arc<FrontierLedgerPlugin>> = None;
@@ -540,16 +541,19 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         .map(|id| (id, false))
         .chain(standby_ids.into_iter().map(|id| (id, true)))
         .collect();
-    // Mount M04/M14 first (bridge handles), then M10/M13, then M15/M16 (anchor & recall providers),
+    // Mount M13 first so its return/unwind path runs AFTER M10 redacts outputs, then M06/M10 so
+    // security gates wrap M04/M14 (`bb_*`/`frontier_*`), then M15/M16 (anchor & recall providers),
     // then M17 (consumes M15 FactRecallProvider), then M05 and other plugins, and finally M11 so
     // cold probes inherit all base plugins.
     mount_plan.sort_by_key(|(id, _)| match id.as_str() {
-        "m04_state_blackboard" | "m14_frontier_ledger" => 0u8,
-        "m10_safety_guard" | "m13_output_compressor" => 1u8,
-        "m15_fact_cloud" | "m16_asset_space" => 2u8,
-        "m17_radix_control" => 3u8,
-        "m11_multi_agent_orchestrator" => 5u8,
-        _ => 4u8,
+        "m13_output_compressor" => 0u8,
+        "m06_sandbox_isolation" => 1u8,
+        "m10_safety_guard" => 2u8,
+        "m04_state_blackboard" | "m14_frontier_ledger" => 3u8,
+        "m15_fact_cloud" | "m16_asset_space" => 4u8,
+        "m17_radix_control" => 5u8,
+        "m11_multi_agent_orchestrator" => 7u8,
+        _ => 6u8,
     });
     if is_hosted {
         mount_plan = std::iter::once("m13_output_compressor")
@@ -1045,6 +1049,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
             }
             "m06_sandbox_isolation" => {
                 if let Some(plugin) = sandbox_plugin_override.take() {
+                    sandbox_isolation_opt = Some(Arc::clone(&plugin));
                     pm.mount(plugin, &mut reg)?;
                 } else {
                     let cfg = build_m06_sandbox_config_with_session(
@@ -1053,14 +1058,13 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         session_dir,
                         teardown_on_exit,
                     );
-                    pm.mount(
-                        Arc::new(SandboxIsolationPlugin::new(
-                            cfg,
-                            sandbox_provider.clone(),
-                            merge_queue.clone(),
-                        )),
-                        &mut reg,
-                    )?;
+                    let plugin: Arc<dyn HarnessPlugin> = Arc::new(SandboxIsolationPlugin::new(
+                        cfg,
+                        sandbox_provider.clone(),
+                        merge_queue.clone(),
+                    ));
+                    sandbox_isolation_opt = Some(Arc::clone(&plugin));
+                    mount_maybe_standby(&pm, &mut reg, plugin, is_standby)?;
                 }
             }
             "m07_deterministic_verifier" => {
@@ -1301,6 +1305,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     ),
                 );
                 safety_guard_opt = Some(Arc::clone(&sg));
+                if let Some(m05) = &context_hygiene_opt {
+                    m05.set_redactor(Some(sg.shared_redactor()));
+                }
                 mount_maybe_standby(&pm, &mut reg, sg, is_standby)?;
             }
             "m11_multi_agent_orchestrator" => {
@@ -1399,6 +1406,9 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         Arc::clone(&session),
                         hosted.as_ref().map(|host| (Arc::clone(&host.state), Arc::downgrade(&runtime_policy))),
                     )));
+                    if let Some(sandbox_iso) = &sandbox_isolation_opt {
+                        runtime.base_plugins.push(Arc::clone(sandbox_iso) as Arc<dyn HarnessPlugin>);
+                    }
                     if let Some(guard) = &safety_guard_opt {
                         runtime.base_plugins.push(Arc::clone(guard) as Arc<dyn HarnessPlugin>);
                     }
@@ -1610,11 +1620,18 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
         || env_non_empty("QIOQIO_CLOUD_WORKER_URL").is_some()
         || env_non_empty("QIOQIO_CLOUD_WORKER_ADMIN_TOKEN").is_some()
     {
+        let cw_data_dir = super::worker_cmd::resolve_worker_data_dir(None);
+        let cw_admin_token = env_non_empty("QIOQIO_CLOUD_WORKER_ADMIN_TOKEN").unwrap_or_else(|| {
+            std::fs::read_to_string(cw_data_dir.join("admin.token"))
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default()
+        });
         let cw_cfg = CloudWorkerToolsConfig {
             broker_url: env_non_empty("QIOQIO_CLOUD_WORKER_URL")
                 .unwrap_or_else(|| "http://127.0.0.1:18086".to_owned()),
-            admin_token: env_non_empty("QIOQIO_CLOUD_WORKER_ADMIN_TOKEN").unwrap_or_default(),
-            isolated_artifacts_dir: super::worker_cmd::resolve_worker_data_dir(None),
+            admin_token: cw_admin_token,
+            isolated_artifacts_dir: cw_data_dir.join("downloads"),
             ..CloudWorkerToolsConfig::default()
         };
         register_cloud_worker_tools(&mut reg, cw_cfg)?;

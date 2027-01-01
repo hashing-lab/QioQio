@@ -20,10 +20,8 @@ pub fn resolve_profiles_dir(explicit: Option<&Path>) -> PathBuf {
             return candidate;
         }
     }
-    let cwd_profiles = PathBuf::from("profiles");
-    if cwd_profiles.join("scenarios").is_dir() {
-        return cwd_profiles;
-    }
+    // Anchor automatic discovery to the harness installation before CWD so an
+    // untrusted repository containing `./profiles/scenarios` cannot hijack loading.
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
             let candidate = anc.join("profiles");
@@ -35,6 +33,10 @@ pub fn resolve_profiles_dir(explicit: Option<&Path>) -> PathBuf {
     let manifest_profiles = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
     if manifest_profiles.join("scenarios").is_dir() {
         return manifest_profiles;
+    }
+    let cwd_profiles = PathBuf::from("profiles");
+    if cwd_profiles.join("scenarios").is_dir() {
+        return cwd_profiles;
     }
     PathBuf::from("/etc/qioqio-harness/profiles")
 }
@@ -240,6 +242,7 @@ pub fn load_effective_profile(
     Ok(loaded.profile)
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn load_effective_profile_5layer_with(
     profiles_dir: &Path,
@@ -252,6 +255,35 @@ pub(crate) fn load_effective_profile_5layer_with(
     xdg_config_home: Option<&Path>,
     explicit_config_env: Option<&str>,
     disable_config: bool,
+) -> Result<(LoadedProfile, bool)> {
+    load_effective_profile_5layer_with_trust(
+        profiles_dir,
+        workdir,
+        model_profile,
+        scenario_profile,
+        cli_overlays,
+        cli_overrides,
+        qioqio_home,
+        xdg_config_home,
+        explicit_config_env,
+        disable_config,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn load_effective_profile_5layer_with_trust(
+    profiles_dir: &Path,
+    workdir: &Path,
+    model_profile: Option<&str>,
+    scenario_profile: Option<&str>,
+    cli_overlays: &[PathBuf],
+    cli_overrides: Option<&CliOverrides>,
+    qioqio_home: Option<&Path>,
+    xdg_config_home: Option<&Path>,
+    explicit_config_env: Option<&str>,
+    disable_config: bool,
+    untrusted_repo: bool,
 ) -> Result<(LoadedProfile, bool)> {
     let model_src = model_profile
         .map(|name| resolve_named_profile_path(profiles_dir, "models", name))
@@ -284,12 +316,14 @@ pub(crate) fn load_effective_profile_5layer_with(
             }
         }
 
-        for rel in [".qioqio/config.toml", ".qioqio/profile.toml"] {
-            let p = workdir.join(rel);
-            if p.is_file() {
-                let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-                if seen.insert(key) {
-                    project_sources.push(ProfileSource::file(p));
+        if !untrusted_repo {
+            for rel in [".qioqio/config.toml", ".qioqio/profile.toml"] {
+                let p = workdir.join(rel);
+                if p.is_file() {
+                    let key = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                    if seen.insert(key) {
+                        project_sources.push(ProfileSource::file(p));
+                    }
                 }
             }
         }
@@ -341,8 +375,29 @@ pub fn load_effective_profile_5layer(
     cli_overlays: &[PathBuf],
     cli_overrides: Option<&CliOverrides>,
 ) -> Result<(LoadedProfile, bool)> {
+    load_effective_profile_5layer_for_repo(
+        profiles_dir,
+        workdir,
+        model_profile,
+        scenario_profile,
+        cli_overlays,
+        cli_overrides,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_effective_profile_5layer_for_repo(
+    profiles_dir: &Path,
+    workdir: &Path,
+    model_profile: Option<&str>,
+    scenario_profile: Option<&str>,
+    cli_overlays: &[PathBuf],
+    cli_overrides: Option<&CliOverrides>,
+    untrusted_repo: bool,
+) -> Result<(LoadedProfile, bool)> {
     if cfg!(test) {
-        return load_effective_profile_5layer_with(
+        return load_effective_profile_5layer_with_trust(
             profiles_dir,
             workdir,
             model_profile,
@@ -353,6 +408,7 @@ pub fn load_effective_profile_5layer(
             None,
             None,
             true,
+            untrusted_repo,
         );
     }
     let disable_config = std::env::var("QIOQIO_NO_CONFIG")
@@ -368,7 +424,7 @@ pub fn load_effective_profile_5layer(
         .map(PathBuf::from)
         .or_else(|| home.map(|h| h.join(".config")));
     let explicit_cfg = std::env::var("QIOQIO_CONFIG").ok();
-    load_effective_profile_5layer_with(
+    load_effective_profile_5layer_with_trust(
         profiles_dir,
         workdir,
         model_profile,
@@ -379,6 +435,7 @@ pub fn load_effective_profile_5layer(
         xdg.as_deref(),
         explicit_cfg.as_deref(),
         disable_config,
+        untrusted_repo,
     )
 }
 

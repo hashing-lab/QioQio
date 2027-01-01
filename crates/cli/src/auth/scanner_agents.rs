@@ -78,9 +78,18 @@ pub(crate) fn parse_pi_models_file(
         return;
     };
     for (prov, pval) in providers {
+        if super::scanner_zcode::is_forbidden_antigravity_provider(prov) {
+            continue;
+        }
         let Some(pobj) = pval.as_object() else { continue };
         let prov_id = canonical_provider_name(prov);
         let base_url = clean_secret(json_str(pobj, &["baseUrl", "base_url"]));
+        if base_url
+            .as_deref()
+            .is_some_and(super::scanner_zcode::is_forbidden_antigravity_provider)
+        {
+            continue;
+        }
         let api_key = resolve_pi_api_key(json_str(pobj, &["apiKey", "api_key", "key"]), env);
         let adapter_kind = json_str(pobj, &["api", "adapter_kind", "adapterKind"])
             .and_then(map_pi_api_to_adapter_kind)
@@ -260,7 +269,7 @@ pub(crate) fn parse_pi_auth_file(
 
     let mut parse_map = |map: &serde_json::Map<String, Value>| {
         for (k, v) in map {
-            if k == "profiles" {
+            if k == "profiles" || super::scanner_zcode::is_forbidden_antigravity_provider(k) {
                 continue;
             }
             match v {
@@ -285,6 +294,9 @@ pub(crate) fn parse_pi_auth_file(
                     let prov = json_str(obj, &["provider"])
                         .map(canonical_provider_name)
                         .unwrap_or_else(|| canonical_provider_name(k));
+                    if super::scanner_zcode::is_forbidden_antigravity_provider(&prov) {
+                        continue;
+                    }
                     let secret = clean_secret(json_str(
                         obj,
                         &["key", "apiKey", "api_key", "token", "access_token", "access"],
@@ -362,6 +374,9 @@ pub(crate) fn parse_opencode_auth_file(
         return;
     };
     for (prov, v) in root {
+        if super::scanner_zcode::is_forbidden_antigravity_provider(&prov) {
+            continue;
+        }
         let Some(obj) = v.as_object() else { continue };
         let secret = clean_secret(json_str(
             obj,

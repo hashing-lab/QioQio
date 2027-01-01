@@ -22,7 +22,7 @@
       "id": "t2_audit_m08_citation_retry",
       "profile": "code-audit",
       "model_profile": "openai-codex",
-      "profile_overlay": null,
+      "profile_overlay": "overlays/t2_audit_m08_session.toml",
       "prompt": "Perform a read-only security audit of the workspace and record findings on the shared blackboard.",
       "mock_script": "mocks/t2_audit_m08_cite.json",
       "repeats": 2,

@@ -1,0 +1,12 @@
+# Legacy session-driver overlay for scripted offline core regression task `t2_audit_m08_citation_retry`.
+# `profiles/scenarios/code-audit.toml` now defaults to `driver = "frontier"`, while the mock script
+# exercises single-worker `bb_write` + M08 citation retry under `driver = "session"`.
+
+[scenario]
+driver = "session"
+
+[plugins]
+"$unset" = ["enabled[m14_frontier_ledger]"]
+
+[plugins.enabled]
+"$append" = ["m04_state_blackboard"]

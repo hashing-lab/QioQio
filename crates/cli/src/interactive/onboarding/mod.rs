@@ -349,6 +349,12 @@ impl OnboardingSession {
                 } else {
                     canonical_provider_name(trimmed)
                 };
+                if crate::auth::is_forbidden_antigravity_provider(&prov) {
+                    let msg = "Antigravity reverse-proxy / token import is forbidden (use official `agy acp` only)".to_owned();
+                    self.error_message = Some(msg.clone());
+                    self.output_lines.push(msg);
+                    return Ok(None);
+                }
                 self.manual_provider = prov.clone();
                 if prov == "ollama" {
                     self.cred_plan = ChosenCredentialPlan::Ollama {

@@ -6,12 +6,19 @@ use serde_json::Value;
 use super::scanner::{ScannerEnv, clean_secret, dedup_push_path, json_str};
 use super::{AuthKind, CredSourceKind, ScanReport, ScannedCredential, canonical_provider_name};
 
-fn is_forbidden_zcode_provider(raw: &str) -> bool {
+pub(crate) fn is_forbidden_antigravity_provider(raw: &str) -> bool {
     let lower = raw.trim().to_ascii_lowercase();
     lower.contains("antigravity")
         || lower == "agy"
         || lower.starts_with("agy-")
         || lower.starts_with("agy_")
+        || lower.starts_with("agy:")
+        || lower.ends_with("-agy")
+        || lower.ends_with("_agy")
+}
+
+fn is_forbidden_zcode_provider(raw: &str) -> bool {
+    is_forbidden_antigravity_provider(raw)
 }
 
 fn zcode_default_endpoint(raw_id: &str) -> (Option<&'static str>, Option<&'static str>) {

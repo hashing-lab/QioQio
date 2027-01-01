@@ -247,7 +247,10 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
         || args.profile != "minimal"
         || (args.ui != ChatUiMode::DesktopStdio && !args.profile_overlays.is_empty());
     let preferred_scenario = if !explicit_profile {
-        mode_switch::read_project_default_scenario(&args.workdir).or_else(|| {
+        (!args.untrusted_repo)
+            .then(|| mode_switch::read_project_default_scenario(&args.workdir))
+            .flatten()
+            .or_else(|| {
             (args.ui == ChatUiMode::DesktopStdio)
                 .then(|| {
                     std::env::var("QIOQIO_HOSTED_DEFAULT_SCENARIO")
@@ -266,13 +269,14 @@ pub async fn run_chat(mut args: ChatArgs, log_sink: SharedLogSink) -> anyhow::Re
     } else {
         effective_scenario.to_owned()
     };
-    let load_scenario = |scenario: &str| match crate::wiring::load_effective_profile_5layer(
+    let load_scenario = |scenario: &str| match crate::wiring::profile::load_effective_profile_5layer_for_repo(
         &profiles_dir,
         &args.workdir,
         args.model_profile.as_deref(),
         Some(scenario),
         &args.profile_overlays,
         Some(&overrides),
+        args.untrusted_repo,
     ) {
         Ok((loaded, has_ov)) => Ok((loaded.profile, loaded.user_aux, has_ov)),
         Err(err) if mode_switch::is_project_profile_corrupt(&args.workdir) => {

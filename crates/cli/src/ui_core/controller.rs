@@ -199,6 +199,7 @@ impl BridgeState {
             }
             UiAction::ResolveApproval { id, decision } => self.resolve_approval(id, decision),
             UiAction::ResolveAskUser { id, answer } => self.resolve_ask_user(id, answer),
+            UiAction::CancelAskUser { id } => self.cancel_ask_user(id),
             UiAction::ResolveConfirm { id, accept } => self.resolve_confirm(id, accept).await,
             UiAction::ExecuteCommandPalette { command_id, args } => {
                 let mut line = if command_id.starts_with('/') {
@@ -418,6 +419,25 @@ impl BridgeState {
         // Mirror the resolution on the event stream (event-driven frontends
         // track the prompt lifecycle by id, not just via the snapshot).
         self.emit(UiEvent::AskUserResolved { id, answered: true });
+        if self.snapshot.turn_phase == TurnPhase::WaitingApproval {
+            self.set_phase(self.pre_approval_phase);
+        }
+        self.push_snapshot();
+    }
+
+    fn cancel_ask_user(&mut self, id: u64) {
+        let Some(idx) = self.ask_users.iter().position(|p| p.id == id) else {
+            return;
+        };
+        let pending = self.ask_users.remove(idx);
+        let _ = pending.reply.send(AskUserResponse {
+            answered: false,
+            answer: String::new(),
+        });
+        if self.snapshot.active_ask_user.as_ref().is_some_and(|p| p.id == id) {
+            self.snapshot.active_ask_user = None;
+        }
+        self.emit(UiEvent::AskUserResolved { id, answered: false });
         if self.snapshot.turn_phase == TurnPhase::WaitingApproval {
             self.set_phase(self.pre_approval_phase);
         }

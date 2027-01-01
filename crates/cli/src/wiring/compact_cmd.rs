@@ -139,7 +139,7 @@ async fn route_compact_to_daemon(
         .await
         .map_err(|e| anyhow::anyhow!("failed sending compact frame to daemon: {e}"))?;
 
-    let reply = tokio::time::timeout(Duration::from_secs(60), async {
+    let reply = tokio::time::timeout(Duration::from_secs(150), async {
         loop {
             match attached.recv().await {
                 Ok(Some(ServerFrame::CompactResult(outcome))) => return Ok(outcome),

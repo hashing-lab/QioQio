@@ -50,27 +50,45 @@ pub fn save_credentials(home: &Path, creds: &CredentialsFile) -> Result<PathBuf>
     let serialized = toml::to_string_pretty(creds)
         .map_err(|e| anyhow!("failed to serialize credentials.toml: {e}"))?;
 
+    let tmp_path = path.with_extension(format!(
+        "toml.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut opts = OpenOptions::new();
-    opts.create(true).write(true).truncate(true);
+    opts.create_new(true).write(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
     }
-    let mut file = opts
-        .open(&path)
-        .with_context(|| format!("failed to open '{}' for writing", path.display()))?;
-    file.write_all(serialized.as_bytes())
-        .with_context(|| format!("failed to write '{}'", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("failed to sync '{}'", path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to enforce 0600 on '{}'", path.display()))?;
+    let write_res = (|| -> Result<()> {
+        let mut file = opts
+            .open(&tmp_path)
+            .with_context(|| format!("failed to open '{}' for writing", tmp_path.display()))?;
+        file.write_all(serialized.as_bytes())
+            .with_context(|| format!("failed to write '{}'", tmp_path.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync '{}'", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to enforce 0600 on '{}'", tmp_path.display()))?;
+        }
+        fs::rename(&tmp_path, &path).with_context(|| {
+            format!(
+                "failed to atomically replace '{}' with '{}'",
+                path.display(),
+                tmp_path.display()
+            )
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
+    write_res?;
     Ok(path)
 }
 
@@ -82,6 +100,14 @@ pub fn upsert_provider_entry(
     let key = canonical_provider_name(provider);
     if key.is_empty() {
         bail!("provider name must not be empty");
+    }
+    if super::scanner_zcode::is_forbidden_antigravity_provider(&key)
+        || entry
+            .base_url
+            .as_deref()
+            .is_some_and(super::scanner_zcode::is_forbidden_antigravity_provider)
+    {
+        bail!("antigravity reverse-proxy / token import is forbidden (use official `agy acp` only)");
     }
     let mut creds = load_credentials(home).unwrap_or_default();
     creds.providers.insert(key, entry);
@@ -203,8 +229,7 @@ pub fn resolve_external_ref(
         }
         let matched = parsed
             .iter()
-            .find(|c| c.provider == canon_prov && c.secret.is_some())
-            .or_else(|| parsed.iter().find(|c| c.secret.is_some()));
+            .find(|c| c.provider == canon_prov && c.secret.is_some());
         let base_hint = parsed
             .iter()
             .find(|h| h.provider == canon_prov && h.base_url.is_some())

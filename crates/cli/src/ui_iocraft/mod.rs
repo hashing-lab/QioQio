@@ -258,11 +258,8 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                 .push_rendered(notice, canvas, w);
         }
 
-        if let Some(prompt) = initial_prompt.filter(|p| !p.trim().is_empty())
-            && let Some(tx) = &action_tx_for_future
-        {
-            let _ = tx.send(UiAction::SubmitInput { raw_text: prompt });
-        }
+        // Initial prompt submission is performed once by `InteractiveSessionController::spawn_with_options`.
+        let _ = (initial_prompt, &action_tx_for_future);
 
         let mut tick = tokio::time::interval(Duration::from_millis(100));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -473,7 +470,7 @@ fn InlineChatApp(props: &InlineAppProps, mut hooks: Hooks) -> impl Into<AnyEleme
                             let _ = tx.send(UiAction::ResolveAskUser { id, answer });
                         }
                         None => {
-                            let _ = tx.send(UiAction::CancelActiveTurn);
+                            let _ = tx.send(UiAction::CancelAskUser { id });
                         }
                     }
                 }
