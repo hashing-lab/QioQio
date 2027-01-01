@@ -1,5 +1,7 @@
 //! Card grid and compact List dual view for the Asset Space Explorer.
 
+mod card;
+
 use std::path::PathBuf;
 
 use gpui_kit::component::button::{ButtonCustomVariant, ButtonVariants as _};
@@ -671,339 +673,6 @@ fn render_asset_quick_actions(
         .into_any_element()
 }
 
-fn card_content_excerpt(rec: &AssetRecord) -> Option<String> {
-    if !rec.summary.trim().is_empty() {
-        let s = plain_text_summary_preview(&rec.summary, 110);
-        if !s.is_empty() {
-            return Some(s);
-        }
-    }
-    if let Some(ref inline) = rec.inline_text
-        && !inline.trim().is_empty()
-    {
-        let preview = plain_text_summary_preview(inline, 120);
-        if !preview.is_empty() {
-            return Some(preview);
-        }
-    }
-    None
-}
-
-fn card_entity_attr_chips(rec: &AssetRecord) -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    for (k, v) in &rec.attrs_json {
-        if k == "type" || k == "entity_type" {
-            continue;
-        }
-        let val = match v {
-            serde_json::Value::String(s) => s.trim().to_owned(),
-            serde_json::Value::Number(n) => n.to_string(),
-            serde_json::Value::Bool(b) => b.to_string(),
-            _ => continue,
-        };
-        if !val.is_empty() {
-            out.push((k.clone(), val));
-            if out.len() >= 3 {
-                break;
-            }
-        }
-    }
-    out
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_asset_card(
-    app_state: &Entity<AppState>,
-    rec: &AssetRecord,
-    local_path: Option<PathBuf>,
-    selected: bool,
-    show_checkbox: bool,
-    show_scope_badge: bool,
-    locale: Locale,
-    palette: &DesktopPalette,
-    cx: &App,
-) -> AnyElement {
-    let pal = *palette;
-    let id_click = rec.id.clone();
-    let dbl_path = local_path.clone();
-    let st_sel = app_state.clone();
-    let st_ctx = app_state.clone();
-    let rec_ctx = rec.clone();
-    let path_ctx = local_path.clone();
-    let summary_disp = card_content_excerpt(rec).unwrap_or_default();
-    let meta_line = compact_asset_meta_line(rec, locale);
-    let is_cover_image = is_renderable_image_asset(rec, local_path.as_ref());
-    let entity_subtype = rec
-        .attrs_json
-        .get("type")
-        .or_else(|| rec.attrs_json.get("entity_type"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let attr_chips = if rec.kind == AssetKind::Entity {
-        card_entity_attr_chips(rec)
-    } else {
-        Vec::new()
-    };
-    let has_footer_meta = !summary_disp.trim().is_empty() || !rec.tags.is_empty();
-    let tags_inline = if rec.tags.is_empty() {
-        String::new()
-    } else {
-        let mut parts: Vec<String> = rec.tags.iter().take(3).map(|t| format!("#{t}")).collect();
-        if rec.tags.len() > 3 {
-            parts.push(format!("+{}", rec.tags.len() - 3));
-        }
-        parts.join(" ")
-    };
-
-    v_flex()
-        .id(ElementId::Name(format!("asset-card-{}", rec.id).into()))
-        .w_full()
-        .h_full()
-        .min_w_0()
-        .overflow_hidden()
-        .cursor_pointer()
-        .rounded_lg()
-        .bg(if selected {
-            pal.accent_soft
-        } else {
-            pal.bg_surface
-        })
-        .border_1()
-        .border_color(if selected {
-            pal.accent
-        } else {
-            pal.border_subtle
-        })
-        .hover(|s| s.border_color(pal.accent.opacity(0.65)))
-        .on_click(move |event, _, cx| {
-            let id = id_click.clone();
-            let mods = event.modifiers();
-            let ctrl_or_cmd = mods.control || mods.platform;
-            let shift = mods.shift;
-            let dbl = event.click_count() >= 2;
-            let p_open = dbl_path.clone();
-            st_sel.update(cx, |s, cx| {
-                if dbl {
-                    if let Some(p) = p_open.filter(|p| p.is_file()) {
-                        s.store.open_asset_externally(&p);
-                    } else {
-                        s.store.start_editing_asset(&id);
-                    }
-                } else {
-                    let eff_ctrl = ctrl_or_cmd || s.store.assets.multi_select_mode;
-                    s.store.handle_asset_item_click(&id, eff_ctrl, shift);
-                }
-                cx.notify();
-            });
-        })
-        .on_mouse_down(MouseButton::Right, move |ev, window, cx| {
-            cx.stop_propagation();
-            open_asset_row_context_menu(
-                &st_ctx,
-                &rec_ctx,
-                path_ctx.clone(),
-                ev.position,
-                locale,
-                window,
-                cx,
-            );
-        })
-        // Visual 16:10 Cover Image for Image assets
-        .when(is_cover_image, |col| {
-            if let Some(ref img_path) = local_path {
-                let fb_bg = pal.bg_canvas;
-                let fb_fg = pal.accent;
-                let fb_sz = pal.icon(24.0);
-                col.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .h(px(120.0))
-                        .bg(pal.bg_canvas)
-                        .border_b_1()
-                        .border_color(pal.border_subtle)
-                        .overflow_hidden()
-                        .child(
-                            img(img_path.clone())
-                                .w_full()
-                                .h(px(120.0))
-                                .object_fit(ObjectFit::Cover)
-                                .with_fallback(move || {
-                                    div()
-                                        .size_full()
-                                        .bg(fb_bg)
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            Icon::new(LucideIcon::Image)
-                                                .size(fb_sz)
-                                                .text_color(fb_fg),
-                                        )
-                                        .into_any_element()
-                                }),
-                        )
-                        .when(show_checkbox, |cover| {
-                            cover.child(
-                                div().absolute().top_2().left_2().child(
-                                    render_asset_select_checkbox(
-                                        app_state,
-                                        &rec.id,
-                                        selected,
-                                        palette,
-                                    ),
-                                ),
-                            )
-                        }),
-                )
-            } else {
-                col
-            }
-        })
-        .child(
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .px_2p5()
-                .py_2()
-                .gap_1p5()
-                .child(
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .items_center()
-                        .gap_2()
-                        .when(show_checkbox && !is_cover_image, |row| {
-                            row.child(render_asset_select_checkbox(
-                                app_state,
-                                &rec.id,
-                                selected,
-                                palette,
-                            ))
-                        })
-                        .when(!is_cover_image, |row| {
-                            row.child(render_asset_thumbnail(rec, local_path, 34.0, &pal))
-                        })
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(2.0))
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(pal.fonts.xs)
-                                                .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                                .text_color(pal.text_primary)
-                                                .truncate()
-                                                .child(rec.title.clone()),
-                                        )
-                                        .when(rec.sensitivity == Sensitivity::Secret, |row| {
-                                            row.child(render_secret_chip(locale, &pal))
-                                        }),
-                                )
-                                .child(
-                                    h_flex()
-                                        .w_full()
-                                        .min_w_0()
-                                        .items_center()
-                                        .gap_1()
-                                        .when(show_scope_badge, |row| {
-                                            row.child(badge_pill(
-                                                scope_label(rec.scope, locale),
-                                                pal.accent,
-                                                pal.accent_soft,
-                                                &pal,
-                                            ))
-                                        })
-                                        .when_some(entity_subtype, |row, sub| {
-                                            row.child(badge_pill(
-                                                &sub,
-                                                pal.text_secondary,
-                                                pal.bg_canvas,
-                                                &pal,
-                                            ))
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_size(pal.fonts.micro)
-                                                .text_color(pal.text_muted)
-                                                .truncate()
-                                                .child(meta_line),
-                                        ),
-                                ),
-                        )
-                        .child(render_asset_quick_actions(app_state, rec, locale, palette, cx)),
-                )
-                // Entity structured attribute inline preview (calm mono metadata instead of pill wall)
-                .when(!attr_chips.is_empty(), |col| {
-                    let preview_line = attr_chips
-                        .into_iter()
-                        .map(|(k, v)| format!("{k}: {v}"))
-                        .collect::<Vec<_>>()
-                        .join(" · ");
-                    col.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .font_family(pal.mono_font_family)
-                            .text_size(pal.fonts.micro)
-                            .text_color(pal.text_muted)
-                            .truncate()
-                            .child(preview_line),
-                    )
-                })
-                .when(has_footer_meta, |col| {
-                    col.child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .gap_2()
-                            .when(!summary_disp.trim().is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .when(rec.kind == AssetKind::Snippet, |d| {
-                                            d.font_family(pal.mono_font_family)
-                                        })
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_secondary)
-                                        .truncate()
-                                        .child(summary_disp),
-                                )
-                            })
-                            .when(!tags_inline.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .max_w(px(140.0))
-                                        .font_family(pal.mono_font_family)
-                                        .text_size(pal.fonts.micro)
-                                        .text_color(pal.text_muted)
-                                        .truncate()
-                                        .child(tags_inline),
-                                )
-                            }),
-                    )
-                }),
-        )
-        .test_support()
-        .into_any_element()
-}
-
 #[allow(clippy::too_many_arguments)]
 fn render_asset_list_row(
     app_state: &Entity<AppState>,
@@ -1179,19 +848,13 @@ pub(super) fn render_assets_collection(
     let view_mode = assets_state.view_mode;
     let total_matching = assets_state.total_matching;
     let win_w = f32::from(window.viewport_size().width);
-    let sidebar_w = crate::ui::sidebar::sidebar_width(store);
-    let rail_w = if assets_state.left_rail_open {
-        212.0
-    } else {
-        0.0
-    };
     let drawer_w = if assets_state.selected_detail.is_some() {
         super::detail_drawer::detail_drawer_width(win_w, false)
     } else {
         0.0
     };
-    let avail_w = (win_w - sidebar_w - rail_w - drawer_w - 24.0).max(240.0);
-    let card_cols: usize = ((avail_w + 8.0) / 264.0).floor().clamp(1.0, 5.0) as usize;
+    let grid = card::Grid::new(super::collection_width(store, window) - drawer_w);
+    let card_cols = grid.columns;
 
     if assets_state.items.is_empty() {
         let has_active_filter = assets_state.kind_filter.is_some()
@@ -1217,7 +880,6 @@ pub(super) fn render_assets_collection(
                     .p_6()
                     .gap_3()
                     .items_center()
-                    .map(|s| crate::ui::controls::style_surface_card(s, &pal))
                     .child(
                         Icon::new(if has_active_filter {
                             LucideIcon::Search
@@ -1235,7 +897,7 @@ pub(super) fn render_assets_collection(
                             .child(if has_active_filter {
                                 tr(locale, "No matching assets", "未找到匹配的资产")
                             } else {
-                                tr(locale, "No assets in this scope yet", "当前作用域暂无资产")
+                                tr(locale, "No assets here yet", "这里还没有资产")
                             }),
                     )
                     .child(
@@ -1245,14 +907,14 @@ pub(super) fn render_assets_collection(
                             .child(if has_active_filter {
                                 tr(
                                     locale,
-                                    "Adjust your search query or clear the active filters / subgraph focus.",
-                                    "请调整搜索关键词，或清除当前的筛选条件与子图聚焦。",
+                                    "Try another search or clear the filters.",
+                                    "换个关键词，或清除筛选条件。",
                                 )
                             } else {
                                 tr(
                                     locale,
-                                    "Create a structured entity/note, import files or CSV/JSONL tables, or press Ctrl/Cmd+V to paste from clipboard.",
-                                    "可新建结构化实体/笔记、导入文件或 CSV/JSONL 数据表，也可直接拖入文件或按 Ctrl/Cmd+V 粘贴剪贴板内容。",
+                                    "Drop files here or paste from the clipboard.",
+                                    "拖入文件或粘贴剪贴板内容。",
                                 )
                             }),
                     )
@@ -1285,7 +947,7 @@ pub(super) fn render_assets_collection(
                                     action_button(
                                         "assets-empty-new-btn",
                                         tr(locale, "New asset", "新建资产"),
-                                        ControlTone::Primary,
+                                        ControlTone::Secondary,
                                         ControlSize::Compact,
                                         palette,
                                     )
@@ -1362,19 +1024,20 @@ pub(super) fn render_assets_collection(
         AssetViewMode::Card => v_flex()
             .id("assets-card-grid")
             .w_full()
-            .gap_2p5()
+            .gap(px(card::GAP))
             .children(assets_state.items.chunks(card_cols).map(|row_items| {
                 let pad_slots = card_cols.saturating_sub(row_items.len());
                 h_flex()
                     .w_full()
                     .items_stretch()
-                    .gap_2p5()
+                    .gap(px(card::GAP))
                     .children(row_items.iter().map(|rec| {
                         let scope_root = store.resolved_asset_dir(rec.scope);
                         let local_path = scope_root
                             .as_deref()
                             .and_then(|root| rec.resolved_local_path(root));
-                        div().flex_1().min_w_0().child(render_asset_card(
+                        div().flex_1().min_w_0().child(card::render(
+                            &grid,
                             app_state,
                             rec,
                             local_path,
@@ -1424,7 +1087,9 @@ pub(super) fn render_assets_collection(
         .min_w_0()
         .h_full()
         .overflow_y_scrollbar()
-        .p_3()
+        .px(px(super::COLLECTION_INSET))
+        .pt_1()
+        .pb_5()
         .child(
             v_flex()
                 .w_full()

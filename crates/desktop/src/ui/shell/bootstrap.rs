@@ -307,8 +307,8 @@ impl DesktopShell {
         let assets_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Search title, tags, or attr:key=value...",
-                "搜索标题、标签，或输入 attr:key=value…",
+                "Search titles, tags or attr:key=value",
+                "搜索标题、标签或 attr:key=value",
             ))
         });
         let summary_quick_add_input = cx.new(|cx| {

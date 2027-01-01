@@ -4090,6 +4090,41 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("composer_popup_skill_midnight.png"));
     }
 
+    if should_run(&filter, "assets_library") {
+        use qioqio_assets::{AssetKind, AssetScope, AssetStore, NewAssetInput};
+        for (theme, width, suffix) in [
+            (ThemePreference::Light, 1392.0, "light"),
+            (ThemePreference::QioQioMidnight, 920.0, "compact"),
+        ] {
+            let mut h =
+                HeadlessHarness::launch(size(px(width), px(820.0)), theme, PresetId::IdleWorkspace);
+            let root = h._tmp.path().join("library");
+            let global = AssetStore::open(&root, AssetScope::Global).unwrap();
+            let baseline =
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/v0.8/visual_baseline");
+            for (title, source) in [
+                ("workspace-cream.png", "m41_real_cream_workspace.png"),
+                ("workspace-midnight.png", "m41_real_midnight_workspace.png"),
+            ] {
+                let mut image = NewAssetInput::managed_blob_bytes(
+                    AssetKind::Image,
+                    title,
+                    std::fs::read(baseline.join(source)).unwrap(),
+                );
+                image.mime_type = Some("image/png".into());
+                global.put(image).unwrap();
+            }
+            h.update_store(|s| {
+                s.clear_toasts();
+                s.set_language(LanguagePreference::ZhCn);
+                s.assets.global_dir_override = Some(root);
+                s.open_assets_explorer(0.0);
+                s.set_assets_scope(AssetScope::Global);
+            });
+            h.capture_png(&out_dir.join(format!("assets_library_{suffix}.png")));
+        }
+    }
+
     if should_run(&filter, "assets_space") {
         use std::collections::BTreeMap;
         use qioqio_assets::{

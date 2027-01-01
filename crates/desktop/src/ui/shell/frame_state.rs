@@ -1441,8 +1441,8 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "Search title, tags, or attr:key=value...",
-                    "搜索标题、标签，或输入 attr:key=value…",
+                    "Search titles, tags or attr:key=value",
+                    "搜索标题、标签或 attr:key=value",
                 ),
                 window,
                 cx,

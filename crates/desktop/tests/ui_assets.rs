@@ -108,6 +108,48 @@ fn configure_isolated_asset_scopes(ui: &UiDriver, cx: &mut TestAppContext, root:
 }
 
 #[gpui_kit::test]
+fn ui_assets_filter_column_and_gallery_fit_narrow_and_wide_windows(cx: &mut TestAppContext) {
+    use gpui_kit::{px, size};
+    for (width, font) in [(920.0, 20.0), (1392.0, 16.0)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let ui = UiDriver::launch_with_size(cx, size(px(width), px(820.0)));
+        let dirs = configure_isolated_asset_scopes(&ui, cx, tmp.path());
+        let store = AssetStore::open(&dirs.global_dir, AssetScope::Global).unwrap();
+        let mut image = NewAssetInput::managed_blob_bytes(
+            AssetKind::Image,
+            "Workspace overview.png",
+            make_solid_png(96, 54, [12, 92, 156, 255]),
+        );
+        image.mime_type = Some("image/png".into());
+        let rec = store.put(image).unwrap();
+        ui.store_update(cx, |s| s.set_ui_font_size(font));
+        ui.click(cx, "sb-assets");
+        ui.click(cx, "assets-scope-global");
+        let rail = ui.bounds(cx, "assets-left-rail");
+        let title = ui.bounds(cx, "assets-collection-title");
+        let tools = ui.bounds(cx, "assets-collection-tools");
+        let search = ui.bounds(cx, "assets-search-input");
+        let views = ui.bounds(cx, "assets-view-toggle");
+        let card_id = ElementId::Name(format!("asset-card-{}", rec.id).into());
+        let preview_id = ElementId::Name(format!("asset-preview-{}", rec.id).into());
+        let card = ui.bounds(cx, card_id.clone());
+        let preview = ui.bounds(cx, preview_id);
+        assert!(rail.top() <= title.top() && rail.right() <= title.left());
+        assert!(title.bottom() <= tools.top() && tools.bottom() <= card.top());
+        assert!((card.left() - title.left()).abs() <= px(1.0));
+        assert!(search.size.width >= px(150.0) && search.right() <= views.left());
+        assert!(views.right() <= px(width) && views.right() <= tools.right() + px(1.0));
+        assert!(preview.size.height >= px(128.0) && preview.bottom() < card.bottom());
+        ui.click(cx, card_id);
+        ui.assert_visible(cx, "assets-detail-drawer");
+        assert_eq!(ui.bounds(cx, "assets-collection-tools"), tools);
+        ui.click(cx, "assets-rail-toggle");
+        ui.assert_absent(cx, "assets-left-rail");
+        assert!(ui.bounds(cx, "assets-collection-title").left() < title.left());
+    }
+}
+
+#[gpui_kit::test]
 fn ui_assets_navigation_themes_scopes_filters_fts5_search_and_view_toggle(cx: &mut TestAppContext) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ui = UiDriver::launch_empty_thread(cx);

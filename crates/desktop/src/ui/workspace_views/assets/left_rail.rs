@@ -1,8 +1,4 @@
-//! Collapsible internal left navigation & facet rail (`~208px`) inside `PrimaryMode::Assets`.
-//!
-//! Houses 3-layer + `All` scope switcher with live counts, Kind filters + dynamic `Entity`
-//! subtype grouping (`attrs_json["type"]`), sensitivity/archive quick filters, clickable `#tag`
-//! counts, and the pinned bottom `M16` (`m16_asset_space`) Agent linkage status & toggle card.
+//! Asset filters scroll independently of the pinned Agent access controls.
 
 use gpui_kit::{FontWeight, Hsla};
 use qioqio_assets::{AssetKind, AssetScope};
@@ -15,8 +11,8 @@ use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button};
 fn rail_section_heading(label: &str, pal: &DesktopPalette) -> AnyElement {
     div()
         .px_2()
-        .pt_1p5()
-        .pb_0p5()
+        .pt_3()
+        .pb_1()
         .text_size(pal.fonts.micro)
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(pal.text_muted)
@@ -51,17 +47,23 @@ fn rail_nav_row(
         .id(id)
         .w_full()
         .min_w_0()
-        .min_h(px(28.0))
+        .min_h(p.controls.default_h)
         .when(indented, |r| r.pl_5().pr_2())
         .when(!indented, gpui_kit::Styled::px_2)
-        .py_1()
-        .gap_1p5()
+        .py_0p5()
+        .gap_2()
         .items_center()
         .justify_between()
         .rounded_md()
         .cursor_pointer()
         .bg(row_bg)
-        .hover(move |s| s.bg(if active { p.bg_row_active } else { p.bg_row_hover }))
+        .hover(move |s| {
+            s.bg(if active {
+                p.bg_row_active
+            } else {
+                p.bg_row_hover
+            })
+        })
         .on_click(move |_, window, cx| on_click(window, cx))
         .child(
             h_flex()
@@ -75,7 +77,7 @@ fn rail_nav_row(
                 .when_some(icon, |row, ic| {
                     row.child(
                         Icon::new(ic)
-                            .size(p.icon(13.0))
+                            .size(p.controls.icon_sm)
                             .text_color(if active { p.accent } else { p.text_muted }),
                     )
                 })
@@ -98,14 +100,7 @@ fn rail_nav_row(
             row.child(
                 div()
                     .flex_shrink_0()
-                    .px_1()
-                    .rounded_sm()
-                    .bg(if active {
-                        p.accent.opacity(0.14)
-                    } else {
-                        p.bg_canvas
-                    })
-                    .font_family(p.mono_font_family)
+                    .pr_1()
                     .text_size(p.fonts.micro)
                     .text_color(if active { p.accent } else { p.text_muted })
                     .child(n.to_string()),
@@ -140,32 +135,16 @@ pub(super) fn render_assets_left_rail(
         .collect();
     subtypes.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
 
-    let mut tags: Vec<(String, usize)> = a
-        .tag_counts
-        .iter()
-        .map(|(k, v)| (k.clone(), *v))
-        .collect();
+    let mut tags: Vec<(String, usize)> =
+        a.tag_counts.iter().map(|(k, v)| (k.clone(), *v)).collect();
     tags.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
-
-    let active_project_name = store
-        .active_project()
-        .map(|p| p.name.clone())
-        .unwrap_or_else(|| tr(locale, "No active project", "未选择项目").to_owned());
-    let active_thread_title = store
-        .active_thread()
-        .map(|t| t.title.clone())
-        .unwrap_or_else(|| tr(locale, "No active session", "无活动会话").to_owned());
 
     let active_concrete_dir = match scope_filter {
         AssetScopeFilter::Scoped(sc) => store.resolved_asset_dir(sc),
         AssetScopeFilter::All => store.resolved_asset_dir(store.default_write_asset_scope()),
     };
 
-    let m16 = store.m16_asset_space_status();
     let st_open_dir = app_state.clone();
-    let st_m16_toggle = app_state.clone();
-    let st_m16_writes = app_state.clone();
-    let st_m16_settings = app_state.clone();
     let st_secret = app_state.clone();
     let st_arch = app_state.clone();
 
@@ -200,27 +179,65 @@ pub(super) fn render_assets_left_rail(
         ),
     ];
 
-    let kind_items: [(Option<AssetKind>, &'static str, Option<LucideIcon>, &'static str); 7] = [
-        (None, "assets-kind-all", None, tr(locale, "All Types", "全部类型")),
-        (Some(AssetKind::Entity), "assets-kind-entity", Some(kind_icon(AssetKind::Entity)), kind_label(AssetKind::Entity, locale)),
-        (Some(AssetKind::Image), "assets-kind-image", Some(kind_icon(AssetKind::Image)), kind_label(AssetKind::Image, locale)),
-        (Some(AssetKind::Document), "assets-kind-document", Some(kind_icon(AssetKind::Document)), kind_label(AssetKind::Document, locale)),
-        (Some(AssetKind::Snippet), "assets-kind-snippet", Some(kind_icon(AssetKind::Snippet)), kind_label(AssetKind::Snippet, locale)),
-        (Some(AssetKind::Note), "assets-kind-note", Some(kind_icon(AssetKind::Note)), kind_label(AssetKind::Note, locale)),
-        (Some(AssetKind::File), "assets-kind-file", Some(kind_icon(AssetKind::File)), kind_label(AssetKind::File, locale)),
+    let kind_items: [(
+        Option<AssetKind>,
+        &'static str,
+        Option<LucideIcon>,
+        &'static str,
+    ); 7] = [
+        (
+            None,
+            "assets-kind-all",
+            Some(LucideIcon::LayoutGrid),
+            tr(locale, "All Types", "全部类型"),
+        ),
+        (
+            Some(AssetKind::Entity),
+            "assets-kind-entity",
+            Some(kind_icon(AssetKind::Entity)),
+            kind_label(AssetKind::Entity, locale),
+        ),
+        (
+            Some(AssetKind::Image),
+            "assets-kind-image",
+            Some(kind_icon(AssetKind::Image)),
+            kind_label(AssetKind::Image, locale),
+        ),
+        (
+            Some(AssetKind::Document),
+            "assets-kind-document",
+            Some(kind_icon(AssetKind::Document)),
+            kind_label(AssetKind::Document, locale),
+        ),
+        (
+            Some(AssetKind::Snippet),
+            "assets-kind-snippet",
+            Some(kind_icon(AssetKind::Snippet)),
+            kind_label(AssetKind::Snippet, locale),
+        ),
+        (
+            Some(AssetKind::Note),
+            "assets-kind-note",
+            Some(kind_icon(AssetKind::Note)),
+            kind_label(AssetKind::Note, locale),
+        ),
+        (
+            Some(AssetKind::File),
+            "assets-kind-file",
+            Some(kind_icon(AssetKind::File)),
+            kind_label(AssetKind::File, locale),
+        ),
     ];
 
     let scope_total_kinds: usize = kind_counts.values().sum();
 
     v_flex()
         .id("assets-left-rail")
-        .w(px(212.0))
+        .w(px(super::FILTER_WIDTH))
         .flex_shrink_0()
         .h_full()
         .min_h_0()
         .bg(pal.bg_sidebar)
-        .border_r_1()
-        .border_color(pal.border_subtle)
         // Scrollable top/middle facets
         .child(
             div()
@@ -233,12 +250,46 @@ pub(super) fn render_assets_left_rail(
                 .child(
                     v_flex()
                         .w_full()
-                        .gap_1()
-                        // 1. Scopes
-                        .child(rail_section_heading(
-                            tr(locale, "Scopes", "作用域"),
-                            &pal,
-                        ))
+                        .gap(px(2.0))
+                        .child(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .pl_2()
+                                .pr_1()
+                                .py_1()
+                                .min_h(pal.controls.default_h)
+                                .child(
+                                    div()
+                                        .text_size(pal.fonts.micro)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.text_muted)
+                                        .child(tr(locale, "Location", "位置")),
+                                )
+                                .when_some(active_concrete_dir, |row, dir| {
+                                    let label = tr(locale, "Open asset folder", "打开资产目录");
+                                    row.child(
+                                        icon_button(
+                                            "assets-rail-open-dir",
+                                            LucideIcon::FolderOpen,
+                                            ControlSize::Compact,
+                                            palette,
+                                        )
+                                        .accessibility_label(label)
+                                        .tooltip(format!("{label} · {}", dir.display()))
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                st_open_dir.update(cx, |s, cx| {
+                                                    let _ = std::fs::create_dir_all(&dir);
+                                                    s.store.reveal_asset_in_folder(&dir);
+                                                    cx.notify();
+                                                });
+                                            },
+                                        ),
+                                    )
+                                }),
+                        )
                         .children(scope_items.into_iter().map(|(filt, id, ic, label, n)| {
                             let st = app_state.clone();
                             let active = scope_filter == filt;
@@ -259,72 +310,8 @@ pub(super) fn render_assets_left_rail(
                                 },
                             )
                         }))
-                        // Context subtitle + Open dir
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .px_2()
-                                .py_1()
-                                .gap_1()
-                                .items_center()
-                                .justify_between()
-                                .rounded_md()
-                                .bg(pal.bg_canvas.opacity(0.6))
-                                .child(
-                                    v_flex()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(pal.fonts.micro)
-                                                .text_color(pal.text_muted)
-                                                .child(format!(
-                                                    "{}: {active_project_name}",
-                                                    tr(locale, "Project", "项目")
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(pal.fonts.micro)
-                                                .text_color(pal.text_muted)
-                                                .child(format!(
-                                                    "{}: {active_thread_title}",
-                                                    tr(locale, "Session", "会话")
-                                                )),
-                                        ),
-                                )
-                                .when_some(active_concrete_dir, |row, dir| {
-                                    row.child(
-                                        icon_button(
-                                            "assets-rail-open-dir",
-                                            LucideIcon::FolderOpen,
-                                            ControlSize::Compact,
-                                            palette,
-                                        )
-                                        .tooltip(format!(
-                                            "{} · {}",
-                                            tr(locale, "Open asset directory", "打开资产库目录"),
-                                            dir.display()
-                                        ))
-                                        .on_click(move |_, _, cx| {
-                                            let p = dir.clone();
-                                            st_open_dir.update(cx, |s, cx| {
-                                                let _ = std::fs::create_dir_all(&p);
-                                                s.store.reveal_asset_in_folder(&p);
-                                                cx.notify();
-                                            });
-                                        }),
-                                    )
-                                }),
-                        )
                         // 2. Kinds + dynamic Entity subtypes
-                        .child(rail_section_heading(
-                            tr(locale, "Types", "类型"),
-                            &pal,
-                        ))
+                        .child(rail_section_heading(tr(locale, "Types", "类型"), &pal))
                         .children(kind_items.into_iter().flat_map(|(k_opt, id, ic, label)| {
                             let mut rows = Vec::new();
                             let st = app_state.clone();
@@ -364,7 +351,11 @@ pub(super) fn render_assets_left_rail(
                                         Some(*sub_cnt),
                                         sub_active,
                                         true,
-                                        Some(if sub_active { pal.accent } else { pal.text_muted.opacity(0.6) }),
+                                        Some(if sub_active {
+                                            pal.accent
+                                        } else {
+                                            pal.text_muted.opacity(0.6)
+                                        }),
                                         &pal,
                                         move |_, cx| {
                                             let next = (!sub_active).then(|| sub_val.clone());
@@ -445,155 +436,124 @@ pub(super) fn render_assets_left_rail(
                         }),
                 ),
         )
-        // 5. Pinned bottom M16 Agent Linkage Status Card
+        .child(agent_access_footer(app_state, palette, cx))
+        .test_support()
+        .into_any_element()
+}
+
+fn agent_access_footer(
+    app_state: &Entity<AppState>,
+    palette: &DesktopPalette,
+    cx: &App,
+) -> AnyElement {
+    let store = &app_state.read(cx).store;
+    let locale = store.active_locale();
+    let pal = *palette;
+    let m16 = store.m16_asset_space_status();
+    let st_m16_toggle = app_state.clone();
+    let st_m16_writes = app_state.clone();
+    let st_m16_settings = app_state.clone();
+    v_flex()
+        .id("assets-m16-card")
+        .w_full()
+        .flex_shrink_0()
+        .px_3()
+        .py_2p5()
+        .gap_1()
+        .border_t_1()
+        .border_color(pal.border_subtle)
         .child(
-            v_flex()
-                .id("assets-m16-card")
+            h_flex()
                 .w_full()
-                .p_2p5()
-                .gap_1p5()
-                .border_t_1()
-                .border_color(pal.border_subtle)
-                .bg(pal.bg_surface)
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .items_center()
-                                .gap_1p5()
-                                .child(
-                                    div()
-                                        .size(px(7.0))
-                                        .flex_shrink_0()
-                                        .rounded_full()
-                                        .bg(if m16.enabled {
-                                            pal.success
-                                        } else {
-                                            pal.text_muted.opacity(0.45)
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(pal.fonts.xs)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(pal.text_primary)
-                                        .child(tr(locale, "M16 Agent Sync", "M16 Agent 联动")),
-                                ),
-                        )
-                        .child(
-                            action_button(
-                                "assets-m16-toggle",
-                                if m16.enabled {
-                                    tr(locale, "On", "已开")
-                                } else {
-                                    tr(locale, "Off", "开启")
-                                },
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .selected(m16.enabled)
-                            .tooltip(tr(
-                                locale,
-                                "Toggle M16 Asset Space tools for the Agent (applies on next turn)",
-                                "开/关 Agent 侧 M16 资产空间工具（下一轮对话生效）",
-                            ))
-                            .on_click(move |_, _, cx| {
-                                st_m16_toggle.update(cx, |s, cx| {
-                                    s.store.toggle_m16_asset_space();
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                )
+                .gap_1()
+                .items_center()
                 .child(
                     div()
-                        .w_full()
-                        .text_size(pal.fonts.micro)
-                        .text_color(pal.text_muted)
-                        .child(if m16.enabled {
-                            match locale {
-                                Locale::ZhCn => format!(
-                                    "{} · {}",
-                                    m16.scope_label(locale),
-                                    if m16.allow_agent_writes {
-                                        "允许 Agent 读写"
-                                    } else {
-                                        "仅只读检索"
-                                    }
-                                ),
-                                Locale::EnUs => format!(
-                                    "{} · {}",
-                                    m16.scope_label(locale),
-                                    if m16.allow_agent_writes {
-                                        "Read & Write"
-                                    } else {
-                                        "Read-Only"
-                                    }
-                                ),
-                            }
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(pal.fonts.xs)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pal.text_primary)
+                        .child(tr(locale, "Agent access", "Agent 访问")),
+                )
+                .child(
+                    icon_button(
+                        "assets-m16-settings-btn",
+                        LucideIcon::Settings,
+                        ControlSize::Compact,
+                        palette,
+                    )
+                    .accessibility_label(tr(locale, "Asset settings", "资产设置"))
+                    .tooltip(tr(locale, "M16 asset settings", "M16 资产模块设置"))
+                    .on_click(move |_, _, cx| {
+                        st_m16_settings.update(cx, |s, cx| {
+                            s.store.open_m16_module_settings(0.0);
+                            cx.notify();
+                        })
+                    }),
+                )
+                .child(
+                    Switch::new("assets-m16-toggle")
+                        .checked(m16.enabled)
+                        .accessibility_label(tr(locale, "Agent access", "Agent 访问"))
+                        .tooltip(if m16.allow_agent_writes {
+                            tr(
+                                locale,
+                                "Allow the agent to read and write assets starting next turn",
+                                "从下一轮起允许 Agent 读写资产",
+                            )
                         } else {
                             tr(
                                 locale,
-                                "Off by default to keep context lean; enable to let Agent access assets.",
-                                "默认关闭以节省上下文；开启后 Agent 可访问资产。",
-                            )
-                            .to_owned()
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .w_full()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .when(m16.enabled, |row| {
-                            row.child(
-                                action_button(
-                                    "assets-m16-writes-toggle",
-                                    if m16.allow_agent_writes {
-                                        tr(locale, "Read/Write", "可读写")
-                                    } else {
-                                        tr(locale, "Read-Only", "只读")
-                                    },
-                                    ControlTone::Ghost,
-                                    ControlSize::Compact,
-                                    palette,
-                                )
-                                .on_click(move |_, _, cx| {
-                                    st_m16_writes.update(cx, |s, cx| {
-                                        s.store.toggle_m16_agent_writes();
-                                        cx.notify();
-                                    });
-                                }),
+                                "Allow the agent to read assets starting next turn",
+                                "从下一轮起允许 Agent 读取资产",
                             )
                         })
-                        .child(
-                            action_button(
-                                "assets-m16-settings-btn",
-                                tr(locale, "Configure", "模块设置"),
-                                ControlTone::Ghost,
-                                ControlSize::Compact,
-                                palette,
-                            )
-                            .icon(Icon::new(LucideIcon::Settings))
-                            .on_click(move |_, _, cx| {
-                                st_m16_settings.update(cx, |s, cx| {
-                                    s.store.open_m16_module_settings(0.0);
-                                    cx.notify();
-                                });
-                            }),
-                        ),
-                )
-                .test_support(),
+                        .on_change(move |_, _, cx| {
+                            st_m16_toggle.update(cx, |s, cx| {
+                                s.store.toggle_m16_asset_space();
+                                cx.notify();
+                            })
+                        }),
+                ),
         )
+        .when(m16.enabled, |col| {
+            col.child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(pal.text_muted)
+                            .text_size(pal.fonts.micro)
+                            .child(m16.scope_label(locale)),
+                    )
+                    .child(
+                        action_button(
+                            "assets-m16-writes-toggle",
+                            if m16.allow_agent_writes {
+                                tr(locale, "Read & write", "可读写")
+                            } else {
+                                tr(locale, "Read only", "只读")
+                            },
+                            ControlTone::Ghost,
+                            ControlSize::Compact,
+                            palette,
+                        )
+                        .on_click(move |_, _, cx| {
+                            st_m16_writes.update(cx, |s, cx| {
+                                s.store.toggle_m16_agent_writes();
+                                cx.notify();
+                            })
+                        }),
+                    ),
+            )
+        })
         .test_support()
         .into_any_element()
 }
