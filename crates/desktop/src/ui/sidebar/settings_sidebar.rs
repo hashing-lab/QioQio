@@ -3,11 +3,11 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{ButtonRounded};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex, window_corner_radii};
+use gpui_kit::component::{Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    Styled as _, Window, div, px,
+    Styled as _, div, px,
 };
 
 use crate::i18n::{Locale, UiText, t, tr};
@@ -139,11 +139,10 @@ fn sidebar_count_label(count: usize, selected: bool, palette: &DesktopPalette) -
         .into_any_element()
 }
 
-pub(super) fn render_settings_sidebar(
+pub(crate) fn render_settings_sidebar(
     app_state: &Entity<AppState>,
     settings_search_input: &Entity<InputState>,
     palette: &DesktopPalette,
-    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
     let store = &app_state.read(cx).store;
@@ -178,7 +177,6 @@ pub(super) fn render_settings_sidebar(
         .as_ref()
         .map_or(0, crate::infra::env_check::EnvCheckReport::warning_count);
     let remote_hub_live = store.desktop_remote_hub.is_some();
-    let radii = window_corner_radii(window, cx);
     let unified_top = use_unified_top_titlebar();
 
     let collapse_tooltip = tr(locale, "Hide sidebar", "隐藏侧边栏");
@@ -214,7 +212,7 @@ pub(super) fn render_settings_sidebar(
     }
 
     let header_left = control_button(
-        "rail-mode-Workspace",
+        "settings-nav-back",
         ControlTone::Ghost,
         ControlSize::Default,
         palette,
@@ -273,8 +271,6 @@ pub(super) fn render_settings_sidebar(
         .min_h_0()
         .w_full()
         .bg(palette.bg_sidebar)
-        .when(!unified_top, |this| this.rounded_tl(radii.top_left))
-        .rounded_bl(radii.bottom_left)
         .border_r_1()
         .border_color(palette.border_subtle)
         .child(if unified_top {

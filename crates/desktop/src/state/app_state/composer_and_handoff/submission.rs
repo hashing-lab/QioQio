@@ -168,6 +168,17 @@ impl DesktopStore {
                             let _ = std::fs::remove_file(session_dir.join("room_feed.jsonl"));
                             let _ = std::fs::remove_dir_all(session_dir.join("members"));
                             let _ = self.db.delete_room_private_turns_for_thread(&tid);
+                        } else {
+                            // D4: preserve append-only events.jsonl tree history while branching
+                            // fresh with empty LLM context on local Native threads.
+                            let session_dir = self.thread_session_dir(&tid);
+                            if session_dir.join("events.jsonl").is_file() {
+                                let _ = crate::state::rollback_thread_session_head(
+                                    &self.runtime,
+                                    &session_dir,
+                                    None,
+                                );
+                            }
                         }
                         self.timelines.insert(tid.clone(), Vec::new());
                         self.local_approvals.retain(|_, (t, _)| t != &tid);

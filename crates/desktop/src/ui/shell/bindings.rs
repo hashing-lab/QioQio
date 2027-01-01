@@ -222,7 +222,7 @@ pub(super) fn open_settings(
     window: &mut Window,
     cx: &mut Context<DesktopShell>,
 ) {
-    // The settings sidebar replaces the rail, including its focused button.
+    // Keep keyboard navigation out of the previous page's input.
     this.focus_handle.focus(window, cx);
     let scroll_y = f32::from(this.timeline_scroll.offset().y);
     this.app_state.update(cx, |s, cx| {

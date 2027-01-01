@@ -479,8 +479,10 @@ pub fn render_chat_header(
                             )
                         })
                         .when(
-                            !sidebar_open
-                                && (!unified_top || primary_mode != PrimaryMode::Workspace),
+                            (!sidebar_open && (!unified_top || primary_mode != PrimaryMode::Workspace))
+                                || (!unified_top
+                                    && sidebar_open
+                                    && crate::ui::sidebar::rail_only(primary_mode)),
                             |this| {
                                 let st_sb_open = app_state.clone();
                                 this.child(
@@ -494,7 +496,7 @@ pub fn render_chat_header(
                                     .tooltip(sb_toggle_tip)
                                     .on_click(move |_, _, cx| {
                                         st_sb_open.update(cx, |s, cx| {
-                                            s.store.sidebar_open = true;
+                                            s.store.sidebar_open = !s.store.sidebar_open;
                                             cx.notify();
                                         });
                                     }),

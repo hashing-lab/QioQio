@@ -1008,6 +1008,23 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("midnight_handoff.png"));
     }
 
+    if should_run(&filter, "sidebar_secondary") {
+        let mut h = HeadlessHarness::launch(std_size, ThemePreference::Dark, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+        });
+        for (button, name) in [
+            ("rail-mode-Settings", "settings"),
+            ("sb-assets", "assets"),
+            ("sb-schedules", "schedules"),
+        ] {
+            h.click(button);
+            h.cx.advance_clock(Duration::from_millis(300));
+            h.capture_png(&out_dir.join(format!("sidebar_{name}.png")));
+        }
+    }
+
     if should_run(&filter, "sidebar_home") {
         let mut h = HeadlessHarness::launch(std_size, ThemePreference::Dark, PresetId::IdleWorkspace);
         h.update_store(|s| {

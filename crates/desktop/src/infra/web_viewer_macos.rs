@@ -187,6 +187,9 @@ pub struct WebViewportOcclusionInput {
     pub summary_quick_add_open: bool,
     pub summary_narrow_overlay_expanded: bool,
     pub floating_popover_open: bool,
+    pub has_active_dialog: bool,
+    pub pairing_approval_overlay_open: bool,
+    pub speech_popover_open: bool,
     pub dock_open: bool,
     pub workspace_mode: bool,
     pub web_tab_active: bool,
@@ -211,6 +214,9 @@ impl WebViewportOcclusionPolicy {
             || input.summary_quick_add_open
             || input.summary_narrow_overlay_expanded
             || input.floating_popover_open
+            || input.has_active_dialog
+            || input.pairing_approval_overlay_open
+            || input.speech_popover_open
     }
 
     #[must_use]
@@ -229,6 +235,24 @@ pub fn web_viewport_occlusion_input(
     store: &DesktopStore,
     cx: &App,
 ) -> WebViewportOcclusionInput {
+    web_viewport_occlusion_input_with_dialog(overlay_covers_workspace, store, false, cx)
+}
+
+/// Captures [`WebViewportOcclusionInput`] including GPUI window modal dialog state.
+#[must_use]
+pub fn web_viewport_occlusion_input_with_dialog(
+    overlay_covers_workspace: bool,
+    store: &DesktopStore,
+    has_active_dialog: bool,
+    cx: &App,
+) -> WebViewportOcclusionInput {
+    let pairing_approval_overlay_open = !store.remote_access_modal_open
+        && store.primary_mode != PrimaryMode::RemoteAccess
+        && store.desktop_remote_hub.as_ref().is_some_and(|hub| {
+            hub.pending_pairings()
+                .iter()
+                .any(|p| p.status == qioqio_daemon::PairChallengeStatus::PendingApproval)
+        });
     WebViewportOcclusionInput {
         overlay_covers_workspace,
         context_menu_open: store.active_context_menu.is_some(),
@@ -243,6 +267,9 @@ pub fn web_viewport_occlusion_input(
         summary_quick_add_open: store.summary_expand.quick_add_target.is_some(),
         summary_narrow_overlay_expanded: store.summary_expand.narrow_overlay_expanded,
         floating_popover_open: has_open_floating_popover(cx),
+        has_active_dialog,
+        pairing_approval_overlay_open,
+        speech_popover_open: store.speech_popover_open,
         dock_open: store.right_dock_open,
         workspace_mode: store.primary_mode == PrimaryMode::Workspace,
         web_tab_active: store.right_dock_tab == RightDockTab::Web,
@@ -258,6 +285,19 @@ pub fn is_web_viewport_occluded(
     cx: &App,
 ) -> bool {
     let input = web_viewport_occlusion_input(overlay_covers_workspace, store, cx);
+    WebViewportOcclusionPolicy::is_overlay_occluded(&input)
+}
+
+/// Dialog-aware variant of [`is_web_viewport_occluded`] used when a GPUI `Window` is available.
+#[must_use]
+pub fn is_web_viewport_occluded_with_dialog(
+    overlay_covers_workspace: bool,
+    store: &DesktopStore,
+    has_active_dialog: bool,
+    cx: &App,
+) -> bool {
+    let input =
+        web_viewport_occlusion_input_with_dialog(overlay_covers_workspace, store, has_active_dialog, cx);
     WebViewportOcclusionPolicy::is_overlay_occluded(&input)
 }
 

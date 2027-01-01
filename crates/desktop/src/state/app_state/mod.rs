@@ -875,6 +875,7 @@ pub struct DesktopStore {
 
     // Live qioqiod runtime connections (optional; mock fallback when None)
     pub active_harness_bridge: Option<HarnessSessionBridge>,
+    pub active_harness_bridge_gen: u64,
     pub active_mission_snapshot: Option<MissionSnapshotSummary>,
     pub cloud_worker_tasks: Vec<CloudWorkerTaskUiRow>,
     pub(crate) mission_alert_keys: std::collections::HashSet<String>,

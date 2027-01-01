@@ -93,7 +93,16 @@ impl DesktopDb {
     pub fn reset_all(&self) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute_batch(
-            "DELETE FROM room_private_turns; DELETE FROM live_views; DELETE FROM web_tabs; DELETE FROM child_conversation_views; DELETE FROM diff_files; DELETE FROM timeline_items; DELETE FROM threads; DELETE FROM projects;",
+            "BEGIN IMMEDIATE;
+             DELETE FROM room_private_turns;
+             DELETE FROM live_views;
+             DELETE FROM web_tabs;
+             DELETE FROM child_conversation_views;
+             DELETE FROM diff_files;
+             DELETE FROM timeline_items;
+             DELETE FROM threads;
+             DELETE FROM projects;
+             COMMIT;",
         )?;
         Self::record_audit(&conn, "RESET", "Cleared all workspace tables");
         Ok(())

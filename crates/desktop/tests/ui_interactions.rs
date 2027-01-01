@@ -23,6 +23,9 @@ use qioqio_desktop::ui::controls::format_font_reset_tooltip;
 
 use ui_harness::UiDriver;
 
+/// Guards tests that mutate the process-global `gpui_kit::component::locale()`.
+static LOCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Verifies the 2-column Model Switch, independent Thinking Effort popover, and Native Routing toggle:
 /// - Clicking Provider rail icon filters list and keeps popover open without mutating active model
 /// - Clicking star favorite button bookmarks model and populates `Favorites` category
@@ -474,6 +477,7 @@ fn ui_anti_abuse_provider_entry_stays_disabled(cx: &mut TestAppContext) {
 /// Verifies the footer-free shell, Settings theme/language, and existing developer access.
 #[gpui_kit::test]
 fn ui_layout_alignment_and_unified_font_size_presets(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::ThemePreference;
     use qioqio_desktop::i18n::Locale;
 
@@ -1159,6 +1163,7 @@ fn ui_detected_credentials_import_and_import_all_succeed_against_live_qioqiod(
 /// in `Settings -> General`: live store update, TOML persistence, and zero button overflow.
 #[gpui_kit::test]
 fn ui_language_switcher_toggles_between_en_zh_and_system_and_persists(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::i18n::{LanguagePreference, Locale};
 
     let ui = UiDriver::launch(cx);
@@ -1464,6 +1469,7 @@ fn ui_orca_file_tree_drawer_filter_and_mention(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn ui_checkpoint_long_summary_keeps_actions_reachable(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
     for locale in [LanguagePreference::EnUs, LanguagePreference::ZhCn] {
         ui.store_update(cx, |s| {
@@ -1595,6 +1601,7 @@ fn ui_diff_panel_empty_state_and_dev_mock_toggle(cx: &mut TestAppContext) {
 /// - Switching EN<->ZH keeps Settings 3 theme cards visible and non-overflowing
 #[gpui_kit::test]
 fn ui_acp_integration_cards_show_live_model_count_and_bilingual_parity(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::ThemePreference;
     use qioqio_desktop::i18n::Locale;
     use qioqio_desktop::infra::service::{AcpBackendStatus, AgentBackend};
@@ -1794,8 +1801,8 @@ fn ui_model_picker_hides_static_catalog_by_default_and_highlights_mock_in_dev_mo
         )
     );
     // Page Back (`← Back` in reused Settings sidebar) returns to active Workspace and reopens Model Picker automatically
-    ui.assert_visible(cx, "rail-mode-Workspace");
-    ui.click(cx, "rail-mode-Workspace");
+    ui.assert_visible(cx, "settings-nav-back");
+    ui.click(cx, "settings-nav-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
     ui.assert_visible(cx, "cmp-model-panel");
     ui.close_model_picker(cx);
@@ -1962,6 +1969,7 @@ fn ui_composer_keyboard_up_down_history_and_undo_enter_escape(cx: &mut TestAppCo
 fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::{ThemePreference, UiDensity};
 
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
@@ -2187,6 +2195,7 @@ fn ui_agent_status_badges_follow_all_wait_reasons_and_clear_on_completion(cx: &m
 
 #[gpui_kit::test]
 fn ui_thread_status_accessible_without_hover(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::SessionStatus;
     let ui = UiDriver::launch_empty_thread(cx);
     let row = "wb-card-recent-th-daemon-ws";
@@ -2297,7 +2306,7 @@ fn ui_settings_code_theme_switcher_and_page_back(cx: &mut TestAppContext) {
     ui.click(cx, "rail-mode-Settings");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
     ui.assert_absent(cx, "hdr-page-back");
-    ui.assert_visible(cx, "rail-mode-Workspace");
+    ui.assert_visible(cx, "settings-nav-back");
     ui.scroll_settings_into_view(cx, "set-code-theme-btn", 120.0, 720.0);
     ui.assert_visible(cx, "set-code-theme-btn");
 
@@ -2309,7 +2318,7 @@ fn ui_settings_code_theme_switcher_and_page_back(cx: &mut TestAppContext) {
         CodeThemePreference::Dracula
     );
 
-    ui.click(cx, "rail-mode-Workspace");
+    ui.click(cx, "settings-nav-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
     assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), initial_tid);
 }
@@ -2668,6 +2677,7 @@ fn ui_composer_overflow_keeps_pickers_and_draft_across_resize(cx: &mut TestAppCo
 /// keeps the compact toolbar within the card, including the context and send controls.
 #[gpui_kit::test]
 fn ui_compact_1024x680_20px_composer_bounds_en_and_zh(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
     for lang in [LanguagePreference::EnUs, LanguagePreference::ZhCn] {
         ui.store_update(cx, |s| {
@@ -3010,7 +3020,7 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                 } else if mode == PrimaryMode::Workspace {
                     308.0
                 } else {
-                    264.0
+                    324.0
                 };
                 let min_left = f32::from(min_btn.origin.x);
                 let max_left = f32::from(max_btn.origin.x);
@@ -3154,6 +3164,7 @@ fn ui_composer_selection_survives_theme_change_and_narrow_resize(cx: &mut TestAp
 /// and that both the right-sidebar (`PanelRight`) and left-sidebar (`PanelLeft`) toggles work cleanly.
 #[gpui_kit::test]
 fn ui_right_sidebar_closed_by_default_and_panel_toggles_work(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
 
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
@@ -3830,7 +3841,7 @@ fn ui_typography_settings_modes_font_picker_preview_and_isolation() {
     );
 
     // Back to Workspace: composer draft still intact
-    click(&mut cx, "rail-mode-Workspace");
+    click(&mut cx, "settings-nav-back");
     let draft_now = cx.update(|cx| shell.read(cx).composer_value(cx));
     assert_eq!(draft_now, "Draft preserved across font change");
 }
@@ -3874,6 +3885,7 @@ fn ui_escape_closes_command_palette_and_composer_popovers(cx: &mut TestAppContex
 /// and 1440x900, and Diff toolbar controls do not overlap at 1024x680 or 1440x900.
 #[gpui_kit::test]
 fn ui_responsive_settings_subtabs_and_diff_toolbar_no_overflow(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::i18n::LanguagePreference;
 
     for (w, h) in [(1024.0_f32, 680.0_f32), (1440.0, 900.0)] {
@@ -3917,8 +3929,10 @@ fn ui_responsive_settings_subtabs_and_diff_toolbar_no_overflow(cx: &mut TestAppC
             "{w}x{h}: diff-mode-seg overlaps diff-refresh-btn"
         );
 
-        // Settings Option 1 vertical sidebar items must stay inside the 264px left sidebar and viewport.
+        // The settings column starts at the rail's right edge.
         ui.navigate_rail(cx, PrimaryMode::Settings);
+        let settings_left = ui.bounds(cx, "sb-rail").right();
+        let settings_right = settings_left + px(264.0);
         for label in [
             "General",
             "Environment",
@@ -3930,10 +3944,9 @@ fn ui_responsive_settings_subtabs_and_diff_toolbar_no_overflow(cx: &mut TestAppC
         ] {
             let tab_id = ElementId::Name(format!("subnav-Settings-{label}").into());
             let b = ui.bounds(cx, tab_id);
-            let right = f32::from(b.origin.x) + f32::from(b.size.width);
             assert!(
-                right <= 270.0 && right <= w + 1.0,
-                "{w}x{h}: Settings nav item `{label}` right edge {right} exceeded sidebar/viewport"
+                b.left() >= settings_left && b.right() <= settings_right && b.right() <= px(w),
+                "{w}x{h}: Settings nav item `{label}` {b:?} outside {settings_left:?}..{settings_right:?}"
             );
         }
     }
@@ -3964,6 +3977,7 @@ fn ui_antigravity_chip_a11y_disabled_redline(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn ui_settings_sidebar_search_results_can_be_opened_with_keyboard(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     for (language, label, query) in [
         (LanguagePreference::EnUs, "subnav-Settings-About", "version"),
         (LanguagePreference::ZhCn, "subnav-设置-关于", "版本"),
@@ -3989,6 +4003,7 @@ fn ui_settings_sidebar_search_results_can_be_opened_with_keyboard(cx: &mut TestA
 
 #[gpui_kit::test]
 fn ui_settings_sidebar_search_can_be_cleared_without_leaving_settings(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
     ui.click(cx, "rail-mode-Settings");
@@ -4014,6 +4029,7 @@ fn ui_settings_sidebar_search_can_be_cleared_without_leaving_settings(cx: &mut T
 
 #[gpui_kit::test]
 fn ui_settings_sidebar_search_does_not_leak_across_return_routes(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
     ui.store_update(cx, |s| s.create_thread(None, Some("Settings return fixture".into())));
@@ -4026,7 +4042,7 @@ fn ui_settings_sidebar_search_does_not_leak_across_return_routes(cx: &mut TestAp
         ui.click(cx, "rail-mode-Settings");
         assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
         ui.assert_visible(cx, "subnav-Settings-General");
-        ui.assert_visible(cx, "rail-mode-Workspace");
+        ui.assert_visible(cx, "settings-nav-back");
         ui.assert_absent(cx, "hdr-page-back");
         ui.assert_absent(cx, "clean");
         ui.click(cx, "settings-nav-search");
@@ -4042,12 +4058,12 @@ fn ui_settings_sidebar_search_does_not_leak_across_return_routes(cx: &mut TestAp
                 ui.click(cx, "hdr-open-sb");
                 assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "version");
                 ui.click(cx, "sb-collapse");
-                ui.assert_absent(cx, "rail-mode-Workspace");
+                ui.assert_absent(cx, "settings-nav-back");
                 ui.assert_visible(cx, "hdr-page-back");
                 ui.click(cx, "hdr-page-back");
                 ui.store_update(cx, |s| s.sidebar_open = true);
             }
-            _ => ui.click(cx, "rail-mode-Workspace"),
+            _ => ui.click(cx, "settings-nav-back"),
         }
         assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
         assert_eq!(ui.store_read(cx, |s| s.settings_search_query.clone()), "", "{route}");
@@ -4062,6 +4078,7 @@ fn ui_settings_sidebar_search_does_not_leak_across_return_routes(cx: &mut TestAp
 
 #[gpui_kit::test]
 fn ui_settings_keyboard_back_from_empty_search_restores_conversation_draft(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
     ui.store_update(cx, |s| s.set_language(LanguagePreference::ZhCn));
     ui.store_update(cx, |s| s.create_thread(None, Some("Settings search fixture".into())));
@@ -4098,6 +4115,7 @@ fn ui_settings_keyboard_back_from_empty_search_restores_conversation_draft(cx: &
 
 #[gpui_kit::test]
 fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::i18n::LanguagePreference;
 
     let ui = UiDriver::launch(cx);
@@ -4139,7 +4157,7 @@ fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppC
     ui.click(cx, "hdr-open-sb");
     assert_eq!(ui.store_read(cx, |s| s.settings_tab), SettingsTab::About);
     ui.assert_absent(cx, "hdr-open-sb");
-    ui.click(cx, "rail-mode-Workspace");
+    ui.click(cx, "settings-nav-back");
     assert_eq!(
         ui.store_read(cx, |s| s.primary_mode),
         PrimaryMode::Workspace
@@ -4852,6 +4870,7 @@ fn ui_model_picker_compact_fixed_height_filtered_icons_and_cross_agent_pool(
 
 #[gpui_kit::test]
 fn ui_simplified_timeline_streaming_thinking_and_clean_footer(cx: &mut gpui_kit::TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_empty_thread(cx);
     ui.store_update(cx, |s| {
         s.set_language(LanguagePreference::ZhCn);
@@ -4999,6 +5018,7 @@ fn ui_simplified_timeline_streaming_thinking_and_clean_footer(cx: &mut gpui_kit:
 
 #[gpui_kit::test]
 fn ui_tool_disclosure_interleaved_and_terminal_card(cx: &mut gpui_kit::TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::{ToolKind, ToolStatus, TurnSegment, WorkLogEntry};
 
     let ui = UiDriver::launch_empty_thread(cx);
@@ -5110,6 +5130,7 @@ fn ui_tool_disclosure_interleaved_and_terminal_card(cx: &mut gpui_kit::TestAppCo
 
 #[gpui_kit::test]
 fn ui_queue_tray_send_now_and_restore_to_composer(cx: &mut gpui_kit::TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_empty_thread(cx);
     ui.store_update(cx, |s| {
         use qioqio_desktop::domain::{ContextChip, ContextChipKind, QueuedMessage, SessionStatus};
@@ -5229,6 +5250,7 @@ fn ui_queue_restore_preserves_draft_while_browsing_history(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn ui_runtime_consistency_modal_and_dismiss(cx: &mut gpui_kit::TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::infra::version_consistency::{
         ComponentConsistencyStatus, ComponentIdentityCheck, RuntimeComponent,
         RuntimeConsistencyReport,
@@ -5460,6 +5482,7 @@ fn ui_sidebar_thread_details_yield_to_keyboard_search(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn ui_right_dock_add_button_follows_tabs_without_moving_header_toggle(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1360.0), px(900.0)));
     ui.store_update(cx, |s| {
         s.set_language(LanguagePreference::ZhCn);
@@ -5860,6 +5883,7 @@ fn ui_right_dock_restores_each_conversations_own_file_preview(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn ui_right_dock_distinguishes_file_previews_with_the_same_name(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::ui::context_menu::ContextMenuEntry;
 
     let root = tempfile::tempdir().expect("isolated preview workspace");
@@ -5968,6 +5992,7 @@ fn ui_sidebar_thread_details_hide_when_window_loses_focus(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn ui_unified_context_menu_actions_and_esc(cx: &mut gpui_kit::TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use gpui_kit::{
         AppContext as _, ElementId, KeyDownEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
     };
@@ -6087,6 +6112,7 @@ fn ui_unified_context_menu_actions_and_esc(cx: &mut gpui_kit::TestAppContext) {
 ///   triggers MUST open cleanly ABOVE their triggers without overlapping them.
 #[gpui_kit::test]
 fn ui_floating_popover_placement_and_auto_flip(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, gpui_kit::size(gpui_kit::px(1280.0), gpui_kit::px(800.0)));
     ui.store_update(cx, |s| {
         s.apply_preset(PresetId::IdleWorkspace);
@@ -6323,6 +6349,7 @@ fn ui_quick_search_escape_resumes_composer_draft(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn ui_quick_search_close_has_localized_accessible_name(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
     for (language, expected) in [
         (LanguagePreference::EnUs, "Close quick search"),
@@ -6405,6 +6432,7 @@ fn ui_quick_search_ime_enter_does_not_open_a_stale_result(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn ui_quick_search_reveals_keyboard_selection_in_compact_window(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(480.0), px(440.0)));
     ui.store_update(cx, |s| {
         s.apply_preset(PresetId::IdleWorkspace);
@@ -6452,6 +6480,7 @@ fn ui_quick_search_reveals_keyboard_selection_in_compact_window(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn ui_settings_sidebar_toggles_have_localized_accessible_names(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_empty_thread(cx);
     ui.click(cx, "rail-mode-Settings");
     for (language, hide, show) in [
@@ -6470,16 +6499,17 @@ fn ui_settings_sidebar_toggles_have_localized_accessible_names(cx: &mut TestAppC
 
 #[gpui_kit::test]
 fn ui_settings_back_button_has_comfortable_hit_area(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_with_size(cx, size(px(1024.0), px(680.0)));
     ui.store_update(cx, |s| {
         s.set_language(LanguagePreference::ZhCn);
         s.set_ui_font_size(qioqio_desktop::infra::config::UI_FONT_SIZE_MAX);
     });
     ui.click(cx, "rail-mode-Settings");
-    let back = ui.bounds(cx, "rail-mode-Workspace");
+    let back = ui.bounds(cx, "settings-nav-back");
     assert!(back.size.height >= px(34.0) && back.size.width >= px(84.0), "{back:?}");
     assert!(back.origin.x >= px(0.0) && back.origin.x + back.size.width <= px(1024.0));
-    ui.click(cx, "rail-mode-Workspace");
+    ui.click(cx, "settings-nav-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
 }
 
@@ -6586,6 +6616,47 @@ fn ui_quick_search_wheel_isolates_background_timeline(cx: &mut TestAppContext) {
     ui.scroll(cx, marker.clone(), -55.0);
     assert_ne!(ui.bounds(cx, marker).top(), unchanged_y,
         "conversation wheel scrolling must resume after dismissal");
+}
+
+#[gpui_kit::test]
+fn ui_sidebar_secondary_pages_keep_the_rail_and_restore_the_workspace(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch_with_preset(cx, PresetId::IdleWorkspace);
+    let rail = ui.bounds(cx, "sb-rail");
+    let home = ui.bounds(cx, "rail-mode-Workspace");
+    let gear = ui.bounds(cx, "rail-mode-Settings");
+    let filter = ui.bounds(cx, "sb-project-filter");
+    let thread = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.set_composer_text(cx, "Keep this draft");
+    for (button, mode) in [
+        ("rail-mode-Settings", PrimaryMode::Settings),
+        ("sb-assets", PrimaryMode::Assets),
+        ("sb-schedules", PrimaryMode::Schedules),
+        ("rail-mode-Settings", PrimaryMode::Settings),
+        ("settings-nav-back", PrimaryMode::Schedules),
+    ] {
+        ui.click(cx, button);
+        assert_eq!(ui.store_read(cx, |s| s.primary_mode), mode);
+        assert_eq!(ui.bounds(cx, "sb-rail"), rail);
+        assert_eq!(ui.bounds(cx, "rail-mode-Workspace"), home);
+        assert_eq!(ui.bounds(cx, "rail-mode-Settings"), gear);
+        ui.assert_absent(cx, "sb-project-filter");
+        ui.assert_absent(cx, "sidebar-scroll-list");
+        if mode == PrimaryMode::Settings {
+            assert!(ui.bounds(cx, "settings-nav-search").left() >= rail.right());
+            ui.assert_visible(cx, "settings-nav-back");
+        } else {
+            ui.assert_absent(cx, "settings-nav-search");
+            if !qioqio_desktop::ui::window_drag::use_unified_top_titlebar() {
+                assert!((ui.bounds(cx, "title-bar").left() - rail.right()).abs() <= px(1.0));
+            }
+        }
+    }
+    ui.click(cx, "sb-projects");
+    assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
+    assert!(ui.store_read(cx, |s| s.page_nav_stack.is_empty()));
+    assert_eq!(ui.bounds(cx, "sb-project-filter"), filter);
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), thread);
+    assert_eq!(ui.composer_text(cx), "Keep this draft");
 }
 
 #[gpui_kit::test]
@@ -7169,6 +7240,7 @@ fn ui_thread_archive_restore_and_animated_agent_icon(cx: &mut TestAppContext) {
 fn settings_modules_three_scope_inheritance_presets_filters_and_expand(
     cx: &mut gpui_kit::TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use gpui_kit::ElementId;
     use qioqio_desktop::domain::{ModuleScope, ModuleValueOrigin};
 
@@ -7258,6 +7330,7 @@ fn settings_modules_three_scope_inheritance_presets_filters_and_expand(
 fn sidebar_thread_right_click_opens_modules_popup_and_jumps_to_settings(
     cx: &mut gpui_kit::TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use gpui_kit::{AppContext as _, ElementId, Modifiers, MouseButton, MouseDownEvent};
     use qioqio_desktop::domain::ModuleScope;
     use qioqio_desktop::state::ModulesPopupTarget;
@@ -7329,6 +7402,7 @@ fn sidebar_thread_right_click_opens_modules_popup_and_jumps_to_settings(
 fn settings_modules_master_detail_inspector_configures_m11_communication_options(
     cx: &mut gpui_kit::TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use gpui_kit::ElementId;
     use qioqio_desktop::domain::{ModuleScope, ModuleValueOrigin};
 
@@ -7443,6 +7517,7 @@ fn settings_modules_master_detail_inspector_configures_m11_communication_options
 fn sidebar_thread_right_click_copy_submenu_and_call_trace_full_page(
     cx: &mut gpui_kit::TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use gpui_kit::{AppContext as _, ElementId, Modifiers, MouseButton, MouseDownEvent};
     use qioqio_desktop::domain::{
         CallTraceDetailTab, CallTraceFilter, EVENTS_LOG_FILE_NAME, LLM_TRACE_FILE_NAME,
@@ -7904,6 +7979,7 @@ fn ui_composer_file_suggestions_do_not_accept_during_ime_composition(cx: &mut Te
 fn ui_composer_autocomplete_popups_height_cap_fuzzy_and_keyboard_navigation(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ui = UiDriver::launch_empty_thread(cx);
     ui.store_update(cx, |s| {
         s.set_language(LanguagePreference::ZhCn);
@@ -8419,6 +8495,7 @@ fn ui_quick_search_keyboard_switch_keeps_two_session_drafts_separate(cx: &mut Te
 
 #[gpui_kit::test]
 fn ui_quick_search_resize_while_typing_at_max_scale_keeps_focus_and_draft(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cx.update(|cx| cx.set_reduce_motion(true));
     let wide = size(px(1360.), px(880.));
     let narrow = size(px(1024.), px(680.));
@@ -8666,6 +8743,7 @@ fn ui_composer_undo_redo_does_not_cross_conversations(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn ui_quick_search_settings_roundtrip_restores_scrolled_conversation(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cx.update(|cx| cx.set_reduce_motion(true));
     let ui = UiDriver::launch_with_size(cx, size(px(1040.), px(560.)));
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
@@ -8770,6 +8848,7 @@ fn ui_file_dock_search_mode_switch_reuses_query_without_stale_results(cx: &mut T
 
 #[gpui_kit::test]
 fn ui_sidebar_wait_and_error_badges_stay_with_their_conversations(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::SessionStatus;
 
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -8813,6 +8892,7 @@ fn ui_sidebar_wait_and_error_badges_stay_with_their_conversations(cx: &mut TestA
 
 #[gpui_kit::test]
 fn ui_settings_overflow_scroll_keeps_back_and_search_reachable(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cx.update(|cx| cx.set_reduce_motion(true));
     let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(465.)));
     ui.store_update(cx, |s| {
@@ -8824,17 +8904,17 @@ fn ui_settings_overflow_scroll_keeps_back_and_search_reachable(cx: &mut TestAppC
     ui.click(cx, "rail-mode-Settings");
     let about = "subnav-设置-关于";
     let search = ui.bounds(cx, "settings-nav-search");
-    let back = ui.bounds(cx, "rail-mode-Workspace");
+    let back = ui.bounds(cx, "settings-nav-back");
     assert!(ui.bounds(cx, about).bottom() > px(465.), "fixture must overflow");
 
     ui.scroll(cx, "subnav-设置-通用", -1400.);
     let about_bounds = ui.bounds(cx, about);
     assert!(about_bounds.top() > search.bottom() && about_bounds.bottom() <= px(465.), "{about_bounds:?}");
     assert_eq!(ui.bounds(cx, "settings-nav-search"), search);
-    assert_eq!(ui.bounds(cx, "rail-mode-Workspace"), back);
+    assert_eq!(ui.bounds(cx, "settings-nav-back"), back);
     ui.click(cx, about);
     ui.assert_visible(cx, "set-about-version");
-    ui.click(cx, "rail-mode-Workspace");
+    ui.click(cx, "settings-nav-back");
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Workspace);
     assert_eq!(ui.composer_text(cx), draft);
 }
@@ -9062,6 +9142,7 @@ fn ui_narrow_sidebar_copy_submenu_bottom_item_is_clickable(cx: &mut TestAppConte
 }
 
 fn check_narrow_sidebar_copy_submenu(cx: &mut TestAppContext, copy: bool) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use gpui_kit::{AppContext as _, test::TestWindowExt as _};
 
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -9176,6 +9257,7 @@ fn ui_quick_search_keyboard_reopen_resets_query_and_selection(cx: &mut TestAppCo
 
 #[gpui_kit::test]
 fn ui_settings_search_clear_is_reachable_at_max_font_in_short_window(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     cx.update(|cx| cx.set_reduce_motion(true));
     let ui = UiDriver::launch_with_size(cx, size(px(1024.), px(465.)));
     ui.store_update(cx, |s| {
@@ -9186,7 +9268,7 @@ fn ui_settings_search_clear_is_reachable_at_max_font_in_short_window(cx: &mut Te
     ui.set_composer_text(cx, draft);
     ui.click(cx, "rail-mode-Settings");
     let search = "settings-nav-search";
-    let back = ui.bounds(cx, "rail-mode-Workspace");
+    let back = ui.bounds(cx, "settings-nav-back");
     ui.click(cx, search);
     ui.input(cx, "不会命中这个设置的特别长中文查询条目0123456789");
     ui.assert_absent(cx, "subnav-设置-通用");
@@ -9197,7 +9279,7 @@ fn ui_settings_search_clear_is_reachable_at_max_font_in_short_window(cx: &mut Te
     ui.click(cx, "clean");
     ui.assert_absent(cx, "clean");
     ui.assert_visible(cx, "subnav-设置-通用");
-    assert_eq!(ui.bounds(cx, "rail-mode-Workspace"), back);
+    assert_eq!(ui.bounds(cx, "settings-nav-back"), back);
     assert_eq!(ui.store_read(cx, |s| s.primary_mode), PrimaryMode::Settings);
 
     ui.input(cx, "版本");
@@ -9205,7 +9287,7 @@ fn ui_settings_search_clear_is_reachable_at_max_font_in_short_window(cx: &mut Te
     ui.press(cx, "tab");
     ui.press(cx, "enter");
     ui.assert_visible(cx, "set-about-version");
-    ui.click(cx, "rail-mode-Workspace");
+    ui.click(cx, "settings-nav-back");
     assert_eq!(ui.composer_text(cx), draft);
 }
 
@@ -9309,6 +9391,7 @@ fn ui_composer_shows_openrouter_channel_badge_and_openrouter_rail_includes_relay
 fn ui_settings_split_skill_and_mcp_standalone_pages_with_search_and_uncapped_list(
     cx: &mut TestAppContext,
 ) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::i18n::LanguagePreference;
     use qioqio_desktop::infra::http_client::{
         GatewayCapabilitiesSummary, GatewayMcpSummary, GatewaySkillSummary,
@@ -9460,6 +9543,7 @@ fn ui_settings_split_skill_and_mcp_standalone_pages_with_search_and_uncapped_lis
 
 #[gpui_kit::test]
 fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::{SessionStatus, TimelineItem};
     use qioqio_desktop::i18n::LanguagePreference;
     use qioqio_desktop::infra::service::AgentBackend;
@@ -9619,6 +9703,7 @@ fn composer_interrupt_and_send_and_codebuddy_context_window_tiers(cx: &mut TestA
 
 #[gpui_kit::test]
 fn timeline_folds_consecutive_process_clusters_and_full_completed_turns(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::{
         SessionStatus, ThinkingBlock, TimelineItem, ToolKind, ToolStatus, TurnSegment,
         WorkLogEntry,
@@ -9862,6 +9947,7 @@ fn ui_markdown_katakana_inline_code_wrap_does_not_panic_across_widths(cx: &mut T
 
 #[gpui_kit::test]
 fn ui_full_access_mode_picker_and_approval_bypass_button(cx: &mut TestAppContext) {
+    let _locale_guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     use qioqio_desktop::domain::{ApprovalDecision, ApprovalTier, TimelineItem, WorkMode};
 
     let ui = UiDriver::launch_empty_thread(cx);

@@ -565,6 +565,7 @@ impl DesktopStore {
             pending_extension_pair_id: None,
             config_reset_gen: 0,
             active_harness_bridge: None,
+            active_harness_bridge_gen: 0,
             active_mission_snapshot: None,
             cloud_worker_tasks: Vec::new(),
             mission_alert_keys: std::collections::HashSet::new(),

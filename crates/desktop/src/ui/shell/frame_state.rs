@@ -1550,6 +1550,7 @@ impl DesktopShell {
         }
 
         let _ = self.drain_web_viewer_events(cx);
+        let has_active_dialog = gpui_kit::component::WindowExt::has_active_dialog(window, cx);
 
         let (
             active_web,
@@ -1571,7 +1572,7 @@ impl DesktopShell {
                 && store.right_dock_open
                 && store.right_dock_tab == crate::domain::RightDockTab::Web;
             let occluded = super::overlays::OverlayState::capture(store)
-                .is_web_viewport_occluded(store, cx);
+                .is_web_viewport_occluded_with_dialog(store, has_active_dialog, cx);
             let non_live: Vec<String> = self
                 .web_wk_navigated_urls
                 .keys()

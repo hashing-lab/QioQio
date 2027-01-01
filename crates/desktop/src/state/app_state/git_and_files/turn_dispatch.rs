@@ -526,12 +526,14 @@ impl AppState {
         }
         let compacting_this_thread =
             self.store.compaction_in_flight.as_deref() == Some(thread_id.as_str());
+        let rewinding_this_thread = self.store.rewind_in_flight.contains(&thread_id);
         if self
             .store
             .active_thread()
             .is_some_and(|t| t.status.is_active_work())
             || self.store.is_local_session_busy(&thread_id)
             || compacting_this_thread
+            || rewinding_this_thread
         {
             let locale = self.store.active_locale();
             self.store.push_toast(
@@ -1094,16 +1096,17 @@ impl AppState {
             {
                 bridge.set_active_turn_id(turn_id.clone());
                 if let Err(err) = bridge.send_follow_up(prompt, Vec::new()) {
-                    self.finish_tracked_schedule_turn(
-                        &thread_id,
-                        &turn_id,
-                        Err(err.to_string()),
-                        cx,
-                    );
+                    let msg = err.to_string();
+                    self.store.apply_live_turn_event(LiveTurnEvent::TurnError {
+                        thread_id: thread_id.clone(),
+                        turn_id: turn_id.clone(),
+                        message: msg.clone(),
+                    });
+                    self.finish_tracked_schedule_turn(&thread_id, &turn_id, Err(msg.clone()), cx);
                     self.store.push_toast(
                         ToastLevel::Error,
                         "Harness Follow-Up Failed",
-                        Some(err.to_string()),
+                        Some(msg),
                     );
                     cx.notify();
                 }

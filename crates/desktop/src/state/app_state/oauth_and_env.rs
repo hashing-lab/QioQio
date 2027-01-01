@@ -1128,11 +1128,13 @@ impl AppState {
     /// Attaches GPUI Desktop to a live `qioqio-daemon` / `qioqiod` Harness session and streams
     /// incoming frames into `DesktopStore::apply_harness_delta`.
     pub fn connect_harness_session(
-        &self,
+        &mut self,
         target: qioqio_daemon::AttachTarget,
         auth_token: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.store.active_harness_bridge_gen = self.store.active_harness_bridge_gen.wrapping_add(1);
+        let bridge_gen = self.store.active_harness_bridge_gen;
         let (rt, thread_id) = (
             self.store.runtime.clone(),
             self.store
@@ -1157,17 +1159,25 @@ impl AppState {
             };
             let mut delta_rx = match connect_res {
                 Ok((bridge, delta_rx)) => {
+                    let mut installed = false;
                     let ok = weak.update(cx, |this, cx| {
+                        if this.store.active_harness_bridge_gen != bridge_gen {
+                            return;
+                        }
                         this.store.active_harness_bridge = Some(bridge);
+                        installed = true;
                         cx.notify();
                     });
-                    if ok.is_err() {
+                    if ok.is_err() || !installed {
                         return;
                     }
                     delta_rx
                 }
                 Err(err) => {
                     let _ = weak.update(cx, |this, cx| {
+                        if this.store.active_harness_bridge_gen != bridge_gen {
+                            return;
+                        }
                         let locale = this.store.active_locale();
                         this.store.push_toast(
                             ToastLevel::Error,
@@ -1206,7 +1216,12 @@ impl AppState {
                     _ => None,
                 };
                 let live_turn_done = live_turn_done_tid.is_some();
+                let mut stale = false;
                 let ok = weak.update(cx, |this, cx| {
+                    if this.store.active_harness_bridge_gen != bridge_gen {
+                        stale = true;
+                        return;
+                    }
                     this.store.apply_harness_delta(delta);
                     if schedule_updated {
                         this.refresh_schedules_from_daemon(cx);
@@ -1227,7 +1242,7 @@ impl AppState {
                     }
                     cx.notify();
                 });
-                if ok.is_err() || disconnected {
+                if ok.is_err() || stale || disconnected {
                     break;
                 }
             }
@@ -1650,10 +1665,11 @@ fn parse_oauth_callback_input(raw: &str, expected_state: &str) -> (Option<String
         let mut state = None;
         for pair in query.split('&') {
             if let Some((k, v)) = pair.split_once('=') {
-                if k == "code" && !v.trim().is_empty() {
-                    code = Some(v.trim().to_owned());
-                } else if k == "state" && !v.trim().is_empty() {
-                    state = Some(v.trim().to_owned());
+                let decoded = percent_decode_oauth_param(v.trim());
+                if k == "code" && !decoded.is_empty() {
+                    code = Some(decoded);
+                } else if k == "state" && !decoded.is_empty() {
+                    state = Some(decoded);
                 }
             }
         }
@@ -1675,16 +1691,42 @@ fn parse_oauth_callback_input(raw: &str, expected_state: &str) -> (Option<String
     )
 }
 
+fn percent_decode_oauth_param(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn open_url_in_browser_best_effort(url: &str) {
     if cfg!(test) {
         return;
     }
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return;
+    }
     #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
+    let _ = std::process::Command::new("open").arg(trimmed).spawn();
     #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(trimmed).spawn();
     #[cfg(target_os = "windows")]
     let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
+        .args(["/C", "start", "", trimmed])
         .spawn();
 }

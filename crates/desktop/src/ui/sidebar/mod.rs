@@ -1,6 +1,5 @@
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
-use gpui_kit::component::input::InputState;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex, window_corner_radii};
@@ -38,7 +37,8 @@ mod visible_rows;
 use visible_rows::SidebarRows;
 pub(crate) use thread_row::format_sidebar_age;
 use project_groups::{render_project_grouped_threads, render_sidebar_toolbar};
-use settings_sidebar::render_settings_sidebar;
+pub(crate) use rail::render_rail;
+pub(crate) use settings_sidebar::render_settings_sidebar;
 use thread_row::*;
 use title_elide::disambiguate_sibling_titles;
 
@@ -59,8 +59,8 @@ pub fn project_folder_icon(open: bool, remote: bool, palette: &DesktopPalette) -
     .into_any_element()
 }
 
-pub(crate) const SETTINGS_WIDTH: f32 = 264.0;
-const RAIL_WIDTH: f32 = 60.0;
+pub(crate) const RAIL_WIDTH: f32 = 60.0;
+pub(crate) const SETTINGS_WIDTH: f32 = RAIL_WIDTH + 264.0;
 pub(crate) const WORKSPACE_MIN: f32 = RAIL_WIDTH + 210.0;
 pub(crate) const WORKSPACE_MAX: f32 = RAIL_WIDTH + 380.0;
 
@@ -68,11 +68,17 @@ pub(crate) fn settings_navigation(mode: PrimaryMode) -> bool {
     matches!(mode, PrimaryMode::Settings | PrimaryMode::Resources | PrimaryMode::Integrations)
 }
 
+pub(crate) fn rail_only(mode: PrimaryMode) -> bool {
+    matches!(mode, PrimaryMode::Assets | PrimaryMode::Schedules)
+}
+
 /// Shared by the split and every content-width calculation. Legacy single-column
 /// defaults predate the rail and did not track user resizing.
 pub(crate) fn sidebar_width(store: &crate::state::DesktopStore) -> f32 {
     if !store.sidebar_open {
         0.0
+    } else if rail_only(store.primary_mode) {
+        RAIL_WIDTH
     } else if settings_navigation(store.primary_mode) {
         SETTINGS_WIDTH
     } else if store.config.sidebar_width < WORKSPACE_MIN || !store.config.sidebar_width.is_finite() {
@@ -89,25 +95,17 @@ pub(crate) struct SidebarScroll {
     projects: gpui_kit::ScrollHandle,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_sidebar(
+pub(crate) fn render_thread_list(
     app_state: &Entity<AppState>,
-    settings_search_input: &Entity<InputState>,
     scroll: &SidebarScroll,
-    open_settings: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
-    window: &mut Window,
     cx: &App,
 ) -> AnyElement {
-    if settings_navigation(app_state.read(cx).store.primary_mode) {
-        return render_settings_sidebar(app_state, settings_search_input, palette, window, cx);
-    }
     let store = &app_state.read(cx).store;
     let rows = SidebarRows::new(&store.sidebar_selection);
     let locale = store.active_locale();
     let active_mode = store.primary_mode;
-    let radii = window_corner_radii(window, cx);
     let query = store.sidebar_search.trim().to_ascii_lowercase();
     let active_project_filter = store.sidebar_project_filter.clone();
     let organize_mode = store.config.sidebar_organize_mode;
@@ -116,15 +114,11 @@ pub(crate) fn render_sidebar(
     let pinned_open = store.pinned_group_open;
     let recent_open = store.recent_group_open;
     let archived_open = store.archived_group_open;
-    let active_thread_id =
-        if matches!(
-            active_mode,
-            PrimaryMode::Schedules | PrimaryMode::RemoteAccess | PrimaryMode::Assets
-        ) {
-            None
-        } else {
-            store.active_thread_id.clone()
-        };
+    let active_thread_id = if active_mode == PrimaryMode::RemoteAccess {
+        None
+    } else {
+        store.active_thread_id.clone()
+    };
     let has_live_sessions = !store.discovered_sessions.is_empty();
     let attached_sid = store
         .active_harness_bridge
@@ -533,8 +527,8 @@ pub(crate) fn render_sidebar(
         )
         .test_support();
 
-    let list = v_flex()
-        .flex_1()
+    v_flex()
+        .w_full()
         .min_w_0()
         .h_full()
         .bg(palette.bg_sidebar)
@@ -549,17 +543,7 @@ pub(crate) fn render_sidebar(
                 .overflow_hidden()
                 .child(scroll_area)
                 .vertical_scrollbar(list_scroll),
-        );
-
-    h_flex()
-        .size_full()
-        .min_h_0()
-        .items_stretch()
-        .overflow_hidden()
-        .when(!use_unified_top_titlebar(), |this| this.rounded_tl(radii.top_left))
-        .rounded_bl(radii.bottom_left)
-        .child(rail::render_rail(app_state, open_settings, timeline_scroll_y, palette, window, cx))
-        .child(list)
+        )
         .into_any_element()
 }
 

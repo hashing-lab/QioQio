@@ -145,17 +145,29 @@ fn with_hint(
         })
 }
 
-pub(super) fn render_rail(
+pub(crate) fn render_rail(
     app_state: &Entity<AppState>,
     open_settings: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     timeline_scroll_y: f32,
+    sidebar_alpha: f32,
     palette: &DesktopPalette,
     window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
-    let active = Destination::active(store.primary_mode, store.config.sidebar_organize_mode);
+    let in_settings = settings_navigation(store.primary_mode);
+    // Match the curved tab to the adjacent panel. On dark themes the rail
+    // normally uses the canvas color, so reverse the two when no panel follows.
+    let beside_canvas = store.primary_mode == PrimaryMode::Schedules
+        || (store.primary_mode == PrimaryMode::Assets && !store.assets.left_rail_open);
+    let rail_bg = if beside_canvas && palette.is_dark {
+        palette.bg_sidebar
+    } else {
+        palette.navigation_rail()
+    };
+    let active = (!in_settings)
+        .then(|| Destination::active(store.primary_mode, store.config.sidebar_organize_mode));
     let held = crate::ui::shortcut_hints::ShortcutHints::for_window(window).primary();
     let st_new = app_state.clone();
     let new = rail_button(
@@ -171,7 +183,25 @@ pub(super) fn render_rail(
     .bg(palette.bg_surface_elevated)
     .on_click(move |_, _, cx| {
         st_new.update(cx, |s, cx| {
-            s.store.primary_mode = PrimaryMode::Workspace;
+            let leaving_models = settings_navigation(s.store.primary_mode)
+                && matches!(
+                    s.store.settings_tab,
+                    crate::state::SettingsTab::Models
+                );
+            while s.store.primary_mode != PrimaryMode::Workspace {
+                match s.store.primary_mode {
+                    PrimaryMode::Schedules => s.store.leave_schedules_page(),
+                    PrimaryMode::Assets => s.store.close_assets_explorer(),
+                    _ => {
+                        if s.store.navigate_page_back().is_none() {
+                            s.store.primary_mode = PrimaryMode::Workspace;
+                        }
+                    }
+                }
+            }
+            if leaving_models {
+                s.refresh_gateway_providers(cx);
+            }
             let scope = s.store.sidebar_project_filter.clone();
             s.store.create_thread(scope, None);
             s.probe_acp_models_for_backend(s.store.active_agent_backend, false, cx);
@@ -182,9 +212,11 @@ pub(super) fn render_rail(
         "rail-mode-Settings",
         LucideIcon::Settings,
         t(locale, UiText::ModeSettings),
-        false,
+        in_settings,
         palette,
     )
+    .aria_selected(in_settings)
+    .when(in_settings, |button| button.bg(palette.bg_row_active))
     .on_click(open_settings);
     let destinations = [
         Destination::Home,
@@ -192,10 +224,7 @@ pub(super) fn render_rail(
         Destination::Assets,
         Destination::Schedules,
     ];
-    let index = destinations
-        .iter()
-        .position(|d| *d == active)
-        .unwrap_or_default();
+    let index = destinations.iter().position(|d| Some(*d) == active);
     let radii = window_corner_radii(window, cx);
     v_flex()
         .id("sb-rail")
@@ -204,7 +233,8 @@ pub(super) fn render_rail(
         .h_full()
         .flex_shrink_0()
         .items_center()
-        .bg(palette.navigation_rail())
+        .opacity(sidebar_alpha)
+        .bg(rail_bg)
         .when(!use_unified_top_titlebar(), |this| {
             this.rounded_tl(radii.top_left)
         })
@@ -228,15 +258,21 @@ pub(super) fn render_rail(
                 .items_center()
                 .py(px(TAB_PADDING))
                 .gap(px(STEP - BUTTON))
-                .child(Indicator {
-                    index,
-                    fill: palette.bg_sidebar,
+                .when_some(index, |rail, index| {
+                    rail.child(Indicator {
+                        index,
+                        fill: if beside_canvas {
+                            palette.bg_canvas
+                        } else {
+                            palette.bg_sidebar
+                        },
+                    })
                 })
                 .children(destinations.into_iter().map(|dest| {
                     let (id, icon, title) = dest.details(locale);
                     let state = app_state.clone();
-                    rail_button(id, icon, title, active == dest, palette)
-                        .aria_selected(active == dest)
+                    rail_button(id, icon, title, active == Some(dest), palette)
+                        .aria_selected(active == Some(dest))
                         .on_click(move |_, _, cx| {
                             state.update(cx, |s, cx| dest.activate(s, timeline_scroll_y, cx));
                         })
@@ -309,7 +345,9 @@ impl RenderOnce for Indicator {
                 // list tangentially, so there is no border or seam at the join.
                 let r = 16.0;
                 let k = 0.552_284_8 * r;
-                let w = RAIL_WIDTH;
+                // Overlap 1px into the adjacent panel so fractional-DPI scaling
+                // never exposes a hairline dark/light seam at the join.
+                let w = RAIL_WIDTH + 1.0;
                 let l = 6.0;
                 path.move_to(p(w, -r));
                 path.cubic_bezier_to(p(w - r, 0.), p(w, k - r), p(w - r + k, 0.));

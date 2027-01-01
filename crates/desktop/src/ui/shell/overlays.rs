@@ -96,6 +96,21 @@ impl OverlayState {
         )
     }
 
+    #[must_use]
+    pub fn is_web_viewport_occluded_with_dialog(
+        &self,
+        store: &DesktopStore,
+        has_active_dialog: bool,
+        cx: &gpui_kit::App,
+    ) -> bool {
+        crate::infra::web_viewer_macos::is_web_viewport_occluded_with_dialog(
+            self.covers_workspace(),
+            store,
+            has_active_dialog,
+            cx,
+        )
+    }
+
     pub fn capture(store: &DesktopStore) -> Self {
         Self {
             command_palette_open: store.command_palette_open,

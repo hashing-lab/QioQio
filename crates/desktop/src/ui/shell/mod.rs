@@ -29,7 +29,7 @@ use crate::ui::messages_timeline::{
     render_thread_search_bar,
 };
 use crate::ui::motion;
-use crate::ui::sidebar::render_sidebar;
+use crate::ui::sidebar::{self, RAIL_WIDTH, WORKSPACE_MAX, WORKSPACE_MIN};
 use crate::ui::terminal_drawer::render_terminal_drawer;
 use crate::ui::toast::render_toast_stack;
 use crate::ui::window_drag::use_unified_top_titlebar;
@@ -1145,15 +1145,37 @@ impl Render for DesktopShell {
                     )),
             );
 
-        let main_body: gpui_kit::AnyElement = if sidebar_open {
-            use crate::ui::sidebar::{WORKSPACE_MAX, WORKSPACE_MIN, settings_navigation};
-            let settings = settings_navigation(primary_mode);
+        // The rail has a stable place in the shell. Only the conversation list
+        // participates in the workspace resize handle and its saved width.
+        let main_body = if !sidebar_open || sidebar::rail_only(primary_mode) {
+            right_main_column.into_any_element()
+        } else if sidebar::settings_navigation(primary_mode) {
+            h_flex()
+                .size_full()
+                .items_stretch()
+                .child(
+                    v_flex()
+                        .w(px(sidebar_width - RAIL_WIDTH))
+                        .flex_shrink_0()
+                        .h_full()
+                        .overflow_hidden()
+                        .opacity(sidebar_alpha)
+                        .child(sidebar::render_settings_sidebar(
+                            &self.app_state,
+                            &self.settings_search_input,
+                            &palette,
+                            cx,
+                        )),
+                )
+                .child(right_main_column)
+                .into_any_element()
+        } else {
             let state = self.app_state.clone();
-            h_resizable(if settings { "settings-sidebar-split" } else { "ws-sidebar-main-split" })
-                .when(!settings, |split| split.on_resize(move |sizes, _, cx| {
+            h_resizable("ws-sidebar-main-split")
+                .on_resize(move |sizes, _, cx| {
                     if let Some(width) = sizes.read(cx).sizes().first().copied() {
                         state.update(cx, |s, cx| {
-                            let width = f32::from(width).clamp(WORKSPACE_MIN, WORKSPACE_MAX);
+                            let width = (RAIL_WIDTH + f32::from(width)).clamp(WORKSPACE_MIN, WORKSPACE_MAX);
                             if s.store.config.sidebar_width == width {
                                 return;
                             }
@@ -1162,29 +1184,24 @@ impl Render for DesktopShell {
                             cx.notify();
                         });
                     }
-                }))
+                })
                 .child(
                     resizable_panel()
-                        .size(px(sidebar_width))
-                        .size_range(if settings { px(210.0)..px(380.0) } else { px(WORKSPACE_MIN)..px(WORKSPACE_MAX) })
+                        .size(px(sidebar_width - RAIL_WIDTH))
+                        .size_range(px(WORKSPACE_MIN - RAIL_WIDTH)..px(WORKSPACE_MAX - RAIL_WIDTH))
                         .fixed()
                         .child(v_flex().size_full().min_h_0().overflow_hidden().opacity(sidebar_alpha).child(
-                            render_sidebar(
+                            sidebar::render_thread_list(
                                 &self.app_state,
-                                &self.settings_search_input,
                                 &self.sidebar_scroll,
-                                cx.listener(|this, _, window, cx| bindings::open_settings(this, window, cx)),
                                 timeline_scroll_y,
                                 &palette,
-                                window,
                                 cx,
                             ),
                         )),
                 )
                 .child(resizable_panel().child(right_main_column))
                 .into_any_element()
-        } else {
-            right_main_column.into_any_element()
         };
 
         let scroll_debug = std::env::var("QIOQIO_DESKTOP_SCROLL_DEBUG")
@@ -1200,7 +1217,17 @@ impl Render for DesktopShell {
             .w_full()
             .items_stretch()
             .overflow_hidden()
-            // Settings replaces both workspace navigation columns.
+            .when(sidebar_open, |row| {
+                row.child(sidebar::render_rail(
+                    &self.app_state,
+                    cx.listener(|this, _, window, cx| bindings::open_settings(this, window, cx)),
+                    timeline_scroll_y,
+                    sidebar_alpha,
+                    &palette,
+                    window,
+                    cx,
+                ))
+            })
             .child(
                 v_flex()
                     .flex_1()
