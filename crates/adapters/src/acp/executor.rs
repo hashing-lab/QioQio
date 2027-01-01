@@ -46,7 +46,7 @@ impl AgentExecutor for AcpAgentAdapter {
     // acp/executor_phases.rs and acp/executor_connect.rs.
     #[allow(clippy::too_many_lines)]
     async fn execute(&self, task: AgentTask, ctx: &ExecutionContext) -> CoreResult<AgentRunOutcome> {
-        let (st, abs_cwd, mcp_servers, merged_env) =
+        let (mut st, abs_cwd, mcp_servers, merged_env) =
             self.exec_phase_setup(&task, ctx).await?;
         let max_wall_secs = st.max_wall_secs;
         let mut outer_budget_rx = st.budget_rx.clone();
@@ -69,7 +69,7 @@ impl AgentExecutor for AcpAgentAdapter {
             || env_flag_truthy(self.config.env.get(ENV_PERSISTENT_SESSION))
             || env_flag_truthy(ctx.env.get(ENV_PERSISTENT_SESSION));
         let outer_outcome = if persistent {
-            self.exec_phase_persistent(&task, abs_cwd, mcp_servers, merged_env, &st, wall_deadline)
+            self.exec_phase_persistent(&task, abs_cwd, mcp_servers, merged_env, &mut st, wall_deadline)
                 .await
         } else {
             let connect_fut = self.exec_phase_connect(

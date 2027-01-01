@@ -262,6 +262,16 @@ fn extract_jsonrpc_result(msg: Value) -> AdapterResult<Value> {
     Ok(msg.get("result").cloned().unwrap_or(Value::Null))
 }
 
+impl Drop for LegacySseClient {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.reader_task.try_lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+    }
+}
+
 impl LegacySseClient {
     async fn connect(sse_url: String, headers: BTreeMap<String, String>) -> AdapterResult<Arc<Self>> {
         let sse_client = build_sse_client()?;
@@ -302,6 +312,9 @@ impl LegacySseClient {
                     break;
                 };
                 buf.push_str(&String::from_utf8_lossy(&chunk));
+                if buf.len() > 8 * 1024 * 1024 {
+                    break;
+                }
                 while let Some(pos) = buf.find('\n') {
                     let mut line = buf[..pos].to_owned();
                     buf.drain(..=pos);
@@ -318,11 +331,17 @@ impl LegacySseClient {
                             };
                             if ev == "endpoint" {
                                 if let Some(tx) = ep_tx.take() {
-                                    let resolved = base_url
-                                        .join(data.trim())
-                                        .map(|u| u.to_string())
-                                        .unwrap_or_else(|_| data.trim().to_owned());
-                                    let _ = tx.send(Ok(resolved));
+                                    let resolved_url = base_url.join(data.trim());
+                                    let msg = match resolved_url {
+                                        Ok(u) if u.origin() == base_url.origin() => Ok(u.to_string()),
+                                        Ok(u) => Err(format!(
+                                            "SSE endpoint origin '{}' does not match base origin '{}'",
+                                            u.origin().ascii_serialization(),
+                                            base_url.origin().ascii_serialization()
+                                        )),
+                                        Err(e) => Err(format!("invalid SSE endpoint URL: {e}")),
+                                    };
+                                    let _ = tx.send(msg);
                                 }
                             } else if let Ok(msg) = serde_json::from_str::<Value>(data.trim())
                                 && let Some(id) = msg.get("id").and_then(Value::as_u64)
@@ -352,11 +371,21 @@ impl LegacySseClient {
             }
         });
 
-        let post_url = tokio::time::timeout(Duration::from_secs(10), ep_rx)
-            .await
-            .map_err(|_| AdapterError::Mcp("timed out waiting for SSE endpoint event".into()))?
-            .map_err(|_| AdapterError::Mcp("SSE endpoint channel closed".into()))?
-            .map_err(AdapterError::Mcp)?;
+        let post_url = match tokio::time::timeout(Duration::from_secs(10), ep_rx).await {
+            Ok(Ok(Ok(u))) => u,
+            Ok(Ok(Err(e))) => {
+                reader_task.abort();
+                return Err(AdapterError::Mcp(e));
+            }
+            Ok(Err(_)) => {
+                reader_task.abort();
+                return Err(AdapterError::Mcp("SSE endpoint channel closed".into()));
+            }
+            Err(_) => {
+                reader_task.abort();
+                return Err(AdapterError::Mcp("timed out waiting for SSE endpoint event".into()));
+            }
+        };
 
         Ok(Arc::new(Self {
             client: post_client,
@@ -399,10 +428,15 @@ impl LegacySseClient {
         for (k, v) in &self.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AdapterError::Mcp(format!("SSE POST '{}' failed: {e}", self.post_url)))?;
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some((id, _)) = rx_opt {
+                    self.pending.lock().await.remove(&id);
+                }
+                return Err(AdapterError::Mcp(format!("SSE POST '{}' failed: {e}", self.post_url)));
+            }
+        };
         if !resp.status().is_success() {
             if let Some((id, _)) = rx_opt {
                 self.pending.lock().await.remove(&id);

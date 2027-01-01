@@ -491,12 +491,19 @@ impl McpClientManager {
             .map(|i| i.protocol_version.to_string())
             .unwrap_or_default();
 
-        let tools_res = running.list_all_tools().await;
-        let resources_res = running.list_all_resources().await;
-        let prompts_res = running.list_all_prompts().await;
+        let rpc_timeout = Duration::from_secs(15);
+        let tools_res = tokio::time::timeout(rpc_timeout, running.list_all_tools())
+            .await
+            .map_err(|_| AdapterError::Mcp("tools/list timed out".into()))?;
+        let resources_res = tokio::time::timeout(rpc_timeout, running.list_all_resources())
+            .await
+            .unwrap_or_else(|_| Ok(Vec::new()));
+        let prompts_res = tokio::time::timeout(rpc_timeout, running.list_all_prompts())
+            .await
+            .unwrap_or_else(|_| Ok(Vec::new()));
 
         cancel.cancel();
-        let _ = running.cancel().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), running.cancel()).await;
         if let Some(h) = stderr_task {
             h.abort();
         }

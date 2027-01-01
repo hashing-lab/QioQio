@@ -34,7 +34,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::adapter::{AcpAgentAdapter, RunResultSlot, StreamItem, wall_cancel_grace_windows};
+use super::adapter::{
+    AcpAgentAdapter, PiIsolatedAgentDir, RunResultSlot, StreamItem, ZcodeIsolatedHomeDir,
+    wall_cancel_grace_windows,
+};
 use super::executor_connect::{
     ActiveToolMap, apply_session_config_option_best_effort, capability_snapshot,
     dispatch_session_notification, emit_capability_event, extract_explicit_effort,
@@ -48,6 +51,14 @@ use super::types::{AcpPermissionDecision, AcpPermissionPolicy, AcpSupervisorActi
 /// graceful SDK shutdown before force-aborting it. The ACP SDK's own worst-case
 /// graceful path (stdin EOF grace + SIGTERM grace) is about three seconds.
 const PERSISTENT_SHUTDOWN_GRACE: Duration = Duration::from_secs(4);
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 struct ActiveTurnSink {
     stream_tx: mpsc::UnboundedSender<StreamItem>,
@@ -76,6 +87,8 @@ pub(super) struct PersistentAcpHandle {
     work_dir: PathBuf,
     turn_tx: Option<mpsc::UnboundedSender<PersistentTurnRequest>>,
     worker_handle: Option<JoinHandle<()>>,
+    _pi_dir_guard: Option<PiIsolatedAgentDir>,
+    _zcode_dir_guard: Option<ZcodeIsolatedHomeDir>,
 }
 
 impl PersistentAcpHandle {
@@ -103,6 +116,8 @@ impl Drop for PersistentAcpHandle {
     fn drop(&mut self) {
         let turn_tx = self.turn_tx.take();
         let worker_handle = self.worker_handle.take();
+        let pi_dir_guard = self._pi_dir_guard.take();
+        let zcode_dir_guard = self._zcode_dir_guard.take();
         let Some(worker_handle) = worker_handle else {
             return;
         };
@@ -115,6 +130,8 @@ impl Drop for PersistentAcpHandle {
         let abort_handle = worker_handle.abort_handle();
         let cleanup_abort = abort_handle.clone();
         let cleanup = async move {
+            let _keep_pi = pi_dir_guard;
+            let _keep_zcode = zcode_dir_guard;
             drop(turn_tx);
             if tokio::time::timeout(PERSISTENT_SHUTDOWN_GRACE, worker_handle)
                 .await
@@ -154,6 +171,8 @@ impl AcpAgentAdapter {
         abs_cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
         merged_env: BTreeMap<String, String>,
+        pi_dir_guard: Option<PiIsolatedAgentDir>,
+        zcode_dir_guard: Option<ZcodeIsolatedHomeDir>,
     ) -> PersistentAcpHandle {
         let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<PersistentTurnRequest>();
         let active_sink: Arc<Mutex<Option<ActiveTurnSink>>> = Arc::new(Mutex::new(None));
@@ -219,7 +238,9 @@ impl AcpAgentAdapter {
                                 let cb = Arc::clone(cb);
                                 let title = view.title.clone();
                                 let handle = tokio::spawn(async move { cb(view).await });
+                                let abort_on_drop = AbortOnDrop(handle.abort_handle());
                                 cx.spawn(async move {
+                                    let _abort_guard = abort_on_drop;
                                     let decision = match handle.await {
                                         Ok(d) => d,
                                         Err(join_err) => AcpPermissionDecision::Deny {
@@ -533,6 +554,8 @@ impl AcpAgentAdapter {
             work_dir: abs_cwd,
             turn_tx: Some(turn_tx),
             worker_handle: Some(worker_handle),
+            _pi_dir_guard: pi_dir_guard,
+            _zcode_dir_guard: zcode_dir_guard,
         }
     }
 
@@ -542,7 +565,7 @@ impl AcpAgentAdapter {
         abs_cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
         merged_env: BTreeMap<String, String>,
-        st: &ExecPhaseState,
+        st: &mut ExecPhaseState,
         wall_deadline: Option<tokio::time::Instant>,
     ) -> OuterConnectOutcome {
         let first_turn_prompt = if task.static_system_prefix.is_empty() {
@@ -595,7 +618,13 @@ impl AcpAgentAdapter {
             .as_ref()
             .is_none_or(|handle| !handle.is_alive_for(&abs_cwd));
         if needs_spawn {
-            *guard = Some(self.spawn_persistent_worker(abs_cwd, mcp_servers, merged_env));
+            *guard = Some(self.spawn_persistent_worker(
+                abs_cwd,
+                mcp_servers,
+                merged_env,
+                st._pi_dir_guard.take(),
+                st._zcode_dir_guard.take(),
+            ));
         }
 
         if let Some(handle) = guard.as_ref()
