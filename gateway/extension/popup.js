@@ -615,19 +615,11 @@ function renderCalls() {
 
       const actions = document.createElement("div");
       actions.className = "card-actions";
-      const buttons = isWorkspaceGrant
-        ? [
-            ["allow_persist", "加入白名单", "btn btn-primary btn-xs"],
-            ["allow_session", "本对话", "btn btn-xs"],
-            ["allow_once", "本次", "btn btn-xs btn-ghost"],
-            ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
-          ]
-        : [
-            ["allow_once", "本次", "btn btn-primary btn-xs"],
-            ["allow_session", "本对话", "btn btn-xs"],
-            ["allow_persist", "始终", "btn btn-xs"],
-            ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
-          ];
+      const buttons = [
+        ["allow_once", "本次", "btn btn-primary btn-xs"],
+        ["allow_session", "本对话", "btn btn-xs"],
+        ["deny_once", "拒绝", "btn btn-xs btn-ghost"],
+      ];
       for (const [decision, label, cls] of buttons) {
         const b = document.createElement("button");
         b.className = cls;

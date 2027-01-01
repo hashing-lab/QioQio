@@ -23,11 +23,17 @@ pub fn ensure_ca(store: &CaStorePaths) -> Result<(), CliError> {
         .map_err(|err| CliError::Local(format!("create CA layout: {err}")))?;
     let key_pair = rcgen::KeyPair::generate()
         .map_err(|err| CliError::Local(format!("generate CA key: {err}")))?;
-    let mut params = rcgen::CertificateParams::new(vec!["QioQio Local CA".to_string()])
+    let mut params = rcgen::CertificateParams::new(Vec::new())
         .map_err(|err| CliError::Local(format!("CA params: {err}")))?;
     params
         .distinguished_name
         .push(rcgen::DnType::CommonName, "QioQio Local CA");
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    params.key_usages = vec![
+        rcgen::KeyUsagePurpose::DigitalSignature,
+        rcgen::KeyUsagePurpose::KeyCertSign,
+        rcgen::KeyUsagePurpose::CrlSign,
+    ];
     let cert = params
         .self_signed(&key_pair)
         .map_err(|err| CliError::Local(format!("self-sign CA: {err}")))?;

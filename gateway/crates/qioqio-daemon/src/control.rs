@@ -122,23 +122,44 @@ pub async fn run_control_server(rt: Arc<DaemonRuntime>) -> crate::error::Result<
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthPrincipal {
+    Admin,
+    ExtensionExec,
+    ExtensionApproval,
+}
+
+fn is_forbidden_antigravity_value(raw: &str) -> bool {
+    let lower = raw.trim().to_ascii_lowercase();
+    lower.contains("antigravity")
+        || lower == "agy"
+        || lower.starts_with("agy-")
+        || lower.starts_with("agy_")
+        || lower.starts_with("agy:")
+        || lower.ends_with("-agy")
+        || lower.ends_with("_agy")
+}
+
+fn is_extension_approval_route(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && path
+            .strip_prefix("/api/capabilities/approvals/")
+            .and_then(|suffix| suffix.strip_suffix("/decide"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
 /// Only routes used by the paired browser UI; browser credentials never grant management scope.
+/// Approval decisions require the dedicated popup-only approval credential (never the exec token).
 fn is_scoped_extension_route(method: &Method, path: &str) -> bool {
     match (method, path) {
         (&Method::GET, "/api/capabilities/snapshot" | "/api/capabilities/approvals" | "/api/capabilities/tools/executions") => true,
-        (&Method::POST, "/api/applications"
-            | "/api/capabilities/workspace/pick"
+        (&Method::POST, "/api/capabilities/workspace/pick"
             | "/api/capabilities/skills/load"
             | "/api/capabilities/tools/execute"
             | "/api/capabilities/sessions/cancel"
             | "/api/capabilities/sessions/workspace"
             | "/api/extension/research/tasks/claim") => true,
-        (&Method::POST, _) => {
-            path.strip_prefix("/api/capabilities/approvals/")
-                .and_then(|suffix| suffix.strip_suffix("/decide"))
-                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
-                || is_extension_research_complete_path(path)
-        }
+        (&Method::POST, _) => is_extension_research_complete_path(path),
         _ => false,
     }
 }
@@ -156,6 +177,10 @@ fn browser_credential_scope_excludes_management_routes() {
     assert!(is_scoped_extension_route(&Method::POST, "/api/extension/research/tasks/claim"));
     assert!(is_scoped_extension_route(&Method::POST, "/api/extension/research/tasks/rtask-123/complete"));
     assert!(!is_scoped_extension_route(&Method::POST, "/api/extension/research/tasks/a/b/complete"));
+    assert!(!is_scoped_extension_route(&Method::POST, "/api/applications"));
+    assert!(!is_scoped_extension_route(&Method::POST, "/api/capabilities/approvals/ap-1/decide"));
+    assert!(is_extension_approval_route(&Method::POST, "/api/capabilities/approvals/ap-1/decide"));
+    assert!(!is_extension_approval_route(&Method::POST, "/api/capabilities/approvals/a/b/decide"));
     assert!(!is_scoped_extension_route(&Method::POST, "/api/v1/research/browser-tasks"));
     assert!(!is_scoped_extension_route(&Method::GET, "/api/v1/research/extension-status"));
     assert!(!is_scoped_extension_route(&Method::POST, "/api/capabilities/snapshot"));
@@ -214,6 +239,7 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
         || path == "/v1/responses"
         || path == "/v1/messages";
     let anonymous = (path == "/api/health" && method == Method::GET) || is_ext_pair_anon_route;
+    let mut principal = AuthPrincipal::Admin;
     if !anonymous {
         let provided = headers
             .get(http::header::AUTHORIZATION)
@@ -229,12 +255,24 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
                 })?
             });
         let extension_origin = origin.as_deref().filter(|value| is_extension_origin(value));
-        let ok = provided.is_some_and(|token| match extension_origin {
-            Some(origin) => is_scoped_extension_route(&method, &path)
-                && rt.extension_pairing.is_scoped_credential_valid(origin, token, crate::events::now_unix_ms()),
-            None => constant_time_eq(token, &rt.token),
+        let resolved_principal = provided.and_then(|token| match extension_origin {
+            Some(origin) => {
+                let now_ms = crate::events::now_unix_ms();
+                if is_extension_approval_route(&method, &path) {
+                    rt.extension_pairing
+                        .is_approval_credential_valid(origin, token, now_ms)
+                        .then_some(AuthPrincipal::ExtensionApproval)
+                } else if is_scoped_extension_route(&method, &path) {
+                    rt.extension_pairing
+                        .is_scoped_credential_valid(origin, token, now_ms)
+                        .then_some(AuthPrincipal::ExtensionExec)
+                } else {
+                    None
+                }
+            }
+            None => constant_time_eq(token, &rt.token).then_some(AuthPrincipal::Admin),
         });
-        if !ok {
+        let Some(rp) = resolved_principal else {
             rt.logger.warn(
                 "auth_rejected",
                 json!({"path": path, "has_token": provided.is_some()}),
@@ -244,7 +282,8 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
                 &ApiError::new(codes::UNAUTHORIZED).with_detail("missing or invalid bearer token"),
                 cors_of(origin_allowed, origin.as_deref()),
             );
-        }
+        };
+        principal = rp;
     }
     if !rt.rate_limiter.allow(anonymous) {
         return error_response(
@@ -347,6 +386,7 @@ async fn handle_request(rt: Arc<DaemonRuntime>, req: Request<Incoming>) -> Respo
         &headers,
         body_json,
         cors,
+        principal,
     )
     .await
 }
@@ -553,6 +593,7 @@ async fn route(
     headers: &HeaderMap,
     body: Option<Value>,
     cors: Option<Vec<(&'static str, String)>>,
+    principal: AuthPrincipal,
 ) -> Response<BoxBody> {
     let segments: Vec<&str> = path
         .trim_matches('/')
@@ -790,7 +831,12 @@ async fn route(
             cancel_capability_session_handler(rt, body, cors)
         }
         (&Method::POST, ["capabilities", "sessions", "workspace"]) => {
-            set_capability_session_workspace_handler(rt, body, cors)
+            set_capability_session_workspace_handler(
+                rt,
+                body,
+                principal != AuthPrincipal::Admin,
+                cors,
+            )
         }
         (&Method::POST, ["capabilities", "workspace", "pick"]) => {
             pick_capability_workspace_handler(rt, body, cors).await
@@ -802,7 +848,14 @@ async fn route(
             list_capability_approvals_handler(rt, cors)
         }
         (&Method::POST, ["capabilities", "approvals", id, "decide"]) => {
-            decide_capability_approval_handler(rt, &percent_decode_path(id), body, cors).await
+            decide_capability_approval_handler(
+                rt,
+                &percent_decode_path(id),
+                body,
+                principal != AuthPrincipal::Admin,
+                cors,
+            )
+            .await
         }
         (&Method::POST, ["capabilities", "approvals", id, "cancel"]) => {
             cancel_capability_approval_handler(rt, &percent_decode_path(id), body, cors)
@@ -2355,8 +2408,9 @@ async fn app_config(rt: &Arc<DaemonRuntime>) -> qioqio_contract::AppConfig {
 
 /// canonical AppSettings（ports/launchAtLogin 来自 config）。
 async fn app_settings(rt: &Arc<DaemonRuntime>) -> qioqio_contract::AppSettings {
-    let settings = rt.settings.read().await;
+    // Keep lock order consistent with `app_config` (`config` -> `settings`) to avoid AB-BA deadlock.
     let config = rt.config.read().await;
+    let settings = rt.settings.read().await;
     settings.to_app_settings(&config.ports, config.launch_at_login)
 }
 
@@ -4653,6 +4707,15 @@ fn create_provider_handler(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&format!("invalid provider payload: {err}"), cors),
     };
+    if is_forbidden_antigravity_value(&req.id)
+        || is_forbidden_antigravity_value(&req.name)
+        || is_forbidden_antigravity_value(&req.base_url)
+    {
+        return bad_request(
+            "Antigravity reverse-proxy / provider creation is forbidden (AGENTS.md redline)",
+            cors,
+        );
+    }
     let clean_discovered = req.discovered_models.and_then(|list| {
         let mut out = Vec::new();
         for m in list {
@@ -5388,6 +5451,25 @@ fn create_subscription_handler(
         Ok(parsed) => parsed,
         Err(err) => return bad_request(&format!("invalid subscription payload: {err}"), cors),
     };
+    if input
+        .id
+        .as_deref()
+        .is_some_and(is_forbidden_antigravity_value)
+        || input
+            .adapter_id
+            .as_deref()
+            .is_some_and(is_forbidden_antigravity_value)
+        || input
+            .provider_id
+            .as_deref()
+            .is_some_and(is_forbidden_antigravity_value)
+        || is_forbidden_antigravity_value(&input.label)
+    {
+        return bad_request(
+            "Antigravity reverse-proxy / subscription creation is forbidden (AGENTS.md redline)",
+            cors,
+        );
+    }
     match rt.subscriptions.create(input, unix_seconds()) {
         Ok(acc) => {
             rt.bus.publish(
@@ -5493,7 +5575,13 @@ async fn import_subscription_tokens_handler(
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let id = percent_decode(raw_id);
-    if id.to_ascii_lowercase().contains("antigravity") {
+    if is_forbidden_antigravity_value(&id)
+        || rt.subscriptions.get(&id, unix_seconds()).is_some_and(|acc| {
+            is_forbidden_antigravity_value(&acc.adapter_id)
+                || is_forbidden_antigravity_value(&acc.provider_id)
+                || is_forbidden_antigravity_value(&acc.label)
+        })
+    {
         return bad_request(
             "Antigravity reverse-proxy / token import is forbidden (AGENTS.md redline)",
             cors,
@@ -8016,6 +8104,7 @@ struct SetSessionWorkspacePayload {
 fn set_capability_session_workspace_handler(
     rt: &Arc<DaemonRuntime>,
     body: Option<Value>,
+    is_extension: bool,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let Some(body) = body else {
@@ -8065,6 +8154,14 @@ fn set_capability_session_workspace_handler(
     let clean = canon_path.to_string_lossy().to_string();
 
     if payload.persist.unwrap_or(false) {
+        if is_extension {
+            return error_response(
+                StatusCode::FORBIDDEN,
+                &ApiError::new("forbidden")
+                    .with_detail("browser extension cannot persist global workspace roots"),
+                cors,
+            );
+        }
         if let Err(err) = rt
             .capabilities
             .add_workspace_root(&clean, crate::events::now_unix_ms())
@@ -8151,6 +8248,7 @@ async fn decide_capability_approval_handler(
     rt: &Arc<DaemonRuntime>,
     approval_id: &str,
     body: Option<Value>,
+    is_extension: bool,
     cors: Option<Vec<(&'static str, String)>>,
 ) -> Response<BoxBody> {
     let Some(body) = body else {
@@ -8171,6 +8269,20 @@ async fn decide_capability_approval_handler(
             return bad_request(&format!("unsupported approval decision '{other}'"), cors);
         }
     };
+    if is_extension
+        && matches!(
+            kind,
+            crate::approvals::ApprovalDecisionKind::AllowPersist
+                | crate::approvals::ApprovalDecisionKind::DenyPersist
+        )
+    {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            &ApiError::new("forbidden")
+                .with_detail("browser extension cannot persist approval rules; use allow_once or deny_once"),
+            cors,
+        );
+    }
     match rt
         .tool_runtime
         .approvals()
@@ -9984,15 +10096,19 @@ fn poll_extension_pair_handler(
             }),
             cors,
         ),
-        crate::extension_pairing::PollPairResult::Approved => json_response(
-            StatusCode::OK,
-            json!({
-                "status": "approved",
-                "token": rt.extension_pairing.issue_scoped_credential(origin, now_ms),
-                "controlPort": rt.control_port.load(Ordering::SeqCst),
-            }),
-            cors,
-        ),
+        crate::extension_pairing::PollPairResult::Approved => {
+            let (token, approval_token) = rt.extension_pairing.issue_scoped_credentials(origin, now_ms);
+            json_response(
+                StatusCode::OK,
+                json!({
+                    "status": "approved",
+                    "token": token,
+                    "approvalToken": approval_token,
+                    "controlPort": rt.control_port.load(Ordering::SeqCst),
+                }),
+                cors,
+            )
+        }
         crate::extension_pairing::PollPairResult::Rejected => json_response(
             StatusCode::OK,
             json!({ "status": "rejected" }),

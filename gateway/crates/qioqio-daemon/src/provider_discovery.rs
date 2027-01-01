@@ -362,6 +362,12 @@ fn finalize_candidates(
     let mut out = Vec::new();
 
     for item in raw {
+        if is_forbidden_zcode_provider(&item.name)
+            || is_forbidden_zcode_provider(&item.base_url)
+            || is_forbidden_zcode_provider(item.source)
+        {
+            continue;
+        }
         let normalized_url = normalize_base_url(&item.base_url);
         if normalized_url.is_empty() || is_self_qioqio_loop_url(&normalized_url, self_ports) {
             continue;

@@ -102,6 +102,13 @@ pub fn dispatch_schedule_webhook(
     let Some(url) = task.webhook_url.clone().filter(|u| !u.trim().is_empty()) else {
         return;
     };
+    if let Err(err) = qioqio_contract::validate_webhook_url(&url) {
+        eprintln!(
+            "qioqiod schedule {}: skipping blocked webhook URL: {err}",
+            task.id
+        );
+        return;
+    }
     let payload = json!({
         "event": "schedule.completed",
         "scheduleId": task.id,

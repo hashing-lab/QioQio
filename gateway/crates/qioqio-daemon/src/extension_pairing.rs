@@ -23,6 +23,7 @@ const MAX_ACTIVE_CREDENTIALS: usize = 64;
 #[derive(Debug)]
 struct ScopedCredential {
     digest: String,
+    approval_digest: String,
     expires_at: u64,
 }
 
@@ -113,9 +114,10 @@ impl ExtensionPairingStore {
         Self::default()
     }
 
-    /// Called only after consuming an approved pairing. Re-pairing revokes the previous credential.
-    pub(crate) fn issue_scoped_credential(&self, origin: &str, now_ms: u64) -> String {
+    /// Issues separate execution and approval-decision credentials bound to `origin`.
+    pub(crate) fn issue_scoped_credentials(&self, origin: &str, now_ms: u64) -> (String, String) {
         let token = generate_token();
+        let approval_token = generate_token();
         let mut credentials = self.credentials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         credentials.retain(|_, item| item.expires_at > now_ms);
         if !credentials.contains_key(origin) && credentials.len() >= MAX_ACTIVE_CREDENTIALS {
@@ -127,15 +129,22 @@ impl ExtensionPairingStore {
         }
         credentials.insert(origin.to_owned(), ScopedCredential {
             digest: credential_digest(&token),
+            approval_digest: credential_digest(&approval_token),
             expires_at: now_ms.saturating_add(EXTENSION_CREDENTIAL_TTL_MS),
         });
-        token
+        (token, approval_token)
     }
 
     pub(crate) fn is_scoped_credential_valid(&self, origin: &str, token: &str, now_ms: u64) -> bool {
         let credentials = self.credentials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         credentials.get(origin).is_some_and(|item| item.expires_at > now_ms
             && constant_time_eq(&credential_digest(token), &item.digest))
+    }
+
+    pub(crate) fn is_approval_credential_valid(&self, origin: &str, token: &str, now_ms: u64) -> bool {
+        let credentials = self.credentials.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        credentials.get(origin).is_some_and(|item| item.expires_at > now_ms
+            && constant_time_eq(&credential_digest(token), &item.approval_digest))
     }
 
     /// Returns `true` if at least one paired extension holds a non-expired scoped credential.
@@ -311,13 +320,21 @@ mod tests {
     #[test]
     fn scoped_credential_is_bound_rotated_and_expires() {
         let store = ExtensionPairingStore::new();
-        let first = store.issue_scoped_credential("a", 1_000);
+        let (first, first_approval) = store.issue_scoped_credentials("a", 1_000);
+        assert_ne!(first, first_approval);
         assert!(store.is_scoped_credential_valid("a", &first, 1_001));
+        assert!(!store.is_scoped_credential_valid("a", &first_approval, 1_001));
+        assert!(store.is_approval_credential_valid("a", &first_approval, 1_001));
+        assert!(!store.is_approval_credential_valid("a", &first, 1_001));
         assert!(!store.is_scoped_credential_valid("b", &first, 1_001));
+        assert!(!store.is_approval_credential_valid("b", &first_approval, 1_001));
         assert!(!store.is_scoped_credential_valid("a", &first, 1_000 + EXTENSION_CREDENTIAL_TTL_MS));
-        let second = store.issue_scoped_credential("a", 2_000);
+        assert!(!store.is_approval_credential_valid("a", &first_approval, 1_000 + EXTENSION_CREDENTIAL_TTL_MS));
+        let (second, second_approval) = store.issue_scoped_credentials("a", 2_000);
         assert!(!store.is_scoped_credential_valid("a", &first, 2_000));
+        assert!(!store.is_approval_credential_valid("a", &first_approval, 2_000));
         assert!(store.is_scoped_credential_valid("a", &second, 2_000));
+        assert!(store.is_approval_credential_valid("a", &second_approval, 2_000));
     }
 
     #[test]

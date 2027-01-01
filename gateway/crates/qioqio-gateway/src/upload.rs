@@ -679,7 +679,9 @@ async fn create_spool_file(dir: &Path) -> std::io::Result<(tokio::fs::File, Arc<
     tokio::task::spawn_blocking(move || {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         std::fs::create_dir_all(&dir)?;
-        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        if dir != std::env::temp_dir() {
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
         let path = dir.join(format!("req-{}.spool", uuid::Uuid::new_v4()));
         let std_file = std::fs::OpenOptions::new()
             .write(true)

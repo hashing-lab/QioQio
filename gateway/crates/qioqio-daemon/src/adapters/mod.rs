@@ -689,7 +689,7 @@ impl SubscriptionAdapter for GenericOAuthAdapter {
         Box::pin(async move {
             Ok(SubscriptionQuota {
                 source: "unavailable".to_string(),
-                updated_at: Some(now_secs * 1000.0),
+                updated_at: Some(now_secs),
                 known: false,
                 ..SubscriptionQuota::default()
             })

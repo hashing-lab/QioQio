@@ -957,18 +957,24 @@ impl StdioTransport {
         let mut line = serde_json::to_string(frame)
             .map_err(|e| format!("serialize JSON-RPC request failed: {e}"))?;
         line.push('\n');
-        let mut stdin_guard = self.stdin.lock().await;
+        let mut stdin_guard = tokio::time::timeout(Duration::from_secs(5), self.stdin.lock())
+            .await
+            .map_err(|_| "MCP stdio stdin lock timed out".to_string())?;
         let stdin = stdin_guard
             .as_mut()
             .ok_or_else(|| "MCP stdio stdin closed".to_string())?;
-        stdin
-            .write_all(line.as_bytes())
-            .await
-            .map_err(|e| format!("write MCP stdio failed: {e}"))?;
-        stdin
-            .flush()
-            .await
-            .map_err(|e| format!("flush MCP stdio failed: {e}"))
+        tokio::time::timeout(Duration::from_secs(10), async {
+            stdin
+                .write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("write MCP stdio failed: {e}"))?;
+            stdin
+                .flush()
+                .await
+                .map_err(|e| format!("flush MCP stdio failed: {e}"))
+        })
+        .await
+        .map_err(|_| "MCP stdio write timed out".to_string())?
     }
 
     async fn request(
@@ -1054,11 +1060,12 @@ impl StdioTransport {
     async fn shutdown(&self) {
         self.reader_task.abort();
         self.stderr_task.abort();
-        *self.stdin.lock().await = None;
+        // Kill the child BEFORE locking stdin so a writer blocked on a full pipe unblocks immediately.
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+        *self.stdin.lock().await = None;
         fail_all_pending(&self.pending, "MCP stdio transport shutdown");
     }
 }

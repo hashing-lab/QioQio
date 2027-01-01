@@ -3,6 +3,7 @@ import { normalizeExtensionPrefs, SUPPORTED_SITES } from "./protocol.js";
 export const DEFAULT_CONFIG = {
   controlPort: 18082,
   token: "",
+  approvalToken: "",
 };
 
 const STORAGE_KEY = "qioqio_extension_config_v1";
@@ -20,6 +21,7 @@ export const DEFAULT_RESEARCH_PREFS = Object.freeze({
     "deepseek",
     "kimi",
     "chatgpt",
+    "claude",
     "gemini",
     "qwen",
     "doubao",
@@ -129,6 +131,7 @@ export async function loadConfig() {
   return {
     controlPort: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_CONFIG.controlPort,
     token: typeof raw.token === "string" ? raw.token.trim() : "",
+    approvalToken: typeof raw.approvalToken === "string" ? raw.approvalToken.trim() : "",
   };
 }
 
@@ -140,6 +143,7 @@ export async function saveConfig(next) {
   const clean = {
     controlPort: Number.isInteger(port) && port >= 1024 && port <= 65535 ? port : DEFAULT_CONFIG.controlPort,
     token: typeof next?.token === "string" ? next.token.trim() : "",
+    approvalToken: typeof next?.approvalToken === "string" ? next.approvalToken.trim() : "",
   };
   if (globalThis.chrome?.storage?.local) {
     await chrome.storage.local.set({ [STORAGE_KEY]: clean });
@@ -149,7 +153,7 @@ export async function saveConfig(next) {
 
 export async function clearToken() {
   const current = await loadConfig();
-  return saveConfig({ controlPort: current.controlPort, token: "" });
+  return saveConfig({ controlPort: current.controlPort, token: "", approvalToken: "" });
 }
 
 function baseUrlFor(cfg) {
@@ -160,7 +164,7 @@ function baseUrlFor(cfg) {
 async function apiRequest(cfg, path, options = {}) {
   const method = options.method || "GET";
   const requireAuth = options.requireAuth !== false;
-  const token = (cfg?.token || "").trim();
+  const token = (options.authToken ?? cfg?.token ?? "").trim();
 
   if (requireAuth && !token) {
     const err = new Error("尚未登录本机 QioQio 桌面端，请点击「一键从桌面端登录」");
@@ -288,8 +292,15 @@ export function listApprovals(cfg) {
 }
 
 export function decideApproval(cfg, approvalId, decision, reason) {
+  const approvalToken = (cfg?.approvalToken || "").trim();
+  if (!approvalToken) {
+    const err = new Error("缺少审批专用凭据，请重新点击「一键从桌面端登录」");
+    err.code = "missing_approval_token";
+    return Promise.reject(err);
+  }
   return apiRequest(cfg, `/api/capabilities/approvals/${encodeURIComponent(approvalId)}/decide`, {
     method: "POST",
+    authToken: approvalToken,
     body: {
       decision,
       ...(reason ? { reason } : {}),

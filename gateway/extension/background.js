@@ -157,6 +157,7 @@ function scheduleBackgroundPairingPoll() {
         const saved = await saveConfig({
           controlPort: res.controlPort || cfg.controlPort,
           token: res.token,
+          approvalToken: res.approvalToken || "",
         });
         snapshotCache.at = 0;
         stopBackgroundPairing({ closeHelperTab: true, finalStatus: "approved" });
@@ -1030,7 +1031,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const res = await setSessionWorkspace(cfg, {
           sessionId,
           path: msg.path || null,
-          persist: Boolean(msg.persist),
+          persist: false,
         });
         if (msg.path && res?.path) {
           tabWorkspaces.set(tabId, res.path);
@@ -1073,6 +1074,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 
   if (msg.type === "QIOQIO_DECIDE_APPROVAL") {
+    // Never allow web page content scripts to decide approvals (prevents self-approval).
+    if (sender?.tab) {
+      sendResponse({
+        ok: false,
+        error: "请在浏览器右上角 QioQio 扩展弹窗或桌面端完成审批",
+      });
+      return false;
+    }
     void loadConfig()
       .then(async (cfg) => {
         await decideApproval(cfg, msg.approvalId, msg.decision, msg.reason);

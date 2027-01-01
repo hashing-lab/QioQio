@@ -240,6 +240,7 @@ pub(crate) fn pick_workspace_directory_native(prompt: Option<&str>) -> Result<Op
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("选择当前对话允许 QioQio 访问的工作目录")
+            .replace(['\r', '\n'], " ")
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         let script = format!(
@@ -300,6 +301,19 @@ pub(crate) fn is_forbidden_grant_root(path: &Path) -> bool {
     } else {
         norm.trim_end_matches('/')
     };
+    if let Some(home) = std::env::var_os("HOME").filter(|s| !s.is_empty()) {
+        let home_path = PathBuf::from(home);
+        let home_canon = std::fs::canonicalize(&home_path).unwrap_or(home_path);
+        let home_str = home_canon.to_string_lossy();
+        let home_trimmed = if home_str == "/" {
+            "/"
+        } else {
+            home_str.trim_end_matches('/')
+        };
+        if trimmed == home_trimmed {
+            return true;
+        }
+    }
     matches!(
         trimmed,
         "" | "/"
@@ -729,17 +743,52 @@ fn atomic_write_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+async fn read_pipe_bounded(pipe: Option<impl tokio::io::AsyncRead + Unpin>, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let Some(mut p) = pipe else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(cap.min(8192));
+    let mut buf = [0u8; 4096];
+    loop {
+        match p.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if out.len() < cap {
+                    let take = n.min(cap - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+        }
+    }
+    out
+}
+
 async fn run_command_cancellable(
     mut cmd: Command,
     timeout: Duration,
     mut cancel_rx: watch::Receiver<bool>,
 ) -> Result<std::process::Output, String> {
     cmd.kill_on_drop(true);
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动子进程失败: {e}"))?;
 
-    let wait_fut = child.wait_with_output();
+    let cap = MAX_SHELL_STREAM_BYTES.saturating_add(1);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let wait_fut = async {
+        let (stdout, stderr, status) = tokio::join!(
+            read_pipe_bounded(stdout_pipe, cap),
+            read_pipe_bounded(stderr_pipe, cap),
+            child.wait()
+        );
+        status.map(|status| std::process::Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
     tokio::pin!(wait_fut);
 
     tokio::select! {

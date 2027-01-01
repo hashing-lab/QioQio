@@ -385,21 +385,37 @@ impl FileVaultKeychain {
         let payload = serde_json::to_vec(doc)
             .map_err(|e| PlatformError::Keychain(format!("serialize vault failed: {e}")))?;
         let tmp = self.path.with_extension(format!(
-            "tmp.{}",
+            "tmp.{}.{}",
+            std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
-        std::fs::write(&tmp, &payload)
-            .map_err(|e| PlatformError::Keychain(format!("write vault temp failed: {e}")))?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
-                .map_err(|e| PlatformError::Keychain(format!("chmod 0600 vault failed: {e}")))?;
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts
+                .open(&tmp)
+                .map_err(|e| PlatformError::Keychain(format!("open vault temp failed: {e}")))?;
+            if let Err(e) = f.write_all(&payload).and_then(|()| f.sync_all()) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(PlatformError::Keychain(format!(
+                    "write vault temp failed: {e}"
+                )));
+            }
         }
-        std::fs::rename(&tmp, &self.path)
-            .map_err(|e| PlatformError::Keychain(format!("atomic rename vault failed: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp, &self.path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(PlatformError::Keychain(format!(
+                "atomic rename vault failed: {e}"
+            )));
+        }
         Ok(())
     }
 }

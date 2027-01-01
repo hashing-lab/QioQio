@@ -843,24 +843,6 @@ impl OriginService {
                     );
                 }
             };
-        if !extra_bytes.is_empty() {
-            self.record_ws_handshake_failure(
-                decision,
-                req.method().as_str(),
-                path,
-                &endpoint_id,
-                &adapter_name,
-                dev.as_ref(),
-                StatusCode::BAD_GATEWAY.as_u16(),
-                FlowOutcome::UpstreamError,
-                "upstream_data_before_upgrade",
-            );
-            return text_response(
-                StatusCode::BAD_GATEWAY,
-                "upstream sent data before upgrade completed",
-                true,
-            );
-        }
         if let Err(err) = ws::validate_upstream_handshake(status, &response_headers, &upstream_key)
         {
             self.record_ws_handshake_failure(
@@ -881,7 +863,7 @@ impl OriginService {
             );
         }
 
-        // 向客户端回 101（Accept 按客户端 key 计算；从不协商扩展）。
+        // 向客户端回 101（Accept 按客户端 key 计算；透传上游协商的 subprotocol，从不协商扩展）。
         if let Some(dev) = dev.as_mut() {
             // 上游应答头（101 握手应答，含 subprotocol 等）。
             dev.response_headers = capture_headers(&response_headers, redact);
@@ -889,6 +871,11 @@ impl OriginService {
         let mut builder = http::Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
         for (name, value) in ws::server_handshake_headers(&client_key) {
             builder = builder.header(name, value);
+        }
+        for (name, value) in &response_headers {
+            if name.as_str().eq_ignore_ascii_case("sec-websocket-protocol") {
+                builder = builder.header(http::header::SEC_WEBSOCKET_PROTOCOL, value);
+            }
         }
         let response = builder
             .body(full_body(Bytes::new()))
@@ -945,7 +932,15 @@ impl OriginService {
             let mut req = req;
             match hyper::upgrade::on(&mut req).await {
                 Ok(client_io) => {
-                    let result = ws::relay_ws_frames(TokioIo::new(client_io), stream).await;
+                    let result = if extra_bytes.is_empty() {
+                        ws::relay_ws_frames(TokioIo::new(client_io), stream).await
+                    } else {
+                        ws::relay_ws_frames(
+                            TokioIo::new(client_io),
+                            PrefixedStream::new(extra_bytes, stream),
+                        )
+                        .await
+                    };
                     if let Some(flow) = flow {
                         let outcome = match result.outcome {
                             ws::WsRelayOutcome::Closed(_) => FlowOutcome::Completed,
@@ -1507,11 +1502,12 @@ async fn forward_http_request(
     }
 
     // Inspected Path：已知 LLM JSON 端点 —— 有界内存 / 溢写磁盘 + 零 DOM 局部扫描。
+    // Always default to a dedicated subdirectory so spool permission hardening never touches `/tmp`.
     let spool_dir = config
         .upload
         .spool_dir
         .clone()
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(|| std::env::temp_dir().join("qioqio-spool"));
     let inspected = match collect_or_spill(
         req.into_body(),
         config.upload.in_memory_inspect_bytes,
@@ -2987,6 +2983,62 @@ fn record_flow(
 /// WS relay 行的公共字段构造：relay 成功行与 upgrade 失败行共用同一基础，
 /// 字段形状（app/session_id/status=101/streaming/决策+trace）按构造保证
 /// 一致；outcome/detail/字节计数由调用方按终态覆盖。
+struct PrefixedStream<S> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: S,
+}
+
+impl<S> PrefixedStream<S> {
+    fn new(prefix: Vec<u8>, inner: S) -> Self {
+        Self {
+            prefix: std::io::Cursor::new(prefix),
+            inner,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for PrefixedStream<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let pos = self.prefix.position() as usize;
+        let rem = &self.prefix.get_ref()[pos..];
+        if !rem.is_empty() {
+            let take = rem.len().min(buf.remaining());
+            buf.put_slice(&rem[..take]);
+            self.prefix.set_position((pos + take) as u64);
+            return std::task::Poll::Ready(Ok(()));
+        }
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for PrefixedStream<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ws_relay_flow_record(
     connection_id: &str,

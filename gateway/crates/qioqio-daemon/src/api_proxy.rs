@@ -557,7 +557,7 @@ fn handle_list_models(
                     "claude-opus-4-6",
                     "claude-haiku-4-5",
                 ],
-                "copilot" => &["gpt-4.1", "claude-sonnet-4"],
+                "copilot" | "github_copilot" => &["gpt-4.1", "claude-sonnet-4"],
                 _ => &[],
             };
             for d in defaults {
@@ -1052,12 +1052,30 @@ async fn handle_anthropic_messages(
                     obj.insert("model".to_string(), Value::String(effective_model));
                 }
                 let url = join_anthropic_messages_url(&base);
+                let mut beta_tokens: Vec<String> = Vec::new();
+                let mut push_beta = |tok: &str| {
+                    let trimmed = tok.trim();
+                    if !trimmed.is_empty()
+                        && !beta_tokens
+                            .iter()
+                            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+                    {
+                        beta_tokens.push(trimmed.to_string());
+                    }
+                };
+                if let Some(incoming_beta) =
+                    headers.get("anthropic-beta").and_then(|v| v.to_str().ok())
+                {
+                    for part in incoming_beta.split(',') {
+                        push_beta(part);
+                    }
+                }
+                for part in CLAUDE_OAUTH_BETA_HEADER.split(',') {
+                    push_beta(part);
+                }
                 let extra = vec![
                     ("anthropic-version".to_string(), incoming_ver),
-                    (
-                        "anthropic-beta".to_string(),
-                        CLAUDE_OAUTH_BETA_HEADER.to_string(),
-                    ),
+                    ("anthropic-beta".to_string(), beta_tokens.join(",")),
                 ];
                 forward_raw_openai_json(
                     &url,
@@ -1235,10 +1253,15 @@ async fn forward_raw_openai_json(
         }
     }
 
-    let stream = upstream.bytes_stream().filter_map(|chunk| async move {
-        chunk
-            .ok()
-            .map(|b| Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(b)))
+    let stream = futures_util::stream::unfold(upstream.bytes_stream(), |mut inner| async move {
+        match inner.next().await {
+            Some(Ok(b)) => Some((Ok::<Frame<Bytes>, std::convert::Infallible>(Frame::data(b)), inner)),
+            Some(Err(err)) => {
+                eprintln!("api_proxy upstream stream aborted on error: {err}");
+                None
+            }
+            None => None,
+        }
     });
     builder
         .body(BodyExt::boxed_unsync(StreamBody::new(stream)))

@@ -152,10 +152,15 @@ impl ControlClient {
                 leftover.drain(..pos);
                 head_done = true;
             }
-            for line in String::from_utf8_lossy(&leftover).lines() {
-                on_frame(line);
+            // Only emit complete lines terminated by '\n' so partial lines and
+            // split multi-byte UTF-8 sequences stay intact for the next read.
+            if let Some(last_nl) = leftover.iter().rposition(|&b| b == b'\n') {
+                let complete = &leftover[..=last_nl];
+                for line in String::from_utf8_lossy(complete).lines() {
+                    on_frame(line);
+                }
+                leftover.drain(..=last_nl);
             }
-            leftover.clear();
         }
     }
 

@@ -1708,51 +1708,10 @@
         }
         const actions = document.createElement("div");
         actions.className = "row";
-        const btnDefs = isWorkspaceGrant
-          ? [
-              ["allow_persist", "加入白名单", "btn btn-primary"],
-              ["allow_session", "本对话", "btn"],
-              ["allow_once", "本次", "btn"],
-              ["deny_once", "拒绝", "btn"],
-            ]
-          : [
-              ["allow_once", "本次", "btn btn-primary"],
-              ["allow_session", "本对话", "btn"],
-              ["allow_persist", "始终", "btn"],
-              ["deny_once", "拒绝", "btn"],
-            ];
-        for (const [decisionKind, label, cls] of btnDefs) {
-          const b = document.createElement("button");
-          b.className = cls;
-          b.textContent = isBusy ? "…" : label;
-          b.disabled = isBusy;
-          b.addEventListener("click", () => {
-            if (pendingDecisionIds.has(ap.approvalId)) return;
-            pendingDecisionIds.add(ap.approvalId);
-            b.textContent = "处理中…";
-            actions.querySelectorAll("button").forEach((btn) => {
-              btn.disabled = true;
-            });
-            chrome.runtime
-              .sendMessage({
-                type: "QIOQIO_DECIDE_APPROVAL",
-                approvalId: ap.approvalId,
-                decision: decisionKind,
-              })
-              .then((res) => {
-                pendingDecisionIds.delete(ap.approvalId);
-                if (res?.pendingApprovals) {
-                  hudState.pendingApprovals = res.pendingApprovals;
-                }
-                renderHud();
-              })
-              .catch(() => {
-                pendingDecisionIds.delete(ap.approvalId);
-                renderHud();
-              });
-          });
-          actions.appendChild(b);
-        }
+        const hint = document.createElement("span");
+        hint.className = "muted";
+        hint.textContent = "请在浏览器右上角 QioQio 扩展弹窗或桌面端完成审批";
+        actions.appendChild(hint);
         card.appendChild(actions);
         panel.appendChild(card);
       }

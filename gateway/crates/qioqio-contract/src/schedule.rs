@@ -113,9 +113,43 @@ pub fn validate_webhook_url(raw: &str) -> Result<(), String> {
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .ok_or_else(|| "webhookUrl must start with http:// or https://".to_owned())?;
-    let host_port = rest.split('/').next().unwrap_or("").trim();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
     if host_port.is_empty() || host_port.starts_with(':') {
         return Err("webhookUrl must include a valid host".into());
+    }
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("webhookUrl must include a valid host".into());
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                let is_link_local_v6 = (seg0 & 0xffc0) == 0xfe80;
+                is_link_local_v6
+                    || v6.is_multicast()
+                    || v6.is_unspecified()
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+            }
+        };
+        if blocked {
+            return Err(format!(
+                "webhookUrl target IP '{ip}' is forbidden (link-local/metadata/multicast/unspecified)"
+            ));
+        }
     }
     Ok(())
 }
