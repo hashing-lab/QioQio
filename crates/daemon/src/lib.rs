@@ -98,7 +98,7 @@ pub use remote_hub::{
     RemoteMilestoneItem, RemoteModelOption, RemoteModuleSummary, RemoteMuxClientMsg,
     RemoteMuxServerMsg, RemotePairingStore, RemotePendingApprovalSummary, RemotePlanStep,
     RemoteProjectSummary, RemoteProviderSummary, RemoteQuestionOption, RemoteQueueAction,
-    RemoteQueuedMessage, RemoteScenarioOption, RemoteScheduleAction, RemoteScheduleItem,
+    RemoteQueuedMessage, RemoteRoomMemberRuntime, RemoteScenarioOption, RemoteScheduleAction, RemoteScheduleItem,
     RemoteScheduleRunItem, RemoteSearchKind, RemoteSessionEventNode, RemoteSettingsOverview,
     RemoteSkillSummary, RemoteTaskAction, RemoteTaskItem, RemoteThreadFileContent,
     RemoteThreadFileEntry, RemoteThreadGitStatus, RemoteThreadMetaUpdate, RemoteThreadSnapshot,

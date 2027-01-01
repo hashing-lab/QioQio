@@ -87,6 +87,10 @@ fn resolve_existing_blackboard_store(
     let candidates: Vec<(&'static str, PathBuf)> = {
         let mut out = vec![
             ("sqlite_wal", session_dir.join("blackboard.sqlite")),
+            (
+                "sqlite_wal",
+                session_dir.join("blackboard").join("blackboard.sqlite"),
+            ),
             ("jsonl_git", session_dir.join("blackboard.jsonl")),
         ];
         if let Some(wd) = workdir {

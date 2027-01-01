@@ -145,6 +145,7 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                     detail: "Workspace file".to_owned(),
                 }],
                 timestamp: "02:00".to_owned(),
+                target_member_handles: Vec::new(),
             },
             RemoteTimelineItem::AssistantTurn {
                 id: "a-1".to_owned(),
@@ -172,6 +173,10 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
                 cached_tokens: 600,
                 cost_usd: 0.0042,
                 participant_handle: None,
+                participant_member_id: None,
+                participant_display_name: None,
+                participant_accent_slot: None,
+                task_worktree_id: None,
             },
             RemoteTimelineItem::ApprovalCard {
                 id: "ap-1".to_owned(),
@@ -283,6 +288,9 @@ fn sample_snapshot() -> RemoteThreadSnapshot {
         }],
         next_suggestion: Some("Run clippy on crates/daemon".to_owned()),
         room_members: Vec::new(),
+        default_target_member_id: None,
+        task_worktrees: Vec::new(),
+        member_runtime: Vec::new(),
     }
 }
 
@@ -997,6 +1005,7 @@ fn room_projection_fields_skip_defaults_and_roundtrip_losslessly() {
             role_prompt: Some("Coordinate tasks".to_owned()),
             read_only: false,
             is_lead: true,
+            context_window: None,
         },
         RoomMemberSpec {
             id: "m-reviewer".to_owned(),
@@ -1009,6 +1018,7 @@ fn room_projection_fields_skip_defaults_and_roundtrip_losslessly() {
             role_prompt: Some("Clean read-only review".to_owned()),
             read_only: true,
             is_lead: false,
+            context_window: None,
         },
     ];
     for item in &mut room_snap.timeline {

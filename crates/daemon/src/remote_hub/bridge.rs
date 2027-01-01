@@ -139,6 +139,8 @@ pub enum RemoteTimelineItem {
         #[serde(default)]
         chips: Vec<RemoteContextChip>,
         timestamp: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_member_handles: Vec<String>,
     },
     AssistantTurn {
         id: String,
@@ -164,6 +166,14 @@ pub enum RemoteTimelineItem {
         cost_usd: f64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         participant_handle: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant_member_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant_display_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        participant_accent_slot: Option<u8>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_worktree_id: Option<String>,
     },
     ApprovalCard {
         id: String,
@@ -267,6 +277,17 @@ pub struct RemoteDiffFile {
     pub hunks: Vec<RemoteDiffHunk>,
 }
 
+/// Per-member volatile Room runtime state projected for remote mobile/browser clients.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRoomMemberRuntime {
+    pub member_id: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_turn_id: Option<String>,
+}
+
 /// Full point-in-time snapshot of a Desktop thread (timeline + diff counts + revision).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RemoteThreadSnapshot {
@@ -279,6 +300,12 @@ pub struct RemoteThreadSnapshot {
     pub next_suggestion: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub room_members: Vec<crate::local_session::RoomMemberSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_target_member_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_worktrees: Vec<crate::local_session::RoomTaskWorktree>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_runtime: Vec<RemoteRoomMemberRuntime>,
 }
 
 /// Parameters for creating a new Desktop thread remotely.

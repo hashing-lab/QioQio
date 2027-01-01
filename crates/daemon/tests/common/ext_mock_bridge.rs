@@ -100,6 +100,7 @@ impl ExtMockBridge {
                     text: "hello".to_owned(),
                     chips: Vec::new(),
                     timestamp: "12:00".to_owned(),
+                    target_member_handles: Vec::new(),
                 },
                 RemoteTimelineItem::ProposedPlanCard {
                     id: "plan-1".to_owned(),
@@ -113,6 +114,7 @@ impl ExtMockBridge {
             queued_messages: Vec::new(),
             next_suggestion: None,
             room_members: Vec::new(),
+            ..RemoteThreadSnapshot::default()
         };
         Arc::new(Self {
             allowed_roots,
@@ -183,11 +185,7 @@ impl RemoteWorkspaceBridge for ExtMockBridge {
         };
         self.threads.lock().unwrap().push(RemoteThreadSnapshot {
             thread: summary.clone(),
-            timeline: Vec::new(),
-            diffs: Vec::new(),
-            queued_messages: Vec::new(),
-            next_suggestion: None,
-            room_members: Vec::new(),
+            ..RemoteThreadSnapshot::default()
         });
         Ok(summary)
     }

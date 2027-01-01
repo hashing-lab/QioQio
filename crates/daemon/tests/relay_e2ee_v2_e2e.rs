@@ -79,6 +79,7 @@ impl MockDesktopBridge {
                     text: "Check API key sk-proj-SecretTokenValue1234567890".to_owned(),
                     chips: Vec::new(),
                     timestamp: "12:00".to_owned(),
+                    target_member_handles: Vec::new(),
                 },
                 RemoteTimelineItem::ApprovalCard {
                     id: "card-high-risk".to_owned(),
@@ -107,6 +108,7 @@ impl MockDesktopBridge {
             queued_messages: Vec::new(),
             next_suggestion: None,
             room_members: Vec::new(),
+            ..RemoteThreadSnapshot::default()
         };
         Arc::new(Self {
             threads: Mutex::new(vec![snap]),
@@ -180,11 +182,7 @@ impl RemoteWorkspaceBridge for MockDesktopBridge {
         };
         self.threads.lock().unwrap().push(RemoteThreadSnapshot {
             thread: summary.clone(),
-            timeline: Vec::new(),
-            diffs: Vec::new(),
-            queued_messages: Vec::new(),
-            next_suggestion: None,
-            room_members: Vec::new(),
+            ..RemoteThreadSnapshot::default()
         });
         Ok(summary)
     }
