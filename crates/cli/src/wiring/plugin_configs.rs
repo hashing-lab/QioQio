@@ -764,7 +764,8 @@ pub(crate) fn build_m15_plugin(
             m15.write_vault.clone()
         },
         inject_session_hint: m15.inject_session_hint,
-        max_hint_chars: m15.max_hint_chars.max(256),
+        max_hint_chars: m15.max_hint_chars,
+        max_recall_items: m15.max_recall_items,
         allow_agent_writes: m15.allow_agent_writes,
         subject_hint: m15.subject_hint.clone(),
         untrusted_repo,

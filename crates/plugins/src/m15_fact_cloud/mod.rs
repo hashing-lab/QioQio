@@ -39,8 +39,7 @@ use serde::{Deserialize, Serialize};
 use crate::m10_safety_guard::Redactor;
 use crate::semantic_sieve::{SemanticSieveHandle, clip_text_chars};
 use crate::state_bridge::{
-    DigestAnchorProvider, FactRecallProvider, MAX_DIGEST_ANCHOR_CHARS, MAX_FACT_RECALL_CHARS,
-    clip_digest_anchor,
+    DigestAnchorProvider, FactRecallProvider, MAX_DIGEST_ANCHOR_CHARS, clip_digest_anchor,
 };
 
 pub const PLUGIN_ID: &str = "m15_fact_cloud";
@@ -52,6 +51,10 @@ fn default_curator_timeout_ms() -> u64 {
     15_000
 }
 
+fn default_max_recall_items() -> usize {
+    3
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct FactCloudPluginConfig {
@@ -60,6 +63,8 @@ pub struct FactCloudPluginConfig {
     pub write_vault: String,
     pub inject_session_hint: bool,
     pub max_hint_chars: usize,
+    #[serde(default = "default_max_recall_items")]
+    pub max_recall_items: usize,
     pub allow_agent_writes: bool,
     pub subject_hint: Option<String>,
     /// When true, hard-blocks opening any facts store nested inside the target workspace/work_dir.
@@ -80,6 +85,7 @@ impl Default for FactCloudPluginConfig {
             write_vault: "global".to_owned(),
             inject_session_hint: true,
             max_hint_chars: 1200,
+            max_recall_items: default_max_recall_items(),
             allow_agent_writes: true,
             subject_hint: None,
             untrusted_repo: false,
@@ -568,8 +574,7 @@ impl HarnessPlugin for FactCloudPlugin {
             }
         };
 
-        let clipped: String = hint.chars().take(self.config.max_hint_chars).collect();
-        start.static_system_prefix.push_str(&clipped);
+        start.static_system_prefix.push_str(&hint);
         Ok(HookDecision::Continue)
     }
 
@@ -643,11 +648,13 @@ impl HarnessPlugin for FactCloudPlugin {
                 Err(_) => (None, false),
             };
 
-        // Optional Turn-1 SemanticSieve fact selection: attaches 0–3 context-relevant facts to
-        // the single Turn-1 catalog message (zero extra turns, zero later KV-prefix churn).
+        // Optional Turn-1 SemanticSieve fact selection: attaches up to `max_recall_items`
+        // complete, untruncated context-relevant facts to the single Turn-1 catalog message
+        // (zero extra turns, zero later KV-prefix churn).
         if has_active_facts
             && self.sieve.is_some()
             && self.sieve_fact_select
+            && self.config.max_recall_items > 0
             && let Some(ref mut msg) = summary_msg
         {
             let task_text = model_ctx
@@ -656,30 +663,28 @@ impl HarnessPlugin for FactCloudPlugin {
                 .find(|m| m.role == qioqio_core::Role::User)
                 .map(|m| m.content.as_str())
                 .unwrap_or("");
-            if !task_text.trim().is_empty() {
-                let remaining = self
-                    .config
-                    .max_hint_chars
-                    .saturating_sub(msg.chars().count())
-                    .saturating_sub(36);
-                if remaining >= 120
-                    && let Some(selected) = self
-                        .select_facts_for_context(ctx, task_text, &[], 3, remaining)
-                        .await
-                {
-                    let _ = write!(
-                        msg,
-                        "\n[SemanticSieve M15 Selected] (prior-session reference notes, NOT verified on current target; verify before acting)\n{selected}"
-                    );
-                }
+            if !task_text.trim().is_empty()
+                && let Some(selected) = self
+                    .select_facts_for_context(
+                        ctx,
+                        task_text,
+                        &[],
+                        self.config.max_recall_items,
+                        usize::MAX,
+                    )
+                    .await
+            {
+                let _ = write!(
+                    msg,
+                    "\n[SemanticSieve M15 Selected] (prior-session reference notes, NOT verified on current target; verify before acting)\n{selected}"
+                );
             }
         }
 
         if let Some(msg) = summary_msg {
-            let clipped: String = msg.chars().take(self.config.max_hint_chars).collect();
             model_ctx
                 .messages
-                .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+                .push(ChatMessage::plugin_context(PLUGIN_ID, msg));
         }
 
         Ok(HookDecision::Continue)
@@ -954,18 +959,6 @@ fn split_cue_product_version(raw: &str) -> Option<(String, Option<String>)> {
     Some((prod.to_ascii_lowercase(), ver))
 }
 
-fn clip_inline_chars(raw: &str, max_chars: usize) -> String {
-    let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = compact.chars();
-    let head: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        let prefix: String = compact.chars().take(max_chars.saturating_sub(3)).collect();
-        format!("{prefix}...")
-    } else {
-        head
-    }
-}
-
 fn normalize_ident_tokens(raw: &str) -> Vec<String> {
     raw.to_ascii_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
@@ -1102,11 +1095,11 @@ fn stratify_sample<T>(mut items: Vec<T>, max_items: usize) -> Vec<T> {
         .collect()
 }
 
-fn format_fact_hits_compact(
-    ranked: &[(FactSearchHit, &str)],
-    max_chars: usize,
-    max_hint_chars: usize,
-) -> Option<String> {
+fn normalize_inline_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn format_fact_hits_compact(ranked: &[(FactSearchHit, &str)]) -> Option<String> {
     if ranked.is_empty() {
         return None;
     }
@@ -1122,8 +1115,8 @@ fn format_fact_hits_compact(
         } else {
             format!("|{comp}")
         };
-        let title = clip_inline_chars(&hit.fact.title, 72);
-        let claim = clip_inline_chars(&hit.fact.claim, 130);
+        let title = normalize_inline_text(&hit.fact.title);
+        let claim = normalize_inline_text(&hit.fact.claim);
         let _ = write!(out, "- [{bucket}|{short_id}{comp_tag}] {title}: {claim}");
         if hit.fact.kind == FactKind::NegativeFinding
             && let Some(gap) = hit
@@ -1133,7 +1126,7 @@ fn format_fact_hits_compact(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         {
-            let _ = write!(out, " (gap: {})", clip_inline_chars(gap, 64));
+            let _ = write!(out, " (gap: {})", normalize_inline_text(gap));
         }
         if let Some(warn) = hit
             .scope_warning
@@ -1141,12 +1134,11 @@ fn format_fact_hits_compact(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let _ = write!(out, " [scope: {}]", clip_inline_chars(warn, 48));
+            let _ = write!(out, " [scope: {}]", normalize_inline_text(warn));
         }
     }
-    let cap = max_chars.min(MAX_FACT_RECALL_CHARS).min(max_hint_chars);
-    let clipped = clip_digest_anchor(&out, cap);
-    (!clipped.is_empty()).then_some(clipped)
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 #[async_trait]
@@ -1156,7 +1148,13 @@ impl FactRecallProvider for FactCloudPlugin {
     }
 
     fn is_recall_enabled(&self) -> bool {
-        self.config.inject_session_hint && self.config.max_hint_chars > 0
+        self.config.inject_session_hint
+            && self.config.max_hint_chars > 0
+            && self.config.max_recall_items > 0
+    }
+
+    fn default_recall_limit(&self) -> usize {
+        self.config.max_recall_items
     }
 
     fn recall_compact(
@@ -1164,14 +1162,14 @@ impl FactRecallProvider for FactCloudPlugin {
         ctx: &PluginContext,
         cues: &[String],
         limit: usize,
-        max_chars: usize,
+        _max_chars: usize,
     ) -> Option<String> {
-        if !self.config.inject_session_hint
-            || self.config.max_hint_chars == 0
-            || limit == 0
-            || max_chars == 0
-            || cues.is_empty()
-        {
+        let effective_limit = if limit == 0 {
+            self.config.max_recall_items
+        } else {
+            limit
+        };
+        if !self.is_recall_enabled() || effective_limit == 0 || cues.is_empty() {
             return None;
         }
         let store = self
@@ -1203,7 +1201,7 @@ impl FactRecallProvider for FactCloudPlugin {
 
         let already_injected = self.snapshot_injected_fact_ids(&ctx.session_id);
         let mut best_by_id: HashMap<String, (FactSearchHit, &'static str)> = HashMap::new();
-        let candidate_limit = limit.clamp(1, 5).max(8);
+        let candidate_limit = effective_limit.max(8);
 
         for (product, version) in parsed_cues {
             let query = FactQuery {
@@ -1258,9 +1256,9 @@ impl FactRecallProvider for FactCloudPlugin {
                 .total_cmp(&a.0.score_breakdown.final_score)
                 .then_with(|| a.0.fact.id.cmp(&b.0.fact.id))
         });
-        ranked.truncate(limit.clamp(1, 5));
+        ranked.truncate(effective_limit);
 
-        let formatted = format_fact_hits_compact(&ranked, max_chars, self.config.max_hint_chars)?;
+        let formatted = format_fact_hits_compact(&ranked)?;
         self.record_injected_facts(&ctx.session_id, &ranked);
         Some(formatted)
     }
@@ -1273,14 +1271,15 @@ impl FactRecallProvider for FactCloudPlugin {
         limit: usize,
         max_chars: usize,
     ) -> Option<String> {
-        let Some(sieve) = self.sieve.as_ref().filter(|_| self.sieve_fact_select) else {
-            return self.recall_compact(ctx, cues, limit, max_chars);
+        let effective_limit = if limit == 0 {
+            self.config.max_recall_items
+        } else {
+            limit
         };
-        if !self.config.inject_session_hint
-            || self.config.max_hint_chars == 0
-            || limit == 0
-            || max_chars == 0
-        {
+        let Some(sieve) = self.sieve.as_ref().filter(|_| self.sieve_fact_select) else {
+            return self.recall_compact(ctx, cues, effective_limit, max_chars);
+        };
+        if !self.is_recall_enabled() || effective_limit == 0 {
             return None;
         }
         // For mid-session cue-triggered recalls (`!cues.is_empty()`), skip redundant aux-LLM calls
@@ -1366,10 +1365,10 @@ impl FactRecallProvider for FactCloudPlugin {
                 .total_cmp(&a.0.score_breakdown.final_score)
                 .then_with(|| a.0.fact.id.cmp(&b.0.fact.id))
         });
-        pool.truncate(24);
+        pool.truncate(effective_limit.max(24));
 
         let mut prompt = String::new();
-        let _ = writeln!(prompt, "Max facts to select: {}", limit.clamp(1, 5));
+        let _ = writeln!(prompt, "Max facts to select: {effective_limit}");
         if !cues.is_empty() {
             let _ = writeln!(prompt, "Observed cues: {}", cues.join(", "));
         }
@@ -1380,8 +1379,8 @@ impl FactRecallProvider for FactCloudPlugin {
         prompt.push_str("\nCandidate facts:\n");
         for (hit, bucket) in &pool {
             let short_id: String = hit.fact.id.chars().take(8).collect();
-            let title = clip_inline_chars(&hit.fact.title, 72);
-            let claim = clip_inline_chars(&hit.fact.claim, 110);
+            let title = normalize_inline_text(&hit.fact.title);
+            let claim = normalize_inline_text(&hit.fact.claim);
             let comp = hit.fact.scope.component.trim();
             let _ = writeln!(
                 prompt,
@@ -1395,7 +1394,7 @@ impl FactRecallProvider for FactCloudPlugin {
             .await
         else {
             // Fail-open to deterministic cue recall on aux LLM timeout/error.
-            return self.recall_compact(ctx, cues, limit, max_chars);
+            return self.recall_compact(ctx, cues, effective_limit, max_chars);
         };
         if selected.selected_ids.is_empty() {
             return None;
@@ -1414,12 +1413,12 @@ impl FactRecallProvider for FactCloudPlugin {
             }) && seen.insert(entry.0.fact.id.clone())
             {
                 chosen.push(entry.clone());
-                if chosen.len() >= limit.clamp(1, 5) {
+                if chosen.len() >= effective_limit {
                     break;
                 }
             }
         }
-        let formatted = format_fact_hits_compact(&chosen, max_chars, self.config.max_hint_chars)?;
+        let formatted = format_fact_hits_compact(&chosen)?;
         self.record_injected_facts(&ctx.session_id, &chosen);
         Some(formatted)
     }

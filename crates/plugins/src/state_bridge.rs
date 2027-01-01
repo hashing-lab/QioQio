@@ -145,6 +145,11 @@ pub trait FactRecallProvider: Send + Sync {
     fn is_recall_enabled(&self) -> bool {
         true
     }
+    /// Default number of complete, untruncated facts eligible per passive recall batch
+    /// (configured by the active scenario profile; defaults to `3`).
+    fn default_recall_limit(&self) -> usize {
+        3
+    }
     /// Queries authorized read vaults against one or more concise observed cues and returns
     /// a compact, epistemically separated summary (`<= max_chars`), or `None` when disabled,
     /// unavailable, or zero relevant facts match.

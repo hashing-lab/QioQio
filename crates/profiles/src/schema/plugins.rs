@@ -1117,6 +1117,15 @@ fn default_m15_max_hint_chars() -> usize {
     1200
 }
 
+fn default_m15_max_recall_items() -> usize {
+    3
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m15_max_recall_items(v: &usize) -> bool {
+    *v == default_m15_max_recall_items()
+}
+
 fn default_m15_curator_timeout_ms() -> u64 {
     15_000
 }
@@ -1156,9 +1165,18 @@ pub struct M15FactCloudConfig {
     /// Inject compact KV-cache-safe cold-start catalog hint in `before_agent`.
     #[serde(default = "default_true")]
     pub inject_session_hint: bool,
-    /// Hard character budget for the cold-start catalog hint.
+    /// Legacy character-budget hint knob kept for TOML backward compatibility; fact recall and
+    /// hint injection are no longer character-truncated (only `0` disables hints alongside
+    /// `inject_session_hint = false`).
     #[serde(default = "default_m15_max_hint_chars")]
     pub max_hint_chars: usize,
+    /// Maximum number of facts injected per passive recall / Turn-1 selection (configurable per
+    /// scenario; defaults to `3` so at least 3 complete untruncated facts are eligible).
+    #[serde(
+        default = "default_m15_max_recall_items",
+        skip_serializing_if = "is_default_m15_max_recall_items"
+    )]
+    pub max_recall_items: usize,
     /// Expose gated write tools (`fact_record`, `fact_revise`, `fact_feedback`) to agents.
     #[serde(default = "default_true")]
     pub allow_agent_writes: bool,
@@ -1187,6 +1205,7 @@ impl Default for M15FactCloudConfig {
             write_vault: default_m15_write_vault(),
             inject_session_hint: true,
             max_hint_chars: default_m15_max_hint_chars(),
+            max_recall_items: default_m15_max_recall_items(),
             allow_agent_writes: true,
             subject_hint: None,
             auto_harvest_m14_on_stop: false,

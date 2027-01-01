@@ -17,8 +17,7 @@ use tokio::sync::watch;
 
 use crate::m10_safety_guard::canonicalize_with_nonexistent_tail;
 use crate::state_bridge::{
-    AssetSyncProvider, BridgeAssetInput, CompactionFatigueCounter, FactRecallProvider,
-    MAX_FACT_RECALL_CHARS, PauseState,
+    AssetSyncProvider, BridgeAssetInput, CompactionFatigueCounter, FactRecallProvider, PauseState,
 };
 
 use super::advisor::maybe_spawn_advisor;
@@ -671,12 +670,11 @@ pub async fn handle_before_model_classified(
     if shared.stage2_notice_pending.swap(false, Ordering::AcqRel) {
         let has_advisor = advisor_llm.is_some()
             && advisor_model.is_some_and(|m| !m.trim().is_empty());
-        let mut notice = build_stage2_notice(shared, has_advisor);
-        append_fact_guidance(&mut notice, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
-        let clipped = clip_chars(&notice, config.max_nudge_chars);
+        let mut notice = clip_chars(&build_stage2_notice(shared, has_advisor), config.max_nudge_chars);
+        append_fact_guidance(&mut notice, shared, fact_recall, ctx, &task_ctx_hint).await;
         model_ctx
             .messages
-            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+            .push(ChatMessage::plugin_context(PLUGIN_ID, notice));
         return Ok((
             HookDecision::Continue,
             Some(ExternalSteeringKind::Stage2Transition),
@@ -820,15 +818,15 @@ pub async fn handle_before_model_classified(
         ))
     });
 
-    if let Some((stag, repeat_count, frontier_hash, has_open_frontier, is_low_spec_only, mut msg)) =
+    if let Some((stag, repeat_count, frontier_hash, has_open_frontier, is_low_spec_only, msg)) =
         nudge_msg
     {
         shared.record_nudge_emitted(stag, frontier_hash, has_open_frontier, is_low_spec_only);
-        append_fact_guidance(&mut msg, shared, fact_recall, ctx, &task_ctx_hint, 450).await;
-        let clipped = clip_chars(&msg, config.max_nudge_chars);
+        let mut rendered = clip_chars(&msg, config.max_nudge_chars);
+        append_fact_guidance(&mut rendered, shared, fact_recall, ctx, &task_ctx_hint).await;
         model_ctx
             .messages
-            .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+            .push(ChatMessage::plugin_context(PLUGIN_ID, rendered));
         return Ok((
             HookDecision::Continue,
             Some(ExternalSteeringKind::StagnationNudge {
@@ -838,17 +836,17 @@ pub async fn handle_before_model_classified(
         ));
     }
 
-    // Priority 4: Event-driven compact Fact Cloud recall when newly observed component/semantic
-    // cues match (using SemanticSieve context-aware reranking when enabled).
+    // Priority 4: Event-driven Fact Cloud recall when newly observed component/semantic
+    // cues match (untruncated complete facts bounded by scenario `max_recall_items`).
     if let Some(provider) = fact_recall
         && provider.is_recall_enabled()
         && shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS
     {
         let new_cues = shared.take_pending_recall_cues();
         if !new_cues.is_empty() {
-            let cap = MAX_FACT_RECALL_CHARS.min(config.max_nudge_chars);
+            let recall_limit = provider.default_recall_limit();
             if let Some(hits) = provider
-                .select_facts_for_context(ctx, &task_ctx_hint, &new_cues, 3, cap)
+                .select_facts_for_context(ctx, &task_ctx_hint, &new_cues, recall_limit, usize::MAX)
                 .await
             {
                 shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
@@ -856,10 +854,9 @@ pub async fn handle_before_model_classified(
                     "[FactCloud M15 Recall] (prior-session reference notes, NOT verified on current target) Matched observed cues [{}]:\n{hits}\n(Prior-session clues only; verify directly in the active target/workspace before treating as confirmed. Call `fact_get` / `fact_search` for full evidence.)",
                     new_cues.join(", ")
                 );
-                let clipped = clip_chars(&msg, config.max_nudge_chars);
                 model_ctx
                     .messages
-                    .push(ChatMessage::plugin_context(PLUGIN_ID, clipped));
+                    .push(ChatMessage::plugin_context(PLUGIN_ID, msg));
                 return Ok((
                     HookDecision::Continue,
                     Some(ExternalSteeringKind::PassiveFactRecall),
@@ -893,16 +890,16 @@ async fn append_fact_guidance(
     fact_recall: Option<&Arc<dyn FactRecallProvider>>,
     ctx: &PluginContext,
     task_ctx_hint: &str,
-    max_recall_chars: usize,
 ) {
     let Some(provider) = fact_recall.filter(|p| p.is_recall_enabled()) else {
         return;
     };
     if shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS {
         let new_cues = shared.take_pending_recall_cues();
+        let recall_limit = provider.default_recall_limit();
         if !new_cues.is_empty()
             && let Some(hits) = provider
-                .select_facts_for_context(ctx, task_ctx_hint, &new_cues, 2, max_recall_chars)
+                .select_facts_for_context(ctx, task_ctx_hint, &new_cues, recall_limit, usize::MAX)
                 .await
         {
             shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);

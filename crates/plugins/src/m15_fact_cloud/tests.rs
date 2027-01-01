@@ -225,6 +225,7 @@ async fn m15_blocks_workspace_nested_facts_dir_in_untrusted_repo_mode() {
         write_vault: "global".to_owned(),
         inject_session_hint: true,
         max_hint_chars: 1200,
+        max_recall_items: 3,
         allow_agent_writes: false,
         subject_hint: None,
         untrusted_repo: true,
@@ -399,6 +400,7 @@ async fn m15_read_only_mode_omits_write_tools_and_write_hints() {
         write_vault: "engagement/cyber".to_owned(),
         inject_session_hint: true,
         max_hint_chars: 1200,
+        max_recall_items: 3,
         allow_agent_writes: false,
         subject_hint: None,
         untrusted_repo: true,
@@ -479,6 +481,7 @@ async fn m15_on_stop_async_harvests_and_curates_verified_session_deliverables_an
         write_vault: "engagement/zero-day-audit".to_owned(),
         inject_session_hint: true,
         max_hint_chars: 1200,
+        max_recall_items: 3,
         allow_agent_writes: false,
         subject_hint: None,
         untrusted_repo: true,
@@ -750,6 +753,7 @@ fn m15_passive_recall_disambiguates_ambiguous_umbrella_cues_without_hurting_unam
         write_vault: "domain/demo".to_owned(),
         inject_session_hint: true,
         max_hint_chars: 1200,
+        max_recall_items: 3,
         allow_agent_writes: false,
         ..FactCloudPluginConfig::default()
     });
@@ -1589,5 +1593,92 @@ async fn fact_get_resolves_short_id_prefix_and_sieve_caps_zero_fts_catalog_resca
         llm.calls.load(Ordering::Acquire),
         3,
         "FTS5-matched cue must still reach SemanticSieve"
+    );
+}
+
+#[test]
+fn recall_returns_untruncated_claims_and_honors_configured_max_recall_items() {
+    use crate::state_bridge::FactRecallProvider;
+    use qioqio_facts::*;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let facts_dir = tmp.path().join("facts");
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+
+    let long_tail = "END_SENTINEL_MUST_NOT_BE_TRUNCATED_BY_CHAR_CAP";
+    for idx in 1..=6 {
+        let claim = format!(
+            "Detailed reusable mechanism #{idx} explaining multi-layer component behavior in full detail: {} {long_tail}",
+            "clause ".repeat(60),
+        );
+        store
+            .record_fact(NewFactInput {
+                vault: "global".to_owned(),
+                visibility: Visibility::Shareable,
+                kind: FactKind::Mechanism,
+                title: format!(
+                    "Detailed long title #{idx} for widget-engine runtime boundary verification"
+                ),
+                claim,
+                excerpt: None,
+                surface: format!("widget-engine::surface_{idx}"),
+                dimension: AnalysisAspect::ComputationAndTransform,
+                sub_anchors: vec![],
+                scope: ScopeSpec {
+                    subject: "widget-engine".to_owned(),
+                    component: "widget-engine".to_owned(),
+                    ..Default::default()
+                },
+                testability: Testability::TestableNow,
+                requested_status: Some(VerificationStatus::Verified),
+                lifecycle: Some(LifecycleState::Active),
+                closure_proof: None,
+                tested_scope: None,
+                untested_gap: None,
+                outcome_class: OutcomeClass::TargetBehavior,
+                wait_condition: None,
+                skill_refs: vec![],
+                tags: vec!["widget-engine".to_owned()],
+                origin: OriginRef::human("tester"),
+                evidence: vec![],
+                host_verified_evidence: true,
+                source_bundle_id: None,
+                ext: BTreeMap::new(),
+            })
+            .unwrap();
+    }
+
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["global".to_owned()],
+        write_vault: "global".to_owned(),
+        inject_session_hint: true,
+        max_hint_chars: 1200,
+        max_recall_items: 6,
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    });
+    assert_eq!(plugin.default_recall_limit(), 6);
+
+    let pctx = test_plugin_ctx(&ws);
+    let recalled = plugin
+        .recall_compact(&pctx, &["widget-engine/1.0".to_owned()], 0, 200)
+        .expect("recall must return all 6 matching facts");
+    assert_eq!(
+        recalled.lines().count(),
+        6,
+        "must honor configured max_recall_items=6 without legacy 5-item cap"
+    );
+    assert_eq!(
+        recalled.matches(long_tail).count(),
+        6,
+        "every recalled fact must preserve its complete untruncated claim tail"
+    );
+    assert!(
+        recalled.len() > 2500,
+        "recall output must not be truncated by legacy 900/1200 char caps (got {} chars)",
+        recalled.len()
     );
 }
