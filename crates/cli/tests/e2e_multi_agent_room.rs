@@ -82,6 +82,7 @@ fn member_spec(id: &str, handle: &str, is_lead: bool) -> RoomMemberSpec {
         role_prompt: Some(format!("You are @{handle} in the multi-agent room.")),
         read_only: false,
         is_lead,
+        context_window: None,
     }
 }
 

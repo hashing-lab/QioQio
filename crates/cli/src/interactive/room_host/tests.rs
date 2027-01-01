@@ -47,6 +47,7 @@ fn member(id: &str, handle: &str, executor: &str, is_lead: bool) -> RoomMemberSp
         role_prompt: None,
         read_only: false,
         is_lead,
+        context_window: None,
     }
 }
 
@@ -134,7 +135,13 @@ fn feed_store_appends_reloads_tolerating_truncated_tail_and_builds_sliding_delta
         .expect("bounded delta");
     assert!(bounded.contains("from_seq=\"1\" to_seq=\"2\""));
     assert!(bounded.contains("<room_blackboard>"));
-    assert!(bounded.contains("- auth/status: ready"));
+    // Blackboard summary still emits even when no new public feed entries occurred.
+    let bb_only = reloaded
+        .build_room_delta_up_to(3, 3, Some("m-reviewer"), 24, 12_000, Some("- auth/status: ready"))
+        .expect("blackboard-only delta");
+    assert!(bb_only.contains("<room_blackboard>"));
+    assert!(bb_only.contains("- auth/status: ready"));
+    assert!(!bb_only.contains("<room_delta"));
 }
 
 #[test]
@@ -188,7 +195,7 @@ fn task_worktree_provisions_real_git_repo_and_falls_back_gracefully_for_non_git(
             .success()
     );
 
-    let wt = provision_task_worktree_sync(
+    let (eff_dir, wt) = provision_task_worktree_sync(
         git_dir.path(),
         Some("OAuth Refresh!"),
         "m-coder",
@@ -203,6 +210,7 @@ fn task_worktree_provisions_real_git_repo_and_falls_back_gracefully_for_non_git(
     assert_eq!(wt.member_handle.as_deref(), Some("coder"));
     let wt_path = std::path::Path::new(&wt.path);
     assert!(wt_path.is_dir(), "worktree dir must exist at {}", wt.path);
+    assert_eq!(eff_dir, wt_path);
     assert!(wt_path.join("README.md").is_file());
     assert_eq!(sanitize_slug(Some("  Fix #42 / Auth  "), "coder"), "fix-42-auth");
 }
@@ -222,10 +230,15 @@ fn target_resolution_handles_explicit_mentions_all_and_defaults() {
         vec!["m-coder", "m-rev"]
     );
 
-    // Inline @mentions with punctuation.
+    // Inline @mentions with ASCII, CJK punctuation, and leading parentheses.
     let t2 = resolve_send_targets(&roster, None, &[], "@coder, please patch and @reviewer: verify.");
     assert_eq!(
         t2.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        vec!["m-coder", "m-rev"]
+    );
+    let t_cjk = resolve_send_targets(&roster, None, &[], "请(@coder)，帮忙修一下并让@reviewer：复核");
+    assert_eq!(
+        t_cjk.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
         vec!["m-coder", "m-rev"]
     );
 

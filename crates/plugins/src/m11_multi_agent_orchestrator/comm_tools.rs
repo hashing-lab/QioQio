@@ -260,28 +260,87 @@ impl Tool for SteerSubagentTool {
 
         if let Some(disp) = self.active_room_dispatcher()
             && let Some(handle) = self.resolve_room_handle(disp.as_ref(), target)
-            && disp.steer_member(&handle, message_opt, cancel).await?
         {
+            let trimmed_target = target.trim();
+            let running_for_role: Vec<_> = self
+                .comm_hub
+                .snapshot(None)
+                .into_iter()
+                .filter(|s| {
+                    s.executor == "room_member"
+                        && !s.status.is_terminal()
+                        && s.role.eq_ignore_ascii_case(&handle)
+                })
+                .collect();
+            let exact_bg_match = running_for_role
+                .iter()
+                .find(|s| s.subagent_id.eq_ignore_ascii_case(trimmed_target));
+
             if cancel {
+                if let Some(bg) = exact_bg_match {
+                    let is_oldest_for_role = running_for_role
+                        .iter()
+                        .min_by_key(|s| s.subagent_id.as_str())
+                        .is_none_or(|first| first.subagent_id == bg.subagent_id);
+                    let hub_cancelled = self.comm_hub.cancel_subagent(&bg.subagent_id).is_some();
+                    // Only signal the live member slot when cancelling the oldest/sole running
+                    // dispatch for this member; queued follow-up dispatches cancel solely via
+                    // their per-task CancellationToken without killing the active sibling task.
+                    let slot_cancelled = if is_oldest_for_role {
+                        disp.steer_member(&handle, message_opt, true).await?
+                    } else {
+                        false
+                    };
+                    if hub_cancelled || slot_cancelled {
+                        let payload = json!({
+                            "subagent_id": bg.subagent_id,
+                            "role": handle,
+                            "cancelled": true,
+                            "mode": "room_member_cancelled",
+                            "reason": message_opt,
+                        });
+                        return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+                            .with_metadata("subagent_id", json!(bg.subagent_id))
+                            .with_metadata("cancelled", json!(true))
+                            .with_metadata("mode", json!("room_member_cancelled")));
+                    }
+                }
+                let mut any_cancelled = disp.steer_member(&handle, message_opt, true).await?;
+                for bg in &running_for_role {
+                    if self.comm_hub.cancel_subagent(&bg.subagent_id).is_some() {
+                        any_cancelled = true;
+                    }
+                }
+                if any_cancelled {
+                    let payload = json!({
+                        "subagent_id": handle,
+                        "cancelled": true,
+                        "mode": "room_member_cancelled",
+                        "reason": message_opt,
+                    });
+                    return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
+                        .with_metadata("subagent_id", json!(handle))
+                        .with_metadata("cancelled", json!(true))
+                        .with_metadata("mode", json!("room_member_cancelled")));
+                }
+                return Err(CoreError::NotFound(format!(
+                    "room member '@{handle}' is not currently running"
+                )));
+            }
+
+            if disp.steer_member(&handle, message_opt, false).await? {
                 let payload = json!({
                     "subagent_id": handle,
-                    "cancelled": true,
-                    "mode": "room_member_cancelled",
-                    "reason": message_opt,
+                    "role": handle,
+                    "mode": "room_member_steering",
                 });
                 return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
                     .with_metadata("subagent_id", json!(handle))
-                    .with_metadata("cancelled", json!(true))
-                    .with_metadata("mode", json!("room_member_cancelled")));
+                    .with_metadata("mode", json!("room_member_steering")));
             }
-            let payload = json!({
-                "subagent_id": handle,
-                "role": handle,
-                "mode": "room_member_steering",
-            });
-            return Ok(ToolOutput::ok(serde_json::to_string_pretty(&payload)?)
-                .with_metadata("subagent_id", json!(handle))
-                .with_metadata("mode", json!("room_member_steering")));
+            return Err(CoreError::NotFound(format!(
+                "room member '@{handle}' is not currently running"
+            )));
         }
 
         if cancel {
@@ -550,7 +609,7 @@ impl Tool for ManageRoomMemberMemoryTool {
         false
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
         let member = args
             .get("member")
             .and_then(Value::as_str)
@@ -619,7 +678,10 @@ impl Tool for ManageRoomMemberMemoryTool {
             force,
             replay_room_history,
         };
-        let outcome = disp.manage_member_memory(member, &req).await?;
+        let cancel_bridge = super::types::ScopedCancelBridge::from_watch(ctx.cancel.clone());
+        let outcome = disp
+            .manage_member_memory(member, &req, cancel_bridge.token())
+            .await?;
         Ok(ToolOutput::ok(serde_json::to_string_pretty(&outcome)?)
             .with_metadata("member_id", json!(outcome.member_id))
             .with_metadata("handle", json!(outcome.handle))

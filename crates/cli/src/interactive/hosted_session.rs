@@ -74,6 +74,7 @@ pub(super) async fn serve(
         profiles,
         read_only_only: false,
         shared_blackboard: None,
+        room_member_role: None,
     };
     let (controller, events, hitl) = spawn_hosted_controller(config, options, hosted).await?;
     let switch = controller
@@ -778,6 +779,7 @@ fn resolve_control(
             | LocalSessionInput::RoomUpsertMember { .. }
             | LocalSessionInput::RoomRemoveMember { .. }
             | LocalSessionInput::RoomResetMember { .. }
+            | LocalSessionInput::RoomSetDefaultTarget { .. }
             | LocalSessionInput::RoomRewind { .. },
         ) => false,
         Some(LocalSessionInput::Cancel | LocalSessionInput::RoomClose) | None => {

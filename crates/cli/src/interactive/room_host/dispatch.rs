@@ -14,8 +14,10 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
 };
 use qioqio_tools::{SubagentIsolation, SubagentOutcome, SubagentRequest};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use super::RoomShared;
+use super::feed::{DEFAULT_DELTA_MAX_CHARS, DEFAULT_DELTA_MAX_ENTRIES};
 use super::member::{
     MemberSlot, SteerDelivery, reset_slot_state, run_member_turn, shutdown_slot_runtime,
 };
@@ -62,28 +64,56 @@ pub(super) fn resolve_send_targets(
     }
 
     // Parse inline `@mentions` when no explicit target_member_ids were supplied.
-    for token in prompt.split_whitespace() {
-        let Some(rest) = token.strip_prefix('@') else {
-            continue;
-        };
-        let cleaned = rest.trim_end_matches(|c: char| {
-            matches!(
-                c,
-                ':' | ',' | '.' | ';' | '!' | '?' | ')' | ']' | '}' | '>' | '"' | '\''
-            )
-        });
-        if cleaned.is_empty() {
+    // Scans handle-character boundaries (`[A-Za-z0-9_-]+`) so CJK punctuation (`@coder，请看`)
+    // and leading wrappers (`(@coder)`) match reliably while emails and file paths do not.
+    let chars: Vec<(usize, char)> = prompt.char_indices().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        let (_, ch) = chars[idx];
+        if ch != '@' {
+            idx += 1;
             continue;
         }
-        if cleaned.eq_ignore_ascii_case("all") {
+        let prev = idx.checked_sub(1).map(|i| chars[i].1);
+        if prev.is_some_and(|p| {
+            p.is_ascii_alphanumeric() || matches!(p, '_' | '.' | '+' | '%' | '-' | '/' | ':')
+        }) {
+            idx += 1;
+            continue;
+        }
+        let start = idx + 1;
+        let mut end = start;
+        while end < chars.len() {
+            let c = chars[end].1;
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        if end == start {
+            idx += 1;
+            continue;
+        }
+        let next = chars.get(end).map(|(_, c)| *c);
+        let next_next = chars.get(end + 1).map(|(_, c)| *c);
+        if matches!(next, Some('/' | '\\'))
+            || (next == Some('.') && next_next.is_some_and(|c| c.is_ascii_alphanumeric()))
+        {
+            idx = end;
+            continue;
+        }
+        let start_byte = chars[start].0;
+        let end_byte = chars.get(end).map_or(prompt.len(), |(b, _)| *b);
+        let cleaned = &prompt[start_byte..end_byte];
+        if cleaned.eq_ignore_ascii_case("all") || cleaned.eq_ignore_ascii_case("everyone") {
             for m in members {
                 push_unique(&mut resolved, m);
             }
-            continue;
-        }
-        if let Some(found) = find_spec(members, cleaned) {
+        } else if let Some(found) = find_spec(members, cleaned) {
             push_unique(&mut resolved, found);
         }
+        idx = end;
     }
     if !resolved.is_empty() {
         return resolved;
@@ -215,6 +245,8 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
         &self,
         handle: &str,
         req: &SubagentRequest,
+        force_read_only: bool,
+        cancel: CancellationToken,
     ) -> CoreResult<SubagentOutcome> {
         let Some(slot) = lookup_slot(&self.shared, handle).await else {
             return Err(CoreError::NotFound(format!(
@@ -258,6 +290,8 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
             prior_seq,
             prior_seq,
             false,
+            force_read_only,
+            Some(cancel),
         )
         .await;
 
@@ -296,6 +330,8 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
             return Ok(false);
         };
         if cancel {
+            let member_id = slot.spec_snapshot().id;
+            self.shared.drop_pending_approvals_for_member(&member_id);
             return Ok(slot.signal_cancel());
         }
         if let Some(msg) = message {
@@ -312,8 +348,10 @@ impl RoomMemberDispatcher for RoomDispatcherImpl {
         &self,
         handle: &str,
         req: &RoomMemberMemoryRequest,
+        cancel: CancellationToken,
     ) -> CoreResult<RoomMemberMemoryOutcome> {
-        super::member_memory::manage_room_member_memory_slot(&self.shared, handle, req).await
+        super::member_memory::manage_room_member_memory_slot(&self.shared, handle, req, cancel)
+            .await
     }
 }
 
@@ -340,6 +378,27 @@ pub(super) async fn handle_room_send(
 
     let roster_snapshot = shared.roster_snapshot().await;
     let default_target = shared.default_target_member_id.lock().await.clone();
+    if !target_member_ids.is_empty() {
+        let unresolved: Vec<&str> = target_member_ids
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|raw| {
+                !raw.is_empty()
+                    && !raw.eq_ignore_ascii_case("@all")
+                    && !raw.eq_ignore_ascii_case("all")
+                    && find_spec(&roster_snapshot, raw).is_none()
+            })
+            .collect();
+        if !unresolved.is_empty() {
+            let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                message: format!(
+                    "Ignored unknown room target(s): {}",
+                    unresolved.join(", ")
+                ),
+            });
+        }
+    }
     let targets = resolve_send_targets(
         &roster_snapshot,
         default_target.as_deref(),
@@ -409,6 +468,8 @@ pub(super) async fn handle_room_send(
                 prior_seq,
                 advance_seq_to,
                 private,
+                false,
+                None,
             )
             .await;
         });
@@ -469,8 +530,33 @@ pub(super) async fn handle_room_steer(
         }
     };
 
+    // When steering a live member on the public channel, prepend any unseen `<room_delta>`
+    // entries up to `prior_seq` so advancing `last_seen_seq` to `advance_seq_to` never skips
+    // sibling replies posted since this member's turn began.
+    let steer_payload = if !private {
+        let last_seen = slot.last_seen_seq.load(std::sync::atomic::Ordering::SeqCst);
+        let bb_summary = shared.blackboard_summary_for_delta().await;
+        let unseen_delta = {
+            let feed = shared.feed.lock().await;
+            feed.build_room_delta_up_to(
+                last_seen,
+                prior_seq,
+                Some(&spec.id),
+                DEFAULT_DELTA_MAX_ENTRIES,
+                DEFAULT_DELTA_MAX_CHARS,
+                bb_summary.as_deref(),
+            )
+        };
+        match unseen_delta {
+            Some(delta) => format!("{delta}\n\n{trimmed_prompt}"),
+            None => trimmed_prompt.to_owned(),
+        }
+    } else {
+        trimmed_prompt.to_owned()
+    };
+
     match slot
-        .send_steering(trimmed_prompt, request_id.clone(), private, &shared.redactor)
+        .send_steering(&steer_payload, request_id.clone(), private, &shared.redactor)
         .await?
     {
         SteerDelivery::DeliveredLive | SteerDelivery::QueuedForActiveTurn => {
@@ -504,6 +590,8 @@ pub(super) async fn handle_room_steer(
                     prior_seq,
                     advance_seq_to,
                     private,
+                    false,
+                    None,
                 )
                 .await;
             });
@@ -515,7 +603,11 @@ pub(super) async fn handle_room_steer(
 
 pub(super) async fn handle_room_cancel(shared: &Arc<RoomShared>, member_id: String) -> Result<()> {
     if let Some(slot) = lookup_slot(shared, &member_id).await {
+        let id = slot.spec_snapshot().id;
+        shared.drop_pending_approvals_for_member(&id);
         let _ = slot.signal_cancel();
+    } else {
+        shared.drop_pending_approvals_for_member(&member_id);
     }
     Ok(())
 }
@@ -526,24 +618,29 @@ pub(super) async fn handle_room_upsert(
 ) -> Result<()> {
     let member_id = member.id.clone();
     let handle = member.handle.clone();
-    {
+    let emit_idle = {
         let mut map = shared.members.lock().await;
         let mut order = shared.member_order.lock().await;
         if let Some(existing) = map.get(&member_id) {
             existing.update_spec(member);
+            !existing.is_turn_in_flight()
         } else {
             map.insert(member_id.clone(), Arc::new(MemberSlot::new(member)));
             order.push(member_id.clone());
+            true
         }
-    }
+    };
     shared.sync_members_index().await;
-    shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
-        member_id,
-        handle,
-        state: RoomMemberState::Idle,
-        active_tool: None,
-        turn_id: None,
-    })
+    if emit_idle {
+        shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+            member_id,
+            handle,
+            state: RoomMemberState::Idle,
+            active_tool: None,
+            turn_id: None,
+        })?;
+    }
+    Ok(())
 }
 
 pub(super) async fn handle_room_remove(
@@ -551,6 +648,7 @@ pub(super) async fn handle_room_remove(
     active_tasks: &mut Vec<JoinHandle<()>>,
     member_id: String,
 ) -> Result<()> {
+    shared.drop_pending_approvals_for_member(&member_id);
     let removed = {
         let mut map = shared.members.lock().await;
         let mut order = shared.member_order.lock().await;
@@ -565,6 +663,8 @@ pub(super) async fn handle_room_remove(
     }
     shared.sync_members_index().await;
     if let Some(slot) = removed {
+        let id = slot.spec_snapshot().id;
+        shared.drop_pending_approvals_for_member(&id);
         let handle = tokio::spawn(async move {
             shutdown_slot_runtime(&slot).await;
         });

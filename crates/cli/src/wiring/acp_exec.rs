@@ -36,7 +36,7 @@ pub(crate) struct AcpLiveRuntime {
 type ScopedPersistentAdapters =
     Arc<std::sync::Mutex<HashMap<(SessionId, PathBuf), Arc<AcpAgentAdapter>>>>;
 
-struct ScopingAcpExecutor {
+pub(crate) struct ScopingAcpExecutor {
     role_name: String,
     resolved_binding: RoleBinding,
     profile: ProfileConfig,
@@ -55,6 +55,18 @@ struct ScopingAcpExecutor {
 }
 
 impl ScopingAcpExecutor {
+    pub(crate) async fn shutdown_persistent(&self) {
+        self.base_adapter.shutdown_persistent().await;
+        let scoped: Vec<Arc<AcpAgentAdapter>> = self
+            .scoped_persistent
+            .lock()
+            .map(|mut map| map.drain().map(|(_, a)| a).collect())
+            .unwrap_or_default();
+        for adapter in scoped {
+            adapter.shutdown_persistent().await;
+        }
+    }
+
     fn build_adapter_with_guard(
         &self,
         work_dir: PathBuf,
@@ -448,7 +460,7 @@ impl AgentExecutor for ScopingAcpExecutor {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn build_acp_executor(
     role_name: &str,
     binding: &RoleBinding,
@@ -475,6 +487,32 @@ pub(crate) fn build_acp_executor(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(crate) fn build_room_acp_executor(
+    role_name: &str,
+    binding: &RoleBinding,
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session_id: SessionId,
+    hitl: Arc<dyn HitlApprover>,
+    exe_path: Option<&Path>,
+    bb_backend: BlackboardBackend,
+    bb_path: &Path,
+) -> Result<Arc<ScopingAcpExecutor>> {
+    build_scoping_acp_executor(
+        role_name,
+        binding,
+        profile,
+        workspace_root,
+        session_id,
+        hitl,
+        exe_path,
+        bb_backend,
+        bb_path,
+        AcpLiveRuntime::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn build_acp_executor_with_runtime(
     role_name: &str,
     binding: &RoleBinding,
@@ -487,6 +525,33 @@ pub(crate) fn build_acp_executor_with_runtime(
     bb_path: &Path,
     live_runtime: AcpLiveRuntime,
 ) -> Result<Arc<dyn AgentExecutor>> {
+    Ok(build_scoping_acp_executor(
+        role_name,
+        binding,
+        profile,
+        workspace_root,
+        session_id,
+        hitl,
+        exe_path,
+        bb_backend,
+        bb_path,
+        live_runtime,
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scoping_acp_executor(
+    role_name: &str,
+    binding: &RoleBinding,
+    profile: &ProfileConfig,
+    workspace_root: &Path,
+    session_id: SessionId,
+    hitl: Arc<dyn HitlApprover>,
+    exe_path: Option<&Path>,
+    bb_backend: BlackboardBackend,
+    bb_path: &Path,
+    live_runtime: AcpLiveRuntime,
+) -> Result<Arc<ScopingAcpExecutor>> {
     let resolved = binding.resolve_acp(&profile.acp_templates)?;
     let command = resolved
         .acp_command

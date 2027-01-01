@@ -1,7 +1,6 @@
 //! Per-member slot state, compliance validation, lifecycle teardown/reset, and turn orchestration.
 
 use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 
@@ -12,6 +11,7 @@ use qioqio_daemon::local_session::{
     RoomTaskWorktree,
 };
 use tokio::sync::{Mutex as AsyncMutex, mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::interactive::controller::{ControllerCommand, InteractiveSessionController};
 use crate::policy::SecretRedactor;
@@ -20,7 +20,7 @@ use super::RoomShared;
 use super::feed::{DEFAULT_DELTA_MAX_CHARS, DEFAULT_DELTA_MAX_ENTRIES};
 use super::member_acp::{AcpMemberRuntime, execute_acp_member_turn};
 use super::member_native::{NativeMemberRuntime, execute_native_member_turn};
-use super::worktree::provision_task_worktree;
+use super::worktree::{cleanup_task_worktree_if_clean, provision_task_worktree};
 
 pub(super) struct ActiveTurnControl {
     pub(super) cancel_tx: watch::Sender<bool>,
@@ -45,6 +45,8 @@ pub(super) enum SteerDelivery {
 #[derive(Default)]
 struct SlotSteerState {
     turn_in_flight: bool,
+    current_private: bool,
+    pending_cancel: bool,
     active_control: Option<ActiveTurnControl>,
     pending_steers: Vec<PendingSteer>,
 }
@@ -73,11 +75,20 @@ pub(super) struct TurnInFlightGuard {
 }
 
 impl TurnInFlightGuard {
-    fn new(slot: Arc<MemberSlot>) -> Self {
+    fn new(slot: Arc<MemberSlot>, private: bool) -> Self {
         if let Ok(mut guard) = slot.steer_state.lock() {
             guard.turn_in_flight = true;
+            guard.current_private = private;
+            guard.pending_cancel = false;
         }
         Self { slot, armed: true }
+    }
+
+    fn set_private(&self, private: bool) {
+        if let Ok(mut guard) = self.slot.steer_state.lock() {
+            guard.current_private = private;
+            guard.pending_cancel = false;
+        }
     }
 
     fn disarm(&mut self) {
@@ -87,6 +98,7 @@ impl TurnInFlightGuard {
     fn clear_and_disarm(&mut self, clear_pending: bool) {
         if let Ok(mut guard) = self.slot.steer_state.lock() {
             guard.turn_in_flight = false;
+            guard.pending_cancel = false;
             guard.active_control = None;
             if clear_pending {
                 guard.pending_steers.clear();
@@ -102,8 +114,73 @@ impl Drop for TurnInFlightGuard {
             && let Ok(mut guard) = self.slot.steer_state.lock()
         {
             guard.turn_in_flight = false;
+            guard.pending_cancel = false;
             guard.active_control = None;
         }
+    }
+}
+
+/// Emits a fail-closed terminal turn error if a spawned member turn task panics before
+/// reaching its normal `RoomMemberTurnFinished` emission.
+struct TurnPanicFinalizer {
+    shared: Arc<RoomShared>,
+    member_id: String,
+    handle: String,
+    turn_id: String,
+    private: bool,
+    armed: bool,
+}
+
+impl TurnPanicFinalizer {
+    fn new(
+        shared: Arc<RoomShared>,
+        member_id: String,
+        handle: String,
+        turn_id: String,
+        private: bool,
+    ) -> Self {
+        Self {
+            shared,
+            member_id,
+            handle,
+            turn_id,
+            private,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TurnPanicFinalizer {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.shared
+            .drop_pending_approvals_for_member(&self.member_id);
+        let msg = "Room member turn terminated unexpectedly.".to_owned();
+        let _ = self.shared.output.emit(&LocalSessionOutput::RoomMemberTurnFinished {
+            member_id: self.member_id.clone(),
+            handle: self.handle.clone(),
+            turn_id: self.turn_id.clone(),
+            final_text: String::new(),
+            tokens_in: 0,
+            tokens_out: 0,
+            cached_tokens: 0,
+            error: Some(msg),
+            task_worktree: None,
+            private: self.private,
+        });
+        let _ = self.shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+            member_id: self.member_id.clone(),
+            handle: self.handle.clone(),
+            state: RoomMemberState::Error,
+            active_tool: None,
+            turn_id: None,
+        });
     }
 }
 
@@ -137,8 +214,25 @@ impl MemberSlot {
             .steer_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.pending_cancel {
+            let _ = ctrl.cancel_tx.send(true);
+            if let Some(native) = &ctrl.native_controller {
+                let _ = native.send(ControllerCommand::CancelTurn);
+            }
+        }
+        let cur_private = guard.current_private;
         guard.active_control = Some(ctrl);
-        std::mem::take(&mut guard.pending_steers)
+        let mut matching = Vec::new();
+        let mut remaining = Vec::new();
+        for steer in std::mem::take(&mut guard.pending_steers) {
+            if steer.private == cur_private {
+                matching.push(steer);
+            } else {
+                remaining.push(steer);
+            }
+        }
+        guard.pending_steers = remaining;
+        matching
     }
 
     pub(super) fn is_turn_in_flight(&self) -> bool {
@@ -148,12 +242,30 @@ impl MemberSlot {
             .turn_in_flight
     }
 
-    pub(super) fn take_pending_steers(&self) -> Vec<PendingSteer> {
+    pub(super) fn is_pending_cancel(&self) -> bool {
+        self.steer_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending_cancel
+    }
+
+    pub(super) fn take_pending_steers_for_current_channel(&self) -> Vec<PendingSteer> {
         let mut guard = self
             .steer_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::mem::take(&mut guard.pending_steers)
+        let cur_private = guard.current_private;
+        let mut matching = Vec::new();
+        let mut remaining = Vec::new();
+        for steer in std::mem::take(&mut guard.pending_steers) {
+            if steer.private == cur_private {
+                matching.push(steer);
+            } else {
+                remaining.push(steer);
+            }
+        }
+        guard.pending_steers = remaining;
+        matching
     }
 
     fn finish_turn_or_take_pending(&self) -> Option<Vec<PendingSteer>> {
@@ -162,10 +274,24 @@ impl MemberSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.active_control = None;
-        if !guard.pending_steers.is_empty() {
-            return Some(std::mem::take(&mut guard.pending_steers));
+        if let Some(first) = guard.pending_steers.first() {
+            let batch_private = first.private;
+            let mut batch = Vec::new();
+            let mut remaining = Vec::new();
+            let mut splitting = false;
+            for steer in std::mem::take(&mut guard.pending_steers) {
+                if !splitting && steer.private == batch_private {
+                    batch.push(steer);
+                } else {
+                    splitting = true;
+                    remaining.push(steer);
+                }
+            }
+            guard.pending_steers = remaining;
+            return Some(batch);
         }
         guard.turn_in_flight = false;
+        guard.pending_cancel = false;
         None
     }
 
@@ -181,13 +307,15 @@ impl MemberSlot {
             .spec
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let needs_respawn = guard.executor != next.executor
+        let needs_respawn = guard.handle != next.handle
+            || guard.executor != next.executor
             || guard.provider != next.provider
             || guard.model_id != next.model_id
             || guard.effort != next.effort
             || guard.role_prompt != next.role_prompt
             || guard.read_only != next.read_only
-            || guard.is_lead != next.is_lead;
+            || guard.is_lead != next.is_lead
+            || guard.context_window != next.context_window;
         *guard = next;
         if needs_respawn {
             self.runtime_generation.fetch_add(1, Ordering::SeqCst);
@@ -201,6 +329,9 @@ impl MemberSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.pending_steers.clear();
+        if guard.turn_in_flight {
+            guard.pending_cancel = true;
+        }
         if let Some(ctrl) = guard.active_control.as_ref() {
             let _ = ctrl.cancel_tx.send(true);
             if let Some(native) = &ctrl.native_controller {
@@ -208,7 +339,7 @@ impl MemberSlot {
             }
             true
         } else {
-            false
+            guard.turn_in_flight
         }
     }
 
@@ -235,7 +366,12 @@ impl MemberSlot {
                 .steer_state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(ctrl) = guard.active_control.as_ref() {
+            // Never live-inject a private steer into an active public turn or a public steer
+            // into an active private DM turn: queue cross-channel steers so public/private
+            // channels stay strictly isolated.
+            if guard.current_private == private
+                && let Some(ctrl) = guard.active_control.as_ref()
+            {
                 if let Some(native) = ctrl.native_controller.clone() {
                     Route::Native(Box::new(native))
                 } else if let Some(tx) = ctrl.acp_steer_tx.clone() {
@@ -296,6 +432,7 @@ pub(super) struct RawTurnResult {
     pub(super) final_text: String,
     pub(super) tokens_in: u64,
     pub(super) tokens_out: u64,
+    pub(super) cached_tokens: u64,
     pub(super) steps: u32,
     pub(super) cancelled: bool,
 }
@@ -305,6 +442,7 @@ pub(super) fn outcome_to_raw(outcome: AgentRunOutcome) -> RawTurnResult {
         final_text: outcome.final_output,
         tokens_in: outcome.usage.input_tokens,
         tokens_out: outcome.usage.output_tokens,
+        cached_tokens: outcome.usage.cached_tokens,
         steps: u32::try_from(outcome.steps).unwrap_or(u32::MAX),
         cancelled: matches!(outcome.termination, RunTermination::Cancelled),
     }
@@ -406,6 +544,8 @@ pub(super) async fn shutdown_slot_runtime(slot: &Arc<MemberSlot>) {
 }
 
 pub(super) async fn reset_slot_state(shared: &Arc<RoomShared>, slot: &Arc<MemberSlot>) -> Result<()> {
+    let spec_id = slot.spec_snapshot().id;
+    shared.drop_pending_approvals_for_member(&spec_id);
     slot.signal_cancel();
     let _exec_guard = slot.exec_lock.lock().await;
     let old = slot.runtime.lock().await.take();
@@ -444,22 +584,55 @@ pub(super) async fn run_member_turn(
     prior_seq: u64,
     advance_seq_to: u64,
     private: bool,
+    force_read_only: bool,
+    external_cancel: Option<CancellationToken>,
 ) -> MemberTurnOutcome {
+    let cancelled_outcome = || MemberTurnOutcome {
+        final_text: String::new(),
+        tokens_in: 0,
+        tokens_out: 0,
+        steps: 0,
+        cancelled: true,
+        error: None,
+        task_worktree: None,
+    };
+
     let start_rewind_epoch = shared.rewind_epoch.load(Ordering::SeqCst);
-    let _exec_guard = slot.exec_lock.lock().await;
-    if shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch {
-        return MemberTurnOutcome {
-            final_text: String::new(),
-            tokens_in: 0,
-            tokens_out: 0,
-            steps: 0,
-            cancelled: true,
-            error: None,
-            task_worktree: None,
-        };
+    // Acquire `slot.exec_lock` interruptibly so a concurrent `RoomRewind`, `RoomClose`, or
+    // cancelled Lead `dispatch_member` can NEVER AB-BA deadlock waiting for another slot's lock.
+    let _exec_guard = loop {
+        if shared.room_cancel.is_cancelled()
+            || shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch
+            || external_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
+            return cancelled_outcome();
+        }
+        let notified = shared.rewind_notify.notified();
+        tokio::select! {
+            guard = slot.exec_lock.lock() => break guard,
+            _ = shared.room_cancel.cancelled() => return cancelled_outcome(),
+            _ = async {
+                if let Some(ref c) = external_cancel {
+                    c.cancelled().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => return cancelled_outcome(),
+            _ = notified => {
+                if shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch {
+                    return cancelled_outcome();
+                }
+            }
+        }
+    };
+    if shared.room_cancel.is_cancelled()
+        || shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch
+        || external_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+    {
+        return cancelled_outcome();
     }
 
-    let mut in_flight_guard = TurnInFlightGuard::new(Arc::clone(slot));
+    let mut in_flight_guard = TurnInFlightGuard::new(Arc::clone(slot), private);
     let mut cur_prompt = prompt;
     let mut cur_request_id = request_id;
     let mut cur_isolation = isolation;
@@ -469,6 +642,7 @@ pub(super) async fn run_member_turn(
     let mut cur_private = private;
 
     loop {
+        in_flight_guard.set_private(cur_private);
         let spec = slot.spec_snapshot();
         let member_id = spec.id.clone();
         let handle = spec.handle.clone();
@@ -484,6 +658,7 @@ pub(super) async fn run_member_turn(
                 final_text: String::new(),
                 tokens_in: 0,
                 tokens_out: 0,
+                cached_tokens: 0,
                 error: Some(msg.clone()),
                 task_worktree: None,
                 private: cur_private,
@@ -517,7 +692,7 @@ pub(super) async fn run_member_turn(
                 )
                 .await
                 {
-                    Ok(Some(wt)) => (PathBuf::from(&wt.path), Some(wt)),
+                    Ok(Some((eff_dir, wt))) => (eff_dir, Some(wt)),
                     Ok(None) => {
                         let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
                             message: format!(
@@ -539,6 +714,25 @@ pub(super) async fn run_member_turn(
             }
         };
 
+        if slot.is_pending_cancel()
+            || shared.room_cancel.is_cancelled()
+            || shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch
+            || external_cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
+        {
+            if let Some(ref wt) = task_worktree {
+                cleanup_task_worktree_if_clean(&shared.workdir, wt).await;
+            }
+            in_flight_guard.clear_and_disarm(true);
+            let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStatus {
+                member_id,
+                handle,
+                state: RoomMemberState::Idle,
+                active_tool: None,
+                turn_id: None,
+            });
+            return cancelled_outcome();
+        }
+
         let last_seen = slot.last_seen_seq.load(Ordering::SeqCst);
         let bb_summary = shared.blackboard_summary_for_delta().await;
         let delta = {
@@ -552,7 +746,6 @@ pub(super) async fn run_member_turn(
                 bb_summary.as_deref(),
             )
         };
-        slot.last_seen_seq.fetch_max(cur_advance_seq_to, Ordering::SeqCst);
 
         let raw_prompt = cur_prompt.clone();
         let turn_room_seq = if cur_private {
@@ -561,11 +754,15 @@ pub(super) async fn run_member_turn(
             cur_advance_seq_to
         };
         let room_ctx = shared.room_context_header(&spec, cur_private).await;
-        let composed_prompt = match (room_ctx, delta) {
-            (Some(ctx), Some(delta_block)) => format!("{ctx}\n\n{delta_block}\n\n{cur_prompt}"),
-            (Some(ctx), None) => format!("{ctx}\n\n{cur_prompt}"),
-            (None, Some(delta_block)) => format!("{delta_block}\n\n{cur_prompt}"),
-            (None, None) => cur_prompt,
+        let prompt_prefix = match (room_ctx, delta) {
+            (Some(ctx), Some(delta_block)) => Some(format!("{ctx}\n\n{delta_block}")),
+            (Some(ctx), None) => Some(ctx),
+            (None, Some(delta_block)) => Some(delta_block),
+            (None, None) => None,
+        };
+        let composed_prompt = match &prompt_prefix {
+            Some(prefix) => format!("{prefix}\n\n{cur_prompt}"),
+            None => cur_prompt,
         };
 
         let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnStarted {
@@ -584,6 +781,30 @@ pub(super) async fn run_member_turn(
             turn_id: Some(turn_id.clone()),
         });
 
+        let mut panic_guard = TurnPanicFinalizer::new(
+            Arc::clone(shared),
+            member_id.clone(),
+            handle.clone(),
+            turn_id.clone(),
+            cur_private,
+        );
+        let turn_cancel = shared.room_cancel.child_token();
+        let cancel_bridge = if let Some(ref ext) = external_cancel {
+            let ext_clone = ext.clone();
+            let tc = turn_cancel.clone();
+            let slot_clone = Arc::clone(slot);
+            let shared_clone = Arc::clone(shared);
+            let mid_clone = member_id.clone();
+            Some(tokio::spawn(async move {
+                ext_clone.cancelled().await;
+                shared_clone.drop_pending_approvals_for_member(&mid_clone);
+                let _ = slot_clone.signal_cancel();
+                tc.cancel();
+            }))
+        } else {
+            None
+        };
+
         let exec_result = if spec.executor.trim().eq_ignore_ascii_case("native") {
             execute_native_member_turn(
                 shared,
@@ -591,9 +812,12 @@ pub(super) async fn run_member_turn(
                 &spec,
                 &effective_workdir,
                 &turn_id,
-                composed_prompt,
+                prompt_prefix,
+                raw_prompt,
                 turn_room_seq,
                 &cur_request_id,
+                force_read_only,
+                turn_cancel.clone(),
             )
             .await
         } else {
@@ -607,33 +831,58 @@ pub(super) async fn run_member_turn(
                 raw_prompt,
                 turn_room_seq,
                 &cur_request_id,
+                force_read_only,
+                turn_cancel.clone(),
             )
             .await
         };
+        if let Some(bridge) = cancel_bridge {
+            bridge.abort();
+        }
 
         let rewound_mid_turn = shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch;
-        let (final_text, tokens_in, tokens_out, steps, cancelled, error) = match exec_result {
-            Ok(res) => (
-                shared.redactor.redact_str(&res.final_text),
-                res.tokens_in,
-                res.tokens_out,
-                res.steps,
-                res.cancelled || rewound_mid_turn,
-                None,
-            ),
-            Err(err) => (
-                String::new(),
-                0,
-                0,
-                0,
-                rewound_mid_turn,
-                if rewound_mid_turn {
-                    None
-                } else {
-                    Some(shared.redactor.redact_str(&err.to_string()))
-                },
-            ),
-        };
+        let (final_text, tokens_in, tokens_out, cached_tokens, steps, cancelled, error) =
+            match exec_result {
+                Ok(res) => (
+                    shared.redactor.redact_str(&res.final_text),
+                    res.tokens_in,
+                    res.tokens_out,
+                    res.cached_tokens,
+                    res.steps,
+                    res.cancelled || rewound_mid_turn,
+                    None,
+                ),
+                Err(err) => (
+                    String::new(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    rewound_mid_turn,
+                    if rewound_mid_turn {
+                        None
+                    } else {
+                        Some(shared.redactor.redact_str(&err.to_string()))
+                    },
+                ),
+            };
+
+        // Advance `last_seen_seq` ONLY after the turn actually succeeded so failed or cancelled
+        // attempts never permanently skip unseen `<room_delta>` messages on retry.
+        if !cancelled && !rewound_mid_turn && error.is_none() {
+            slot.last_seen_seq
+                .fetch_max(cur_advance_seq_to, Ordering::SeqCst);
+        }
+
+        let mut reported_worktree = task_worktree;
+        if (cancelled || rewound_mid_turn || error.is_some())
+            && let Some(ref wt) = reported_worktree
+        {
+            cleanup_task_worktree_if_clean(&shared.workdir, wt).await;
+            if !std::path::Path::new(&wt.path).exists() {
+                reported_worktree = None;
+            }
+        }
 
         if !cur_private
             && !cancelled
@@ -654,7 +903,7 @@ pub(super) async fn run_member_turn(
                     Some(handle.clone()),
                     Vec::new(),
                     final_text.clone(),
-                    task_worktree.clone(),
+                    reported_worktree.clone(),
                 )
             };
             if let Ok(entry) = appended {
@@ -664,6 +913,7 @@ pub(super) async fn run_member_turn(
             }
         }
 
+        panic_guard.disarm();
         let _ = shared.output.emit(&LocalSessionOutput::RoomMemberTurnFinished {
             member_id: member_id.clone(),
             handle: handle.clone(),
@@ -671,14 +921,18 @@ pub(super) async fn run_member_turn(
             final_text: final_text.clone(),
             tokens_in,
             tokens_out,
+            cached_tokens,
             error: error.clone(),
-            task_worktree: task_worktree.clone(),
+            task_worktree: reported_worktree.clone(),
             private: cur_private,
         });
 
         // If a steer arrived in the tiny window between `ActiveControlGuard::drop` and turn
-        // completion, atomically consume it and run an immediate follow-up turn before going Idle.
-        if !cancelled && !rewound_mid_turn
+        // completion, or queued on the opposite channel (private vs public), atomically consume
+        // the next same-channel batch and run an immediate follow-up turn before going Idle.
+        if !cancelled
+            && !rewound_mid_turn
+            && !shared.room_cancel.is_cancelled()
             && let Some(late_steers) = slot.finish_turn_or_take_pending()
         {
             let merged_prompt: String = late_steers
@@ -690,7 +944,7 @@ pub(super) async fn run_member_turn(
                 .iter()
                 .find_map(|s| s.request_id.clone())
                 .unwrap_or_else(|| format!("{cur_request_id}-steer"));
-            let next_private = late_steers.iter().all(|s| s.private);
+            let next_private = late_steers.first().is_some_and(|s| s.private);
             let latest_seq = shared.feed.lock().await.latest_seq();
             cur_prompt = if next_private {
                 format!(
@@ -733,7 +987,7 @@ pub(super) async fn run_member_turn(
             steps,
             cancelled,
             error,
-            task_worktree,
+            task_worktree: reported_worktree,
         };
     }
 }

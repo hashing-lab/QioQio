@@ -127,28 +127,41 @@ pub fn compute_member_rollback_plan(
 
     let mut saw_any_seq_anchor = false;
     for ev in lineage {
-        if let EventPayload::UserInput { metadata, .. } = &ev.payload
-            && let Some(seq) = metadata
-                .get(USER_INPUT_ROOM_FEED_SEQ_KEY)
-                .and_then(serde_json::Value::as_u64)
-        {
-            saw_any_seq_anchor = true;
-            if seq >= target_seq {
-                return MemberRollbackPlan::RollbackTo(ev.parent_id.clone());
+        match &ev.payload {
+            EventPayload::UserInput { metadata, .. } => {
+                if let Some(seq) = metadata
+                    .get(USER_INPUT_ROOM_FEED_SEQ_KEY)
+                    .and_then(serde_json::Value::as_u64)
+                {
+                    saw_any_seq_anchor = true;
+                    if seq >= target_seq {
+                        return MemberRollbackPlan::RollbackTo(ev.parent_id.clone());
+                    }
+                } else if let Some(ts) = target_timestamp
+                    && ev.timestamp >= ts
+                {
+                    // Un-anchored user inputs (e.g. legacy turns or follow-up steers) fall back
+                    // to the target feed entry's timestamp so steered turns are never orphaned.
+                    return MemberRollbackPlan::RollbackTo(ev.parent_id.clone());
+                }
             }
+            EventPayload::SteeringInject { .. } | EventPayload::CompactionCheckpoint { .. } => {
+                if let Some(ts) = target_timestamp
+                    && ev.timestamp >= ts
+                {
+                    return MemberRollbackPlan::RollbackTo(ev.parent_id.clone());
+                }
+            }
+            EventPayload::ExternalAgentOutput { .. } => {
+                if !saw_any_seq_anchor
+                    && let Some(ts) = target_timestamp
+                    && ev.timestamp >= ts
+                {
+                    return MemberRollbackPlan::RollbackTo(ev.parent_id.clone());
+                }
+            }
+            _ => {}
         }
-    }
-
-    if !saw_any_seq_anchor
-        && let Some(ts) = target_timestamp
-        && let Some(ev) = lineage.iter().find(|ev| {
-            matches!(
-                ev.payload,
-                EventPayload::UserInput { .. } | EventPayload::ExternalAgentOutput { .. }
-            ) && ev.timestamp >= ts
-        })
-    {
-        return MemberRollbackPlan::RollbackTo(ev.parent_id.clone());
     }
 
     MemberRollbackPlan::Unchanged

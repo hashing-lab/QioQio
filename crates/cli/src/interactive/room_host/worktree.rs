@@ -14,14 +14,15 @@ const WORKTREES_DIR_NAME: &str = ".qioqio-worktrees";
 /// Provisions a task-scoped git worktree under `<repo_root>/.qioqio-worktrees/room-<short_id>`
 /// on branch `qioqio/room-<slug>-<short_id>`.
 ///
-/// Gracefully returns `Ok(None)` when `repo_workdir` is not a git repository or has no commits
-/// yet (unborn HEAD), so small non-git workspaces continue safely on the shared directory.
+/// Returns `(effective_workdir, RoomTaskWorktree)` preserving any monorepo relative subdirectory
+/// inside `repo_workdir`, or `Ok(None)` when `repo_workdir` is not a git repository or has no
+/// commits yet (unborn HEAD).
 pub(super) async fn provision_task_worktree(
     repo_workdir: &Path,
     task_label: Option<&str>,
     member_id: &str,
     member_handle: &str,
-) -> Result<Option<RoomTaskWorktree>> {
+) -> Result<Option<(PathBuf, RoomTaskWorktree)>> {
     let workdir = repo_workdir.to_path_buf();
     let label = task_label.map(str::to_owned);
     let mid = member_id.to_owned();
@@ -33,18 +34,67 @@ pub(super) async fn provision_task_worktree(
     .context("join git worktree provisioning task")?
 }
 
+/// Best-effort cleanup of an empty/failed task worktree and its temporary branch so aborted
+/// turns do not leak `.qioqio-worktrees/room-*` directories or git branches.
+pub(super) async fn cleanup_task_worktree_if_clean(repo_workdir: &Path, wt: &RoomTaskWorktree) {
+    let workdir = repo_workdir.to_path_buf();
+    let wt_path = PathBuf::from(&wt.path);
+    let branch = wt.branch.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let Some(repo_root) = detect_git_repo_root(&workdir) else {
+            return;
+        };
+        if !wt_path.exists() {
+            return;
+        }
+        // Only auto-remove if no dirty tracked/untracked changes exist inside the worktree.
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(&wt_path)
+            .args(["status", "--porcelain"])
+            .output();
+        let is_clean = status.is_ok_and(|o| o.status.success() && o.stdout.is_empty());
+        if !is_clean {
+            return;
+        }
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(&repo_root)
+            .args(["worktree", "remove", "--force"])
+            .arg(&wt_path)
+            .output();
+        if !branch.trim().is_empty() {
+            let _ = Command::new("git")
+                .arg("-C")
+                .arg(&repo_root)
+                .args(["branch", "-D", &branch])
+                .output();
+        }
+    })
+    .await;
+}
+
 pub(super) fn provision_task_worktree_sync(
     repo_workdir: &Path,
     task_label: Option<&str>,
     member_id: &str,
     member_handle: &str,
-) -> Result<Option<RoomTaskWorktree>> {
+) -> Result<Option<(PathBuf, RoomTaskWorktree)>> {
     let Some(repo_root) = detect_git_repo_root(repo_workdir) else {
         return Ok(None);
     };
     if !has_valid_head(&repo_root) {
         return Ok(None);
     }
+
+    let canonical_repo_root = fs::canonicalize(&repo_root).unwrap_or_else(|_| repo_root.clone());
+    let canonical_workdir =
+        fs::canonicalize(repo_workdir).unwrap_or_else(|_| repo_workdir.to_path_buf());
+    let relative_subdir = canonical_workdir
+        .strip_prefix(&canonical_repo_root)
+        .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
+        .map(Path::to_path_buf);
 
     ensure_worktrees_dir_excluded(&repo_root);
     let worktrees_root = repo_root.join(WORKTREES_DIR_NAME);
@@ -92,14 +142,21 @@ pub(super) fn provision_task_worktree_sync(
 
     let canonical_path =
         fs::canonicalize(&worktree_path).unwrap_or_else(|_| worktree_path.clone());
-    Ok(Some(RoomTaskWorktree {
-        task_id,
-        branch,
-        path: canonical_path.display().to_string(),
-        member_id: Some(member_id.to_owned()),
-        member_handle: Some(member_handle.to_owned()),
-        summary: task_label.unwrap_or("").trim().to_owned(),
-    }))
+    let effective_workdir = match relative_subdir {
+        Some(rel) if canonical_path.join(&rel).is_dir() => canonical_path.join(rel),
+        _ => canonical_path.clone(),
+    };
+    Ok(Some((
+        effective_workdir,
+        RoomTaskWorktree {
+            task_id,
+            branch,
+            path: canonical_path.display().to_string(),
+            member_id: Some(member_id.to_owned()),
+            member_handle: Some(member_handle.to_owned()),
+            summary: task_label.unwrap_or("").trim().to_owned(),
+        },
+    )))
 }
 
 fn detect_git_repo_root(dir: &Path) -> Option<PathBuf> {

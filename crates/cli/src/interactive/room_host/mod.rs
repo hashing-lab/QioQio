@@ -27,6 +27,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use qioqio_core::{
     BlackboardLayer, BlackboardQuery, BlackboardStore, EventEnvelope, EventPayload, SessionId,
+    USER_INPUT_CLIENT_MSG_ID_KEY, USER_INPUT_REQUEST_ID_KEY,
 };
 use qioqio_daemon::local_session::{
     LocalApproval, LocalSessionInput, LocalSessionOutput, LocalWorkMode, RoomFeedKind,
@@ -35,8 +36,9 @@ use qioqio_daemon::local_session::{
 use qioqio_plugins::m10_safety_guard::{ApprovalResponse, AskUserResponse};
 use qioqio_plugins::m11_multi_agent_orchestrator::RoomMemberDispatcher;
 use qioqio_profiles::{BlackboardBackend, ProfileConfig};
-use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use crate::interactive::controller::{ControllerConfig, ControllerSpawnOptions};
 use crate::interactive::hitl::HitlUiRequest;
@@ -89,6 +91,11 @@ enum PendingReply {
     },
 }
 
+struct PendingApprovalEntry {
+    member_id: String,
+    reply: PendingReply,
+}
+
 struct RoomShared {
     workdir: PathBuf,
     session_dir: PathBuf,
@@ -106,10 +113,12 @@ struct RoomShared {
     member_order: AsyncMutex<Vec<String>>,
     members_index: StdRwLock<Vec<RoomMemberSpec>>,
     default_target_member_id: AsyncMutex<Option<String>>,
-    pending_approvals: Arc<StdMutex<HashMap<String, PendingReply>>>,
+    pending_approvals: Arc<StdMutex<HashMap<String, PendingApprovalEntry>>>,
     host_nonce: String,
     turn_seq: AtomicU64,
     rewind_epoch: AtomicU64,
+    rewind_notify: Arc<Notify>,
+    room_cancel: CancellationToken,
     room_dispatcher: OnceLock<Arc<dyn RoomMemberDispatcher>>,
 }
 
@@ -127,6 +136,17 @@ impl RoomShared {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = mode;
+    }
+
+    /// Fail-closed drops every pending HITL approval/question owned by `member_id` so blocked
+    /// `ChannelHitlApprover` tool calls immediately unblock with a denial rather than deadlocking
+    /// `slot.exec_lock` during cancel, reset, remove, or rewind.
+    pub(super) fn drop_pending_approvals_for_member(&self, member_id: &str) {
+        let mut pending = self
+            .pending_approvals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pending.retain(|_, entry| entry.member_id != member_id);
     }
 
     pub(super) fn next_turn_id(&self, handle: &str) -> String {
@@ -225,9 +245,14 @@ impl RoomShared {
                 tags.join(", ")
             ));
         }
-        if spec.is_lead {
+        if spec.is_lead && spec.executor.trim().eq_ignore_ascii_case("native") {
             lines.push(
-                "Coordination: As the Room Lead, you can delegate tasks to named members via `spawn_subagent(role=\"<handle>\", task=\"...\", isolation=\"shared\"|\"worktree\")`, manage any member's memory/session via `manage_room_member_memory(member=\"<handle>\", action=\"inspect\"|\"compact\"|\"rewrite\"|\"clear\"|\"new_session\", ...)`, coordinate via `@<handle>` mentions, and share structured state on the room blackboard (`bb_*`)."
+                "Coordination: As the Room Lead, you can delegate tasks to named members via `spawn_subagent(roster_role=\"<handle>\", task=\"...\", isolation=\"shared\"|\"worktree\")`, manage any member's memory/session via `manage_room_member_memory(member=\"<handle>\", action=\"inspect\"|\"compact\"|\"rewrite\"|\"clear\"|\"new_session\", ...)`, and share structured state on the room blackboard (`bb_*`). Writing `@<handle>` in plain prose does NOT wake up another member."
+                    .to_owned(),
+            );
+        } else if spec.is_lead {
+            lines.push(
+                "Coordination: As the Room Lead, coordinate the team via clear plans, shared state on the room blackboard (`bb_*`), and public updates in the room feed."
                     .to_owned(),
             );
         } else {
@@ -425,7 +450,13 @@ impl RoomShared {
                 .pending_approvals
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pending.insert(approval.id.clone(), reply);
+            pending.insert(
+                approval.id.clone(),
+                PendingApprovalEntry {
+                    member_id: member_id.to_owned(),
+                    reply,
+                },
+            );
         }
         self.output
             .emit(&LocalSessionOutput::LocalApproval { approval })
@@ -433,7 +464,7 @@ impl RoomShared {
 }
 
 fn resolve_pending_approval(
-    pending: &StdMutex<HashMap<String, PendingReply>>,
+    pending: &StdMutex<HashMap<String, PendingApprovalEntry>>,
     request_id: &str,
     choice: Option<usize>,
     answer: Option<String>,
@@ -442,7 +473,7 @@ fn resolve_pending_approval(
         let mut guard = pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.remove(request_id)
+        guard.remove(request_id).map(|entry| entry.reply)
     };
     let Some(reply) = reply else {
         return;
@@ -555,6 +586,8 @@ pub(super) async fn serve_room(
         host_nonce,
         turn_seq: AtomicU64::new(0),
         rewind_epoch: AtomicU64::new(0),
+        rewind_notify: Arc::new(Notify::new()),
+        room_cancel: CancellationToken::new(),
         room_dispatcher: OnceLock::new(),
     });
 
@@ -627,25 +660,80 @@ pub(super) async fn serve_room(
                 }
             }
             LocalSessionInput::RoomCancelMember { member_id } => {
-                let _ = handle_room_cancel(&shared, member_id).await;
+                if let Err(err) = handle_room_cancel(&shared, member_id).await {
+                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                        message: shared.redactor.redact_str(&err.to_string()),
+                    });
+                }
             }
             LocalSessionInput::RoomUpsertMember { member } => {
-                let _ = handle_room_upsert(&shared, member).await;
+                if let Err(err) = handle_room_upsert(&shared, member).await {
+                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                        message: shared.redactor.redact_str(&err.to_string()),
+                    });
+                }
             }
             LocalSessionInput::RoomRemoveMember { member_id } => {
-                let _ = handle_room_remove(&shared, &mut active_tasks, member_id).await;
+                if let Err(err) = handle_room_remove(&shared, &mut active_tasks, member_id).await {
+                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                        message: shared.redactor.redact_str(&err.to_string()),
+                    });
+                }
             }
             LocalSessionInput::RoomResetMember { member_id } => {
-                let _ = handle_room_reset(&shared, member_id).await;
+                active_tasks.retain(|h| !h.is_finished());
+                let shared_clone = Arc::clone(&shared);
+                active_tasks.push(tokio::spawn(async move {
+                    if let Err(err) = handle_room_reset(&shared_clone, member_id).await {
+                        let _ = shared_clone.output.emit(&LocalSessionOutput::LocalNotice {
+                            message: shared_clone.redactor.redact_str(&err.to_string()),
+                        });
+                    }
+                }));
+            }
+            LocalSessionInput::RoomSetDefaultTarget { member_id } => {
+                let mut def = shared.default_target_member_id.lock().await;
+                *def = member_id;
             }
             LocalSessionInput::RoomRewind {
                 request_id,
                 target_seq,
             } => {
-                let _ = rewind::handle_room_rewind(&shared, request_id, target_seq).await;
+                if let Err(err) = rewind::handle_room_rewind(&shared, request_id, target_seq).await
+                {
+                    let _ = shared.output.emit(&LocalSessionOutput::LocalNotice {
+                        message: shared.redactor.redact_str(&err.to_string()),
+                    });
+                }
             }
             LocalSessionInput::SetWorkMode { work_mode } => {
+                let prev_mode = shared.current_work_mode();
                 shared.set_work_mode(work_mode);
+                // Propagate live work mode to already-warm Native controllers (respecting per-member
+                // `read_only`) and trigger respawn for ACP slots when toggling Plan mode so ACP
+                // permission policies re-clamp cleanly on the next turn.
+                let slots: Vec<Arc<MemberSlot>> = {
+                    let map = shared.members.lock().await;
+                    map.values().cloned().collect()
+                };
+                let plan_toggled =
+                    (prev_mode == LocalWorkMode::Plan) != (work_mode == LocalWorkMode::Plan);
+                for slot in &slots {
+                    let spec = slot.spec_snapshot();
+                    let effective_mode = if spec.read_only || work_mode == LocalWorkMode::Plan {
+                        LocalWorkMode::Plan
+                    } else {
+                        work_mode
+                    };
+                    if let Ok(rt_guard) = slot.runtime.try_lock()
+                        && let Some(member::MemberRuntime::Native(native)) = rt_guard.as_ref()
+                    {
+                        native.controller.set_shared_work_mode(effective_mode);
+                    }
+                    if plan_toggled && !spec.executor.trim().eq_ignore_ascii_case("native") {
+                        slot.runtime_generation.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
                 if work_mode == LocalWorkMode::FullAccess {
                     let mut guard = shared
                         .pending_approvals
@@ -653,15 +741,15 @@ pub(super) async fn serve_room(
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     let approval_ids: Vec<String> = guard
                         .iter()
-                        .filter_map(|(id, reply)| match reply {
+                        .filter_map(|(id, entry)| match &entry.reply {
                             PendingReply::Approval(_)
                             | PendingReply::Question { is_approval: true, .. } => Some(id.clone()),
                             PendingReply::Question { is_approval: false, .. } => None,
                         })
                         .collect();
                     for id in approval_ids {
-                        if let Some(reply) = guard.remove(&id) {
-                            match reply {
+                        if let Some(entry) = guard.remove(&id) {
+                            match entry.reply {
                                 PendingReply::Approval(tx) => {
                                     let _ = tx.send(ApprovalResponse {
                                         approved: true,
@@ -696,8 +784,11 @@ pub(super) async fn serve_room(
         }
     }
 
-    // Graceful teardown: fail-closed drop pending approvals, cancel active turns, drain tasks,
+    // Graceful teardown: cancel room-wide token (including Lead background dispatches),
+    // fail-closed drop pending approvals, cancel active turns, drain/abort tasks within deadline,
     // and shut down cached member runtimes so all SessionWriteLocks and ACP children exit cleanly.
+    shared.room_cancel.cancel();
+    shared.rewind_notify.notify_waiters();
     {
         let mut pending = shared
             .pending_approvals
@@ -713,16 +804,17 @@ pub(super) async fn serve_room(
         let _ = slot.signal_cancel();
     }
     let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(ROOM_SHUTDOWN_DRAIN_SECS);
-    for handle in active_tasks {
+    for mut handle in active_tasks {
         let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
+        if remaining.is_zero() || tokio::time::timeout(remaining, &mut handle).await.is_err() {
             handle.abort();
-        } else if tokio::time::timeout(remaining, handle).await.is_err() {
-            // Timed out; task will be dropped/cancelled with runtime shutdown.
+            let _ = handle.await;
         }
     }
     for slot in &slots {
-        shutdown_slot_runtime(slot).await;
+        let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
+        let timeout = remaining.max(Duration::from_secs(2));
+        let _ = tokio::time::timeout(timeout, shutdown_slot_runtime(slot)).await;
     }
 
     if let Some(err) = loop_err {
@@ -816,16 +908,23 @@ fn seed_room_feed_from_single_agent_events(
         .map(|m| m.handle.trim().trim_start_matches('@').to_owned())
         .filter(|h| !h.is_empty());
 
-    let mut extracted: Vec<(RoomFeedKind, Option<String>, String)> = Vec::new();
+    let mut extracted: Vec<(RoomFeedKind, Option<String>, String, Option<String>)> = Vec::new();
     for idx in active_indices {
         match &ordered[idx].payload {
-            EventPayload::UserInput { content, .. } => {
+            EventPayload::UserInput { content, metadata } => {
                 let text = clip_seed_text(
                     &redactor.redact_str(content),
                     PRIOR_SINGLE_AGENT_MAX_ENTRY_CHARS,
                 );
+                let req_id = metadata
+                    .get(USER_INPUT_CLIENT_MSG_ID_KEY)
+                    .or_else(|| metadata.get(USER_INPUT_REQUEST_ID_KEY))
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 if !text.is_empty() {
-                    extracted.push((RoomFeedKind::User, None, text));
+                    extracted.push((RoomFeedKind::User, None, text, req_id));
                 }
             }
             EventPayload::ModelResponse { content, .. } => {
@@ -834,7 +933,12 @@ fn seed_room_feed_from_single_agent_events(
                     PRIOR_SINGLE_AGENT_MAX_ENTRY_CHARS,
                 );
                 if !text.is_empty() {
-                    extracted.push((RoomFeedKind::MemberReply, promoted_handle.clone(), text));
+                    extracted.push((
+                        RoomFeedKind::MemberReply,
+                        promoted_handle.clone(),
+                        text,
+                        None,
+                    ));
                 }
             }
             _ => {}
@@ -847,8 +951,10 @@ fn seed_room_feed_from_single_agent_events(
     let start = extracted
         .len()
         .saturating_sub(PRIOR_SINGLE_AGENT_MAX_ENTRIES);
-    for (kind, handle, text) in extracted.into_iter().skip(start) {
-        if let Err(err) = feed_store.append(kind, None, handle, Vec::new(), text, None) {
+    for (kind, handle, text, req_id) in extracted.into_iter().skip(start) {
+        if let Err(err) =
+            feed_store.append_with_request_id(kind, None, handle, Vec::new(), text, None, req_id)
+        {
             tracing::warn!(
                 %err,
                 "failed seeding prior single-agent history into room_feed.jsonl"

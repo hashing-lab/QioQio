@@ -216,6 +216,10 @@ pub enum LiveSubagentTransport {
         steer_tx: mpsc::UnboundedSender<String>,
         cancel_tx: watch::Sender<bool>,
     },
+    RoomMember {
+        steer_tx: mpsc::UnboundedSender<String>,
+        cancel_tx: watch::Sender<bool>,
+    },
     Closed,
 }
 
@@ -771,7 +775,8 @@ impl SubagentCommHub {
                     true
                 }
                 LiveSubagentTransport::Native { cancel_tx, .. }
-                | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. } => {
+                | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. }
+                | LiveSubagentTransport::RoomMember { cancel_tx, .. } => {
                     let _ = cancel_tx.send(true);
                     true
                 }
@@ -891,6 +896,10 @@ impl SubagentCommHub {
                     }
                 }
                 LiveSubagentTransport::AcpHardSteer {
+                    steer_tx,
+                    cancel_tx,
+                }
+                | LiveSubagentTransport::RoomMember {
                     steer_tx,
                     cancel_tx,
                 } => {
@@ -1248,6 +1257,11 @@ impl SubagentCommHub {
                 role: String,
                 steer_tx: mpsc::UnboundedSender<String>,
             },
+            RoomMember {
+                subagent_id: String,
+                role: String,
+                steer_tx: mpsc::UnboundedSender<String>,
+            },
         }
 
         let action = {
@@ -1278,6 +1292,11 @@ impl SubagentCommHub {
                     sub_session: Arc::clone(sub_session),
                 },
                 LiveSubagentTransport::AcpHardSteer { steer_tx, .. } => Action::Acp {
+                    subagent_id,
+                    role,
+                    steer_tx: steer_tx.clone(),
+                },
+                LiveSubagentTransport::RoomMember { steer_tx, .. } => Action::RoomMember {
                     subagent_id,
                     role,
                     steer_tx: steer_tx.clone(),
@@ -1329,6 +1348,22 @@ impl SubagentCommHub {
                     mode: "acp_hard_steering".to_owned(),
                 }
             }
+            Action::RoomMember {
+                subagent_id,
+                role,
+                steer_tx,
+            } => {
+                steer_tx.send(body.to_owned()).map_err(|_| {
+                    CoreError::InvalidState(format!(
+                        "room member steering channel closed for subagent '{subagent_id}'"
+                    ))
+                })?;
+                SteerDeliveryResult {
+                    subagent_id,
+                    role,
+                    mode: "room_member_steering".to_owned(),
+                }
+            }
         };
 
         let steer_preview: String = body.chars().take(120).collect();
@@ -1369,7 +1404,8 @@ impl SubagentCommHub {
                 *cancel_requested = true;
             }
             LiveSubagentTransport::Native { cancel_tx, .. }
-            | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. } => {
+            | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. }
+            | LiveSubagentTransport::RoomMember { cancel_tx, .. } => {
                 let _ = cancel_tx.send(true);
             }
             LiveSubagentTransport::Closed => return None,
@@ -1395,7 +1431,8 @@ impl SubagentCommHub {
                     true
                 }
                 LiveSubagentTransport::Native { cancel_tx, .. }
-                | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. } => {
+                | LiveSubagentTransport::AcpHardSteer { cancel_tx, .. }
+                | LiveSubagentTransport::RoomMember { cancel_tx, .. } => {
                     let _ = cancel_tx.send(true);
                     true
                 }

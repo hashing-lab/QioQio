@@ -84,6 +84,19 @@ impl PersistentAcpHandle {
             && self.worker_handle.as_ref().is_some_and(|h| !h.is_finished())
             && self.turn_tx.as_ref().is_some_and(|tx| !tx.is_closed())
     }
+
+    pub(super) async fn shutdown(&mut self) {
+        let turn_tx = self.turn_tx.take();
+        drop(turn_tx);
+        if let Some(mut worker_handle) = self.worker_handle.take()
+            && tokio::time::timeout(PERSISTENT_SHUTDOWN_GRACE, &mut worker_handle)
+                .await
+                .is_err()
+        {
+            worker_handle.abort();
+            let _ = worker_handle.await;
+        }
+    }
 }
 
 impl Drop for PersistentAcpHandle {
@@ -124,6 +137,18 @@ impl Drop for PersistentAcpHandle {
 }
 
 impl AcpAgentAdapter {
+    /// Gracefully shuts down any warm persistent ACP worker and awaits child process exit
+    /// (bounded by [`PERSISTENT_SHUTDOWN_GRACE`], force-aborting on timeout).
+    pub async fn shutdown_persistent(&self) {
+        let handle = {
+            let mut guard = self.persistent.lock().await;
+            guard.take()
+        };
+        if let Some(mut handle) = handle {
+            handle.shutdown().await;
+        }
+    }
+
     fn spawn_persistent_worker(
         &self,
         abs_cwd: PathBuf,

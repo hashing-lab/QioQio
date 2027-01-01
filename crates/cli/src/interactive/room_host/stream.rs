@@ -114,8 +114,92 @@ pub(super) fn emit_observed_event_stream(
                     });
                 }
             }
+            "subagent_progress" => {
+                if let Ok(step) = content.parse::<usize>() {
+                    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                        member_id: member_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        payload: json!({
+                            "type": "subagent_progress",
+                            "call_id": executor_id,
+                            "step": step,
+                        }),
+                    });
+                }
+            }
+            "subagent_settled" => {
+                let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                    member_id: member_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    payload: json!({
+                        "type": "subagent_settled",
+                        "call_id": executor_id,
+                        "failed": content == "failed",
+                    }),
+                });
+            }
+            "capability" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                        member_id: member_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        payload: json!({
+                            "type": "acp_capabilities",
+                            "executor_id": executor_id,
+                            "capabilities": redactor.redact_value(raw_val),
+                        }),
+                    });
+                }
+            }
+            "usage" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                        member_id: member_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        payload: json!({
+                            "type": "acp_usage",
+                            "executor_id": executor_id,
+                            "usage": redactor.redact_value(raw_val),
+                        }),
+                    });
+                }
+            }
+            "available_commands" => {
+                if let Ok(raw_val) = serde_json::from_str::<Value>(&content) {
+                    let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                        member_id: member_id.to_owned(),
+                        turn_id: turn_id.to_owned(),
+                        payload: json!({
+                            "type": "acp_commands",
+                            "executor_id": executor_id,
+                            "commands": redactor.redact_value(raw_val),
+                        }),
+                    });
+                }
+            }
             _ => {}
         },
+        EventPayload::ModelResponse { tool_calls, .. } => {
+            for tc in tool_calls {
+                let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                    member_id: member_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    payload: json!({
+                        "type": "tool_call_planned",
+                        "call_id": tc.call_id.as_str(),
+                        "name": tc.name,
+                        "arguments": redactor.redact_value(tc.arguments),
+                    }),
+                });
+            }
+        }
+        EventPayload::BlackboardMutation { key, op, .. } => {
+            let _ = shared.output.emit(&LocalSessionOutput::LocalBlackboardMutation {
+                key: redactor.redact_str(&key),
+                kind: None,
+                op,
+            });
+        }
         EventPayload::ToolCall {
             call_id,
             tool_name,
@@ -190,6 +274,19 @@ pub(super) fn emit_observed_event_stream(
                     turn_id: turn_id.to_owned(),
                     payload: json!({
                         "type": "live_view_update",
+                        "payload": raw_val,
+                    }),
+                });
+            }
+            if !output.is_error
+                && tool_name == "schedule"
+                && let Ok(raw_val) = serde_json::from_str::<Value>(&redacted_out)
+            {
+                let _ = shared.output.emit(&LocalSessionOutput::RoomMemberStream {
+                    member_id: member_id.to_owned(),
+                    turn_id: turn_id.to_owned(),
+                    payload: json!({
+                        "type": "schedule_update",
                         "payload": raw_val,
                     }),
                 });

@@ -530,17 +530,25 @@ async fn finish_active_turn(
         }
         state.sync_metrics_snapshot();
     }
-    let leftover = state
-        .base_ctx
-        .session
-        .drain_steering()
-        .await
-        .unwrap_or_default();
+    let is_hosted = state.scenario_switch.hosted_state().is_some();
+    // Hosted sessions (Desktop & Multi-Agent Room Host) explicitly drain any late steering
+    // messages after receiving `HostedTurnFinished` and run a follow-up turn; only non-hosted
+    // CLI runs clear leftover steering here.
+    let leftover = if is_hosted {
+        Vec::new()
+    } else {
+        state
+            .base_ctx
+            .session
+            .drain_steering()
+            .await
+            .unwrap_or_default()
+    };
     let (telemetry_verified, telemetry_steps) = match &done {
         Ok(Ok(outcome)) => (Some(outcome.verified), outcome.steps),
         _ => (None, 0),
     };
-    let hosted_finish = state.scenario_switch.hosted_state().is_some().then(|| {
+    let hosted_finish = is_hosted.then(|| {
         match &done {
             Ok(Ok(outcome)) => Ok(outcome.clone()),
             Ok(Err(err)) => Err(err.to_string()),

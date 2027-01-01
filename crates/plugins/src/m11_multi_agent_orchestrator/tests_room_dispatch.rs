@@ -75,6 +75,8 @@ impl RoomMemberDispatcher for MockRoomDispatcher {
         &self,
         handle: &str,
         req: &SubagentRequest,
+        _force_read_only: bool,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> CoreResult<SubagentOutcome> {
         self.dispatched
             .lock()
@@ -84,7 +86,24 @@ impl RoomMemberDispatcher for MockRoomDispatcher {
             started.notify_waiters();
         }
         if let Some(release) = &self.gate_release {
-            release.notified().await;
+            tokio::select! {
+                _ = release.notified() => {}
+                _ = cancel.cancelled() => {
+                    return Ok(SubagentOutcome {
+                        summary: format!("@{handle} cancelled"),
+                        evidence_event_ids: Vec::new(),
+                        file_line_refs: Vec::new(),
+                        used_steps: 0,
+                        used_tokens: 0,
+                        serialized_due_to_429: false,
+                        aborted: true,
+                        subagent_id: None,
+                        effective_model_tier: req.model_tier,
+                        frontier_slot_busy: false,
+                        branch_group_id: req.branch_group_id.clone(),
+                    });
+                }
+            }
         }
         Ok(SubagentOutcome {
             summary: format!("@{handle} finished: {}", req.task),
@@ -121,6 +140,7 @@ impl RoomMemberDispatcher for MockRoomDispatcher {
         &self,
         handle: &str,
         req: &RoomMemberMemoryRequest,
+        _cancel: tokio_util::sync::CancellationToken,
     ) -> CoreResult<RoomMemberMemoryOutcome> {
         let norm = handle.trim().trim_start_matches('@');
         if !self.has_member(norm) {

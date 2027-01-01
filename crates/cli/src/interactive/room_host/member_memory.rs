@@ -23,6 +23,7 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     RoomMemberMemoryAction, RoomMemberMemoryEntryPreview, RoomMemberMemoryOutcome,
     RoomMemberMemoryRequest,
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::interactive::history::rebuild_messages_from_lineage;
 use crate::policy::SecretRedactor;
@@ -40,6 +41,7 @@ pub(super) async fn manage_room_member_memory_slot(
     shared: &Arc<RoomShared>,
     handle: &str,
     req: &RoomMemberMemoryRequest,
+    cancel: CancellationToken,
 ) -> CoreResult<RoomMemberMemoryOutcome> {
     let Some(slot) = lookup_slot(shared, handle).await else {
         return Err(CoreError::NotFound(format!(
@@ -101,10 +103,30 @@ pub(super) async fn manage_room_member_memory_slot(
                 req.action.as_str()
             )));
         }
+        shared.drop_pending_approvals_for_member(&spec.id);
         let _ = slot.signal_cancel();
     }
 
-    let _exec_guard = slot.exec_lock.lock().await;
+    let start_rewind_epoch = shared.rewind_epoch.load(Ordering::SeqCst);
+    let _exec_guard = loop {
+        if cancel.is_cancelled()
+            || shared.room_cancel.is_cancelled()
+            || shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch
+        {
+            return Err(CoreError::Cancelled);
+        }
+        let notified = shared.rewind_notify.notified();
+        tokio::select! {
+            guard = slot.exec_lock.lock() => break guard,
+            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            _ = shared.room_cancel.cancelled() => return Err(CoreError::Cancelled),
+            _ = notified => {
+                if shared.rewind_epoch.load(Ordering::SeqCst) != start_rewind_epoch {
+                    return Err(CoreError::Cancelled);
+                }
+            }
+        }
+    };
     let spec = slot.spec_snapshot();
     let room_latest_seq = shared.feed.lock().await.latest_seq();
 
@@ -178,7 +200,9 @@ async fn apply_compact(
             )
             .await?;
         while native.events.try_recv().is_ok() {}
-        let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, true);
+        // Preserve `last_seen_seq` on compaction (unless `replay_room_history` is requested) so
+        // unseen public messages posted after the member's last turn are never skipped.
+        let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, false);
         return Ok(RoomMemberMemoryOutcome {
             member_id: spec.id.clone(),
             handle: spec.handle.clone(),
@@ -245,7 +269,8 @@ async fn apply_compact(
     let (after_lineage, _) = read_slot_lineage(rt_guard.as_ref(), log_path).await?;
     let after_msgs = rebuild_messages_from_lineage(&after_lineage, &[]);
     let after_tokens = estimate_messages_tokens(&after_msgs);
-    let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, true);
+    // Preserve `last_seen_seq` on compaction so unseen public feed entries are never skipped.
+    let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, false);
 
     Ok(RoomMemberMemoryOutcome {
         member_id: spec.id.clone(),
@@ -311,7 +336,8 @@ async fn apply_rewrite(
     let (after_lineage, _) = read_slot_lineage(rt_guard.as_ref(), log_path).await?;
     let after_msgs = rebuild_messages_from_lineage(&after_lineage, &[]);
     let after_tokens = estimate_messages_tokens(&after_msgs);
-    let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, true);
+    // Preserve `last_seen_seq` on compaction so unseen public feed entries are never skipped.
+    let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, false);
 
     Ok(RoomMemberMemoryOutcome {
         member_id: spec.id.clone(),
@@ -451,7 +477,8 @@ async fn apply_new_session(
         after_msgs = rebuild_messages_from_lineage(&after_lineage, &[]);
     }
     let after_tokens = estimate_messages_tokens(&after_msgs);
-    let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, true);
+    // Preserve `last_seen_seq` on compaction so unseen public feed entries are never skipped.
+    let next_seq = update_watermark(slot, room_latest_seq, req.replay_room_history, false);
 
     Ok(RoomMemberMemoryOutcome {
         member_id: spec.id.clone(),
@@ -697,6 +724,32 @@ fn latest_compaction_id(lineage: &[EventEnvelope]) -> Option<String> {
     })
 }
 
+/// Strips injected `<room_context>...</room_context>` and `<room_blackboard>...</room_blackboard>`
+/// headers before rendering previews or deterministic compaction digests so the actual user prompt
+/// is never truncated away by static room roster boilerplate.
+fn strip_room_prompt_scaffolds(raw: &str) -> String {
+    let mut s = raw;
+    loop {
+        let trimmed = s.trim_start();
+        let mut stripped = false;
+        for (open, close) in [
+            ("<room_context>", "</room_context>"),
+            ("<room_blackboard>", "</room_blackboard>"),
+        ] {
+            if let Some(after_open) = trimmed.strip_prefix(open)
+                && let Some(end_idx) = after_open.find(close)
+            {
+                s = &after_open[end_idx + close.len()..];
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            return trimmed.to_owned();
+        }
+    }
+}
+
 fn build_message_previews(
     msgs: &[ChatMessage],
     redactor: &SecretRedactor,
@@ -716,8 +769,9 @@ fn build_message_previews(
                     .map(|n| format!("tool:{n}"))
                     .unwrap_or_else(|| "tool".to_owned()),
             };
+            let cleaned = strip_room_prompt_scaffolds(&msg.content);
             let compact: String = redactor
-                .redact_str(&msg.content)
+                .redact_str(&cleaned)
                 .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
@@ -747,8 +801,9 @@ fn build_deterministic_member_digest(msgs: &[ChatMessage], redactor: &SecretReda
             Role::Assistant => "Assistant",
             Role::Tool => msg.tool_name.as_deref().unwrap_or("Tool"),
         };
+        let cleaned = strip_room_prompt_scaffolds(&msg.content);
         let compact: String = redactor
-            .redact_str(&msg.content)
+            .redact_str(&cleaned)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");

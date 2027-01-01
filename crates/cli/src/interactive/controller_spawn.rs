@@ -177,6 +177,22 @@ async fn spawn_controller_with_role_llms(
             let hosted_mode = hosted_interaction_mode(host_options.work_mode, &profile);
             constrain_hosted_acp_profile(&mut profile, &workspace_root, hosted_mode, explicit_untrusted);
         }
+        if let Some((handle_role, role_prompt)) = host_options.room_member_role.as_ref() {
+            profile.scenario.topology = qioqio_profiles::TopologyKind::Single;
+            if !handle_role.trim().is_empty() {
+                profile.scenario.default_role = handle_role.clone();
+            }
+            for key in ["worker", handle_role.as_str()] {
+                if key.is_empty() {
+                    continue;
+                }
+                let binding = profile.roles.entry(key.to_owned()).or_default();
+                binding.executor = qioqio_core::ExecutorKindTag::Native;
+                if let Some(rp) = role_prompt {
+                    binding.role_prompt = Some(rp.clone());
+                }
+            }
+        }
         qioqio_tools::explicit_read_grants::set_session_scenario_external_reads(
             &session_id,
             profile.sandbox.allow_external_reads,

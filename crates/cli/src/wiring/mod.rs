@@ -77,6 +77,7 @@ mod tests_replay;
 
 pub(crate) const DEFAULT_STATIC_PREFIX: &str = "You are qioqio-harness, an autonomous software engineering, security audit, and multi-agent reasoning harness.";
 
+#[allow(unused_imports)]
 pub(crate) use acp_exec::{
     AcpLiveRuntime, build_acp_executor, build_acp_executor_with_runtime, build_generic_cli_executor,
 };

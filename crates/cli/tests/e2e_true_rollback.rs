@@ -523,6 +523,7 @@ async fn e2e_room_host_live_rewind_truncates_feed_and_rewinds_native_and_acp_mem
             role_prompt: None,
             read_only: false,
             is_lead: true,
+            context_window: None,
         },
         RoomMemberSpec {
             id: "m-acp".into(),
@@ -535,6 +536,7 @@ async fn e2e_room_host_live_rewind_truncates_feed_and_rewinds_native_and_acp_mem
             role_prompt: None,
             read_only: false,
             is_lead: false,
+            context_window: None,
         },
     ];
 

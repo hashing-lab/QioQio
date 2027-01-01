@@ -32,6 +32,9 @@ pub struct RoomMemberSpec {
     pub read_only: bool,
     #[serde(default)]
     pub is_lead: bool,
+    /// Optional per-member context window token limit (avoids process-global `QIOQIO_CONTEXT_WINDOW` leaks).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,6 +193,10 @@ pub enum LocalSessionInput {
     },
     RoomResetMember {
         member_id: String,
+    },
+    RoomSetDefaultTarget {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        member_id: Option<String>,
     },
     RoomRewind {
         request_id: String,
@@ -371,6 +378,8 @@ pub enum LocalSessionOutput {
         final_text: String,
         tokens_in: u64,
         tokens_out: u64,
+        #[serde(default)]
+        cached_tokens: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -446,6 +455,7 @@ mod tests {
                     role_prompt: Some("Coordinate tasks".into()),
                     read_only: false,
                     is_lead: true,
+                    context_window: None,
                 }],
                 default_target_member_id: Some("m-lead".into()),
             },

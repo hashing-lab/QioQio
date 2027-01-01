@@ -318,21 +318,38 @@ impl OrchestratorSubagentDelegate {
     fn resolve_room_member(
         &self,
         req: &SubagentRequest,
-    ) -> Option<(Arc<dyn RoomMemberDispatcher>, String)> {
-        let raw = req.roster_role.as_deref()?.trim();
+    ) -> CoreResult<Option<(Arc<dyn RoomMemberDispatcher>, String)>> {
+        let Some(raw) = req.roster_role.as_deref().map(str::trim) else {
+            return Ok(None);
+        };
+        let explicit_at = raw.starts_with('@');
         let handle = raw.strip_prefix('@').unwrap_or(raw).trim();
         if handle.is_empty() {
-            return None;
+            if explicit_at {
+                return Err(CoreError::NotFound(
+                    "empty '@' room member handle in roster_role".to_owned(),
+                ));
+            }
+            return Ok(None);
         }
-        let dispatcher = self
+        let Some(dispatcher) = self
             .room_dispatcher_slot
             .read()
             .ok()
             .and_then(|g| g.clone())
-            .or_else(|| self.options.room_dispatcher.clone())?;
-        dispatcher
-            .has_member(handle)
-            .then(|| (dispatcher, handle.to_owned()))
+            .or_else(|| self.options.room_dispatcher.clone())
+        else {
+            return Ok(None);
+        };
+        if dispatcher.has_member(handle) {
+            return Ok(Some((dispatcher, handle.to_owned())));
+        }
+        if explicit_at {
+            return Err(CoreError::NotFound(format!(
+                "room member '@{handle}' is not a dispatchable non-lead member in this room"
+            )));
+        }
+        Ok(None)
     }
 
     pub fn comm_hub(&self) -> Arc<SubagentCommHub> {
@@ -1824,7 +1841,7 @@ pub(super) fn format_salvaged_summary(headline: String, salvaged: &SalvagedLogPr
 #[async_trait]
 impl SubagentDelegate for OrchestratorSubagentDelegate {
     async fn spawn(&self, ctx: &ToolContext, req: SubagentRequest) -> CoreResult<SubagentOutcome> {
-        if let Some((dispatcher, handle)) = self.resolve_room_member(&req) {
+        if let Some((dispatcher, handle)) = self.resolve_room_member(&req)? {
             if ctx.is_cancelled() {
                 return Ok(SubagentOutcome {
                     summary: format!("Room member @{handle} dispatch cancelled before start."),
@@ -1840,7 +1857,10 @@ impl SubagentDelegate for OrchestratorSubagentDelegate {
                     branch_group_id: req.branch_group_id.clone(),
                 });
             }
-            return dispatcher.dispatch_member(&handle, &req).await;
+            let cancel_bridge = super::super::types::ScopedCancelBridge::from_watch(ctx.cancel.clone());
+            return dispatcher
+                .dispatch_member(&handle, &req, ctx.read_only, cancel_bridge.token())
+                .await;
         }
         let subagent_id = self.prepare_spawn_registration(&req)?;
         self.run_spawn_with_id(subagent_id, ctx, req).await
@@ -1854,7 +1874,7 @@ impl SubagentDelegate for OrchestratorSubagentDelegate {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        if let Some((dispatcher, handle)) = self.resolve_room_member(&req) {
+        if let Some((dispatcher, handle)) = self.resolve_room_member(&req)? {
             if req.branch_group_id.is_some() && !self.options.hypothesis_branching_enabled {
                 return Err(CoreError::SafetyViolation(
                     "hypothesis branching is disabled in M11 configuration".to_owned(),
@@ -1866,18 +1886,93 @@ impl SubagentDelegate for OrchestratorSubagentDelegate {
                 subagent_id.clone(),
                 handle.clone(),
                 "room_member".to_owned(),
-                preview,
+                preview.clone(),
                 req.branch_group_id.clone(),
                 req.cancel_siblings_on_success,
                 self.options.max_active_branches_per_group,
             )?;
+            let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
+            self.comm_hub
+                .attach_transport(
+                    subagent_id.clone(),
+                    handle.clone(),
+                    "room_member".to_owned(),
+                    preview,
+                    LiveSubagentTransport::RoomMember {
+                        steer_tx,
+                        cancel_tx,
+                    },
+                )
+                .await;
+
             let comm_hub = Arc::clone(&self.comm_hub);
             let bg_id = subagent_id.clone();
             let bg_handle = handle.clone();
+            let parent_cancel = ctx.cancel.clone();
+            let force_read_only = ctx.read_only;
             tokio::spawn(async move {
                 let mut finish_guard =
                     SubagentFinishGuard::new(Arc::clone(&comm_hub), bg_id.clone());
-                match dispatcher.dispatch_member(&bg_handle, &req).await {
+                let parent_bridge =
+                    super::super::types::ScopedCancelBridge::from_watch(parent_cancel);
+                let task_cancel = parent_bridge.token();
+                let cancel_bridge_token = task_cancel.clone();
+                let cancel_check = cancel_rx.clone();
+                let steer_dispatcher = Arc::clone(&dispatcher);
+                let steer_handle = bg_handle.clone();
+                let control_pump = tokio::spawn(async move {
+                    let mut cancel_closed = false;
+                    let mut steer_closed = false;
+                    loop {
+                        if cancel_closed && steer_closed {
+                            break;
+                        }
+                        tokio::select! {
+                            changed = cancel_rx.changed(), if !cancel_closed => match changed {
+                                Ok(()) if *cancel_rx.borrow() => {
+                                    cancel_bridge_token.cancel();
+                                    break;
+                                }
+                                Ok(()) => {}
+                                Err(_) => cancel_closed = true,
+                            },
+                            msg = steer_rx.recv(), if !steer_closed => match msg {
+                                Some(text) => {
+                                    let _ = steer_dispatcher
+                                        .steer_member(&steer_handle, Some(&text), false)
+                                        .await;
+                                }
+                                None => steer_closed = true,
+                            },
+                        }
+                    }
+                });
+
+                let result = if *cancel_check.borrow() || task_cancel.is_cancelled() {
+                    Ok(SubagentOutcome {
+                        summary: format!(
+                            "Room member @{bg_handle} background dispatch cancelled before start."
+                        ),
+                        evidence_event_ids: Vec::new(),
+                        file_line_refs: Vec::new(),
+                        used_steps: 0,
+                        used_tokens: 0,
+                        serialized_due_to_429: false,
+                        aborted: true,
+                        subagent_id: Some(bg_id.clone()),
+                        effective_model_tier: req.model_tier,
+                        frontier_slot_busy: false,
+                        branch_group_id: req.branch_group_id.clone(),
+                    })
+                } else {
+                    dispatcher
+                        .dispatch_member(&bg_handle, &req, force_read_only, task_cancel.clone())
+                        .await
+                };
+                control_pump.abort();
+
+                match result {
                     Ok(mut outcome) => {
                         if outcome.subagent_id.is_none() {
                             outcome.subagent_id = Some(bg_id.clone());

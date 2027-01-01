@@ -16,9 +16,10 @@ use qioqio_plugins::m11_multi_agent_orchestrator::{
     PLUGIN_ID as M11_PLUGIN_ID, RoomMemberDispatcher, TeamRosterPreset,
     new_manage_room_member_memory_tool,
 };
-use qioqio_profiles::{BlackboardBackend, ProfileConfig};
+use qioqio_profiles::{BlackboardBackend, ProfileConfig, TopologyKind};
 use qioqio_tools::SpawnSubagentTool;
 use tokio::sync::{mpsc, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::interactive::backend_hook::{
     BackendActionResult, BackendHookContext, ControllerBackendHook, LiveBackendBinding, TeamPreset,
@@ -47,6 +48,7 @@ pub(super) struct NativeMemberRuntime {
     pub(super) hitl: mpsc::Receiver<HitlUiRequest>,
     pub(super) workdir: PathBuf,
     pub(super) generation: u64,
+    pub(super) read_only: bool,
 }
 
 impl NativeMemberRuntime {
@@ -79,12 +81,16 @@ pub(super) async fn execute_native_member_turn(
     spec: &RoomMemberSpec,
     effective_workdir: &Path,
     turn_id: &str,
-    composed_prompt: String,
+    prompt_prefix: Option<String>,
+    raw_prompt: String,
     turn_room_seq: u64,
     request_id: &str,
+    force_read_only: bool,
+    cancel_token: CancellationToken,
 ) -> Result<RawTurnResult> {
+    let effective_read_only = spec.read_only || force_read_only;
     let shared_work_mode = shared.current_work_mode();
-    let effective_work_mode = if spec.read_only || shared_work_mode == LocalWorkMode::Plan {
+    let effective_work_mode = if effective_read_only || shared_work_mode == LocalWorkMode::Plan {
         LocalWorkMode::Plan
     } else {
         shared_work_mode
@@ -94,7 +100,9 @@ pub(super) async fn execute_native_member_turn(
 
     let needs_spawn = match rt_guard.as_ref() {
         Some(MemberRuntime::Native(native)) => {
-            native.workdir != effective_workdir || native.generation != generation
+            native.workdir != effective_workdir
+                || native.generation != generation
+                || native.read_only != effective_read_only
         }
         _ => true,
     };
@@ -107,6 +115,7 @@ pub(super) async fn execute_native_member_turn(
             spec,
             effective_workdir,
             effective_work_mode,
+            effective_read_only,
             generation,
         )
         .await?;
@@ -116,8 +125,13 @@ pub(super) async fn execute_native_member_turn(
     let Some(MemberRuntime::Native(native)) = rt_guard.as_mut() else {
         bail!("native runtime disappeared unexpectedly");
     };
+    // Always synchronize live work mode onto warm Native runtimes before dispatching a turn.
+    native.controller.set_shared_work_mode(effective_work_mode);
 
-    let expanded = extract_and_expand_at_references(native.controller.workdir(), &composed_prompt);
+    // Expand `@file` references strictly on the user-originated `raw_prompt`, NEVER on
+    // `<room_context>`, `<room_delta>`, or `<room_blackboard>` (prevents cross-agent read-grant
+    // injection and spurious expansions when member handles match repo directory names).
+    let expanded = extract_and_expand_at_references(native.controller.workdir(), &raw_prompt);
     if !expanded.references.is_empty() {
         let paths: Vec<_> = expanded
             .references
@@ -129,6 +143,10 @@ pub(super) async fn execute_native_member_turn(
             paths,
         );
     }
+    let final_prompt = match prompt_prefix {
+        Some(prefix) => format!("{prefix}\n\n{}", expanded.expanded_prompt),
+        None => expanded.expanded_prompt,
+    };
 
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
     let early_steers = slot.install_active_control(ActiveTurnControl {
@@ -168,14 +186,26 @@ pub(super) async fn execute_native_member_turn(
         .controller
         .actor_tx
         .send(ActorMessage::HostedPrompt {
-            prompt: redactor.redact_str(&expanded.expanded_prompt),
+            prompt: redactor.redact_str(&final_prompt),
             metadata: turn_metadata,
         })
         .map_err(|_| anyhow!("member controller actor stopped"))?;
 
-    pump_native_member_turn(shared, slot, spec, native, &redactor, turn_id, &mut cancel_rx).await
+    pump_native_member_turn(
+        shared,
+        slot,
+        spec,
+        native,
+        &redactor,
+        turn_id,
+        effective_read_only,
+        &mut cancel_rx,
+        cancel_token,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn pump_native_member_turn(
     shared: &Arc<RoomShared>,
     slot: &Arc<MemberSlot>,
@@ -183,7 +213,9 @@ async fn pump_native_member_turn(
     native: &mut NativeMemberRuntime,
     redactor: &crate::policy::SecretRedactor,
     turn_id: &str,
+    effective_read_only: bool,
     cancel_rx: &mut watch::Receiver<bool>,
+    cancel_token: CancellationToken,
 ) -> Result<RawTurnResult> {
     let mut attempts: HashMap<EventId, u64> = HashMap::new();
     let mut cancelled = false;
@@ -192,6 +224,7 @@ async fn pump_native_member_turn(
     let mut last_state = RoomMemberState::Thinking;
     let mut total_tokens_in = 0u64;
     let mut total_tokens_out = 0u64;
+    let mut total_cached_tokens = 0u64;
     let mut total_steps = 0u32;
 
     loop {
@@ -200,16 +233,25 @@ async fn pump_native_member_turn(
                 match changed {
                     Ok(()) if *cancel_rx.borrow() => {
                         cancelled = true;
+                        shared.drop_pending_approvals_for_member(&spec.id);
                         let _ = native.controller.cancel_turn().await;
                     }
                     Ok(()) => {}
                     Err(_) => cancel_closed = true,
                 }
             }
-            req = native.hitl.recv(), if !cancelled && !hitl_closed => {
+            _ = cancel_token.cancelled(), if !cancelled => {
+                cancelled = true;
+                shared.drop_pending_approvals_for_member(&spec.id);
+                let _ = native.controller.cancel_turn().await;
+            }
+            // Keep draining `native.hitl` even after `cancelled == true` so any HITL request
+            // already queued or emitted during shutdown drops its `oneshot::Sender` fail-closed
+            // instead of deadlocking `ChannelHitlApprover` inside a blocked tool future.
+            req = native.hitl.recv(), if !hitl_closed => {
                 match req {
-                    Some(req) => {
-                        let live_mode = if spec.read_only {
+                    Some(req) if !cancelled => {
+                        let live_mode = if effective_read_only {
                             LocalWorkMode::Plan
                         } else {
                             shared.current_work_mode()
@@ -222,6 +264,7 @@ async fn pump_native_member_turn(
                             live_mode,
                         )?;
                     }
+                    Some(_dropped_req_while_cancelled) => {}
                     None => hitl_closed = true,
                 }
             }
@@ -266,6 +309,7 @@ async fn pump_native_member_turn(
                                 final_text: String::new(),
                                 tokens_in: total_tokens_in,
                                 tokens_out: total_tokens_out,
+                                cached_tokens: total_cached_tokens,
                                 steps: total_steps,
                                 cancelled: true,
                             });
@@ -274,11 +318,11 @@ async fn pump_native_member_turn(
                         let mut raw = outcome_to_raw(outcome);
                         total_tokens_in = total_tokens_in.saturating_add(raw.tokens_in);
                         total_tokens_out = total_tokens_out.saturating_add(raw.tokens_out);
+                        total_cached_tokens = total_cached_tokens.saturating_add(raw.cached_tokens);
                         total_steps = total_steps.saturating_add(raw.steps);
 
-                        // Safety net: if a steer arrived in the tiny window between engine loop
-                        // exit and `HostedTurnFinished`, immediately continue with the steer so it
-                        // is never stranded undrained.
+                        // Safety net: if a same-channel steer arrived in the tiny window between
+                        // engine loop exit and `HostedTurnFinished`, immediately continue with it.
                         let mut leftover: Vec<String> = native
                             .controller
                             .session()
@@ -289,7 +333,7 @@ async fn pump_native_member_turn(
                             .map(|s| s.content)
                             .collect();
                         leftover.extend(
-                            slot.take_pending_steers()
+                            slot.take_pending_steers_for_current_channel()
                                 .into_iter()
                                 .map(|s| s.prompt),
                         );
@@ -303,12 +347,20 @@ async fn pump_native_member_turn(
                                 turn_id: Some(turn_id.to_owned()),
                             });
                             let follow_prompt = format!("[Steering Update]\n{}", leftover.join("\n"));
+                            let latest_seq = shared.feed.lock().await.latest_seq();
+                            let mut steer_meta = BTreeMap::new();
+                            if latest_seq > 0 {
+                                steer_meta.insert(
+                                    qioqio_core::USER_INPUT_ROOM_FEED_SEQ_KEY.to_owned(),
+                                    serde_json::json!(latest_seq),
+                                );
+                            }
                             native
                                 .controller
                                 .actor_tx
                                 .send(ActorMessage::HostedPrompt {
                                     prompt: redactor.redact_str(&follow_prompt),
-                                    metadata: BTreeMap::new(),
+                                    metadata: steer_meta,
                                 })
                                 .map_err(|_| anyhow!("member controller actor stopped"))?;
                             continue;
@@ -316,6 +368,7 @@ async fn pump_native_member_turn(
 
                         raw.tokens_in = total_tokens_in;
                         raw.tokens_out = total_tokens_out;
+                        raw.cached_tokens = total_cached_tokens;
                         raw.steps = total_steps;
                         return Ok(raw);
                     }
@@ -331,6 +384,7 @@ async fn spawn_native_member(
     spec: &RoomMemberSpec,
     effective_workdir: &Path,
     effective_work_mode: LocalWorkMode,
+    effective_read_only: bool,
     generation: u64,
 ) -> Result<NativeMemberRuntime> {
     let member_dir = shared
@@ -367,16 +421,24 @@ async fn spawn_native_member(
         opts.backend_hook = Arc::new(LiveEngineBackendHook::new());
     }
 
+    let handle_role = spec.handle.trim().trim_start_matches('@').to_owned();
+    let role_prompt = spec
+        .role_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let hosted = HostedSessionOptions {
         work_mode: effective_work_mode,
         previous_scenario: shared.previous_scenario.clone(),
         profiles: member_profiles,
-        read_only_only: spec.read_only && shared.current_work_mode() != LocalWorkMode::Plan,
+        read_only_only: effective_read_only && shared.current_work_mode() != LocalWorkMode::Plan,
         shared_blackboard: Some((
             shared.bb_path.clone(),
             BlackboardBackend::SqliteWal,
             Arc::clone(&shared.blackboard),
         )),
+        room_member_role: Some((handle_role, role_prompt)),
     };
 
     let (controller, events, hitl) = spawn_hosted_controller(cfg, opts, hosted).await?;
@@ -386,11 +448,16 @@ async fn spawn_native_member(
         hitl,
         workdir: effective_workdir.to_path_buf(),
         generation,
+        read_only: effective_read_only,
     })
 }
 
 fn apply_member_profile_overrides(profile: &mut ProfileConfig, spec: &RoomMemberSpec) {
+    profile.scenario.topology = TopologyKind::Single;
     if let Some(provider) = spec.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !profile.model.provider.eq_ignore_ascii_case(provider) {
+            profile.model.fallback_models.clear();
+        }
         profile.model.provider = provider.to_owned();
     }
     if let Some(model_id) = spec.model_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -400,6 +467,9 @@ fn apply_member_profile_overrides(profile: &mut ProfileConfig, spec: &RoomMember
                 binding.model = Some(model_id.to_owned());
             }
         }
+    }
+    if let Some(cw) = spec.context_window.filter(|&n| n > 0) {
+        profile.model.context_window = Some(cw);
     }
     if let Some(effort_raw) = spec.effort.as_deref().map(str::trim).filter(|s| !s.is_empty())
         && let Some(eff) = parse_effort(effort_raw)
@@ -464,6 +534,7 @@ impl ControllerBackendHook for RoomLeadBackendHook {
                 let tool = SpawnSubagentTool::new(m11.subagent_delegate())
                     .with_caps(opts.subagent_max_steps, opts.subagent_max_token_budget_pct)
                     .with_max_wall_secs_cap(opts.default_hypothesis_timeout_secs)
+                    .with_default_strategy(opts.subagent_default_strategy)
                     .with_room_isolation(true)
                     .with_budget_controls(opts.expose_subagent_budget_controls);
                 let _ = reg.register_for_plugin(M11_PLUGIN_ID, Arc::new(tool));

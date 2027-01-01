@@ -28,6 +28,10 @@ pub(crate) struct HostedSessionOptions {
     /// members read, write, and delete directly on the room's single SQLite WAL store without
     /// per-member mirror files resurrecting deleted keys.
     pub shared_blackboard: Option<(PathBuf, BlackboardBackend, Arc<dyn BlackboardStore>)>,
+    /// Optional `(role_handle, role_prompt)` preserved for Native Room members across hosted
+    /// scenario constraints (including `cyber` and scenario switches) while forcing single-agent
+    /// topology per member so nested `GroupDebate`/hybrid topologies never run inside a member.
+    pub room_member_role: Option<(String, Option<String>)>,
 }
 
 pub const SCENARIO_CAPABILITIES_ENV: &str = "QIOQIO_SCENARIO_CAPABILITIES_JSON";

@@ -285,6 +285,8 @@ pub trait RoomMemberDispatcher: Send + Sync {
         &self,
         handle: &str,
         req: &SubagentRequest,
+        force_read_only: bool,
+        cancel: tokio_util::sync::CancellationToken,
     ) -> CoreResult<SubagentOutcome>;
     async fn steer_member(
         &self,
@@ -296,10 +298,59 @@ pub trait RoomMemberDispatcher: Send + Sync {
         &self,
         handle: &str,
         _req: &RoomMemberMemoryRequest,
+        _cancel: tokio_util::sync::CancellationToken,
     ) -> CoreResult<RoomMemberMemoryOutcome> {
         Err(qioqio_core::CoreError::InvalidState(format!(
             "member memory management is not supported for '@{handle}'"
         )))
+    }
+}
+
+/// Bridges an optional `watch::Receiver<bool>` cancellation signal from [`ToolContext::cancel`]
+/// into a [`tokio_util::sync::CancellationToken`], automatically aborting its tiny relay task on drop.
+pub(crate) struct ScopedCancelBridge {
+    token: tokio_util::sync::CancellationToken,
+    relay: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl ScopedCancelBridge {
+    pub(crate) fn from_watch(cancel: Option<tokio::sync::watch::Receiver<bool>>) -> Self {
+        let token = tokio_util::sync::CancellationToken::new();
+        let Some(mut rx) = cancel else {
+            return Self { token, relay: None };
+        };
+        if *rx.borrow() {
+            token.cancel();
+            return Self { token, relay: None };
+        }
+        let t = token.clone();
+        let relay = tokio::spawn(async move {
+            loop {
+                if *rx.borrow() {
+                    t.cancel();
+                    break;
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            token,
+            relay: Some(relay),
+        }
+    }
+
+    pub(crate) fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.token.clone()
+    }
+}
+
+impl Drop for ScopedCancelBridge {
+    fn drop(&mut self) {
+        if let Some(handle) = self.relay.take() {
+            handle.abort();
+        }
     }
 }
 

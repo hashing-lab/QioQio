@@ -105,23 +105,43 @@ impl RoomFeedStore {
 
     /// Atomically truncates `room_feed.jsonl` to retain only entries with `seq < target_seq`,
     /// returning the new latest seq (`0` when rewound to empty).
+    ///
+    /// Writes, fsyncs, and renames the replacement file BEFORE mutating in-memory `entries`
+    /// so an I/O failure never leaves memory/disk split-brain.
     pub(super) fn truncate_before_seq(&mut self, target_seq: u64) -> Result<u64> {
-        self.entries.retain(|entry| entry.seq < target_seq);
-        let new_latest = self.entries.last().map_or(0, |entry| entry.seq);
-        self.next_seq = new_latest.saturating_add(1);
+        let kept: Vec<RoomFeedEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.seq < target_seq)
+            .cloned()
+            .collect();
+        let new_latest = kept.last().map_or(0, |entry| entry.seq);
 
-        let tmp_path = self.path.with_extension("jsonl.tmp");
-        {
+        let tmp_path = self
+            .path
+            .with_extension(format!("jsonl.tmp.{}", std::process::id()));
+        let write_res: Result<()> = (|| {
             let mut tmp = fs::File::create(&tmp_path)
                 .with_context(|| format!("create temp room feed '{}'", tmp_path.display()))?;
-            for entry in &self.entries {
+            for entry in &kept {
                 serde_json::to_writer(&mut tmp, entry)?;
                 tmp.write_all(b"\n")?;
             }
             tmp.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
         }
-        fs::rename(&tmp_path, &self.path)
-            .with_context(|| format!("replace room feed '{}'", self.path.display()))?;
+        if let Err(err) = fs::rename(&tmp_path, &self.path)
+            .with_context(|| format!("replace room feed '{}'", self.path.display()))
+        {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        self.entries = kept;
+        self.next_seq = new_latest.saturating_add(1);
         Ok(new_latest)
     }
 
@@ -219,7 +239,10 @@ impl RoomFeedStore {
             })
             .collect();
         if matching.is_empty() {
-            return None;
+            return blackboard_summary
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|bb| format!("<room_blackboard>\n{bb}\n</room_blackboard>"));
         }
 
         let limit = max_entries.max(1);
