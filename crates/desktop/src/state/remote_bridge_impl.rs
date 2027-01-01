@@ -74,12 +74,24 @@ impl RemoteWorkspaceBridge for DesktopRemoteBridge {
         prompt: String,
         chips: Vec<RemoteContextChip>,
     ) -> DaemonResult<()> {
+        self.send_prompt_with_targets(thread_id, prompt, chips, Vec::new())
+            .await
+    }
+
+    async fn send_prompt_with_targets(
+        &self,
+        thread_id: &str,
+        prompt: String,
+        chips: Vec<RemoteContextChip>,
+        target_member_ids: Vec<String>,
+    ) -> DaemonResult<()> {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(DesktopRemoteCommand::SendPrompt {
                 thread_id: thread_id.to_owned(),
                 prompt,
                 chips,
+                target_member_ids,
                 reply: tx,
             })
             .map_err(|_| DaemonError::Backend("desktop UI closed".to_owned()))?;
@@ -488,11 +500,23 @@ impl RemoteWorkspaceBridge for DesktopRemoteBridge {
         &self,
         thread_id: &str,
     ) -> DaemonResult<Vec<RemoteSessionEventNode>> {
-        let session_dir = self
+        let (is_room, session_dir) = self
             .inner
             .read()
             .ok()
-            .and_then(|g| g.thread_session_dirs.get(thread_id).cloned());
+            .map(|g| {
+                let is_room = g
+                    .snapshots
+                    .get(thread_id)
+                    .is_some_and(|s| !s.room_members.is_empty());
+                (is_room, g.thread_session_dirs.get(thread_id).cloned())
+            })
+            .unwrap_or((false, None));
+        if is_room {
+            // Multi-agent rooms use `room_feed.jsonl` and per-member logs rather than a single
+            // root `events.jsonl` tree; never surface stale pre-promotion root events.
+            return Ok(Vec::new());
+        }
         let Some(dir) = session_dir else {
             return Ok(Vec::new());
         };

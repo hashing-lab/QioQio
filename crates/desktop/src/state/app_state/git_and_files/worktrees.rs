@@ -364,6 +364,7 @@ impl AppState {
                         Ok(()) => {
                             let target_str = wt_path.display().to_string();
                             for t in &mut this.store.threads {
+                                let mut dirty = false;
                                 let matches = match &t.workspace_strategy {
                                     WorkspaceStrategy::Worktree { path, .. } => {
                                         path == &target_str
@@ -376,8 +377,33 @@ impl AppState {
                                 };
                                 if matches {
                                     t.workspace_strategy = WorkspaceStrategy::Local;
+                                    dirty = true;
+                                }
+                                if let Some(cfg) = t.room_config.as_mut() {
+                                    let before = cfg.task_worktrees.len();
+                                    cfg.task_worktrees.retain(|w| {
+                                        w.path != target_str
+                                            && !paths_refer_to_same_dir(
+                                                std::path::Path::new(&w.path),
+                                                &wt_path,
+                                            )
+                                    });
+                                    if cfg.task_worktrees.len() != before {
+                                        dirty = true;
+                                    }
+                                }
+                                if dirty {
                                     let _ = this.store.db.upsert_thread(t);
                                 }
+                            }
+                            if let DiffScope::TaskWorktree { ref path, .. } = this.store.diff_scope
+                                && (path == &target_str
+                                    || paths_refer_to_same_dir(
+                                        std::path::Path::new(path),
+                                        &wt_path,
+                                    ))
+                            {
+                                this.store.diff_scope = DiffScope::Uncommitted;
                             }
                             this.store.sync_terminal_cwd_to_active_project();
                             this.refresh_live_git_diff(cx);
@@ -533,38 +559,92 @@ impl AppState {
             let snap = inspect_workspace_git(&dir);
             let _ = tx.send(snap);
         });
+        let wt_path_expected = wt_path.clone();
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
             if let Ok(snap) = rx.await {
                 let _ = weak.update(cx, |this, cx| {
-                    this.store.apply_git_snapshot(&thread_id, snap);
-                    cx.notify();
+                    let still_viewing = this.store.active_thread_id.as_deref()
+                        == Some(thread_id.as_str())
+                        && matches!(
+                            &this.store.diff_scope,
+                            DiffScope::TaskWorktree { path, .. } if path == &wt_path_expected
+                        );
+                    if still_viewing {
+                        this.store.apply_git_snapshot_with_scope(&thread_id, snap, true);
+                        cx.notify();
+                    }
                 });
             }
         })
         .detach();
     }
 
-    /// Merges a task-scoped Room worktree branch into the base repository, removes the linked
-    /// worktree from disk, and clears its record from `RoomConfig.task_worktrees`.
+    fn is_task_worktree_in_use_by_active_turn(&self, thread_id: &str, task_id: &str) -> bool {
+        self.store
+            .timelines
+            .get(thread_id)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::AssistantTurn {
+                            is_streaming: true,
+                            task_worktree_id: Some(wt_id),
+                            ..
+                        } if wt_id == task_id
+                    )
+                })
+            })
+    }
+
+    /// Merges a task-scoped Room worktree branch into the thread's base checkout (honoring
+    /// thread-level worktrees), removes the linked worktree and temporary branch, and clears its
+    /// record from `RoomConfig.task_worktrees`.
     pub(in crate::state::app_state) fn merge_and_cleanup_task_worktree_live(
         &mut self,
         thread_id: String,
         wt: RoomTaskWorktree,
         cx: &mut Context<Self>,
     ) {
-        let repo_dir = self
+        if self.is_task_worktree_in_use_by_active_turn(&thread_id, &wt.task_id) {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(
+                    locale,
+                    "Task worktree is in use",
+                    "任务工作树正在使用中",
+                ),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Wait for or cancel the active member turn before merging this worktree.",
+                        "请等待或取消正在使用该工作树的成员后再合并。",
+                    )
+                    .to_owned(),
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        let merge_target_dir = self
             .store
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
-            .or_else(|| self.store.active_project())
-            .and_then(|p| resolve_existing_dir(&p.root_path))
-            .map(|d| git_main_worktree_root(&d).unwrap_or(d));
-        let Some(repo_dir) = repo_dir else {
+            .workdir_for_thread(&thread_id)
+            .or_else(|| {
+                self.store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
+                    .or_else(|| self.store.active_project())
+                    .and_then(|p| resolve_existing_dir(&p.root_path))
+            });
+        let Some(merge_target_dir) = merge_target_dir else {
             return;
         };
+        let repo_dir = git_main_worktree_root(&merge_target_dir)
+            .unwrap_or_else(|| merge_target_dir.clone());
         self.store.worktree_op_in_flight = true;
         cx.notify();
 
@@ -574,12 +654,15 @@ impl AppState {
         let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn_blocking(move || {
-            let res = git_worktree_merge_into_base(&repo_dir, &branch).map(|merge_msg| {
+            let res = git_worktree_merge_into_base(&merge_target_dir, &branch).map(|merge_msg| {
                 let remove_err = if wt_path.exists() {
                     git_worktree_remove(&repo_dir, &wt_path).err()
                 } else {
                     None
                 };
+                if remove_err.is_none() {
+                    let _ = git_delete_branch(&repo_dir, &branch);
+                }
                 (merge_msg, remove_err)
             });
             let _ = tx.send(res);
@@ -618,21 +701,47 @@ impl AppState {
         .detach();
     }
 
-    /// Removes a task-scoped Room worktree from disk without merging and removes its record.
+    /// Removes a task-scoped Room worktree and its temporary branch from disk without merging and
+    /// removes its record.
     pub(in crate::state::app_state) fn discard_task_worktree_live(
         &mut self,
         thread_id: String,
         wt: RoomTaskWorktree,
         cx: &mut Context<Self>,
     ) {
+        if self.is_task_worktree_in_use_by_active_turn(&thread_id, &wt.task_id) {
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Warning,
+                crate::i18n::tr(
+                    locale,
+                    "Task worktree is in use",
+                    "任务工作树正在使用中",
+                ),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Wait for or cancel the active member turn before discarding this worktree.",
+                        "请等待或取消正在使用该工作树的成员后再丢弃。",
+                    )
+                    .to_owned(),
+                ),
+            );
+            cx.notify();
+            return;
+        }
         let repo_dir = self
             .store
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
-            .or_else(|| self.store.active_project())
-            .and_then(|p| resolve_existing_dir(&p.root_path))
+            .workdir_for_thread(&thread_id)
+            .or_else(|| {
+                self.store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| self.store.projects.iter().find(|p| p.id == t.project_id))
+                    .or_else(|| self.store.active_project())
+                    .and_then(|p| resolve_existing_dir(&p.root_path))
+            })
             .map(|d| git_main_worktree_root(&d).unwrap_or(d));
         let Some(repo_dir) = repo_dir else {
             self.store.remove_task_worktree_record(&thread_id, &wt.task_id);
@@ -653,6 +762,9 @@ impl AppState {
             } else {
                 Ok(())
             };
+            if res.is_ok() {
+                let _ = git_delete_branch(&repo_dir, &branch);
+            }
             let _ = tx.send(res);
         });
         let weak = cx.entity().downgrade();
@@ -662,7 +774,6 @@ impl AppState {
                     this.store.worktree_op_in_flight = false;
                     match result {
                         Ok(()) => {
-                            let _ = branch;
                             this.store.remove_task_worktree_record(&thread_id, &task_id);
                             this.refresh_live_git_diff(cx);
                         }

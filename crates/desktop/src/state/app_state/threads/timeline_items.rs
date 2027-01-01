@@ -159,28 +159,46 @@ impl DesktopStore {
     /// single summary row, re-collapses inner thinking/tool segments so the fold stays cleanly shut.
     pub fn toggle_turn_process_fold(&mut self, turn_id: &str, fold_key: &str) {
         if self.expanded_process_folds.remove(fold_key) {
-            if let Some(tid) = self.active_thread_id.clone()
-                && let Some(items) = self.timelines.get_mut(&tid)
-            {
-                for item in items {
-                    if let TimelineItem::AssistantTurn {
-                        id,
-                        thinking,
-                        work_log_collapsed,
-                        segments,
-                        ..
-                    } = item
-                        && id == turn_id
-                    {
-                        *work_log_collapsed = true;
-                        if let Some(tb) = thinking.as_mut() {
-                            tb.expanded = false;
+            if let Some(tid) = self.active_thread_id.clone() {
+                if let Some(items) = self.timelines.get_mut(&tid) {
+                    for item in items {
+                        if let TimelineItem::AssistantTurn {
+                            id,
+                            thinking,
+                            work_log_collapsed,
+                            segments,
+                            ..
+                        } = item
+                            && id == turn_id
+                        {
+                            *work_log_collapsed = true;
+                            if let Some(tb) = thinking.as_mut() {
+                                tb.expanded = false;
+                            }
+                            for seg in segments.iter_mut() {
+                                match seg {
+                                    TurnSegment::Thinking(tb) => tb.expanded = false,
+                                    TurnSegment::ToolGroup { collapsed, .. } => *collapsed = true,
+                                    _ => {}
+                                }
+                            }
                         }
-                        for seg in segments.iter_mut() {
-                            match seg {
-                                TurnSegment::Thinking(tb) => tb.expanded = false,
-                                TurnSegment::ToolGroup { collapsed, .. } => *collapsed = true,
-                                _ => {}
+                    }
+                }
+                for ((rt_tid, _), view) in &mut self.room_member_runtime {
+                    if rt_tid != &tid {
+                        continue;
+                    }
+                    for turn in &mut view.private_turns {
+                        if turn.id == turn_id {
+                            turn.work_log_collapsed = true;
+                            turn.thinking_expanded = false;
+                            for seg in &mut turn.segments {
+                                match seg {
+                                    TurnSegment::Thinking(tb) => tb.expanded = false,
+                                    TurnSegment::ToolGroup { collapsed, .. } => *collapsed = true,
+                                    _ => {}
+                                }
                             }
                         }
                     }
@@ -367,10 +385,42 @@ impl DesktopStore {
     }
 
     pub fn resolve_active_approval_key(&mut self, key: &str) -> bool {
-        let Some((id, tier)) = self.active_timeline().iter().rev().find_map(|item| match item {
-            TimelineItem::ApprovalCard { id, tier, resolution: None, .. } => Some((id.clone(), *tier)),
-            _ => None,
-        }) else {
+        let visible_approval = if self.pending_dock_collapsed {
+            None
+        } else {
+            let pending: Vec<&TimelineItem> = self
+                .active_timeline()
+                .iter()
+                .filter(|item| {
+                    matches!(
+                        item,
+                        TimelineItem::ApprovalCard {
+                            resolution: None,
+                            ..
+                        } | TimelineItem::AskUserCard {
+                            submitted: false,
+                            ..
+                        }
+                    )
+                })
+                .collect();
+            let selected = self
+                .pending_dock_selected_id
+                .as_deref()
+                .and_then(|sel| pending.iter().find(|it| it.id() == sel))
+                .copied()
+                .or_else(|| pending.first().copied());
+            match selected {
+                Some(TimelineItem::ApprovalCard {
+                    id,
+                    tier,
+                    resolution: None,
+                    ..
+                }) => Some((id.clone(), *tier)),
+                _ => None,
+            }
+        };
+        let Some((id, tier)) = visible_approval else {
             // Repeated Enter immediately after a high-risk denial is absorbed once so it cannot
             // accidentally submit a draft that was waiting underneath.
             if key == "enter" && self.high_risk_denial_enter_guard {
@@ -532,9 +582,11 @@ impl DesktopStore {
     pub fn interrupt_ask_user(&mut self, card_id: &str) {
         let locale = self.active_locale();
         let interrupted_label = tr(locale, "Interrupted", "已中断").to_owned();
-        let owner_tid = self
-            .local_approvals
-            .remove(card_id)
+        let removed_approval = self.local_approvals.remove(card_id);
+        let mut owner_member_id = removed_approval
+            .as_ref()
+            .and_then(|(_, appr)| appr.member_id.clone());
+        let owner_tid = removed_approval
             .map(|(tid, _)| tid)
             .or_else(|| self.active_thread_id.clone());
         if let Some(ref tid) = owner_tid
@@ -551,10 +603,14 @@ impl DesktopStore {
                     selected_ids,
                     custom_note,
                     submitted,
+                    participant,
                     ..
                 } = item
                     && id == card_id
                 {
+                    if owner_member_id.is_none() {
+                        owner_member_id = participant.as_ref().map(|tag| tag.member_id.clone());
+                    }
                     selected_ids.clear();
                     *custom_note = interrupted_label.clone();
                     *submitted = true;
@@ -572,7 +628,13 @@ impl DesktopStore {
         self.pending_dock_collapsed = false;
         self.pending_dock_selected_id = None;
         if let Some(tid) = owner_tid {
-            self.stop_thread(&tid);
+            if self.is_room_thread(&tid)
+                && let Some(mid) = owner_member_id
+            {
+                let _ = self.cancel_room_member(&tid, &mid);
+            } else {
+                self.stop_thread(&tid);
+            }
         } else {
             self.stop_active_stream();
         }
@@ -766,13 +828,83 @@ impl DesktopStore {
 
         let parent_backend = self.thread_agent_backend(&src_tid);
         forked.agent_backend = parent_backend;
-        let _ = self.db.upsert_thread(&forked);
-        let _ = self.db.replace_thread_timeline(&new_tid, &forked_items);
+        if let Some(cfg) = forked.room_config.as_mut() {
+            // Never alias live task worktrees from the parent room into the fork.
+            cfg.task_worktrees.clear();
+        }
+        let is_forked_room = forked.is_multi_agent_room();
+        let _ = self.db.commit_thread_and_timeline(&forked, &forked_items);
+        if is_forked_room {
+            self.clone_and_truncate_forked_room_session(&src_tid, &new_tid, &src_items, cut_idx);
+        }
         self.threads.insert(0, forked);
         self.timelines.insert(new_tid.clone(), forked_items);
         self.thread_backends.insert(new_tid.clone(), parent_backend);
         self.select_thread(&new_tid);
         Some(new_tid)
+    }
+
+    fn clone_and_truncate_forked_room_session(
+        &self,
+        src_tid: &str,
+        new_tid: &str,
+        src_items: &[TimelineItem],
+        cut_idx: usize,
+    ) {
+        let src_dir = self.thread_session_dir(src_tid);
+        let src_feed = src_dir.join("room_feed.jsonl");
+        if !src_feed.is_file() {
+            return;
+        }
+        let dst_dir = self.thread_session_dir(new_tid);
+        if std::fs::create_dir_all(&dst_dir).is_err() {
+            return;
+        }
+        let _ = std::fs::copy(&src_feed, dst_dir.join("room_feed.jsonl"));
+        let src_members = src_dir.join("members");
+        if src_members.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&src_members)
+        {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let dst_member = dst_dir.join("members").join(entry.file_name());
+                let _ = std::fs::create_dir_all(&dst_member);
+                for fname in ["events.jsonl", "events.jsonl.head"] {
+                    let src_f = path.join(fname);
+                    if src_f.is_file() {
+                        let _ = std::fs::copy(&src_f, dst_member.join(fname));
+                    }
+                }
+            }
+        }
+        // If there are user messages after `cut_idx`, rewind the forked copy before the first one.
+        let next_user = src_items[cut_idx + 1..].iter().find_map(|item| match item {
+            TimelineItem::UserMessage { id, text, .. } => Some((id.as_str(), text.as_str())),
+            _ => None,
+        });
+        if let Some((next_msg_id, next_prompt)) = next_user {
+            let user_ordinal = src_items[..=cut_idx]
+                .iter()
+                .filter(|it| matches!(it, TimelineItem::UserMessage { .. }))
+                .count();
+            let dst_feed = dst_dir.join("room_feed.jsonl");
+            if let Some(target_seq) = qioqio_daemon::room_rewind::resolve_room_feed_target_seq(
+                &dst_feed,
+                None,
+                Some(next_msg_id),
+                user_ordinal,
+                next_prompt,
+            ) {
+                let rt = self.runtime.clone();
+                let _ = rt.block_on(qioqio_daemon::room_rewind::rewind_room_session_offline(
+                    &dst_dir,
+                    target_seq,
+                ));
+            }
+        }
     }
 
     /// Returns true if the currently active thread already contains conversation messages.

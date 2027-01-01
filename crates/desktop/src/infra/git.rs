@@ -821,6 +821,32 @@ pub fn git_worktree_remove(repo_dir: &Path, worktree_path: &Path) -> Result<(), 
     Ok(())
 }
 
+/// Deletes a local Git branch (`git branch -D <branch>`), ignoring already-deleted branches.
+pub fn git_delete_branch(repo_dir: &Path, branch: &str) -> Result<(), String> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo_dir)
+        .args(["branch", "-D", trimmed])
+        .output()
+        .map_err(|e| format!("failed running git branch -D: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if stderr.contains("not found") {
+            return Ok(());
+        }
+        return Err(if stderr.is_empty() {
+            format!("git branch -D failed for {trimmed}")
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
 /// Merges a worktree branch into `repo_dir`'s active base branch (aborting cleanly on conflict).
 pub fn git_worktree_merge_into_base(repo_dir: &Path, branch: &str) -> Result<String, String> {
     let base = detect_git_branch(repo_dir).ok_or_else(|| "Not a Git repository".to_string())?;

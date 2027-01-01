@@ -586,6 +586,8 @@ impl DesktopStore {
             background_job_outputs: HashMap::new(),
             room_member_runtime: HashMap::new(),
             private_room_turns: HashMap::new(),
+            room_turn_members: HashMap::new(),
+            cancelled_room_turns: HashSet::new(),
             selected_room_inspector: None,
             room_next_isolation: RoomTaskIsolation::Shared,
             room_member_modal: None,
@@ -681,6 +683,7 @@ impl DesktopStore {
         }
         store.restore_lazy_web_tabs_from_db();
         store.restore_live_views_from_db();
+        store.restore_room_private_turns_from_db(!wanted_memory && explicit_preset_env.is_none());
         if let Ok(raw_proj) = std::env::var("QIOQIO_DESKTOP_OPEN_PROJECT")
             && let Some(dir) = resolve_existing_dir(&raw_proj)
         {

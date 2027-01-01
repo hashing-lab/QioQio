@@ -149,13 +149,25 @@ impl DesktopStore {
                         if self.compaction_in_flight.as_deref() == Some(tid.as_str()) {
                             return None;
                         }
-                        if self
-                            .threads
-                            .iter()
-                            .find(|t| t.id == tid)
-                            .is_some_and(|t| t.status.is_active_work())
+                        let is_room = self.is_room_thread(&tid);
+                        if self.is_local_session_busy(&tid)
+                            || self.threads.iter().find(|t| t.id == tid).is_some_and(|t| {
+                                t.status.is_active_work()
+                                    || matches!(
+                                        t.status,
+                                        SessionStatus::PendingApproval
+                                            | SessionStatus::WaitingUserInput
+                                    )
+                            })
                         {
                             self.stop_thread_quietly(&tid);
+                        }
+                        if is_room {
+                            self.teardown_room_thread_runtime(&tid);
+                            let session_dir = self.thread_session_dir(&tid);
+                            let _ = std::fs::remove_file(session_dir.join("room_feed.jsonl"));
+                            let _ = std::fs::remove_dir_all(session_dir.join("members"));
+                            let _ = self.db.delete_room_private_turns_for_thread(&tid);
                         }
                         self.timelines.insert(tid.clone(), Vec::new());
                         self.local_approvals.retain(|_, (t, _)| t != &tid);
@@ -171,6 +183,9 @@ impl DesktopStore {
                             t.last_input_tokens = None;
                             t.last_turn_input_tokens = None;
                             t.active_context_tokens_est = None;
+                            if let Some(cfg) = t.room_config.as_mut() {
+                                cfg.task_worktrees.clear();
+                            }
                             t.updated_at = local_hhmm_now();
                             t.last_activity_ms = Utc::now().timestamp_millis();
                             let _ = self.db.commit_thread_and_timeline(t, &[]);

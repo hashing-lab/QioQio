@@ -57,6 +57,31 @@ impl AppState {
                     return;
                 }
                 "/agent" => {
+                    if self
+                        .store
+                        .active_thread()
+                        .is_some_and(Thread::is_multi_agent_room)
+                    {
+                        let locale = self.store.active_locale();
+                        self.store.push_toast(
+                            ToastLevel::Info,
+                            tr(
+                                locale,
+                                "Room threads manage agent runtimes per member",
+                                "群聊房间按成员单独配置执行运行时",
+                            ),
+                            Some(
+                                tr(
+                                    locale,
+                                    "Click a member in the Member Strip or '+' to configure or add agent runtimes.",
+                                    "请点击成员条中的成员或「+」按钮添加或修改各自运行时。",
+                                )
+                                .to_owned(),
+                            ),
+                        );
+                        cx.notify();
+                        return;
+                    }
                     let arg = trimmed.strip_prefix("/agent").unwrap_or("").trim();
                     if let Some(backend) = AgentBackend::from_alias(arg) {
                         if self.store.request_agent_backend_switch(backend) {
@@ -271,6 +296,9 @@ impl AppState {
                     | "/tree"
                     | "/bb"
                     | "/blackboard"
+                    | "/facts"
+                    | "/fact-cloud"
+                    | "/fc"
                     | "/terminal"
                     | "/term"
                     | "/checkpoint"
@@ -424,8 +452,8 @@ impl AppState {
                     Some(
                         crate::i18n::tr(
                             locale,
-                            "Send a follow-up message mentioning the target agent instead.",
-                            "请在输入框中 @ 目标 Agent 发送后续消息。",
+                            "Select the target member in the bottom recipient selector and send a follow-up instead.",
+                            "请在底部目标选择器中选中目标成员并发送后续消息。",
                         )
                         .to_owned(),
                     ),
@@ -682,15 +710,7 @@ impl AppState {
             .as_ref()
             .is_some_and(|p| p.changed_files.is_empty());
         if no_file_changes {
-            let pending = self.store.pending_undo_confirm.take()?;
-            let reverted = self.store.revert_thread_to_user_message(&pending.msg_id);
-            if reverted.is_some()
-                && let Some(items) = self.store.timelines.get(&pending.thread_id)
-            {
-                let _ = self.store.db.replace_thread_timeline(&pending.thread_id, items);
-            }
-            cx.notify();
-            reverted
+            self.confirm_pending_undo(cx)
         } else {
             cx.notify();
             None
@@ -754,6 +774,27 @@ impl AppState {
             if self.store.prompt_history.len() > 50 {
                 self.store.prompt_history.remove(0);
             }
+        }
+
+        if self.store.is_room_thread(&tid) {
+            let selected_ids: Vec<String> = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.room_config.as_ref())
+                .map(|cfg| {
+                    cfg.selected_targets()
+                        .into_iter()
+                        .map(|p| p.id.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for mid in &selected_ids {
+                let _ = self.store.cancel_room_member(&tid, mid);
+            }
+            self.submit_room_message(raw_text, cx);
+            return true;
         }
 
         if let Some(handle) = self.store.local_sessions.get(&tid)
@@ -820,7 +861,7 @@ impl AppState {
             cx.notify();
             return false;
         }
-        let already_running = self.store.local_sessions.contains_key(&thread_id)
+        let already_running = self.store.is_local_session_busy(&thread_id)
             || self
                 .store
                 .threads
@@ -829,6 +870,64 @@ impl AppState {
                 .is_some_and(|t| t.status.is_active_work());
         if already_running {
             self.store.dismiss_interrupted_resume(&thread_id);
+            cx.notify();
+            return false;
+        }
+        if self.store.is_room_thread(&thread_id) {
+            if full_access {
+                self.store
+                    .set_thread_work_mode_only(&thread_id, WorkMode::FullAccess);
+            }
+            self.store.dismiss_interrupted_resume(&thread_id);
+            // Restore original recipient target from the latest UserMessage if present.
+            if let Some(last_handles) = self.store.timelines.get(&thread_id).and_then(|items| {
+                items.iter().rev().find_map(|item| match item {
+                    TimelineItem::UserMessage {
+                        target_member_handles,
+                        ..
+                    } if !target_member_handles.is_empty() => Some(target_member_handles.clone()),
+                    _ => None,
+                })
+            }) && let Some(cfg) = self
+                .store
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .and_then(|t| t.room_config.as_ref())
+            {
+                let matched_ids: Vec<String> = cfg
+                    .participants
+                    .iter()
+                    .filter(|p| {
+                        last_handles.iter().any(|h| {
+                            p.handle
+                                .trim_start_matches('@')
+                                .eq_ignore_ascii_case(h.trim_start_matches('@'))
+                        })
+                    })
+                    .map(|p| p.id.clone())
+                    .collect();
+                if matched_ids.len() > 1 && matched_ids.len() == cfg.participants.len() {
+                    let _ = self
+                        .store
+                        .set_default_room_target(&thread_id, Some(crate::domain::ROOM_TARGET_ALL));
+                } else if let Some(first_id) = matched_ids.first() {
+                    let _ = self
+                        .store
+                        .set_default_room_target(&thread_id, Some(first_id.as_str()));
+                }
+            }
+            let locale = self.store.active_locale();
+            let resume_prompt = crate::i18n::tr(
+                locale,
+                "Continue from where the task was interrupted",
+                "继续从断点完成未结束的任务",
+            )
+            .to_owned();
+            if let Some(plan) = self.store.prepare_room_message(&thread_id, &resume_prompt) {
+                self.execute_room_dispatch_plan(plan, cx);
+                return true;
+            }
             cx.notify();
             return false;
         }
@@ -899,7 +998,9 @@ impl AppState {
         let Some(qm) = self.store.take_queued_message(&msg_id) else {
             return;
         };
-        if let Some(handle) = self.store.local_sessions.get(&tid) {
+        if let Some(handle) = self.store.local_sessions.get(&tid)
+            && !handle.is_room
+        {
             handle.cancel();
             self.store.queued_messages.entry(tid).or_default().insert(0, qm);
             cx.notify();

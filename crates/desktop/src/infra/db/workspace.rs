@@ -20,12 +20,27 @@ fn encode_room_config(room_config: Option<&RoomConfig>) -> Result<String> {
     }
 }
 
-fn decode_room_config(raw: &str) -> Option<RoomConfig> {
+fn decode_room_config(conn: &rusqlite::Connection, thread_id: &str, raw: &str) -> Option<RoomConfig> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    serde_json::from_str::<RoomConfig>(trimmed).ok()
+    match serde_json::from_str::<RoomConfig>(trimmed) {
+        Ok(cfg) => Some(cfg),
+        Err(err) => {
+            tracing::error!(
+                thread_id,
+                %err,
+                "failed deserializing persisted room_config_json; refusing silent discard without audit"
+            );
+            DesktopDb::record_audit(
+                conn,
+                "DECODE_ROOM_CONFIG_ERR",
+                &format!("{thread_id}: {err}"),
+            );
+            None
+        }
+    }
 }
 
 impl DesktopDb {
@@ -37,6 +52,8 @@ impl DesktopDb {
         let surviving_thread_tasks = super::planning_records::read_all_thread_task_rows(&tx)?;
         let surviving_thread_milestones =
             super::planning_records::read_all_thread_milestone_rows(&tx)?;
+        let surviving_room_private_turns =
+            super::room_private_turns::read_all_room_private_turn_rows(&tx)?;
 
         tx.execute("DELETE FROM diff_files", [])?;
         tx.execute("DELETE FROM timeline_items", [])?;
@@ -167,6 +184,11 @@ impl DesktopDb {
         for row in surviving_thread_milestones {
             if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
                 super::planning_records::insert_thread_milestone_row(&tx, &row)?;
+            }
+        }
+        for row in surviving_room_private_turns {
+            if snapshot.threads.iter().any(|t| t.id == row.thread_id) {
+                super::room_private_turns::insert_room_private_turn_row(&tx, &row)?;
             }
         }
         tx.commit()?;
@@ -325,6 +347,7 @@ impl DesktopDb {
             } else {
                 last_activity_ms
             };
+            let room_config = decode_room_config(&conn, &id, &room_config_json);
             threads.push(Thread {
                 id,
                 project_id,
@@ -357,7 +380,7 @@ impl DesktopDb {
                     &parsed_opts,
                 ),
                 scenario_id,
-                room_config: decode_room_config(&room_config_json),
+                room_config,
                 synced_event_head_id,
                 resume_pending,
             });

@@ -27,6 +27,19 @@ impl DesktopStore {
     pub fn compaction_capability_for_thread(&self, thread_id: &str) -> SessionCompactionCapability {
         let locale = self.active_locale();
         let target_th = self.threads.iter().find(|t| t.id == thread_id);
+        if target_th.is_some_and(Thread::is_multi_agent_room) {
+            return SessionCompactionCapability {
+                support: CompactionSupport::Unsupported,
+                reason: tr(
+                    locale,
+                    "Multi-agent rooms manage memory per member; use Member Inspector reset or Lead memory management instead.",
+                    "多 Agent 群聊按成员独立维护记忆，请在成员检视器中重置成员或由 Lead 管理成员记忆。",
+                )
+                .to_owned(),
+                can_run_now: false,
+                blocked_reason: None,
+            };
+        }
         let is_active = self.active_thread_id.as_deref() == Some(thread_id);
         let in_flight = self.compaction_in_flight.is_some();
         let is_streaming = target_th.is_some_and(|t| {

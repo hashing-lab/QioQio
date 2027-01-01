@@ -377,6 +377,7 @@ fn remote_commands_never_hijack_desktop_focus_or_composer(cx: &mut gpui_kit::Tes
                     label: "src/lib.rs".to_owned(),
                     detail: "Remote file".to_owned(),
                 }],
+                target_member_ids: Vec::new(),
                 reply: tx,
             },
             cx,

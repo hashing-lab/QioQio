@@ -152,6 +152,7 @@ impl RoomParticipant {
             executor,
             provider: None,
             model_id,
+            context_window: None,
             effort,
             role_prompt: self
                 .role_prompt
@@ -275,7 +276,8 @@ pub struct ParticipantTag {
 
 /// One private direct-message exchange shown exclusively in the Right Dock Member Inspector
 /// (not posted to the shared public Room timeline or other members' `<room_delta>`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MemberPrivateTurn {
     pub id: String,
     pub request_id: String,
@@ -298,7 +300,8 @@ pub struct MemberPrivateTurn {
     pub timestamp: String,
 }
 
-/// Pure in-memory runtime projection for a Room participant (NEVER persisted to SQLite).
+/// In-memory runtime projection for a Room participant (volatile status fields are ephemeral;
+/// `private_turns` are persisted in `room_private_turns`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MemberRuntimeView {
     pub state: RoomMemberState,
@@ -462,28 +465,33 @@ impl BuiltInTeamPreset {
         if let Ok(specs) = qioqio_profiles::load_team_presets(qioqio_home, project_dir)
             && let Some(spec) = specs.into_iter().find(|p| p.id.eq_ignore_ascii_case(&needle))
         {
-            return Some(
-                spec.members
-                    .into_iter()
-                    .map(|m| {
-                        let backend = backend_from_executor_str(&m.executor);
-                        let reasoning_effort = m.effort.as_deref().and_then(parse_effort_str);
-                        let handle = validate_room_handle(&m.handle)
-                            .unwrap_or_else(|_| default_handle_for_backend(backend).to_owned());
-                        RoomParticipant {
-                            id: format!("member-{handle}"),
-                            handle,
-                            display_name: m.display_name,
-                            backend,
-                            model_id: m.model_id,
-                            reasoning_effort,
-                            role_prompt: m.role_prompt,
-                            read_only: matches!(backend, AgentBackend::Native) && m.read_only,
-                            is_lead: m.is_lead,
-                        }
-                    })
-                    .collect(),
-            );
+            let mut resolved: Vec<RoomParticipant> = Vec::with_capacity(spec.members.len());
+            let mut has_lead = false;
+            for m in spec.members {
+                let backend = backend_from_executor_str(&m.executor);
+                let reasoning_effort = m.effort.as_deref().and_then(parse_effort_str);
+                let raw_handle = validate_room_handle(&m.handle)
+                    .unwrap_or_else(|_| default_handle_for_backend(backend).to_owned());
+                let handle = unique_room_handle(&raw_handle, &resolved);
+                let is_lead = if m.is_lead && !has_lead {
+                    has_lead = true;
+                    true
+                } else {
+                    false
+                };
+                resolved.push(RoomParticipant {
+                    id: format!("member-{handle}"),
+                    handle,
+                    display_name: m.display_name,
+                    backend,
+                    model_id: m.model_id,
+                    reasoning_effort,
+                    role_prompt: m.role_prompt,
+                    read_only: matches!(backend, AgentBackend::Native) && m.read_only,
+                    is_lead,
+                });
+            }
+            return Some(resolved);
         }
         Self::find(&needle).map(|p| p.members)
     }

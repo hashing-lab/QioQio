@@ -77,6 +77,27 @@ impl DesktopStore {
         })
     }
 
+    fn validate_member_model_compliance(
+        backend: AgentBackend,
+        model_id: Option<&str>,
+    ) -> Result<(), String> {
+        if backend != AgentBackend::AcpAntigravity
+            && let Some(mid) = model_id.map(str::trim).filter(|s| !s.is_empty())
+            && crate::infra::env_check::is_forbidden_abuse_provider_id(mid)
+        {
+            return Err("QioQio 不支持滥用".to_owned());
+        }
+        Ok(())
+    }
+
+    fn resolve_native_fallback_model(&self, thread: &Thread) -> String {
+        if thread.agent_backend == AgentBackend::Native && !thread.model_id.trim().is_empty() {
+            thread.model_id.clone()
+        } else {
+            self.config.default_model_id.clone()
+        }
+    }
+
     pub(super) fn build_member_wire_spec(
         &self,
         member: &RoomParticipant,
@@ -91,11 +112,18 @@ impl DesktopStore {
             if let Some(routed_model) = route.model_id {
                 spec.model_id = Some(routed_model);
             }
+            spec.context_window = route
+                .extra_env
+                .iter()
+                .find(|(k, _)| k == "QIOQIO_CONTEXT_WINDOW")
+                .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+                .filter(|&n| n > 0);
         }
         // Hard compliance rule: Antigravity is strictly official local `acp:antigravity`.
         if member.backend == AgentBackend::AcpAntigravity {
             spec.executor = "acp:antigravity".to_owned();
             spec.provider = None;
+            spec.context_window = None;
         }
         spec
     }
@@ -108,15 +136,11 @@ impl DesktopStore {
         let Some(cfg) = thread.room_config.as_ref() else {
             return Vec::new();
         };
-        let fallback_model = if thread.model_id.trim().is_empty() {
-            self.config.default_model_id.as_str()
-        } else {
-            thread.model_id.as_str()
-        };
+        let fallback_model = self.resolve_native_fallback_model(thread);
         let fallback_effort = thread.reasoning_effort;
         cfg.participants
             .iter()
-            .map(|m| self.build_member_wire_spec(m, fallback_model, fallback_effort))
+            .map(|m| self.build_member_wire_spec(m, &fallback_model, fallback_effort))
             .collect()
     }
 
@@ -131,6 +155,7 @@ impl DesktopStore {
         mut participant: RoomParticipant,
     ) -> Result<RoomParticipant, String> {
         let handle = validate_room_handle(&participant.handle).map_err(str::to_owned)?;
+        Self::validate_member_model_compliance(participant.backend, participant.model_id.as_deref())?;
         participant.handle = handle;
         if participant.backend != AgentBackend::Native {
             participant.read_only = false;
@@ -145,14 +170,13 @@ impl DesktopStore {
         let Some(t_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
             return Err(format!("Thread '{thread_id}' not found"));
         };
-        let fallback_model = self.threads[t_idx].model_id.clone();
+        let fallback_model = self.resolve_native_fallback_model(&self.threads[t_idx]);
+        let thread_model = self.threads[t_idx].model_id.clone();
         let fallback_effort = self.threads[t_idx].reasoning_effort;
 
         let mut promoted_first: Option<RoomParticipant> = None;
         let existing_cfg = self.threads[t_idx].room_config.clone();
-        if existing_cfg.as_ref().is_none_or(|c| c.participants.is_empty()) {
-            self.settle_non_room_inflight_turn(thread_id);
-        }
+        let promoting_from_single = existing_cfg.as_ref().is_none_or(|c| c.participants.is_empty());
         let mut cfg = match existing_cfg {
             Some(cfg) if !cfg.participants.is_empty() => cfg,
             existing => {
@@ -163,7 +187,7 @@ impl DesktopStore {
                     handle: base_handle.to_owned(),
                     display_name: existing_backend.display_name().to_owned(),
                     backend: existing_backend,
-                    model_id: (!fallback_model.trim().is_empty()).then(|| fallback_model.clone()),
+                    model_id: (!thread_model.trim().is_empty()).then(|| thread_model.clone()),
                     reasoning_effort: Some(fallback_effort),
                     role_prompt: None,
                     read_only: false,
@@ -178,6 +202,7 @@ impl DesktopStore {
             }
         };
 
+        // Validate collision BEFORE cancelling any active single-agent turn.
         if cfg
             .participants
             .iter()
@@ -185,22 +210,36 @@ impl DesktopStore {
         {
             return Err(format!("Handle '@{}' is already in use", participant.handle));
         }
+        if promoting_from_single {
+            self.settle_non_room_inflight_turn(thread_id);
+        }
         if cfg.participants.iter().any(|p| p.id == participant.id) {
             participant.id = format!("member-{}", &Uuid::new_v4().simple().to_string()[..8]);
         }
+        let mut cleared_leads = Vec::new();
+        let prev_default = cfg.default_target_member_id.clone();
         if participant.is_lead {
             for existing in &mut cfg.participants {
-                existing.is_lead = false;
+                if existing.is_lead {
+                    existing.is_lead = false;
+                    cleared_leads.push(existing.clone());
+                }
             }
             cfg.default_target_member_id = Some(participant.id.clone());
         } else if cfg.default_target_member_id.is_none() {
             cfg.default_target_member_id = Some(participant.id.clone());
         }
 
+        let next_default_for_host = cfg.default_target().map(|p| p.id.clone());
+        let default_changed = cfg.default_target_member_id != prev_default;
         cfg.participants.push(participant.clone());
         self.threads[t_idx].room_config = Some(cfg.clone());
         if let Err(err) = self.db.upsert_thread(&self.threads[t_idx]) {
             tracing::warn!(%err, thread_id, "failed persisting room member addition");
+        }
+
+        if promoting_from_single {
+            self.warn_bound_schedules_on_room_promotion(thread_id);
         }
 
         for member in &cfg.participants {
@@ -211,6 +250,7 @@ impl DesktopStore {
 
         let specs_to_sync: Vec<RoomMemberSpec> = promoted_first
             .iter()
+            .chain(cleared_leads.iter())
             .chain(std::iter::once(&participant))
             .map(|m| self.build_member_wire_spec(m, &fallback_model, fallback_effort))
             .collect();
@@ -218,8 +258,38 @@ impl DesktopStore {
             for spec in specs_to_sync {
                 handle.upsert_room_member(spec);
             }
+            if default_changed {
+                handle.set_room_default_target(next_default_for_host);
+            }
         }
         Ok(participant)
+    }
+
+    fn warn_bound_schedules_on_room_promotion(&mut self, thread_id: &str) {
+        let has_bound_reuse = self.scheduled_tasks.iter().any(|task| {
+            task.enabled
+                && task.thread_id.as_deref() == Some(thread_id)
+                && task.effective_session_mode() == ScheduleSessionMode::ReuseThread
+        });
+        if has_bound_reuse {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Warning,
+                tr(
+                    locale,
+                    "Bound schedules will use new threads",
+                    "该对话绑定的定时计划将改用新对话运行",
+                ),
+                Some(
+                    tr(
+                        locale,
+                        "Scheduled tasks bound to this thread do not run inside multi-agent rooms.",
+                        "多 Agent 群聊不支持复用为定时计划目标，已绑定的定时计划将在触发时自动新建对话。",
+                    )
+                    .to_owned(),
+                ),
+            );
+        }
     }
 
     pub fn update_room_member(
@@ -228,6 +298,7 @@ impl DesktopStore {
         mut updated: RoomParticipant,
     ) -> Result<RoomParticipant, String> {
         updated.handle = validate_room_handle(&updated.handle).map_err(str::to_owned)?;
+        Self::validate_member_model_compliance(updated.backend, updated.model_id.as_deref())?;
         if updated.backend != AgentBackend::Native {
             updated.read_only = false;
         }
@@ -237,7 +308,7 @@ impl DesktopStore {
         let Some(t_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
             return Err(format!("Thread '{thread_id}' not found"));
         };
-        let fallback_model = self.threads[t_idx].model_id.clone();
+        let fallback_model = self.resolve_native_fallback_model(&self.threads[t_idx]);
         let fallback_effort = self.threads[t_idx].reasoning_effort;
         let Some(mut cfg) = self.threads[t_idx].room_config.clone() else {
             return Err("Thread is not a multi-agent room".to_owned());
@@ -255,6 +326,7 @@ impl DesktopStore {
         }
 
         let mut cleared_leads = Vec::new();
+        let prev_default = cfg.default_target_member_id.clone();
         if updated.is_lead {
             for (idx, p) in cfg.participants.iter_mut().enumerate() {
                 if idx != pos && p.is_lead {
@@ -265,6 +337,8 @@ impl DesktopStore {
             cfg.default_target_member_id = Some(updated.id.clone());
         }
         cfg.participants[pos] = updated.clone();
+        let default_changed = cfg.default_target_member_id != prev_default;
+        let next_default_for_host = cfg.default_target().map(|p| p.id.clone());
         self.threads[t_idx].room_config = Some(cfg);
         let _ = self.db.upsert_thread(&self.threads[t_idx]);
 
@@ -277,6 +351,9 @@ impl DesktopStore {
             for spec in specs_to_sync {
                 handle.upsert_room_member(spec);
             }
+            if default_changed {
+                handle.set_room_default_target(next_default_for_host);
+            }
         }
         Ok(updated)
     }
@@ -288,17 +365,57 @@ impl DesktopStore {
         let Some(mut cfg) = self.threads[t_idx].room_config.clone() else {
             return Err("Thread is not a multi-agent room".to_owned());
         };
-        let before = cfg.participants.len();
-        cfg.participants.retain(|p| p.id != member_id);
-        if cfg.participants.len() == before {
+        let Some(pos) = cfg.participants.iter().position(|p| p.id == member_id) else {
             return Err(format!("Member '{member_id}' not found"));
+        };
+        let removed_member = cfg.participants.remove(pos);
+
+        self.resolve_and_close_room_approvals(thread_id, Some(member_id));
+        self.finalize_member_active_turns(thread_id, member_id, ToolStatus::Cancelled);
+        let _ = self
+            .db
+            .delete_room_private_turns_for_member(thread_id, member_id);
+
+        if cfg.participants.is_empty() {
+            // Removing the last member (1 -> 0) dissolves the Room cleanly back to a 1:1 thread,
+            // preserving the last member's execution backend/model/effort and tearing down the
+            // live Room Host so subsequent single-agent sends are never blocked.
+            let t = &mut self.threads[t_idx];
+            t.agent_backend = removed_member.backend;
+            if let Some(mid) = removed_member
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                t.model_id = mid.to_owned();
+            }
+            if let Some(effort) = removed_member.reasoning_effort {
+                t.reasoning_effort = effort;
+            }
+            t.room_config = None;
+            t.status = SessionStatus::Idle;
+            let _ = self.db.upsert_thread(t);
+            self.thread_backends
+                .insert(thread_id.to_owned(), removed_member.backend);
+            if self.active_thread_id.as_deref() == Some(thread_id) {
+                self.active_agent_backend = removed_member.backend;
+            }
+            self.teardown_room_thread_runtime(thread_id);
+            return Ok(());
         }
+
+        // Keep 1-member (and multi-member) Rooms as Rooms.
+        let prev_default = cfg.default_target_member_id.clone();
         if cfg.default_target_member_id.as_deref() == Some(member_id)
             || (cfg.participants.len() <= 1 && cfg.is_broadcast_all_target())
         {
+            cfg.default_target_member_id = None;
             cfg.default_target_member_id = cfg.default_target().map(|p| p.id.clone());
         }
-        self.threads[t_idx].room_config = (!cfg.participants.is_empty()).then_some(cfg);
+        let default_changed = cfg.default_target_member_id != prev_default;
+        let next_default_for_host = cfg.default_target().map(|p| p.id.clone());
+        self.threads[t_idx].room_config = Some(cfg);
         let _ = self.db.upsert_thread(&self.threads[t_idx]);
 
         self.room_member_runtime
@@ -309,9 +426,13 @@ impl DesktopStore {
             .is_some_and(|(tid, mid)| tid == thread_id && mid == member_id)
         {
             self.selected_room_inspector = None;
+            self.child_review_expanded = false;
         }
         if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room) {
             handle.remove_room_member(member_id);
+            if default_changed {
+                handle.set_room_default_target(next_default_for_host);
+            }
         }
         self.refresh_room_aggregate_status(thread_id);
         Ok(())
@@ -325,7 +446,7 @@ impl DesktopStore {
         let Some(t_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
             return Err(format!("Thread '{thread_id}' not found"));
         };
-        let fallback_model = self.threads[t_idx].model_id.clone();
+        let fallback_model = self.resolve_native_fallback_model(&self.threads[t_idx]);
         let fallback_effort = self.threads[t_idx].reasoning_effort;
         let Some(mut cfg) = self.threads[t_idx].room_config.clone() else {
             return Err("Thread is not a multi-agent room".to_owned());
@@ -343,9 +464,12 @@ impl DesktopStore {
                 changed.push(p.clone());
             }
         }
+        let prev_default = cfg.default_target_member_id.clone();
         if let Some(mid) = member_id {
             cfg.default_target_member_id = Some(mid.to_owned());
         }
+        let default_changed = cfg.default_target_member_id != prev_default;
+        let next_default_for_host = cfg.default_target().map(|p| p.id.clone());
         self.threads[t_idx].room_config = Some(cfg);
         let _ = self.db.upsert_thread(&self.threads[t_idx]);
 
@@ -356,6 +480,9 @@ impl DesktopStore {
         if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room) {
             for spec in specs {
                 handle.upsert_room_member(spec);
+            }
+            if default_changed {
+                handle.set_room_default_target(next_default_for_host);
             }
         }
         Ok(())
@@ -385,8 +512,12 @@ impl DesktopStore {
             None => None,
         };
         cfg.default_target_member_id = normalized_target;
+        let host_default = cfg.default_target().map(|p| p.id.clone());
         self.threads[t_idx].room_config = Some(cfg);
         let _ = self.db.upsert_thread(&self.threads[t_idx]);
+        if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room) {
+            handle.set_room_default_target(host_default);
+        }
         Ok(())
     }
 
@@ -411,8 +542,9 @@ impl DesktopStore {
         ) else {
             return Err(format!("Unknown team preset '{preset_id}'"));
         };
-        let fallback_model = self.threads[t_idx].model_id.clone();
+        let fallback_model = self.resolve_native_fallback_model(&self.threads[t_idx]);
         let fallback_effort = self.threads[t_idx].reasoning_effort;
+        let was_room = self.threads[t_idx].is_multi_agent_room();
         let prev_members = self.threads[t_idx]
             .room_config
             .as_ref()
@@ -431,15 +563,28 @@ impl DesktopStore {
             .map(|m| m.id.clone());
         let cfg = RoomConfig {
             participants: members,
-            default_target_member_id,
+            default_target_member_id: default_target_member_id.clone(),
             task_worktrees: existing_worktrees,
         };
         self.settle_non_room_inflight_turn(thread_id);
-        self.threads[t_idx].room_config = Some(cfg.clone());
-        let _ = self.db.upsert_thread(&self.threads[t_idx]);
-
         let new_ids: std::collections::HashSet<&str> =
             cfg.participants.iter().map(|m| m.id.as_str()).collect();
+        for old in &prev_members {
+            if !new_ids.contains(old.id.as_str()) {
+                self.resolve_and_close_room_approvals(thread_id, Some(&old.id));
+                self.finalize_member_active_turns(thread_id, &old.id, ToolStatus::Cancelled);
+                let _ = self
+                    .db
+                    .delete_room_private_turns_for_member(thread_id, &old.id);
+            }
+        }
+
+        self.threads[t_idx].room_config = Some(cfg.clone());
+        let _ = self.db.upsert_thread(&self.threads[t_idx]);
+        if !was_room {
+            self.warn_bound_schedules_on_room_promotion(thread_id);
+        }
+
         self.room_member_runtime
             .retain(|(tid, mid), _| tid != thread_id || new_ids.contains(mid.as_str()));
         for member in &cfg.participants {
@@ -452,6 +597,7 @@ impl DesktopStore {
             && !new_ids.contains(mid.as_str())
         {
             self.selected_room_inspector = None;
+            self.child_review_expanded = false;
         }
 
         let specs: Vec<RoomMemberSpec> = cfg
@@ -468,7 +614,9 @@ impl DesktopStore {
             for spec in specs {
                 handle.upsert_room_member(spec);
             }
+            handle.set_room_default_target(default_target_member_id);
         }
+        self.refresh_room_aggregate_status(thread_id);
         Ok(cfg)
     }
 
@@ -482,7 +630,8 @@ impl DesktopStore {
         let Some(t_idx) = self.threads.iter().position(|t| t.id == thread_id) else {
             return Err(format!("Thread '{thread_id}' not found"));
         };
-        let fallback_model = self.threads[t_idx].model_id.clone();
+        let fallback_model = self.resolve_native_fallback_model(&self.threads[t_idx]);
+        let thread_model = self.threads[t_idx].model_id.clone();
         let fallback_effort = self.threads[t_idx].reasoning_effort;
 
         let already_room = self.threads[t_idx].is_multi_agent_room();
@@ -503,13 +652,14 @@ impl DesktopStore {
             let added = self.add_room_member(&thread_id, added)?;
             let _ = self.set_default_room_target(&thread_id, Some(&added.id));
         } else {
+            self.settle_non_room_inflight_turn(&thread_id);
             let from_handle = default_handle_for_backend(req.from_backend).to_owned();
             let first = RoomParticipant {
                 id: format!("member-{from_handle}"),
                 handle: from_handle,
                 display_name: req.from_backend.display_name().to_owned(),
                 backend: req.from_backend,
-                model_id: (!fallback_model.trim().is_empty()).then(|| fallback_model.clone()),
+                model_id: (!thread_model.trim().is_empty()).then(|| thread_model.clone()),
                 reasoning_effort: Some(fallback_effort),
                 role_prompt: None,
                 read_only: false,
@@ -534,11 +684,12 @@ impl DesktopStore {
             let default_id = second.id.clone();
             let cfg = RoomConfig {
                 participants: vec![first.clone(), second.clone()],
-                default_target_member_id: Some(default_id),
+                default_target_member_id: Some(default_id.clone()),
                 task_worktrees: Vec::new(),
             };
             self.threads[t_idx].room_config = Some(cfg);
             let _ = self.db.upsert_thread(&self.threads[t_idx]);
+            self.warn_bound_schedules_on_room_promotion(&thread_id);
             self.room_member_runtime
                 .entry((thread_id.clone(), first.id.clone()))
                 .or_default();
@@ -553,6 +704,7 @@ impl DesktopStore {
                 for spec in specs {
                     handle.upsert_room_member(spec);
                 }
+                handle.set_room_default_target(Some(default_id));
             }
         }
 

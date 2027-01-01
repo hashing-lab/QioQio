@@ -21,6 +21,8 @@ impl DesktopStore {
             branch: wt.branch.clone(),
             path: wt.path.clone(),
         };
+        self.selected_room_inspector = None;
+        self.child_review_expanded = false;
         self.right_dock_open = true;
         self.right_dock_tab = RightDockTab::Diff;
         Some(wt)

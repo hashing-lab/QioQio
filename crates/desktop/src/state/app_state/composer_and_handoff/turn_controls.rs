@@ -218,26 +218,38 @@ impl DesktopStore {
                 t.last_input_tokens = None;
                 t.last_turn_input_tokens = None;
             }
-            if !target_handles.is_empty()
-                && let Some(cfg) = t.room_config.as_mut()
-            {
-                let matched_ids: Vec<String> = cfg
-                    .participants
-                    .iter()
-                    .filter(|p| {
-                        target_handles.iter().any(|h| {
-                            p.handle
-                                .trim_start_matches('@')
-                                .eq_ignore_ascii_case(h.trim_start_matches('@'))
+            if let Some(cfg) = t.room_config.as_mut() {
+                if !target_handles.is_empty() {
+                    let matched_ids: Vec<String> = cfg
+                        .participants
+                        .iter()
+                        .filter(|p| {
+                            target_handles.iter().any(|h| {
+                                p.handle
+                                    .trim_start_matches('@')
+                                    .eq_ignore_ascii_case(h.trim_start_matches('@'))
+                            })
                         })
-                    })
-                    .map(|p| p.id.clone())
-                    .collect();
-                if matched_ids.len() > 1 && matched_ids.len() == cfg.participants.len() {
-                    cfg.default_target_member_id = Some(crate::domain::ROOM_TARGET_ALL.to_owned());
-                } else if let Some(first_id) = matched_ids.into_iter().next() {
-                    cfg.default_target_member_id = Some(first_id);
+                        .map(|p| p.id.clone())
+                        .collect();
+                    if matched_ids.len() > 1 && matched_ids.len() == cfg.participants.len() {
+                        cfg.default_target_member_id = Some(crate::domain::ROOM_TARGET_ALL.to_owned());
+                    } else if let Some(first_id) = matched_ids.into_iter().next() {
+                        cfg.default_target_member_id = Some(first_id);
+                    }
                 }
+                let remaining_wt_ids: std::collections::HashSet<&str> = truncated_timeline
+                    .iter()
+                    .filter_map(|item| match item {
+                        TimelineItem::AssistantTurn {
+                            task_worktree_id: Some(wt_id),
+                            ..
+                        } => Some(wt_id.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                cfg.task_worktrees
+                    .retain(|wt| remaining_wt_ids.contains(wt.task_id.as_str()));
             }
             if let Err(err) = self.db.commit_thread_and_timeline(t, &truncated_timeline) {
                 *t = prev_thread;
@@ -252,6 +264,18 @@ impl DesktopStore {
                 );
                 return None;
             }
+        }
+
+        if let DiffScope::TaskWorktree { ref task_id, .. } = self.diff_scope
+            && self.active_thread_id.as_deref() == Some(tid)
+            && !self
+                .threads
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.room_config.as_ref())
+                .is_some_and(|cfg| cfg.task_worktrees.iter().any(|w| w.task_id == *task_id))
+        {
+            self.diff_scope = DiffScope::Uncommitted;
         }
 
         self.timelines.insert(tid.to_owned(), truncated_timeline);
@@ -304,17 +328,56 @@ impl DesktopStore {
     }
 
     pub fn dismiss_error_banner(&mut self, banner_id: &str) {
+        let mut dismissed_handle: Option<String> = None;
+        let mut active_tid: Option<String> = None;
         if let Some(tid) = self.active_thread_id.clone()
             && let Some(items) = self.timelines.get_mut(&tid)
         {
             for item in items.iter_mut() {
-                if let TimelineItem::ErrorBanner { id, dismissed, .. } = item
+                if let TimelineItem::ErrorBanner {
+                    id,
+                    title,
+                    dismissed,
+                    ..
+                } = item
                     && id == banner_id
                 {
                     *dismissed = true;
+                    if let Some(rest) = title.strip_prefix('@') {
+                        let handle: String = rest
+                            .chars()
+                            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                            .collect();
+                        if !handle.is_empty() {
+                            dismissed_handle = Some(handle);
+                        }
+                    }
                 }
             }
             let _ = self.db.replace_thread_timeline(&tid, items);
+            active_tid = Some(tid);
+        }
+        if let Some(tid) = active_tid
+            && self.is_room_thread(&tid)
+        {
+            let target_mid = dismissed_handle.as_deref().and_then(|h| {
+                self.threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .and_then(|t| t.room_config.as_ref())
+                    .and_then(|cfg| cfg.participant_by_handle(h))
+                    .map(|p| p.id.clone())
+            });
+            for ((rt_tid, mid), view) in &mut self.room_member_runtime {
+                if rt_tid == &tid
+                    && view.state == RoomMemberState::Error
+                    && target_mid.as_deref().is_none_or(|target| target == mid)
+                {
+                    view.state = RoomMemberState::Idle;
+                }
+            }
+            self.refresh_room_aggregate_status(&tid);
+            return;
         }
         self.set_active_status(SessionStatus::Idle);
     }
@@ -363,32 +426,44 @@ impl DesktopStore {
 
     fn stop_thread_inner(&mut self, thread_id: &str, notify_toast: bool) {
         self.sim_generation += 1;
-        if let Some(handle) = self.local_sessions.get(thread_id) {
-            if handle.is_room {
-                let active_members: Vec<String> = self
-                    .room_member_runtime
-                    .iter()
-                    .filter(|((tid, _), view)| {
-                        tid == thread_id && (view.is_active_work() || view.needs_attention())
-                    })
-                    .map(|((_, mid), _)| mid.clone())
-                    .collect();
-                for mid in &active_members {
+        let is_room = self.is_room_thread(thread_id)
+            || self
+                .local_sessions
+                .get(thread_id)
+                .is_some_and(|h| h.is_room);
+        if is_room {
+            let member_ids: Vec<String> = self
+                .room_member_runtime
+                .iter()
+                .filter(|((tid, _), view)| {
+                    tid == thread_id
+                        && (view.is_active_work()
+                            || view.needs_attention()
+                            || view.private_turns.iter().any(|t| t.is_streaming))
+                })
+                .map(|((_, mid), _)| mid.clone())
+                .collect();
+            if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room) {
+                for mid in &member_ids {
                     handle.cancel_room_member(mid);
-                    if let Some(view) = self
-                        .room_member_runtime
-                        .get_mut(&(thread_id.to_owned(), mid.clone()))
-                    {
-                        view.state = RoomMemberState::Idle;
-                        view.active_tool = None;
-                        view.active_turn_id = None;
-                    }
                 }
-            } else {
-                let turn_id = handle.turn_id.clone();
-                handle.cancel();
-                self.disconnect_children(thread_id, &turn_id);
             }
+            self.resolve_and_close_room_approvals(thread_id, None);
+            for mid in &member_ids {
+                self.finalize_member_active_turns(thread_id, mid, ToolStatus::Cancelled);
+                if let Some(view) = self
+                    .room_member_runtime
+                    .get_mut(&(thread_id.to_owned(), mid.clone()))
+                {
+                    view.state = RoomMemberState::Idle;
+                    view.active_tool = None;
+                    view.active_turn_id = None;
+                }
+            }
+        } else if let Some(handle) = self.local_sessions.get(thread_id) {
+            let turn_id = handle.turn_id.clone();
+            handle.cancel();
+            self.disconnect_children(thread_id, &turn_id);
         }
         if self.active_thread_id.as_deref() == Some(thread_id)
             && let Some(bridge) = &self.active_harness_bridge

@@ -99,9 +99,16 @@ impl AppState {
                 thread_id,
                 prompt,
                 chips,
+                target_member_ids,
                 reply,
             } => {
-                let res = self.execute_remote_send_prompt(&thread_id, &prompt, chips, cx);
+                let res = self.execute_remote_send_prompt(
+                    &thread_id,
+                    &prompt,
+                    chips,
+                    target_member_ids,
+                    cx,
+                );
                 let _ = reply.send(res);
             }
             DesktopRemoteCommand::ResolveApproval {
@@ -143,13 +150,13 @@ impl AppState {
                 revert_files,
                 reply,
             } => {
-                let res = self.execute_remote_rewind_thread(
+                self.execute_remote_rewind_thread(
                     &thread_id,
                     &target_message_id,
                     revert_files,
+                    reply,
                     cx,
                 );
-                let _ = reply.send(res);
             }
             DesktopRemoteCommand::CancelTurn { thread_id, reply } => {
                 if !self.store.threads.iter().any(|t| t.id == thread_id) {
@@ -166,6 +173,12 @@ impl AppState {
                     let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
                         "thread '{thread_id}' not found"
                     ))));
+                    return;
+                }
+                if self.store.is_room_thread(&thread_id) {
+                    let _ = reply.send(Err(DaemonError::InvalidTarget(
+                        "multi-agent rooms manage memory per member and do not support single-session compaction".to_owned(),
+                    )));
                     return;
                 }
                 self.request_context_compaction_for_thread(thread_id, None, cx);
@@ -244,6 +257,7 @@ impl AppState {
         thread_id: &str,
         raw_prompt: &str,
         remote_chips: Vec<RemoteContextChip>,
+        target_member_ids: Vec<String>,
         cx: &mut Context<Self>,
     ) -> DaemonResult<()> {
         if !self.store.threads.iter().any(|t| t.id == thread_id) {
@@ -271,6 +285,28 @@ impl AppState {
             && let Some(handled) = self.try_handle_remote_slash(thread_id, cmd, &clean, cx)
         {
             return handled;
+        }
+
+        if self.store.is_room_thread(thread_id) {
+            if self.store.rewind_in_flight.contains(thread_id) {
+                return Err(DaemonError::InvalidTarget(
+                    "rewind in progress for this room".to_owned(),
+                ));
+            }
+            let target_override =
+                (!target_member_ids.is_empty()).then_some(target_member_ids.as_slice());
+            let Some(plan) = self.store.prepare_room_message_with_options(
+                thread_id,
+                &clean,
+                Some(chips),
+                target_override,
+            ) else {
+                return Err(DaemonError::InvalidTarget(
+                    "no matching room recipient available for prompt".to_owned(),
+                ));
+            };
+            self.execute_room_dispatch_plan(plan, cx);
+            return Ok(());
         }
 
         let thread_backend = self.store.thread_agent_backend(thread_id);
@@ -726,7 +762,7 @@ impl AppState {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
         {
-            self.execute_remote_send_prompt(&tid, &prompt, Vec::new(), cx)?;
+            self.execute_remote_send_prompt(&tid, &prompt, Vec::new(), Vec::new(), cx)?;
         }
 
         self.project_remote_thread_summary(&tid)
@@ -866,10 +902,10 @@ impl AppState {
             .as_deref()
             .map(|m| self.store.known_model_context_limit(m));
 
+        if let Some(mode) = parsed_mode {
+            self.store.set_thread_work_mode_only(thread_id, mode);
+        }
         if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
-            if let Some(mode) = parsed_mode {
-                t.work_mode = mode;
-            }
             if let Some(effort) = parsed_effort {
                 t.reasoning_effort = effort;
             }

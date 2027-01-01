@@ -5,7 +5,7 @@ use rusqlite::params;
 
 use super::DesktopDb;
 
-const SCHEMA_VERSION: i32 = 23;
+const SCHEMA_VERSION: i32 = 24;
 pub(super) const MIGRATION_0001: &str = include_str!("../../../migrations/0001_init.sql");
 
 impl DesktopDb {
@@ -371,9 +371,20 @@ impl DesktopDb {
                 );
                 CREATE INDEX IF NOT EXISTS idx_live_views_thread_pos
                     ON live_views(thread_id, position);
+
+                CREATE TABLE IF NOT EXISTS room_private_turns (
+                    thread_id TEXT NOT NULL,
+                    member_id TEXT NOT NULL,
+                    position INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (thread_id, member_id, position),
+                    FOREIGN KEY (thread_id) REFERENCES threads(id) ON DELETE CASCADE
+                );
+                CREATE INDEX IF NOT EXISTS idx_room_private_turns_thread_member
+                    ON room_private_turns(thread_id, member_id, position);
                 "#,
             )
-            .context("failed applying v11..v22 tables migration")?;
+            .context("failed applying v11..v24 tables migration")?;
             if version < 22 {
                 conn.execute_batch(
                     r#"

@@ -243,6 +243,11 @@ impl AppState {
                 "thread '{thread_id}' not found"
             )));
         }
+        if self.store.is_room_thread(thread_id) {
+            return Err(DaemonError::InvalidTarget(
+                "event-level rewind is not supported for multi-agent rooms".to_owned(),
+            ));
+        }
         let dir = self.store.thread_session_dir(thread_id);
         rollback_thread_session_to(&self.store.runtime, &dir, event_id)
             .map_err(DaemonError::Backend)?;

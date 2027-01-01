@@ -172,11 +172,21 @@ impl DesktopStore {
         let _ = self.config.save(&self.config_path);
     }
 
-    /// Returns `true` once the active conversation has started (has at least one timeline item),
-    /// locking its environment, project, branch, and worktree binding against mid-session switches.
+    /// Returns `true` once the active conversation has started (has at least one timeline item,
+    /// an active local session/Room Host, or private Room turns), locking its environment,
+    /// project, branch, and worktree binding against mid-session switches.
     #[must_use]
     pub fn is_active_thread_workspace_locked(&self) -> bool {
-        !self.active_timeline().is_empty()
+        if !self.active_timeline().is_empty() {
+            return true;
+        }
+        self.active_thread_id.as_deref().is_some_and(|tid| {
+            self.local_sessions.contains_key(tid)
+                || self
+                    .room_member_runtime
+                    .iter()
+                    .any(|((rt_tid, _), view)| rt_tid == tid && !view.private_turns.is_empty())
+        })
     }
 
     /// Closes all transient Top Context Shelf popovers (`env`, `project`, `branch` / `worktree`).

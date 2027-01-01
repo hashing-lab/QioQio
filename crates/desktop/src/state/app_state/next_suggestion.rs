@@ -615,7 +615,18 @@ pub(super) fn resolve_aux_llm_endpoint(
     thread: &Thread,
 ) -> Option<AuxLlmEndpoint> {
     // 1. Prefer existing Gateway/Harness route (reuses OS Keychain / OAuth inside `qioqiod`).
-    let candidate_model = if !thread.model_id.trim().is_empty() {
+    let candidate_model = if thread.is_multi_agent_room()
+        && thread.agent_backend != AgentBackend::Native
+    {
+        thread
+            .room_participants()
+            .iter()
+            .find(|p| p.backend == AgentBackend::Native)
+            .and_then(|p| p.model_id.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(store.config.default_model_id.as_str())
+    } else if !thread.model_id.trim().is_empty() {
         thread.model_id.as_str()
     } else {
         store.config.default_model_id.as_str()

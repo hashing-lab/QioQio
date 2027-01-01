@@ -359,6 +359,14 @@ impl LiveTurnHandle {
                 .is_ok()
     }
 
+    pub fn set_room_default_target(&self, member_id: Option<String>) -> bool {
+        self.is_room
+            && self
+                .input
+                .send(LocalSessionInput::RoomSetDefaultTarget { member_id })
+                .is_ok()
+    }
+
     pub fn close_room(&self) -> bool {
         self.is_room && self.input.send(LocalSessionInput::RoomClose).is_ok()
     }

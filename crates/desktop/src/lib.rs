@@ -409,6 +409,7 @@ pub fn run_desktop_app() {
                 .map(|g| g.0.clone())
             {
                 state.update(cx, |s, _| {
+                    s.store.close_all_live_room_sessions();
                     s.store.flush_all_active_timelines_to_db();
                 });
             }
@@ -488,6 +489,7 @@ pub fn run_desktop_app() {
                     );
                     cx.update(|cx| {
                         sig_state.update(cx, |s, _| {
+                            s.store.close_all_live_room_sessions();
                             s.store.flush_all_active_timelines_to_db();
                         });
                         cx.quit();

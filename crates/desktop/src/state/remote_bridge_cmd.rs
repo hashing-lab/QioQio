@@ -48,6 +48,7 @@ pub enum DesktopRemoteCommand {
         thread_id: String,
         prompt: String,
         chips: Vec<RemoteContextChip>,
+        target_member_ids: Vec<String>,
         reply: oneshot::Sender<DaemonResult<()>>,
     },
     ResolveApproval {

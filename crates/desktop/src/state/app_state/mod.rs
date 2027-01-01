@@ -23,7 +23,7 @@ use crate::infra::env_check::{
 use crate::infra::git::{
     GitWorktreeInfo, WorkspaceGitSnapshot, compute_canonical_worktree_path, detect_git_branch,
     git_changed_files_since_ref, git_checkout_branch, git_clone_repo, git_commit_staged,
-    git_create_and_checkout_branch, git_create_checkpoint, git_init_new_project,
+    git_create_and_checkout_branch, git_create_checkpoint, git_delete_branch, git_init_new_project,
     git_list_branches, git_list_worktrees, git_main_worktree_root, git_push_and_smart_pr,
     git_recent_commits, git_restore_checkpoint, git_stage_file, git_stage_hunk, git_worktree_add,
     git_worktree_merge_into_base, git_worktree_remove, inspect_workspace_git, list_workspace_files,
@@ -833,10 +833,15 @@ pub struct DesktopStore {
     pub pending_restored_composer_prompt: Option<String>,
     /// Live `(thread_id, user_msg_id) -> room_feed.jsonl seq` anchor cache populated via `RoomFeedAppended`.
     pub(crate) room_msg_feed_seqs: HashMap<(ThreadId, String), u64>,
-    /// In-flight `RoomRewind` receipt waiters keyed by `request_id`.
+    /// In-flight `RoomRewind` receipt waiters keyed by `request_id`, tagged with owning `ThreadId`.
     #[allow(clippy::type_complexity)]
-    pub(crate) pending_room_rewinds:
-        HashMap<String, tokio::sync::oneshot::Sender<Result<(u64, Vec<String>), String>>>,
+    pub(crate) pending_room_rewinds: HashMap<
+        String,
+        (
+            ThreadId,
+            tokio::sync::oneshot::Sender<Result<(u64, Vec<String>), String>>,
+        ),
+    >,
     pub local_acp_backends: Vec<AcpBackendStatus>,
     /// Dynamically discovered ACP `session/new` `configOptions` keyed by backend.
     pub acp_config_options: HashMap<AgentBackend, Vec<AcpDynamicConfigOption>>,
@@ -905,6 +910,10 @@ pub struct DesktopStore {
     /// Maps active private DM `turn_id` -> `(thread_id, member_id)` so streaming deltas route into
     /// `MemberRuntimeView.private_turns` without leaking into the main public room timeline.
     pub(crate) private_room_turns: HashMap<String, (ThreadId, String)>,
+    /// Maps active Room `turn_id` -> `member_id` for O(1) attribution without timeline fallback.
+    pub(crate) room_turn_members: HashMap<String, String>,
+    /// Cancelled Room `turn_id`s whose late trailing deltas must be dropped.
+    pub(crate) cancelled_room_turns: HashSet<String>,
     /// Selected Room participant shown inside `RightDockTab::ChildConversation`.
     pub selected_room_inspector: Option<(ThreadId, String)>,
     /// User toggle requesting a task-scoped isolated worktree on the next Room message send.

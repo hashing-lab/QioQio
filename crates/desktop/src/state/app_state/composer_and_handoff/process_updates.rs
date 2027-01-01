@@ -38,6 +38,21 @@ impl DesktopStore {
             .insert(thread_id.to_owned(), now);
     }
 
+    /// Sends graceful `RoomClose` to every live Room Host subprocess on app shutdown.
+    pub fn close_all_live_room_sessions(&mut self) {
+        let room_tids: Vec<ThreadId> = self
+            .local_sessions
+            .iter()
+            .filter(|(_, h)| h.is_room)
+            .map(|(tid, _)| tid.clone())
+            .collect();
+        for tid in room_tids {
+            if let Some(handle) = self.local_sessions.remove(&tid) {
+                handle.close_room();
+            }
+        }
+    }
+
     /// Flushes every currently active/streaming thread's timeline and status to SQLite before
     /// Desktop exits (GUI quit, window close, or `SIGTERM`/`SIGINT`) so restarts lose zero
     /// in-flight progress.
@@ -99,7 +114,7 @@ impl DesktopStore {
                 turn_id,
                 delta,
             } => {
-                if delta.is_empty() {
+                if delta.is_empty() || self.cancelled_room_turns.contains(&turn_id) {
                     return;
                 }
                 let timing = self
@@ -199,6 +214,9 @@ impl DesktopStore {
                 turn_id,
                 chunk,
             } => {
+                if self.cancelled_room_turns.contains(&turn_id) {
+                    return;
+                }
                 if self.is_room_thread(&thread_id) {
                     self.record_room_member_stream_activity(
                         &thread_id,
@@ -282,6 +300,9 @@ impl DesktopStore {
                 turn_id,
                 entry,
             } => {
+                if self.cancelled_room_turns.contains(&turn_id) {
+                    return;
+                }
                 if entry.kind == ToolKind::SubAgent && entry.status != ToolStatus::Running {
                     self.settle_child(&thread_id, &turn_id, &entry.id, entry.status != ToolStatus::Success);
                 }

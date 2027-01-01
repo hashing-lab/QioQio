@@ -12,6 +12,7 @@ use rusqlite::{Connection, params};
 mod child_conversations;
 mod live_views;
 mod planning_records;
+mod room_private_turns;
 mod schema;
 mod web_tabs;
 mod workspace;
@@ -92,7 +93,7 @@ impl DesktopDb {
     pub fn reset_all(&self) -> Result<()> {
         let conn = self.lock_conn()?;
         conn.execute_batch(
-            "DELETE FROM live_views; DELETE FROM web_tabs; DELETE FROM child_conversation_views; DELETE FROM diff_files; DELETE FROM timeline_items; DELETE FROM threads; DELETE FROM projects;",
+            "DELETE FROM room_private_turns; DELETE FROM live_views; DELETE FROM web_tabs; DELETE FROM child_conversation_views; DELETE FROM diff_files; DELETE FROM timeline_items; DELETE FROM threads; DELETE FROM projects;",
         )?;
         Self::record_audit(&conn, "RESET", "Cleared all workspace tables");
         Ok(())

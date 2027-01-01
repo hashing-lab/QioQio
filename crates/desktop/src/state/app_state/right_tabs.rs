@@ -290,6 +290,7 @@ impl DesktopStore {
             }
         }
         self.remember_dock_item(item);
+        self.selected_room_inspector = None;
         self.child_review_expanded = false;
         self.right_dock_open = true;
         self.diff_review_expanded = false;

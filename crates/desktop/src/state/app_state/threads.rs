@@ -7,6 +7,13 @@ impl DesktopStore {
             return;
         }
         self.children.selected = None;
+        self.selected_room_inspector = None;
+        self.child_review_expanded = false;
+        self.room_member_modal = None;
+        self.room_next_isolation = RoomTaskIsolation::Shared;
+        if matches!(self.diff_scope, DiffScope::TaskWorktree { .. }) {
+            self.diff_scope = DiffScope::Uncommitted;
+        }
         self.diff_review_expanded = false;
         self.blackboard_expanded = false;
         self.fact_cloud_expanded = false;
@@ -121,6 +128,7 @@ impl DesktopStore {
         self.project_switcher_open = false;
         self.env_switcher_open = false;
         self.env_ssh_submenu_open = false;
+        self.room_member_modal = None;
         self.dismiss_composer_popup();
         self.primary_mode = mode;
     }
@@ -161,6 +169,7 @@ impl DesktopStore {
         self.project_switcher_open = false;
         self.env_switcher_open = false;
         self.env_ssh_submenu_open = false;
+        self.room_member_modal = None;
         self.dismiss_composer_popup();
         self.primary_mode = PrimaryMode::Settings;
         self.settings_tab = tab;
@@ -294,26 +303,37 @@ impl DesktopStore {
     }
 
     pub fn apply_git_snapshot(&mut self, thread_id: &str, snap: WorkspaceGitSnapshot) {
+        self.apply_git_snapshot_with_scope(thread_id, snap, false);
+    }
+
+    pub fn apply_git_snapshot_with_scope(
+        &mut self,
+        thread_id: &str,
+        snap: WorkspaceGitSnapshot,
+        is_task_worktree: bool,
+    ) {
         if !snap.is_git_repo {
             return;
         }
-        let thread_info = self
-            .threads
-            .iter()
-            .find(|t| t.id == thread_id)
-            .map(|t| (t.project_id.clone(), t.workspace_strategy.is_worktree()));
-        if let Some((pid, false)) = thread_info
-            && let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
-        {
-            p.default_branch = snap.branch.clone();
-        }
-        if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
-            if let WorkspaceStrategy::Worktree { ref mut branch, .. } = t.workspace_strategy {
-                *branch = snap.branch.clone();
+        if !is_task_worktree {
+            let thread_info = self
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id)
+                .map(|t| (t.project_id.clone(), t.workspace_strategy.is_worktree()));
+            if let Some((pid, false)) = thread_info
+                && let Some(p) = self.projects.iter_mut().find(|p| p.id == pid)
+            {
+                p.default_branch = snap.branch.clone();
             }
-            t.diff_added = snap.total_added;
-            t.diff_removed = snap.total_removed;
-            let _ = self.db.upsert_thread(t);
+            if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                if let WorkspaceStrategy::Worktree { ref mut branch, .. } = t.workspace_strategy {
+                    *branch = snap.branch.clone();
+                }
+                t.diff_added = snap.total_added;
+                t.diff_removed = snap.total_removed;
+                let _ = self.db.upsert_thread(t);
+            }
         }
         let keep_sel = self.selected_diff_file_id.as_deref().and_then(|sel| {
             snap.files
@@ -711,6 +731,9 @@ impl DesktopStore {
         if was_working {
             self.stop_thread_quietly(thread_id);
         }
+        if self.has_live_room_session(thread_id) {
+            self.teardown_room_thread_runtime(thread_id);
+        }
         let now_ms = Utc::now().timestamp_millis();
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             t.archived = true;
@@ -819,7 +842,7 @@ impl DesktopStore {
         self.forget_thread_dock(thread_id);
         self.close_web_tabs_for_thread(thread_id);
         self.delete_live_views_for_thread(thread_id);
-        self.local_sessions.remove(thread_id);
+        self.teardown_room_thread_runtime(thread_id);
         self.local_session_status.remove(thread_id);
         self.thread_context_breakdown.remove(thread_id);
         self.thread_acp_context_window.remove(thread_id);

@@ -7,7 +7,13 @@ use crate::state::live_turn::spawn_local_harness_action;
 
 impl DesktopStore {
     pub fn is_local_session_busy(&self, thread_id: &str) -> bool {
-        self.local_sessions.contains_key(thread_id)
+        match self.local_sessions.get(thread_id) {
+            None => false,
+            Some(handle) if handle.is_room => self.room_member_runtime.iter().any(|((tid, _), view)| {
+                tid == thread_id && (view.is_active_work() || view.needs_attention())
+            }),
+            Some(_) => true,
+        }
     }
 
     pub fn active_local_session_status(&self) -> Option<&LocalSessionStatus> {
@@ -252,6 +258,7 @@ impl DesktopStore {
                 final_text,
                 tokens_in,
                 tokens_out,
+                cached_tokens,
                 error,
                 task_worktree,
                 private,
@@ -264,6 +271,7 @@ impl DesktopStore {
                     final_text,
                     tokens_in,
                     tokens_out,
+                    cached_tokens,
                     error,
                     task_worktree,
                     private,
@@ -279,7 +287,7 @@ impl DesktopStore {
                 rewound_members,
                 error,
             } => {
-                if let Some(reply) = self.pending_room_rewinds.remove(&request_id) {
+                if let Some((_, reply)) = self.pending_room_rewinds.remove(&request_id) {
                     let res = match error {
                         Some(err) => Err(err),
                         None => Ok((latest_seq, rewound_members)),
@@ -574,7 +582,29 @@ impl DesktopStore {
         }
     }
 
-    fn close_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
+    pub(super) fn resolve_and_close_room_approvals(
+        &mut self,
+        thread_id: &str,
+        member_id: Option<&str>,
+    ) {
+        let card_ids: Vec<String> = self
+            .local_approvals
+            .iter()
+            .filter(|(_, (owner, appr))| {
+                owner == thread_id
+                    && member_id.is_none_or(|mid| appr.member_id.as_deref() == Some(mid))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for card_id in card_ids {
+            if let Some(handle) = self.local_sessions.get(thread_id) {
+                let _ = handle.resolve_with_answer(&card_id, None, None);
+            }
+            self.close_local_approval(&card_id, ApprovalDecision::Deny);
+        }
+    }
+
+    pub(super) fn close_local_approval(&mut self, card_id: &str, decision: ApprovalDecision) {
         let Some((thread_id, approval)) = self.local_approvals.remove(card_id) else {
             return;
         };
@@ -735,6 +765,16 @@ impl AppState {
             self.sync_remote_thread_artifacts(tid, cx);
             return;
         }
+        if self
+            .store
+            .active_thread_id
+            .as_deref()
+            .is_some_and(|id| self.store.is_room_thread(id))
+        {
+            self.store.refresh_blackboard_snapshot();
+            cx.notify();
+            return;
+        }
         if self.store.active_harness_bridge.is_none()
             && self.store.active_thread_id.as_ref().is_some_and(|id| {
                 !self.store.is_local_session_busy(id)
@@ -771,6 +811,23 @@ impl AppState {
             );
             cx.notify();
             return false;
+        }
+        if self
+            .store
+            .active_thread_id
+            .as_deref()
+            .is_some_and(|id| {
+                self.store.is_room_thread(id) && self.store.remote_ssh_target_for_thread(id).is_none()
+            })
+        {
+            let ok = self.store.save_blackboard_entry(
+                &key,
+                &value,
+                qioqio_core::BlackboardLayer::Working,
+                qioqio_core::BlackboardEntryKind::Fact,
+            );
+            cx.notify();
+            return ok;
         }
         self.start_local_action(LocalSessionAction::WriteBlackboard { key, value }, cx)
     }

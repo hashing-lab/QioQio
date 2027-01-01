@@ -4,6 +4,227 @@ use super::super::composer_and_handoff::classify_live_turn_error;
 use super::super::*;
 
 impl DesktopStore {
+    fn is_active_room_participant(&self, thread_id: &str, member_id: &str) -> bool {
+        self.threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.room_config.as_ref())
+            .is_some_and(|cfg| cfg.participant(member_id).is_some())
+    }
+
+    pub(in super::super) fn restore_room_private_turns_from_db(&mut self, settle_streaming: bool) {
+        let Ok(loaded) = self.db.load_all_room_private_turns() else {
+            return;
+        };
+        for ((tid, mid), mut turns) in loaded {
+            if !self.is_active_room_participant(&tid, &mid) {
+                continue;
+            }
+            let mut changed = false;
+            if settle_streaming {
+                for turn in &mut turns {
+                    if turn.is_streaming {
+                        turn.is_streaming = false;
+                        turn.thinking_active = false;
+                        for seg in &mut turn.segments {
+                            if let TurnSegment::Thinking(tb) = seg {
+                                tb.is_active = false;
+                            }
+                        }
+                        for entry in &mut turn.tools {
+                            if entry.status == ToolStatus::Running {
+                                entry.status = ToolStatus::Failed;
+                                if entry.summary.trim().is_empty() {
+                                    entry.summary = "Interrupted by restart".to_owned();
+                                }
+                            }
+                        }
+                        collapse_finished_tool_groups(
+                            &turn.tools,
+                            &mut turn.work_log_collapsed,
+                            &mut turn.segments,
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            if changed {
+                let _ = self.db.replace_room_private_turns(&tid, &mid, &turns);
+            }
+            self.room_member_runtime
+                .entry((tid, mid))
+                .or_default()
+                .private_turns = turns;
+        }
+    }
+
+    pub(super) fn persist_room_member_private_turns(&self, thread_id: &str, member_id: &str) {
+        let Some(view) = self
+            .room_member_runtime
+            .get(&(thread_id.to_owned(), member_id.to_owned()))
+        else {
+            return;
+        };
+        if let Err(err) = self
+            .db
+            .replace_room_private_turns(thread_id, member_id, &view.private_turns)
+        {
+            tracing::warn!(%err, thread_id, member_id, "failed persisting room private turns");
+        }
+    }
+
+    pub(in super::super) fn finalize_member_active_turns(
+        &mut self,
+        thread_id: &str,
+        member_id: &str,
+        tool_status: ToolStatus,
+    ) {
+        let mut cancelled_ids: Vec<String> = Vec::new();
+        if let Some(view) = self
+            .room_member_runtime
+            .get_mut(&(thread_id.to_owned(), member_id.to_owned()))
+        {
+            if let Some(active_tid) = view.active_turn_id.take() {
+                cancelled_ids.push(active_tid);
+            }
+            let mut private_changed = false;
+            for turn in &mut view.private_turns {
+                if turn.is_streaming {
+                    turn.is_streaming = false;
+                    turn.thinking_active = false;
+                    cancelled_ids.push(turn.id.clone());
+                    let mut top_thinking = (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
+                        text: turn.thinking.clone(),
+                        duration_ms: turn.thinking_duration_ms,
+                        expanded: turn.thinking_expanded,
+                        is_active: false,
+                    });
+                    finalize_turn_segments(
+                        &mut top_thinking,
+                        &mut turn.tools,
+                        &mut turn.work_log_collapsed,
+                        &mut turn.segments,
+                        tool_status,
+                    );
+                    private_changed = true;
+                }
+            }
+            if private_changed {
+                let turns_snapshot = view.private_turns.clone();
+                let _ = self
+                    .db
+                    .replace_room_private_turns(thread_id, member_id, &turns_snapshot);
+            }
+        }
+        let mut timeline_changed = false;
+        if let Some(items) = self.timelines.get_mut(thread_id) {
+            for item in items.iter_mut() {
+                if let TimelineItem::AssistantTurn {
+                    id,
+                    participant: Some(tag),
+                    is_streaming,
+                    thinking,
+                    work_log,
+                    work_log_collapsed,
+                    segments,
+                    duration_ms,
+                    ..
+                } = item
+                    && tag.member_id == member_id
+                    && *is_streaming
+                {
+                    *is_streaming = false;
+                    cancelled_ids.push(id.clone());
+                    if let Some(mut timing) = self.active_turn_timings.remove(id) {
+                        if *duration_ms == 0 {
+                            *duration_ms = timing.elapsed_ms();
+                        }
+                        let think_ms = timing.finish_thinking_ms();
+                        collapse_active_thinking(thinking, segments, Some(think_ms));
+                    }
+                    finalize_turn_segments(
+                        thinking,
+                        work_log,
+                        work_log_collapsed,
+                        segments,
+                        tool_status,
+                    );
+                    timeline_changed = true;
+                }
+            }
+            if timeline_changed {
+                let _ = self.db.replace_thread_timeline(thread_id, items);
+            }
+        }
+        for cid in cancelled_ids {
+            self.private_room_turns.remove(&cid);
+            self.room_turn_members.remove(&cid);
+            self.active_turn_timings.remove(&cid);
+            if tool_status == ToolStatus::Cancelled {
+                self.cancelled_room_turns.insert(cid);
+            }
+        }
+    }
+
+    pub(in super::super) fn teardown_room_thread_runtime(&mut self, thread_id: &str) {
+        if let Some(handle) = self.local_sessions.remove(thread_id) {
+            if handle.is_room {
+                handle.close_room();
+            } else {
+                handle.cancel();
+            }
+        }
+        self.resolve_and_close_room_approvals(thread_id, None);
+        self.rewind_in_flight.remove(thread_id);
+        let stale_rewind_keys: Vec<String> = self
+            .pending_room_rewinds
+            .iter()
+            .filter(|(_, (owner, _))| owner == thread_id)
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        for req_id in stale_rewind_keys {
+            if let Some((_, reply)) = self.pending_room_rewinds.remove(&req_id) {
+                let _ = reply.send(Err("Room session closed".to_owned()));
+            }
+        }
+        self.room_msg_feed_seqs
+            .retain(|(tid, _), _| tid != thread_id);
+        let private_turn_ids: Vec<String> = self
+            .private_room_turns
+            .iter()
+            .filter(|(_, (tid, _))| tid == thread_id)
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
+        for turn_id in private_turn_ids {
+            self.private_room_turns.remove(&turn_id);
+            self.room_turn_members.remove(&turn_id);
+            self.active_turn_timings.remove(&turn_id);
+            self.cancelled_room_turns.remove(&turn_id);
+        }
+        self.room_member_runtime
+            .retain(|(tid, _), _| tid != thread_id);
+        if self
+            .selected_room_inspector
+            .as_ref()
+            .is_some_and(|(tid, _)| tid == thread_id)
+        {
+            self.selected_room_inspector = None;
+            self.child_review_expanded = false;
+        }
+        if self
+            .room_member_modal
+            .as_ref()
+            .is_some_and(|m| m.thread_id == thread_id)
+        {
+            self.room_member_modal = None;
+        }
+        if self.active_thread_id.as_deref() == Some(thread_id)
+            && matches!(self.diff_scope, DiffScope::TaskWorktree { .. })
+        {
+            self.diff_scope = DiffScope::Uncommitted;
+        }
+    }
+
     pub(in super::super) fn apply_room_ready(
         &mut self,
         thread_id: &str,
@@ -11,9 +232,11 @@ impl DesktopStore {
         latest_seq: u64,
     ) {
         for member in members {
-            self.room_member_runtime
-                .entry((thread_id.to_owned(), member.id))
-                .or_default();
+            if self.is_active_room_participant(thread_id, &member.id) {
+                self.room_member_runtime
+                    .entry((thread_id.to_owned(), member.id))
+                    .or_default();
+            }
         }
         tracing::debug!(thread_id, latest_seq, "room session ready");
     }
@@ -27,14 +250,23 @@ impl DesktopStore {
         active_tool: Option<String>,
         turn_id: Option<String>,
     ) {
+        if !self.is_active_room_participant(thread_id, &member_id) {
+            return;
+        }
+        if let Some(ref tid) = turn_id
+            && self.cancelled_room_turns.contains(tid)
+        {
+            return;
+        }
         let view = self
             .room_member_runtime
-            .entry((thread_id.to_owned(), member_id))
+            .entry((thread_id.to_owned(), member_id.clone()))
             .or_default();
         view.state = state;
         view.active_tool = active_tool;
         if let Some(tid) = turn_id {
-            view.active_turn_id = Some(tid);
+            view.active_turn_id = Some(tid.clone());
+            self.room_turn_members.insert(tid, member_id);
         } else if state == RoomMemberState::Idle {
             view.active_turn_id = None;
         }
@@ -52,6 +284,12 @@ impl DesktopStore {
         task_worktree: Option<RoomTaskWorktree>,
         private: bool,
     ) {
+        if !self.is_active_room_participant(thread_id, &member_id) {
+            return;
+        }
+        self.cancelled_room_turns.remove(&turn_id);
+        self.room_turn_members
+            .insert(turn_id.clone(), member_id.clone());
         if let Some(wt) = task_worktree.clone() {
             self.record_task_worktree(thread_id, wt);
         }
@@ -89,9 +327,10 @@ impl DesktopStore {
                 .private_turns
                 .iter_mut()
                 .rev()
-                .find(|t| !t.is_steer_note && t.request_id == request_id)
+                .find(|t| t.request_id == request_id)
             {
                 existing.id = turn_id.clone();
+                existing.is_steer_note = false;
                 if existing.model_id.trim().is_empty() {
                     existing.model_id = member_model_id;
                 }
@@ -106,6 +345,7 @@ impl DesktopStore {
                     ..Default::default()
                 });
             }
+            self.persist_room_member_private_turns(thread_id, &member_id);
             self.private_room_turns
                 .insert(turn_id.clone(), (thread_id.to_owned(), member_id));
             self.active_turn_timings
@@ -221,15 +461,25 @@ impl DesktopStore {
         final_text: String,
         tokens_in: u64,
         tokens_out: u64,
+        cached_tokens: u64,
         error: Option<String>,
         task_worktree: Option<RoomTaskWorktree>,
         private: bool,
     ) {
+        self.room_turn_members.remove(&turn_id);
+        let was_cancelled = self.cancelled_room_turns.remove(&turn_id);
+        let was_private = private || self.private_room_turns.remove(&turn_id).is_some();
+        let mut timing = self.active_turn_timings.remove(&turn_id);
+        if !self.is_active_room_participant(thread_id, &member_id) {
+            return;
+        }
         if let Some(wt) = task_worktree.clone() {
             self.record_task_worktree(thread_id, wt);
         }
-        let was_private = private || self.private_room_turns.remove(&turn_id).is_some();
-        let mut timing = self.active_turn_timings.remove(&turn_id);
+        if was_cancelled {
+            self.refresh_room_aggregate_status(thread_id);
+            return;
+        }
         let view = self
             .room_member_runtime
             .entry((thread_id.to_owned(), member_id.clone()))
@@ -332,6 +582,7 @@ impl DesktopStore {
                 }
                 turn.error = error;
             }
+            self.persist_room_member_private_turns(thread_id, &member_id);
             self.refresh_room_aggregate_status(thread_id);
             return;
         }
@@ -362,6 +613,7 @@ impl DesktopStore {
                     duration_ms,
                     tokens_in: t_in,
                     tokens_out: t_out,
+                    cached_tokens: t_cached,
                     task_worktree_id,
                     ..
                 } = item
@@ -371,7 +623,10 @@ impl DesktopStore {
                         && work_log.is_empty()
                         && markdown.trim().is_empty()
                         && segments.is_empty();
-                    if is_empty_continuation && pre_steer_already_has_final {
+                    if is_empty_continuation
+                        && (pre_steer_already_has_final
+                            || (error.is_some() && final_text.trim().is_empty()))
+                    {
                         drop_empty_steer_continuation = Some(idx);
                         break;
                     }
@@ -415,6 +670,9 @@ impl DesktopStore {
                     if tokens_out > 0 {
                         *t_out = tokens_out;
                     }
+                    if cached_tokens > 0 {
+                        *t_cached = cached_tokens;
+                    }
                     if let Some(ref wt) = task_worktree {
                         *task_worktree_id = Some(wt.task_id.clone());
                     }
@@ -433,7 +691,7 @@ impl DesktopStore {
                     error_kind,
                     title: format!("@{handle} · {title}"),
                     detail: enriched_detail,
-                    recoverable: true,
+                    recoverable: false,
                     dismissed: false,
                 };
                 let has_streaming_after = finished_turn_idx.is_some_and(|fi| {
@@ -506,6 +764,9 @@ impl DesktopStore {
     }
 
     fn resolve_member_id_for_turn(&self, thread_id: &str, turn_id: &str) -> Option<String> {
+        if let Some(mid) = self.room_turn_members.get(turn_id) {
+            return Some(mid.clone());
+        }
         if let Some(((_, mid), _)) = self.room_member_runtime.iter().find(|((tid, _), view)| {
             tid == thread_id && view.active_turn_id.as_deref() == Some(turn_id)
         }) {
@@ -514,6 +775,7 @@ impl DesktopStore {
         self.timelines.get(thread_id)?.iter().rev().find_map(|item| {
             if let TimelineItem::AssistantTurn {
                 id,
+                is_streaming: true,
                 participant: Some(tag),
                 ..
             } = item
@@ -651,8 +913,10 @@ impl DesktopStore {
         let Some((tid, mid)) = self.private_room_turns.get(turn_id).cloned() else {
             return false;
         };
-        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
-            view.state = RoomMemberState::Thinking;
+        if let Some(view) = self.room_member_runtime.get_mut(&(tid.clone(), mid)) {
+            if !view.needs_attention() {
+                view.state = RoomMemberState::Thinking;
+            }
             if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
                 collapse_finished_tool_groups(
                     &turn.tools,
@@ -679,6 +943,7 @@ impl DesktopStore {
                 }
             }
         }
+        self.refresh_room_aggregate_status(&tid);
         true
     }
 
@@ -694,8 +959,10 @@ impl DesktopStore {
             .active_turn_timings
             .get_mut(turn_id)
             .map(ActiveTurnTiming::finish_and_reset_thinking_ms);
-        if let Some(view) = self.room_member_runtime.get_mut(&(tid, mid)) {
-            view.state = RoomMemberState::Streaming;
+        if let Some(view) = self.room_member_runtime.get_mut(&(tid.clone(), mid)) {
+            if !view.needs_attention() {
+                view.state = RoomMemberState::Streaming;
+            }
             if let Some(turn) = view.private_turns.iter_mut().rev().find(|t| t.id == turn_id) {
                 let mut top_thinking = (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
                     text: turn.thinking.clone(),
@@ -736,6 +1003,7 @@ impl DesktopStore {
                 }
             }
         }
+        self.refresh_room_aggregate_status(&tid);
         true
     }
 
@@ -781,8 +1049,28 @@ impl DesktopStore {
     }
 
     pub(in super::super) fn finish_room_runtime(&mut self, thread_id: &str) {
+        self.rewind_in_flight.remove(thread_id);
+        let pending_rewinds: Vec<String> = self
+            .pending_room_rewinds
+            .iter()
+            .filter(|(_, (owner, _))| owner == thread_id)
+            .map(|(req_id, _)| req_id.clone())
+            .collect();
+        for req_id in pending_rewinds {
+            if let Some((_, reply)) = self.pending_room_rewinds.remove(&req_id) {
+                let _ = reply.send(Err("Room host exited before confirming rewind".to_owned()));
+            }
+        }
+        let mut finished_turn_ids: Vec<String> = self
+            .private_room_turns
+            .iter()
+            .filter(|(_, (tid, _))| tid == thread_id)
+            .map(|(turn_id, _)| turn_id.clone())
+            .collect();
         self.private_room_turns.retain(|_, (tid, _)| tid != thread_id);
-        for ((tid, _), view) in &mut self.room_member_runtime {
+
+        let mut dirty_private_members: Vec<(String, Vec<MemberPrivateTurn>)> = Vec::new();
+        for ((tid, mid), view) in &mut self.room_member_runtime {
             if tid == thread_id {
                 if view.is_active_work()
                     || matches!(
@@ -793,10 +1081,14 @@ impl DesktopStore {
                     view.state = RoomMemberState::Idle;
                 }
                 view.active_tool = None;
-                view.active_turn_id = None;
+                if let Some(active_tid) = view.active_turn_id.take() {
+                    finished_turn_ids.push(active_tid);
+                }
+                let mut private_changed = false;
                 for turn in &mut view.private_turns {
                     if turn.is_streaming {
                         turn.is_streaming = false;
+                        finished_turn_ids.push(turn.id.clone());
                         let mut top_thinking =
                             (!turn.thinking.trim().is_empty()).then(|| ThinkingBlock {
                                 text: turn.thinking.clone(),
@@ -813,10 +1105,19 @@ impl DesktopStore {
                         );
                         turn.thinking_active = false;
                         turn.thinking_expanded = false;
+                        private_changed = true;
                     }
+                }
+                if private_changed {
+                    dirty_private_members.push((mid.clone(), view.private_turns.clone()));
                 }
             }
         }
+        for (mid, turns) in dirty_private_members {
+            let _ = self.db.replace_room_private_turns(thread_id, &mid, &turns);
+        }
+
+        let mut timeline_changed = false;
         if let Some(items) = self.timelines.get_mut(thread_id) {
             for item in items.iter_mut() {
                 if let TimelineItem::AssistantTurn {
@@ -831,6 +1132,7 @@ impl DesktopStore {
                     && *is_streaming
                 {
                     *is_streaming = false;
+                    finished_turn_ids.push(id.clone());
                     self.active_turn_timings.remove(id);
                     finalize_turn_segments(
                         thinking,
@@ -839,10 +1141,22 @@ impl DesktopStore {
                         segments,
                         ToolStatus::Unconfirmed,
                     );
+                    timeline_changed = true;
                 }
             }
         }
+        for tid in finished_turn_ids {
+            self.room_turn_members.remove(&tid);
+            self.cancelled_room_turns.remove(&tid);
+            self.active_turn_timings.remove(&tid);
+        }
         self.refresh_room_aggregate_status(thread_id);
+        if timeline_changed
+            && let Some(t) = self.threads.iter().find(|t| t.id == thread_id)
+            && let Some(items) = self.timelines.get(thread_id)
+        {
+            let _ = self.db.commit_thread_and_timeline(t, items);
+        }
     }
 }
 

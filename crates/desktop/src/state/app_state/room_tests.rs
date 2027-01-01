@@ -334,6 +334,12 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
     store
         .set_default_room_target(&tid, Some("member-coder"))
         .expect("select busy @coder");
+    assert_eq!(
+        wire_rx.try_recv().expect("sync default target"),
+        LocalSessionInput::RoomSetDefaultTarget {
+            member_id: Some("member-coder".into()),
+        }
+    );
     let plan1 = store
         .prepare_room_message(&tid, "Ask @reviewer to check, and use cargo nextest instead")
         .expect("steer plan");
@@ -374,6 +380,7 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
     store
         .set_default_room_target(&tid, Some("member-reviewer"))
         .expect("select idle @reviewer");
+    let _ = wire_rx.try_recv().expect("sync default target");
     store.toggle_room_next_isolation();
     assert_eq!(store.room_next_isolation, RoomTaskIsolation::Worktree);
 
@@ -410,6 +417,7 @@ fn busy_member_routes_as_steer_while_idle_sibling_sends_in_parallel() {
     store
         .set_default_room_target(&tid, Some(ROOM_TARGET_ALL))
         .expect("select @all");
+    let _ = wire_rx.try_recv().expect("sync default target");
     let plan_all = store
         .prepare_room_message(&tid, "Status sync across the team")
         .expect("broadcast plan");
@@ -472,6 +480,7 @@ fn room_steer_splits_streaming_turn_chronologically_and_dedups_raced_finish() {
     store
         .set_default_room_target(&tid, Some("member-coder"))
         .expect("select @coder");
+    let _ = wire_rx.try_recv().expect("sync default target");
 
     // Start a live turn for @coder and stream initial text before steering.
     store.apply_live_turn_event(LiveTurnEvent::LocalOutput {
@@ -551,6 +560,7 @@ fn room_steer_splits_streaming_turn_chronologically_and_dedups_raced_finish() {
             final_text: "Working on initial plan...".into(),
             tokens_in: 10,
             tokens_out: 5,
+            cached_tokens: 0,
             error: None,
             task_worktree: None,
             private: false,
@@ -732,6 +742,7 @@ fn room_member_turn_started_stream_and_finished_project_timeline_and_worktree() 
             final_text: "Patched parser cleanly.".into(),
             tokens_in: 300,
             tokens_out: 80,
+            cached_tokens: 42,
             error: None,
             task_worktree: Some(wt.clone()),
             private: false,
@@ -858,6 +869,7 @@ fn private_dm_streams_thinking_and_reply_into_inspector_without_polluting_main_t
             final_text: "Private answer here.".into(),
             tokens_in: 120,
             tokens_out: 40,
+            cached_tokens: 0,
             error: None,
             task_worktree: None,
             private: true,
@@ -915,6 +927,7 @@ fn colliding_legacy_turn_id_never_hijacks_completed_historical_turn() {
             final_text: "Hello from lead".into(),
             tokens_in: 10,
             tokens_out: 5,
+            cached_tokens: 0,
             error: None,
             task_worktree: None,
             private: false,
@@ -959,6 +972,7 @@ fn colliding_legacy_turn_id_never_hijacks_completed_historical_turn() {
             final_text: "Fresh reply at bottom".into(),
             tokens_in: 20,
             tokens_out: 10,
+            cached_tokens: 0,
             error: None,
             task_worktree: None,
             private: false,
@@ -1074,6 +1088,7 @@ fn faster_room_member_relocates_above_still_streaming_sibling_and_keeps_acp_mode
             final_text: "Blocked by safety filter".into(),
             tokens_in: 10,
             tokens_out: 10,
+            cached_tokens: 0,
             error: Some("filtered".into()),
             task_worktree: None,
             private: false,
@@ -1114,6 +1129,7 @@ fn faster_room_member_relocates_above_still_streaming_sibling_and_keeps_acp_mode
             final_text: "Coder finished second".into(),
             tokens_in: 20,
             tokens_out: 15,
+            cached_tokens: 0,
             error: None,
             task_worktree: None,
             private: false,
@@ -1149,6 +1165,7 @@ fn faster_room_member_relocates_above_still_streaming_sibling_and_keeps_acp_mode
             final_text: "Delegating to @reviewer...\n\nFinal diagnosis complete.".into(),
             tokens_in: 100,
             tokens_out: 50,
+            cached_tokens: 0,
             error: None,
             task_worktree: None,
             private: false,
@@ -1161,4 +1178,215 @@ fn faster_room_member_relocates_above_still_streaming_sibling_and_keeps_acp_mode
         TimelineItem::AssistantTurn { id, is_streaming: false, markdown, .. }
             if id == "turn-lead-1" && markdown.contains("Final diagnosis complete.")
     ));
+}
+
+#[test]
+fn one_member_room_persists_and_removing_last_member_dissolves_cleanly() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Dissolve room".into()));
+    store
+        .apply_team_preset(&tid, "dual-review")
+        .expect("apply dual-review");
+    let (handle, mut wire_rx) = LiveTurnHandle::for_test_room("room-host-dissolve");
+    store.local_sessions.insert(tid.clone(), handle);
+
+    // Idle persistent Room Host must NOT report busy.
+    assert!(!store.is_local_session_busy(&tid));
+
+    // Removing 1 of 2 members keeps a 1-member Room alive.
+    store
+        .remove_room_member(&tid, "member-reviewer")
+        .expect("remove reviewer");
+    assert!(store.is_room_thread(&tid));
+    assert_eq!(
+        store
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.room_participants().len()),
+        Some(1)
+    );
+    assert!(store.local_sessions.contains_key(&tid));
+    assert!(matches!(
+        wire_rx.try_recv(),
+        Ok(LocalSessionInput::RoomRemoveMember { member_id }) if member_id == "member-reviewer"
+    ));
+
+    // Removing the last member (1 -> 0) dissolves the Room and closes the live Room Host.
+    store
+        .remove_room_member(&tid, "member-builder")
+        .expect("remove last member");
+    assert!(!store.is_room_thread(&tid));
+    assert!(!store.local_sessions.contains_key(&tid));
+    let mut saw_close = false;
+    while let Ok(frame) = wire_rx.try_recv() {
+        if matches!(frame, LocalSessionInput::RoomClose) {
+            saw_close = true;
+        }
+    }
+    assert!(saw_close, "removing last member must emit RoomClose");
+}
+
+#[test]
+fn private_dm_turns_persist_across_db_reopen_and_clear_on_reset() {
+    let rt = Arc::new(tokio::runtime::Runtime::new().expect("tokio rt"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cfg_path = dir.path().join("desktop.toml");
+    let db_path = dir.path().join("desktop.db");
+    let logs = TracingRingBuffer::new();
+
+    let tid = {
+        let mut store = DesktopStore::bootstrap(
+            rt.clone(),
+            cfg_path.clone(),
+            db_path.clone(),
+            false,
+            logs.clone(),
+        );
+        store.disable_auto_acp_probe = true;
+        let tid = store.create_thread(None, Some("Persisted DM room".into()));
+        store.apply_team_preset(&tid, "dev-squad").expect("preset");
+        let (handle, _rx) = LiveTurnHandle::for_test_room("room-host-persist");
+        store.local_sessions.insert(tid.clone(), handle);
+
+        let _ = store
+            .prepare_room_private_message(&tid, "member-coder", "Secret checklist")
+            .expect("plan");
+        tid
+    };
+
+    // Reopen on-disk SQLite DB -> private turn is hydrated and settled cleanly.
+    let mut reopened = DesktopStore::bootstrap(rt, cfg_path, db_path, false, logs);
+    reopened.disable_auto_acp_probe = true;
+    let view = reopened
+        .room_member_view(&tid, "member-coder")
+        .expect("hydrated view");
+    assert_eq!(view.private_turns.len(), 1);
+    assert_eq!(view.private_turns[0].user_prompt, "Secret checklist");
+    assert!(
+        !view.private_turns[0].is_streaming,
+        "interrupted streaming private turn must settle on restart"
+    );
+
+    // Offline reset clears both in-memory and persisted private turns.
+    assert!(reopened.reset_room_member(&tid, "member-coder"));
+    assert!(
+        reopened
+            .room_member_view(&tid, "member-coder")
+            .is_none_or(|v| v.private_turns.is_empty())
+    );
+    assert!(
+        reopened
+            .db
+            .load_all_room_private_turns()
+            .expect("load db")
+            .is_empty()
+    );
+}
+
+#[test]
+fn parse_mentions_ignores_urls_double_backticks_and_single_line_triple_backticks() {
+    let roster = vec![
+        sample_participant("m-lead", "lead", "Lead", AgentBackend::Native, true, false),
+        sample_participant("m-coder", "coder", "Coder", AgentBackend::Native, false, false),
+    ];
+    let parsed = parse_room_mentions(
+        "Check https://github.com/@lead, ``@coder``, and ```@coder``` then ask @lead.",
+        &roster,
+    );
+    assert_eq!(parsed.member_ids, vec!["m-lead"]);
+    assert_eq!(parsed.handles, vec!["lead"]);
+}
+
+#[test]
+fn approval_keyboard_shortcut_targets_selected_pending_dock_card() {
+    let mut store = test_store();
+    let tid = store.create_thread(None, Some("Dock order".into()));
+    store.select_thread(&tid);
+    store.timelines.insert(
+        tid.clone(),
+        vec![
+            TimelineItem::ApprovalCard {
+                id: "appr-first".into(),
+                tier: ApprovalTier::Standard,
+                tool_name: "read".into(),
+                target: "README.md".into(),
+                preview: String::new(),
+                reason: String::new(),
+                resolution: None,
+                participant: None,
+            },
+            TimelineItem::ApprovalCard {
+                id: "appr-second".into(),
+                tier: ApprovalTier::HighRisk,
+                tool_name: "bash".into(),
+                target: "rm -rf /tmp/x".into(),
+                preview: String::new(),
+                reason: String::new(),
+                resolution: None,
+                participant: None,
+            },
+        ],
+    );
+    // Default Pending Dock shows the FIRST pending card (`appr-first`), NOT the last (`appr-second`).
+    assert!(store.resolve_active_approval_key("y"));
+    let tl = store.timelines.get(&tid).expect("timeline");
+    assert!(matches!(
+        &tl[0],
+        TimelineItem::ApprovalCard { id, resolution: Some(ApprovalDecision::AllowOnce), .. }
+            if id == "appr-first"
+    ));
+    assert!(matches!(
+        &tl[1],
+        TimelineItem::ApprovalCard { id, resolution: None, .. } if id == "appr-second"
+    ));
+}
+
+#[test]
+fn task_worktree_snapshot_never_mutates_project_branch_and_resets_on_thread_switch() {
+    let mut store = test_store();
+    let tid1 = store.create_thread(None, Some("Room A".into()));
+    let tid2 = store.create_thread(None, Some("Thread B".into()));
+    store.select_thread(&tid1);
+    let pid = store
+        .threads
+        .iter()
+        .find(|t| t.id == tid1)
+        .expect("t1")
+        .project_id
+        .clone();
+    if let Some(p) = store.projects.iter_mut().find(|p| p.id == pid) {
+        p.default_branch = "main".into();
+    }
+    store.diff_scope = DiffScope::TaskWorktree {
+        task_id: "task-1".into(),
+        branch: "room/task-1".into(),
+        path: "/tmp/wt-1".into(),
+    };
+    store.apply_git_snapshot_with_scope(
+        &tid1,
+        WorkspaceGitSnapshot {
+            is_git_repo: true,
+            branch: "room/task-1".into(),
+            files: Vec::new(),
+            total_added: 3,
+            total_removed: 1,
+        },
+        true,
+    );
+    assert_eq!(
+        store
+            .projects
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.default_branch.as_str()),
+        Some("main"),
+        "task worktree diff snapshot must not overwrite project.default_branch"
+    );
+    store.select_thread(&tid2);
+    assert_eq!(
+        store.diff_scope,
+        DiffScope::Uncommitted,
+        "switching threads must reset TaskWorktree diff_scope"
+    );
 }

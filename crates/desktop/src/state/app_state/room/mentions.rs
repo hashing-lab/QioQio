@@ -80,7 +80,10 @@ pub fn parse_room_mentions(text: &str, participants: &[RoomParticipant]) -> Pars
             && (first == '`' || first == '~')
         {
             let count = trimmed.chars().take_while(|&c| c == first).count();
-            if count >= 3 {
+            // Per CommonMark, backtick fence info strings cannot contain backticks
+            // (so single-line ```` ```@coder``` ```` stays inline code rather than an unclosed fence).
+            let rest = &trimmed[count..];
+            if count >= 3 && (first == '~' || !rest.contains('`')) {
                 active_fence = Some((first, count));
                 continue;
             }
@@ -105,11 +108,34 @@ fn scan_line_for_mentions(
     let mut idx = 0usize;
     while idx < chars.len() {
         let (_, ch) = chars[idx];
-        // Skip closed inline code spans (`...`) on the same line.
-        if ch == '`'
-            && let Some(close_rel) = chars[idx + 1..].iter().position(|(_, c)| *c == '`')
-        {
-            idx += close_rel + 2;
+        // Skip closed inline code spans matching exact opening backtick run length (`...`, ``...``).
+        if ch == '`' {
+            let mut open_len = 1usize;
+            while idx + open_len < chars.len() && chars[idx + open_len].1 == '`' {
+                open_len += 1;
+            }
+            let mut scan = idx + open_len;
+            let mut closed_at: Option<usize> = None;
+            while scan < chars.len() {
+                if chars[scan].1 == '`' {
+                    let mut run = 1usize;
+                    while scan + run < chars.len() && chars[scan + run].1 == '`' {
+                        run += 1;
+                    }
+                    if run == open_len {
+                        closed_at = Some(scan + run);
+                        break;
+                    }
+                    scan += run;
+                } else {
+                    scan += 1;
+                }
+            }
+            if let Some(next_idx) = closed_at {
+                idx = next_idx;
+            } else {
+                idx += open_len;
+            }
             continue;
         }
         if ch != '@' {
@@ -118,7 +144,7 @@ fn scan_line_for_mentions(
         }
         let prev_char = idx.checked_sub(1).map(|i| chars[i].1);
         let preceded_by_ident_or_email = prev_char.is_some_and(|p| {
-            p.is_ascii_alphanumeric() || matches!(p, '_' | '.' | '+' | '%' | '-')
+            p.is_ascii_alphanumeric() || matches!(p, '_' | '.' | '+' | '%' | '-' | '/' | ':')
         });
         if preceded_by_ident_or_email {
             idx += 1;

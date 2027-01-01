@@ -147,6 +147,9 @@ impl AppState {
             if is_working {
                 self.store.stop_thread_quietly(thread_id);
             }
+            if self.store.has_live_room_session(thread_id) {
+                self.store.teardown_room_thread_runtime(thread_id);
+            }
         }
 
         let now_ms = Utc::now().timestamp_millis();
@@ -208,6 +211,15 @@ impl AppState {
         self.store.forget_thread_dock(thread_id);
         self.store.close_web_tabs_for_thread(thread_id);
         self.store.delete_live_views_for_thread(thread_id);
+        self.store.teardown_room_thread_runtime(thread_id);
+        self.store.local_session_status.remove(thread_id);
+        self.store.thread_context_breakdown.remove(thread_id);
+        self.store.thread_acp_context_window.remove(thread_id);
+        self.store.local_blackboard.remove(thread_id);
+        self.store.local_background_jobs.remove(thread_id);
+        self.store
+            .background_job_outputs
+            .retain(|(owner, _), _| owner != thread_id);
         self.store.threads.retain(|t| t.id != thread_id);
         self.store.timelines.remove(thread_id);
         self.store.diffs.remove(thread_id);
@@ -297,7 +309,20 @@ impl AppState {
                     taken
                 };
 
-                if let Some(handle) = self.store.local_sessions.get(thread_id) {
+                if self.store.is_room_thread(thread_id) {
+                    if let Some(plan) = self.store.prepare_room_message_with_options(
+                        thread_id,
+                        &item.text,
+                        Some(item.chips),
+                        None,
+                    ) {
+                        self.execute_room_dispatch_plan(plan, cx);
+                    }
+                    return Ok(());
+                }
+                if let Some(handle) = self.store.local_sessions.get(thread_id)
+                    && !handle.is_room
+                {
                     handle.cancel();
                     self.store
                         .queued_messages
@@ -340,14 +365,49 @@ impl AppState {
                 "thread '{thread_id}' not found"
             )));
         };
+        let mut dismissed_handle: Option<String> = None;
         for item in items.iter_mut() {
-            if let TimelineItem::ErrorBanner { id, dismissed, .. } = item
+            if let TimelineItem::ErrorBanner {
+                id,
+                title,
+                dismissed,
+                ..
+            } = item
                 && id == banner_id
             {
                 *dismissed = true;
+                if let Some(rest) = title.strip_prefix('@') {
+                    let handle: String = rest
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                        .collect();
+                    if !handle.is_empty() {
+                        dismissed_handle = Some(handle);
+                    }
+                }
             }
         }
-        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id)
+        let _ = self.store.db.replace_thread_timeline(thread_id, items);
+        if self.store.is_room_thread(thread_id) {
+            let target_mid = dismissed_handle.as_deref().and_then(|h| {
+                self.store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == thread_id)
+                    .and_then(|t| t.room_config.as_ref())
+                    .and_then(|cfg| cfg.participant_by_handle(h))
+                    .map(|p| p.id.clone())
+            });
+            for ((rt_tid, mid), view) in &mut self.store.room_member_runtime {
+                if rt_tid == thread_id
+                    && view.state == crate::domain::RoomMemberState::Error
+                    && target_mid.as_deref().is_none_or(|target| target == mid)
+                {
+                    view.state = crate::domain::RoomMemberState::Idle;
+                }
+            }
+            self.store.refresh_room_aggregate_status(thread_id);
+        } else if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id)
             && t.status == SessionStatus::Error
         {
             t.status = SessionStatus::Idle;
@@ -362,25 +422,35 @@ impl AppState {
         thread_id: &str,
         target_message_id: &str,
         revert_files: bool,
+        reply: tokio::sync::oneshot::Sender<DaemonResult<()>>,
         cx: &mut Context<Self>,
-    ) -> DaemonResult<()> {
+    ) {
         let Some(thread) = self.store.threads.iter().find(|t| t.id == thread_id) else {
-            return Err(DaemonError::InvalidTarget(format!(
+            let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
                 "thread '{thread_id}' not found"
-            )));
+            ))));
+            return;
         };
+        if self.store.rewind_in_flight.contains(thread_id) {
+            let _ = reply.send(Err(DaemonError::InvalidTarget(
+                "rewind already in progress for this thread".to_owned(),
+            )));
+            return;
+        }
         let is_active_work = thread.status.is_active_work();
         let Some(items) = self.store.timelines.get(thread_id) else {
-            return Err(DaemonError::InvalidTarget(format!(
+            let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
                 "thread '{thread_id}' not found"
-            )));
+            ))));
+            return;
         };
         let Some(msg_idx) = items.iter().position(|item| {
             matches!(item, TimelineItem::UserMessage { id, .. } if id == target_message_id)
         }) else {
-            return Err(DaemonError::InvalidTarget(format!(
+            let _ = reply.send(Err(DaemonError::InvalidTarget(format!(
                 "user message '{target_message_id}' not found in thread '{thread_id}'"
-            )));
+            ))));
+            return;
         };
 
         let checkpoint_git_ref = if revert_files {
@@ -413,40 +483,158 @@ impl AppState {
                 .room_msg_feed_seqs
                 .get(&(thread_id.to_owned(), target_message_id.to_owned()))
                 .copied();
-            if let Some(target_seq) = qioqio_daemon::room_rewind::resolve_room_feed_target_seq(
+            let target_seq = qioqio_daemon::room_rewind::resolve_room_feed_target_seq(
                 &feed_path,
                 cached_seq,
                 Some(target_message_id),
                 user_ordinal,
                 &prompt_text,
-            ) {
-                if let Some(handle) = self
-                    .store
-                    .local_sessions
-                    .get(thread_id)
-                    .filter(|h| h.is_room)
-                {
-                    let req_id = format!(
-                        "remote-room-rw-{}",
-                        &uuid::Uuid::new_v4().simple().to_string()[..8]
-                    );
-                    if !handle.rewind_room(req_id, target_seq) {
-                        return Err(DaemonError::Backend(
-                            "room host rejected rewind command".to_owned(),
-                        ));
-                    }
-                } else {
-                    let rt = self.store.runtime.clone();
-                    rt.block_on(
-                        qioqio_daemon::room_rewind::rewind_room_session_offline(
-                            &session_dir,
-                            target_seq,
-                        ),
-                    )
-                    .map_err(|err| DaemonError::Backend(format!("room rewind failed: {err}")))?;
+            );
+            let Some(target_seq) = target_seq else {
+                if feed_path.is_file() || self.store.remote_ssh_target_for_thread(thread_id).is_some() {
+                    let _ = reply.send(Err(DaemonError::Backend(
+                        "could not resolve room feed anchor for rewind".to_owned(),
+                    )));
+                    return;
                 }
+                let _ = self.store.commit_reverted_thread_projection(
+                    thread_id,
+                    target_message_id,
+                    user_ordinal == 0,
+                );
+                if let Some(ref hub) = self.store.desktop_remote_hub {
+                    hub.bridge.sync_from_store(&self.store);
+                }
+                cx.notify();
+                let _ = reply.send(Ok(()));
+                return;
+            };
+
+            let tid_owned = thread_id.to_owned();
+            let msg_id_owned = target_message_id.to_owned();
+            self.store.rewind_in_flight.insert(tid_owned.clone());
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+            let mut live_req_id: Option<String> = None;
+
+            if let Some(handle) = self
+                .store
+                .local_sessions
+                .get(thread_id)
+                .filter(|h| h.is_room)
+            {
+                let req_id = format!(
+                    "remote-room-rw-{}",
+                    &uuid::Uuid::new_v4().simple().to_string()[..8]
+                );
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                self.store
+                    .pending_room_rewinds
+                    .insert(req_id.clone(), (tid_owned.clone(), tx));
+                if !handle.rewind_room(req_id.clone(), target_seq) {
+                    self.store.pending_room_rewinds.remove(&req_id);
+                    self.store.rewind_in_flight.remove(&tid_owned);
+                    let _ = reply.send(Err(DaemonError::Backend(
+                        "room host rejected rewind command".to_owned(),
+                    )));
+                    return;
+                }
+                live_req_id = Some(req_id);
+                let rt = self.store.runtime.clone();
+                rt.spawn(async move {
+                    let res = match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await
+                    {
+                        Ok(Ok(inner)) => inner,
+                        Ok(Err(_)) => Err("Room host closed before confirming rewind".to_owned()),
+                        Err(_) => Err("Timed out waiting for room rewind confirmation".to_owned()),
+                    };
+                    let _ = done_tx.send(res);
+                });
+            } else if self.store.remote_ssh_target_for_thread(thread_id).is_some() {
+                self.store.rewind_in_flight.remove(&tid_owned);
+                let _ = reply.send(Err(DaemonError::Backend(
+                    "remote SSH room rewind requires an active room session".to_owned(),
+                )));
+                return;
+            } else {
+                let rt = self.store.runtime.clone();
+                rt.spawn(async move {
+                    let res = qioqio_daemon::room_rewind::rewind_room_session_offline(
+                        &session_dir,
+                        target_seq,
+                    )
+                    .await;
+                    let _ = done_tx.send(res);
+                });
             }
-        } else {
+
+            let weak = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let res = match done_rx.await {
+                    Ok(inner) => inner,
+                    Err(_) => Err("room rewind task cancelled".to_owned()),
+                };
+                let mut reply_slot = Some(reply);
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(ref rid) = live_req_id {
+                        this.store.pending_room_rewinds.remove(rid);
+                    }
+                    this.store.rewind_in_flight.remove(&tid_owned);
+                    let outcome = match res {
+                        Ok((latest_seq, _rewound_members)) => {
+                            this.store
+                                .room_msg_feed_seqs
+                                .retain(|(rt_tid, _), seq| rt_tid != &tid_owned || *seq <= latest_seq);
+                            let committed = this.store.commit_reverted_thread_projection(
+                                &tid_owned,
+                                &msg_id_owned,
+                                latest_seq == 0,
+                            );
+                            if committed.is_none() {
+                                Err(DaemonError::Backend(
+                                    "failed committing rewound room projection".to_owned(),
+                                ))
+                            } else {
+                                if revert_files
+                                    && let (Some(wd), Some(gref)) = (workdir, checkpoint_git_ref)
+                                {
+                                    if let Err(err) = git_restore_checkpoint(&wd, &gref) {
+                                        if let Some(r) = reply_slot.take() {
+                                            let _ = r.send(Err(DaemonError::Backend(format!(
+                                                "failed restoring git checkpoint: {err}"
+                                            ))));
+                                        }
+                                        cx.notify();
+                                        return;
+                                    }
+                                    if this.store.active_thread_id.as_deref()
+                                        == Some(tid_owned.as_str())
+                                    {
+                                        this.refresh_live_git_diff(cx);
+                                    } else {
+                                        let snap = inspect_workspace_git(&wd);
+                                        this.store.apply_git_snapshot(&tid_owned, snap);
+                                    }
+                                }
+                                if let Some(ref hub) = this.store.desktop_remote_hub {
+                                    hub.bridge.sync_from_store(&this.store);
+                                }
+                                Ok(())
+                            }
+                        }
+                        Err(err) => Err(DaemonError::Backend(format!("room rewind failed: {err}"))),
+                    };
+                    if let Some(r) = reply_slot.take() {
+                        let _ = r.send(outcome);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let res = (|| -> DaemonResult<()> {
             let had_active_local = self.store.local_sessions.contains_key(thread_id);
             if is_active_work || self.store.is_local_session_busy(thread_id) {
                 self.store.sim_generation += 1;
@@ -474,55 +662,60 @@ impl AppState {
                 wait_timeout,
             ))
             .map_err(|err| DaemonError::Backend(format!("session rewind failed: {err}")))?;
-        }
 
-        if let Some(items) = self.store.timelines.get_mut(thread_id) {
-            items.truncate(msg_idx);
-        }
-        self.store.invalidate_composer_suggestion(thread_id);
-        if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
-            t.status = SessionStatus::Idle;
-            t.updated_at = local_hhmm_now();
-            t.last_activity_ms = Utc::now().timestamp_millis();
-            if user_ordinal == 0 {
-                t.context_used_tokens = 0;
-                t.last_input_tokens = None;
-                t.last_turn_input_tokens = None;
+            if let Some(items) = self.store.timelines.get_mut(thread_id) {
+                items.truncate(msg_idx);
             }
-            let timeline_slice = self
-                .store
-                .timelines
-                .get(thread_id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let _ = self.store.db.commit_thread_and_timeline(t, timeline_slice);
-        }
-        if !is_room && user_ordinal > 0 {
-            self.store.reconcile_thread_projection_from_runtime(thread_id);
-        }
+            self.store.invalidate_composer_suggestion(thread_id);
+            if let Some(t) = self.store.threads.iter_mut().find(|t| t.id == thread_id) {
+                t.status = SessionStatus::Idle;
+                t.updated_at = local_hhmm_now();
+                t.last_activity_ms = Utc::now().timestamp_millis();
+                if user_ordinal == 0 {
+                    t.context_used_tokens = 0;
+                    t.last_input_tokens = None;
+                    t.last_turn_input_tokens = None;
+                }
+                let timeline_slice = self
+                    .store
+                    .timelines
+                    .get(thread_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let _ = self.store.db.commit_thread_and_timeline(t, timeline_slice);
+            }
+            if user_ordinal > 0 {
+                self.store.reconcile_thread_projection_from_runtime(thread_id);
+            }
 
-        if revert_files
-            && let (Some(wd), Some(gref)) = (workdir, checkpoint_git_ref)
-        {
-            let wd_for_task = wd.clone();
-            let rt = self.store.runtime.clone();
-            let restore_res = rt
-                .block_on(rt.spawn_blocking(move || git_restore_checkpoint(&wd_for_task, &gref)))
-                .map_err(|err| DaemonError::Backend(format!("git restore task failed: {err}")))?;
-            if let Err(err) = restore_res {
-                return Err(DaemonError::Backend(format!(
-                    "failed restoring git checkpoint: {err}"
-                )));
+            if revert_files
+                && let (Some(wd), Some(gref)) = (workdir, checkpoint_git_ref)
+            {
+                let wd_for_task = wd.clone();
+                let rt = self.store.runtime.clone();
+                let restore_res = rt
+                    .block_on(rt.spawn_blocking(move || git_restore_checkpoint(&wd_for_task, &gref)))
+                    .map_err(|err| DaemonError::Backend(format!("git restore task failed: {err}")))?;
+                if let Err(err) = restore_res {
+                    return Err(DaemonError::Backend(format!(
+                        "failed restoring git checkpoint: {err}"
+                    )));
+                }
+                if is_active {
+                    self.refresh_live_git_diff(cx);
+                } else {
+                    let snap = inspect_workspace_git(&wd);
+                    self.store.apply_git_snapshot(thread_id, snap);
+                }
             }
-            if is_active {
-                self.refresh_live_git_diff(cx);
-            } else {
-                let snap = inspect_workspace_git(&wd);
-                self.store.apply_git_snapshot(thread_id, snap);
-            }
-        }
 
-        Ok(())
+            if let Some(ref hub) = self.store.desktop_remote_hub {
+                hub.bridge.sync_from_store(&self.store);
+            }
+            cx.notify();
+            Ok(())
+        })();
+        let _ = reply.send(res);
     }
 
     pub(super) fn project_remote_thread_summary(

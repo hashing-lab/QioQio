@@ -1872,7 +1872,27 @@ impl AppState {
                 }
                 Some(created_id)
             } else {
-                self.store.active_thread_id.clone()
+                self.store
+                    .active_thread_id
+                    .clone()
+                    .filter(|tid| {
+                        self.store
+                            .threads
+                            .iter()
+                            .any(|t| t.id == *tid && !t.archived && !t.is_multi_agent_room())
+                    })
+                    .or_else(|| {
+                        let created_id = self.store.create_thread(
+                            None,
+                            Some(format!("[Schedule] {}", task.title)),
+                        );
+                        if let Some(prev) = prev_active.as_deref()
+                            && self.store.threads.iter().any(|t| t.id == prev)
+                        {
+                            self.store.active_thread_id = Some(prev.to_owned());
+                        }
+                        Some(created_id)
+                    })
             }
         });
 

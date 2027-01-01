@@ -347,6 +347,7 @@ fn dispatch_command(payload: Value, app_state: &Entity<AppState>, cx: &mut App) 
                             thread_id: created.id.clone(),
                             prompt,
                             chips: Vec::new(),
+                            target_member_ids: Vec::new(),
                             reply: send_tx,
                         },
                         cx,

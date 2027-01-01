@@ -60,7 +60,14 @@ impl AppState {
 
         self.store.rewind_in_flight.insert(tid.clone());
         if is_room {
-            self.confirm_room_undo(pending, session_dir, user_ordinal, prompt_text, cx)
+            self.confirm_room_undo(
+                pending,
+                session_dir,
+                remote_ssh_target.is_some(),
+                user_ordinal,
+                prompt_text,
+                cx,
+            )
         } else {
             self.confirm_single_session_undo(
                 pending,
@@ -79,6 +86,7 @@ impl AppState {
         &mut self,
         pending: PendingUndoConfirm,
         session_dir: PathBuf,
+        is_remote_ssh: bool,
         user_ordinal: usize,
         prompt_text: String,
         cx: &mut Context<Self>,
@@ -104,6 +112,24 @@ impl AppState {
         );
 
         let Some(target_seq) = target_seq else {
+            if is_remote_ssh || feed_path.is_file() {
+                self.store.rewind_in_flight.remove(&tid);
+                let locale = self.store.active_locale();
+                self.store.push_toast(
+                    ToastLevel::Error,
+                    crate::i18n::tr(locale, "Room rewind failed", "群聊撤回失败"),
+                    Some(
+                        crate::i18n::tr(
+                            locale,
+                            "Could not locate this message in the room feed log.",
+                            "无法在群聊历史日志中定位该消息。",
+                        )
+                        .to_owned(),
+                    ),
+                );
+                cx.notify();
+                return None;
+            }
             // Message was never appended to `room_feed.jsonl`; commit projection immediately.
             self.store.rewind_in_flight.remove(&tid);
             let reverted = self.store.commit_reverted_thread_projection(
@@ -130,7 +156,9 @@ impl AppState {
         if let Some(handle) = self.store.local_sessions.get(&tid).filter(|h| h.is_room) {
             let req_id = format!("room-rw-{}", &Uuid::new_v4().simple().to_string()[..8]);
             let (tx, rx) = tokio::sync::oneshot::channel();
-            self.store.pending_room_rewinds.insert(req_id.clone(), tx);
+            self.store
+                .pending_room_rewinds
+                .insert(req_id.clone(), (tid.clone(), tx));
             if !handle.rewind_room(req_id.clone(), target_seq) {
                 self.store.pending_room_rewinds.remove(&req_id);
                 self.store.rewind_in_flight.remove(&tid);
@@ -157,6 +185,23 @@ impl AppState {
                     };
                 let _ = done_tx.send(res);
             });
+        } else if is_remote_ssh {
+            self.store.rewind_in_flight.remove(&tid);
+            let locale = self.store.active_locale();
+            self.store.push_toast(
+                ToastLevel::Error,
+                crate::i18n::tr(locale, "Room rewind failed", "群聊撤回失败"),
+                Some(
+                    crate::i18n::tr(
+                        locale,
+                        "Rewinding a Remote SSH room requires an active room session.",
+                        "远程 SSH 群聊撤回需要当前房间会话处于连接状态。",
+                    )
+                    .to_owned(),
+                ),
+            );
+            cx.notify();
+            return None;
         } else {
             let rt = self.store.runtime.clone();
             rt.spawn(async move {

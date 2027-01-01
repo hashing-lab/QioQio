@@ -327,6 +327,10 @@ pub fn resolve_existing_blackboard_store(
     let mut candidates: Vec<(BlackboardBackendKind, PathBuf)> = Vec::new();
     if let Some(sd) = session_dir {
         candidates.push((BlackboardBackendKind::SqliteWal, sd.join("blackboard.sqlite")));
+        candidates.push((
+            BlackboardBackendKind::SqliteWal,
+            sd.join("blackboard").join("blackboard.sqlite"),
+        ));
         candidates.push((BlackboardBackendKind::JsonlGit, sd.join("blackboard.jsonl")));
     }
     if let Some(wd) = workdir {

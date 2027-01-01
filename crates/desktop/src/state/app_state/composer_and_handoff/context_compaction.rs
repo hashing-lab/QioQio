@@ -137,10 +137,16 @@ impl DesktopStore {
         thread_id: &str,
         session_dir: &std::path::Path,
     ) -> bool {
-        let Some(proj) = read_session_lineage_projection(&self.runtime, session_dir) else {
+        let Some(prev_thread) = self.threads.iter().find(|t| t.id == thread_id).cloned() else {
             return false;
         };
-        let Some(prev_thread) = self.threads.iter().find(|t| t.id == thread_id).cloned() else {
+        // Multi-agent rooms store shared history in `room_feed.jsonl` and per-member logs under
+        // `members/<id>/events.jsonl`; never let a stale legacy root `events.jsonl` overwrite
+        // participant attributions or resurrect deleted Room messages.
+        if prev_thread.is_multi_agent_room() {
+            return false;
+        }
+        let Some(proj) = read_session_lineage_projection(&self.runtime, session_dir) else {
             return false;
         };
         let prev_timeline = self.timelines.get(thread_id).cloned().unwrap_or_default();

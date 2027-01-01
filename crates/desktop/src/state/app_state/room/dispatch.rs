@@ -46,6 +46,7 @@ impl DesktopStore {
                 let drop_n = view.private_turns.len() - 64;
                 view.private_turns.drain(..drop_n);
             }
+            self.persist_room_member_private_turns(thread_id, member_id);
         }
         sent
     }
@@ -55,38 +56,87 @@ impl DesktopStore {
             .local_sessions
             .get(thread_id)
             .is_some_and(|h| h.cancel_room_member(member_id));
-        if sent {
-            if let Some(view) = self
-                .room_member_runtime
-                .get_mut(&(thread_id.to_owned(), member_id.to_owned()))
-            {
-                view.state = RoomMemberState::Idle;
-                view.active_tool = None;
-                view.active_turn_id = None;
-            }
-            self.refresh_room_aggregate_status(thread_id);
+        self.resolve_and_close_room_approvals(thread_id, Some(member_id));
+        self.finalize_member_active_turns(thread_id, member_id, ToolStatus::Cancelled);
+        if let Some(view) = self
+            .room_member_runtime
+            .get_mut(&(thread_id.to_owned(), member_id.to_owned()))
+        {
+            view.state = RoomMemberState::Idle;
+            view.active_tool = None;
+            view.active_turn_id = None;
         }
+        self.refresh_room_aggregate_status(thread_id);
         sent
     }
 
     pub fn reset_room_member(&mut self, thread_id: &str, member_id: &str) -> bool {
+        let handle_label = self
+            .threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .and_then(|t| t.room_config.as_ref())
+            .and_then(|c| c.participant(member_id))
+            .map(|p| format!("@{}", p.handle))
+            .unwrap_or_else(|| member_id.to_owned());
+
         let sent = self
             .local_sessions
             .get(thread_id)
             .is_some_and(|h| h.reset_room_member(member_id));
-        if sent {
-            if let Some(view) = self
-                .room_member_runtime
-                .get_mut(&(thread_id.to_owned(), member_id.to_owned()))
-            {
-                view.state = RoomMemberState::Idle;
-                view.active_tool = None;
-                view.active_turn_id = None;
-                view.recent_tools.clear();
+
+        let mut cleared_offline = false;
+        if !sent {
+            let safe: String = member_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let member_dir = self.thread_session_dir(thread_id).join("members").join(safe);
+            if member_dir.is_dir() {
+                if let Err(err) = std::fs::remove_dir_all(&member_dir) {
+                    tracing::warn!(%err, path = %member_dir.display(), "failed offline room member reset");
+                } else {
+                    cleared_offline = true;
+                }
+            } else {
+                cleared_offline = true;
             }
-            self.refresh_room_aggregate_status(thread_id);
         }
-        sent
+
+        self.resolve_and_close_room_approvals(thread_id, Some(member_id));
+        self.finalize_member_active_turns(thread_id, member_id, ToolStatus::Cancelled);
+        if let Some(view) = self
+            .room_member_runtime
+            .get_mut(&(thread_id.to_owned(), member_id.to_owned()))
+        {
+            view.state = RoomMemberState::Idle;
+            view.active_tool = None;
+            view.active_turn_id = None;
+            view.recent_tools.clear();
+            view.private_turns.clear();
+        }
+        let _ = self
+            .db
+            .delete_room_private_turns_for_member(thread_id, member_id);
+        self.refresh_room_aggregate_status(thread_id);
+
+        if sent || cleared_offline {
+            let locale = self.active_locale();
+            self.push_toast(
+                ToastLevel::Info,
+                tr(locale, "Member session reset", "已重置成员上下文"),
+                Some(handle_label),
+            );
+            true
+        } else {
+            false
+        }
     }
 
     pub fn close_room_session(&mut self, thread_id: &str) {
@@ -112,32 +162,50 @@ impl DesktopStore {
         thread_id: &str,
         raw_text: &str,
     ) -> Option<RoomDispatchPlan> {
+        self.prepare_room_message_with_options(thread_id, raw_text, None, None)
+    }
+
+    pub(in super::super) fn prepare_room_message_with_options(
+        &mut self,
+        thread_id: &str,
+        raw_text: &str,
+        chips_override: Option<Vec<ContextChip>>,
+        target_member_ids_override: Option<&[String]>,
+    ) -> Option<RoomDispatchPlan> {
+        let from_remote = chips_override.is_some() || target_member_ids_override.is_some();
         if let Some(detail) = self.workspace_storage_error.clone() {
-            self.push_toast(
-                ToastLevel::Error,
-                tr(
-                    self.active_locale(),
-                    "Workspace storage unavailable; message not sent",
-                    "工作区存储不可用，消息未发送",
-                ),
-                Some(detail),
-            );
+            if !from_remote {
+                self.push_toast(
+                    ToastLevel::Error,
+                    tr(
+                        self.active_locale(),
+                        "Workspace storage unavailable; message not sent",
+                        "工作区存储不可用，消息未发送",
+                    ),
+                    Some(detail),
+                );
+            }
             return None;
         }
         if self.rewind_in_flight.contains(thread_id) {
-            self.push_toast(
-                ToastLevel::Info,
-                tr(
-                    self.active_locale(),
-                    "Rewind in progress; please wait a moment",
-                    "正在撤回上下文，请稍候再发送",
-                ),
-                None,
-            );
+            if !from_remote {
+                self.push_toast(
+                    ToastLevel::Info,
+                    tr(
+                        self.active_locale(),
+                        "Rewind in progress; please wait a moment",
+                        "正在撤回上下文，请稍候再发送",
+                    ),
+                    None,
+                );
+            }
             return None;
         }
         let text = raw_text.trim();
-        if text.is_empty() && self.composer_chips.is_empty() {
+        let has_chips = chips_override
+            .as_ref()
+            .map_or(!self.composer_chips.is_empty(), |c| !c.is_empty());
+        if text.is_empty() && !has_chips {
             return None;
         }
         let (target_ids, target_handles): (Vec<String>, Vec<String>) = {
@@ -146,7 +214,31 @@ impl DesktopStore {
                 .iter()
                 .find(|t| t.id == thread_id)
                 .and_then(|t| t.room_config.as_ref())?;
-            let selected = cfg.selected_targets();
+            let selected: Vec<&RoomParticipant> = match target_member_ids_override {
+                Some(override_ids) if !override_ids.is_empty() => {
+                    if override_ids.iter().any(|raw| {
+                        let clean = raw.trim().trim_start_matches('@');
+                        clean.eq_ignore_ascii_case("all") || clean.eq_ignore_ascii_case("everyone")
+                    }) {
+                        cfg.participants.iter().collect()
+                    } else {
+                        let mut resolved = Vec::new();
+                        for raw in override_ids {
+                            let clean = raw.trim().trim_start_matches('@');
+                            if let Some(member) = cfg.participants.iter().find(|p| {
+                                p.id == raw.trim()
+                                    || p.id == clean
+                                    || p.handle.eq_ignore_ascii_case(clean)
+                            }) && !resolved.iter().any(|m: &&RoomParticipant| m.id == member.id)
+                            {
+                                resolved.push(member);
+                            }
+                        }
+                        resolved
+                    }
+                }
+                _ => cfg.selected_targets(),
+            };
             if selected.is_empty() {
                 return None;
             }
@@ -156,12 +248,14 @@ impl DesktopStore {
                 .unzip()
         };
 
-        self.prompt_history_cursor = None;
-        self.prompt_history_draft = None;
-        if !text.is_empty() && self.prompt_history.last().map(String::as_str) != Some(text) {
-            self.prompt_history.push(text.to_owned());
-            if self.prompt_history.len() > 50 {
-                self.prompt_history.remove(0);
+        if !from_remote {
+            self.prompt_history_cursor = None;
+            self.prompt_history_draft = None;
+            if !text.is_empty() && self.prompt_history.last().map(String::as_str) != Some(text) {
+                self.prompt_history.push(text.to_owned());
+                if self.prompt_history.len() > 50 {
+                    self.prompt_history.remove(0);
+                }
             }
         }
 
@@ -171,7 +265,13 @@ impl DesktopStore {
                 && self
                     .room_member_runtime
                     .get(&(thread_id.to_owned(), mid.to_owned()))
-                    .is_some_and(MemberRuntimeView::is_active_work)
+                    .is_some_and(|v| {
+                        v.is_active_work()
+                            || matches!(
+                                v.state,
+                                RoomMemberState::PendingApproval | RoomMemberState::WaitingUserInput
+                            )
+                    })
         };
 
         // Partition into idle vs busy targets so busy siblings never block idle targets,
@@ -190,12 +290,15 @@ impl DesktopStore {
             }
         }
 
-        let chips = std::mem::take(&mut self.composer_chips);
+        let chips = match chips_override {
+            Some(c) => c,
+            None => std::mem::take(&mut self.composer_chips),
+        };
         let retry_chips = chips.clone();
         let prompt_for_agent = format!("{}{}", format_context_chip_header(&chips), text);
         let prev_isolation = self.room_next_isolation;
         let will_send_new_turn = !idle_ids.is_empty() || !has_live_host;
-        let isolation = if will_send_new_turn {
+        let isolation = if !from_remote && will_send_new_turn {
             std::mem::replace(&mut self.room_next_isolation, RoomTaskIsolation::Shared)
         } else {
             RoomTaskIsolation::Shared
@@ -238,6 +341,8 @@ impl DesktopStore {
             user_msg,
         );
 
+        let is_background_remote =
+            from_remote && self.active_thread_id.as_deref() != Some(thread_id);
         if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
             let previous_thread = t.clone();
             if Self::is_default_draft_title(&t.title)
@@ -249,6 +354,9 @@ impl DesktopStore {
                     t.title = provisional;
                 }
             }
+            if is_background_remote {
+                t.unread = true;
+            }
             t.updated_at = "now".to_owned();
             t.last_activity_ms = Utc::now().timestamp_millis();
             if let Err(err) = self.db.commit_thread_and_timeline(t, timeline) {
@@ -258,13 +366,15 @@ impl DesktopStore {
                 } else {
                     timeline.truncate(previous_len);
                 }
-                self.composer_chips = retry_chips;
-                self.room_next_isolation = prev_isolation;
-                self.push_toast(
-                    ToastLevel::Error,
-                    "Message not sent: could not save the turn",
-                    Some(err.to_string()),
-                );
+                if !from_remote {
+                    self.composer_chips = retry_chips;
+                    self.room_next_isolation = prev_isolation;
+                    self.push_toast(
+                        ToastLevel::Error,
+                        "Message not sent: could not save the turn",
+                        Some(err.to_string()),
+                    );
+                }
                 return None;
             }
         } else {
@@ -273,12 +383,14 @@ impl DesktopStore {
             } else {
                 timeline.truncate(previous_len);
             }
-            self.composer_chips = retry_chips;
-            self.room_next_isolation = prev_isolation;
+            if !from_remote {
+                self.composer_chips = retry_chips;
+                self.room_next_isolation = prev_isolation;
+            }
             return None;
         }
 
-        if self.active_thread_id.as_deref() == Some(thread_id) {
+        if !from_remote && self.active_thread_id.as_deref() == Some(thread_id) {
             self.pending_scroll_to_bottom = true;
             self.timeline_scrolled_up = false;
         }
@@ -301,7 +413,7 @@ impl DesktopStore {
                             .room_member_runtime
                             .entry((thread_id.to_owned(), mid.clone()))
                             .or_default();
-                        if view.state == RoomMemberState::Idle {
+                        if matches!(view.state, RoomMemberState::Idle | RoomMemberState::Error) {
                             view.state = RoomMemberState::Thinking;
                         }
                     }
@@ -407,8 +519,15 @@ impl DesktopStore {
             .entry((thread_id.to_owned(), member_id.to_owned()))
             .or_default();
         view.draft_steer.clear();
-        view.state = RoomMemberState::Thinking;
-        view.active_tool = None;
+        let member_busy = view.is_active_work()
+            || matches!(
+                view.state,
+                RoomMemberState::PendingApproval | RoomMemberState::WaitingUserInput
+            );
+        if !member_busy {
+            view.state = RoomMemberState::Thinking;
+            view.active_tool = None;
+        }
         view.private_turns.push(MemberPrivateTurn {
             id: pending_id,
             request_id: request_id.clone(),
@@ -422,6 +541,7 @@ impl DesktopStore {
             let drop_n = view.private_turns.len() - 64;
             view.private_turns.drain(..drop_n);
         }
+        self.persist_room_member_private_turns(thread_id, member_id);
 
         if let Some(handle) = self.local_sessions.get(thread_id).filter(|h| h.is_room)
             && handle.send_room_message_ex(
@@ -448,6 +568,29 @@ impl DesktopStore {
         })
     }
 
+    pub(super) fn rollback_failed_room_dispatch(
+        &mut self,
+        thread_id: &str,
+        request_id: &str,
+        target_member_ids: &[String],
+        private: bool,
+    ) {
+        if private {
+            for mid in target_member_ids {
+                if let Some(view) = self
+                    .room_member_runtime
+                    .get_mut(&(thread_id.to_owned(), mid.clone()))
+                {
+                    view.private_turns.retain(|t| t.request_id != request_id);
+                    if view.active_turn_id.is_none() && view.state == RoomMemberState::Thinking {
+                        view.state = RoomMemberState::Idle;
+                    }
+                }
+                self.persist_room_member_private_turns(thread_id, mid);
+            }
+        }
+        self.refresh_room_aggregate_status(thread_id);
+    }
 
     fn collect_room_host_extra_env(&self, thread_id: &str) -> Vec<(String, String)> {
         let mut extra_env = self.live_turn_env_overrides.clone();
@@ -464,28 +607,45 @@ impl DesktopStore {
         {
             extra_env.push(("QIOQIO_SCENARIO_CAPABILITIES_JSON".to_owned(), json));
         }
-        if let Some(thread) = self.threads.iter().find(|t| t.id == thread_id) {
-            // Only Native members route through loopback Gateway proxy env vars.
-            // Antigravity members strictly run official local `agy acp`.
-            if let Some(native_member) = thread
-                .room_participants()
-                .iter()
-                .find(|p| p.backend == AgentBackend::Native)
-            {
-                let raw_model = native_member
-                    .model_id
+        // Inject BOTH Anthropic and OpenAI loopback Gateway proxy pairs whenever qioqiod has a
+        // valid control token and no explicit direct API keys were supplied. This ensures
+        // multi-provider Native rooms and hot-added Native members authenticate cleanly without
+        // leaking a process-global `QIOQIO_CONTEXT_WINDOW` (which travels per-member on
+        // `RoomMemberSpec::context_window`). Antigravity stays strictly `acp:antigravity`.
+        let has_explicit_direct_key = self.live_turn_env_overrides.iter().any(|(k, v)| {
+            !v.trim().is_empty()
+                && matches!(
+                    k.as_str(),
+                    "OPENROUTER_API_KEY"
+                        | "OPENAI_API_KEY"
+                        | "ANTHROPIC_API_KEY"
+                        | "ANTHROPIC_AUTH_TOKEN"
+                        | "DEEPSEEK_API_KEY"
+                        | "GEMINI_API_KEY"
+                        | "ZHIPU_API_KEY"
+                )
+        });
+        if let Some(gw) = self.http_client.gateway_config() {
+            let base = gw.base_url.trim().trim_end_matches('/').to_owned();
+            if !has_explicit_direct_key
+                && let Some(token) = gw
+                    .bearer_token
                     .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(thread.model_id.as_str());
-                let route = self.resolve_native_harness_route(raw_model);
-                for (k, v) in route.extra_env {
-                    if !extra_env.iter().any(|(ek, _)| ek == &k) {
-                        extra_env.push((k, v));
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+            {
+                let gateway_pairs = [
+                    ("ANTHROPIC_BASE_URL", base.clone()),
+                    ("ANTHROPIC_API_KEY", token.to_owned()),
+                    ("OPENAI_BASE_URL", format!("{base}/v1")),
+                    ("OPENAI_API_KEY", token.to_owned()),
+                ];
+                for (k, v) in gateway_pairs {
+                    if !extra_env.iter().any(|(ek, _)| ek == k) {
+                        extra_env.push((k.to_owned(), v));
                     }
                 }
             }
-        }
-        if let Some(gw) = self.http_client.gateway_config() {
             extra_env.push(("QIOQIO_GATEWAY_CONTROL_URL".to_owned(), gw.base_url.clone()));
             extra_env.push(("QIOQIO_GATEWAY_BASE_URL".to_owned(), gw.base_url));
             if let Some(tok) = gw.bearer_token {
@@ -526,27 +686,34 @@ impl AppState {
 
     /// Submits a private DM directly to a single Room member from the Right Dock Inspector
     /// without posting the prompt or reply to the shared public timeline.
+    /// Returns `true` when the private turn was dispatched (or Room Host launched), or `false`
+    /// if dispatch could not proceed and rolled back so the caller can preserve the user's draft.
     pub fn submit_room_private_message(
         &mut self,
         thread_id: String,
         member_id: String,
         raw_text: String,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(plan) =
             self.store
                 .prepare_room_private_message(&thread_id, &member_id, &raw_text)
         else {
             cx.notify();
-            return;
+            return false;
         };
-        self.execute_room_dispatch_plan(plan, cx);
+        self.execute_room_dispatch_plan(plan, cx)
     }
 
-    fn execute_room_dispatch_plan(&mut self, plan: RoomDispatchPlan, cx: &mut Context<Self>) {
+    pub(in super::super) fn execute_room_dispatch_plan(
+        &mut self,
+        plan: RoomDispatchPlan,
+        cx: &mut Context<Self>,
+    ) -> bool {
         match plan {
             RoomDispatchPlan::Dispatched => {
                 cx.notify();
+                true
             }
             RoomDispatchPlan::StartHostAndSend {
                 thread_id,
@@ -557,29 +724,41 @@ impl AppState {
                 task_label,
                 private,
             } => {
+                let remote_ssh_pair = self.store.remote_ssh_target_for_thread(&thread_id);
                 let use_mock_only = self.store.config.use_in_memory_db
                     && std::env::var("QIOQIO_DESKTOP_LIVE_HARNESS").is_err();
-                let harness_bin = if use_mock_only {
-                    None
+                let harness_bin = if remote_ssh_pair.is_some() {
+                    PathBuf::new()
                 } else {
-                    self.store
-                        .resolved_harness_bin_override
-                        .clone()
-                        .filter(|p| p.is_file())
-                        .or_else(find_qioqio_harness_bin)
-                };
-                let Some(harness_bin) = harness_bin else {
-                    self.store.push_toast(
-                        ToastLevel::Warning,
-                        tr(
-                            self.store.active_locale(),
-                            "Local Harness is unavailable for multi-agent Room",
-                            "本地 Harness 不可用，无法启动多智能体房间",
-                        ),
-                        None,
-                    );
-                    cx.notify();
-                    return;
+                    let bin = if use_mock_only {
+                        None
+                    } else {
+                        self.store
+                            .resolved_harness_bin_override
+                            .clone()
+                            .filter(|p| p.is_file())
+                            .or_else(find_qioqio_harness_bin)
+                    };
+                    let Some(harness_bin) = bin else {
+                        self.store.rollback_failed_room_dispatch(
+                            &thread_id,
+                            &request_id,
+                            &target_member_ids,
+                            private,
+                        );
+                        self.store.push_toast(
+                            ToastLevel::Warning,
+                            tr(
+                                self.store.active_locale(),
+                                "Local Harness is unavailable for multi-agent Room",
+                                "本地 Harness 不可用，无法启动多智能体房间",
+                            ),
+                            None,
+                        );
+                        cx.notify();
+                        return false;
+                    };
+                    harness_bin
                 };
 
                 let target_thread = self
@@ -588,16 +767,23 @@ impl AppState {
                     .iter()
                     .find(|t| t.id == thread_id)
                     .cloned();
-                let workdir = self
-                    .store
-                    .workdir_for_thread(&thread_id)
-                    .unwrap_or_else(|| {
-                        DesktopConfig::ensure_session_scratch_dir(&thread_id)
-                            .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
-                    });
-                if !workdir.exists() && workdir == DesktopConfig::session_scratch_dir(&thread_id) {
-                    let _ = std::fs::create_dir_all(&workdir);
-                }
+                let remote_ssh = remote_ssh_pair
+                    .map(|(host_spec, remote_wd)| self.build_remote_ssh_turn_target(host_spec, remote_wd, cx));
+                let workdir = if let Some(ref remote) = remote_ssh {
+                    PathBuf::from(&remote.remote_workdir)
+                } else {
+                    let wd = self
+                        .store
+                        .workdir_for_thread(&thread_id)
+                        .unwrap_or_else(|| {
+                            DesktopConfig::ensure_session_scratch_dir(&thread_id)
+                                .unwrap_or_else(|_| DesktopConfig::session_scratch_dir(&thread_id))
+                        });
+                    if !wd.exists() && wd == DesktopConfig::session_scratch_dir(&thread_id) {
+                        let _ = std::fs::create_dir_all(&wd);
+                    }
+                    wd
+                };
 
                 let work_mode = target_thread
                     .as_ref()
@@ -640,7 +826,7 @@ impl AppState {
                     mock_script: None,
                     adaptive_plugins: self.store.config.adaptive_plugin_routing,
                     extra_env,
-                    remote_ssh: None,
+                    remote_ssh,
                 };
                 let (handle, mut rx) = crate::state::live_turn::spawn_room_session(
                     &self.store.runtime,
@@ -738,7 +924,7 @@ impl AppState {
                                 if refresh_diff {
                                     this.refresh_live_git_diff(cx);
                                 }
-                                if public_ok_done {
+                                if public_ok_done && !this.store.is_any_room_member_busy(&room_tid) {
                                     this.schedule_auto_thread_title(&room_tid, false, cx);
                                 }
                                 cx.notify();
@@ -754,6 +940,7 @@ impl AppState {
                     });
                 })
                 .detach();
+                sent
             }
         }
     }

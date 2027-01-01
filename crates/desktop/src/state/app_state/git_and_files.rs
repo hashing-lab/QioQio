@@ -297,7 +297,10 @@ impl AppState {
             {
                 let _ = weak.update(cx, |this, cx| {
                     if this.store.diff_scope == scope_used {
-                        this.store.apply_git_snapshot(&tid, snap);
+                        let is_task_wt = matches!(scope_used, DiffScope::TaskWorktree { .. });
+                        if !is_task_wt || this.store.active_thread_id.as_deref() == Some(tid.as_str()) {
+                            this.store.apply_git_snapshot_with_scope(&tid, snap, is_task_wt);
+                        }
                     }
                     if let Some(main_branch) = worktrees
                         .iter()

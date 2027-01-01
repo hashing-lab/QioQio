@@ -90,12 +90,13 @@ pub(super) fn project_timeline_item(
             text,
             chips,
             timestamp,
-            ..
+            target_member_handles,
         } => Some(RemoteTimelineItem::UserMessage {
             id: id.clone(),
             text: text.clone(),
             chips: chips.iter().map(project_context_chip).collect(),
             timestamp: timestamp.clone(),
+            target_member_handles: target_member_handles.clone(),
         }),
         TimelineItem::AssistantTurn {
             id,
@@ -111,6 +112,7 @@ pub(super) fn project_timeline_item(
             cached_tokens,
             cost_usd,
             participant,
+            task_worktree_id,
             ..
         } => Some(RemoteTimelineItem::AssistantTurn {
             id: id.clone(),
@@ -141,6 +143,10 @@ pub(super) fn project_timeline_item(
             cached_tokens: *cached_tokens,
             cost_usd: *cost_usd,
             participant_handle: participant.as_ref().map(|p| p.handle.clone()),
+            participant_member_id: participant.as_ref().map(|p| p.member_id.clone()),
+            participant_display_name: participant.as_ref().map(|p| p.display_name.clone()),
+            participant_accent_slot: participant.as_ref().map(|p| p.accent_slot),
+            task_worktree_id: task_worktree_id.clone(),
         }),
         TimelineItem::ApprovalCard {
             id,

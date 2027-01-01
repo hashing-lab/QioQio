@@ -22,9 +22,10 @@ use std::sync::{Arc, RwLock};
 
 use qioqio_daemon::{
     RemoteBridgeEvent, RemoteDiffFile, RemoteHostCatalog, RemoteMilestoneItem,
-    RemotePendingApprovalSummary, RemoteProjectSummary, RemoteQueuedMessage, RemoteScheduleItem,
-    RemoteScheduleRunItem, RemoteSettingsOverview, RemoteTaskItem, RemoteThreadSnapshot,
-    RemoteThreadSummary, RemoteTimelineItem, default_host_catalog, fs_browse,
+    RemotePendingApprovalSummary, RemoteProjectSummary, RemoteQueuedMessage,
+    RemoteRoomMemberRuntime, RemoteScheduleItem, RemoteScheduleRunItem, RemoteSettingsOverview,
+    RemoteTaskItem, RemoteThreadSnapshot, RemoteThreadSummary, RemoteTimelineItem,
+    default_host_catalog, fs_browse,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -312,10 +313,32 @@ impl DesktopRemoteBridge {
                 })
                 .unwrap_or((0, 0));
 
-            let room_members: Vec<qioqio_daemon::local_session::RoomMemberSpec> = thread
+            let room_members: Vec<qioqio_daemon::local_session::RoomMemberSpec> =
+                store.room_wire_specs(&thread.id);
+            let default_target_member_id = thread
+                .room_config
+                .as_ref()
+                .and_then(|c| c.default_target_member_id.clone());
+            let task_worktrees = thread
+                .room_config
+                .as_ref()
+                .map(|c| c.task_worktrees.clone())
+                .unwrap_or_default();
+            let member_runtime: Vec<RemoteRoomMemberRuntime> = thread
                 .room_participants()
                 .iter()
-                .map(|p| p.to_wire_spec(&thread.model_id, thread.reasoning_effort))
+                .map(|p| {
+                    let view = store.room_member_view(&thread.id, &p.id);
+                    let state = view
+                        .map(|v| format!("{:?}", v.state).to_ascii_lowercase())
+                        .unwrap_or_else(|| "idle".to_owned());
+                    RemoteRoomMemberRuntime {
+                        member_id: p.id.clone(),
+                        state,
+                        active_tool: view.and_then(|v| v.active_tool.clone()),
+                        active_turn_id: view.and_then(|v| v.active_turn_id.clone()),
+                    }
+                })
                 .collect();
             let mut hash = compute_thread_fingerprint(
                 thread,
@@ -328,13 +351,30 @@ impl DesktopRemoteBridge {
             if !room_members.is_empty() {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 hash.hash(&mut h);
+                default_target_member_id.hash(&mut h);
                 for m in &room_members {
                     m.id.hash(&mut h);
                     m.handle.hash(&mut h);
                     m.display_name.hash(&mut h);
                     m.executor.hash(&mut h);
+                    m.provider.hash(&mut h);
+                    m.model_id.hash(&mut h);
+                    m.context_window.hash(&mut h);
+                    m.effort.hash(&mut h);
+                    m.role_prompt.hash(&mut h);
                     m.is_lead.hash(&mut h);
                     m.read_only.hash(&mut h);
+                }
+                for wt in &task_worktrees {
+                    wt.task_id.hash(&mut h);
+                    wt.branch.hash(&mut h);
+                    wt.path.hash(&mut h);
+                }
+                for rt in &member_runtime {
+                    rt.member_id.hash(&mut h);
+                    rt.state.hash(&mut h);
+                    rt.active_tool.hash(&mut h);
+                    rt.active_turn_id.hash(&mut h);
                 }
                 hash = h.finish();
             }
@@ -407,6 +447,9 @@ impl DesktopRemoteBridge {
                     queued_messages,
                     next_suggestion,
                     room_members,
+                    default_target_member_id,
+                    task_worktrees,
+                    member_runtime,
                 },
             );
             next_threads.push(summary);
