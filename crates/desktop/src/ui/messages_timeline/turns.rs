@@ -654,12 +654,20 @@ pub(super) fn render_session_handoff_card(
         Locale::EnUs => format!("{source_title} · {message_count} msgs / {turn_count} turns"),
     };
 
+    let card_inner_r = crate::ui::controls::surface_card_inner_radius(palette);
     h_flex()
         .id(ElementId::Name(format!("handoff-card-{id}").into()))
         .w_full()
         .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
         .overflow_hidden()
-        .child(div().w(px(3.0)).flex_shrink_0().bg(stripe_color))
+        .child(
+            div()
+                .w(px(3.0))
+                .flex_shrink_0()
+                .rounded_tl(card_inner_r)
+                .rounded_bl(card_inner_r)
+                .bg(stripe_color),
+        )
         .child(
             v_flex()
                 .flex_1()
@@ -813,6 +821,7 @@ pub(super) fn render_session_handoff_card(
                             .border_t_1()
                             .border_color(palette.border_subtle)
                             .bg(palette.bg_code)
+                            .rounded_br(card_inner_r)
                             .px_3p5()
                             .py_3()
                             .gap_2()

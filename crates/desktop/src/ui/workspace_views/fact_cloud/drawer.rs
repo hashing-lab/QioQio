@@ -155,7 +155,6 @@ pub(super) fn render_fact_detail_drawer(
             .w_full()
             .min_w_0()
             .h_full()
-            .bg(pal.bg_sidebar)
     } else {
         v_flex()
             .id("fc-detail-drawer")
@@ -167,7 +166,7 @@ pub(super) fn render_fact_detail_drawer(
             .border_color(pal.border_subtle)
     };
 
-    drawer_root
+    let drawer = drawer_root
         // Drawer header
         .child(
             h_flex()
@@ -506,7 +505,17 @@ pub(super) fn render_fact_detail_drawer(
                             }),
                         ),
                 ),
-        )
-        .test_support()
-        .into_any_element()
+        );
+    if compact {
+        return drawer.test_support().into_any_element();
+    }
+    #[derive(gpui_kit::IntoElement)]
+    struct BottomRightRoundedDrawer(gpui_kit::Stateful<gpui_kit::Div>);
+    impl gpui_kit::RenderOnce for BottomRightRoundedDrawer {
+        fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+            crate::ui::controls::round_window_bottom_corners(self.0, false, true, window, cx)
+                .test_support()
+        }
+    }
+    BottomRightRoundedDrawer(drawer).into_any_element()
 }

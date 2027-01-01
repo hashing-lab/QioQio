@@ -869,6 +869,8 @@ pub fn render_resources_view(
                     inspector_w,
                     locale,
                     palette,
+                    window,
+                    cx,
                 ))
             })
         })
@@ -877,15 +879,21 @@ pub fn render_resources_view(
             row.when_some(selected_request, |row, req| {
                 let st_close = app_state.clone();
                 row.child(
-                    v_flex()
-                        .w(inspector_w)
-                        .h_full()
-                        .min_h_0()
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .bg(palette.bg_sidebar)
-                        .border_l_1()
-                        .border_color(palette.border_subtle)
+                    crate::ui::controls::round_window_bottom_corners(
+                        v_flex()
+                            .w(inspector_w)
+                            .h_full()
+                            .min_h_0()
+                            .flex_shrink_0()
+                            .overflow_hidden()
+                            .bg(palette.bg_sidebar)
+                            .border_l_1()
+                            .border_color(palette.border_subtle),
+                        false,
+                        true,
+                        window,
+                        cx,
+                    )
                         .child(
                             h_flex()
                                 .h(px(44.0))

@@ -549,7 +549,6 @@ pub fn render_assets_explorer_view(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .bg(pal.bg_canvas)
         .drag_over::<ExternalPaths>(move |style, _, _, _| {
             style.border_2().border_color(drop_accent.opacity(0.65))
         })
@@ -1206,6 +1205,7 @@ pub fn render_large_asset_import_modal(
     app_state: &Entity<AppState>,
     pending: &PendingLargeAssetImport,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let pal = *palette;
@@ -1240,12 +1240,16 @@ pub fn render_large_asset_import_modal(
     let st_ref = app_state.clone();
 
     motion::animate_modal_backdrop(
-        div()
-            .id("assets-large-import-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(pal.modal_scrim())
+        crate::ui::controls::clip_to_window_corners(
+            div()
+                .id("assets-large-import-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(pal.modal_scrim()),
+            window,
+            cx,
+        )
             .flex()
             .items_center()
             .justify_center()
@@ -1355,6 +1359,8 @@ pub fn render_large_asset_import_modal(
                             .gap_2()
                             .justify_end()
                             .bg(pal.bg_surface_elevated)
+                            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+                            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
                             .border_t_1()
                             .border_color(pal.border_subtle)
                             .child(

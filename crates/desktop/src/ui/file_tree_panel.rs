@@ -549,7 +549,7 @@ pub fn render_file_tree_panel(
     search_input: &Entity<InputState>,
     composer_input: &Entity<TextareaState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let app_ref = app_state.read(cx);
@@ -562,7 +562,8 @@ pub fn render_file_tree_panel(
     let focus_dir = store.file_tree_focus_dir.clone();
     let preview_path = store.file_tree_preview_path.clone();
     if let Some(path) = preview_path.clone() {
-        return render_file_document(app_state, composer_input, path, palette, cx).into_any_element();
+        return render_file_document(app_state, composer_input, path, palette, window, cx)
+            .into_any_element();
     }
     let (all_paths, is_session_touched_fallback) = collect_workspace_paths(app_ref);
     let workdir = store.active_workdir();
@@ -1182,6 +1183,7 @@ fn render_file_document(
     composer_input: &Entity<TextareaState>,
     path: String,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     use crate::ui::composer::attachments::AttachmentPreviewData;
@@ -1193,6 +1195,7 @@ fn render_file_document(
     let st_mention = app_state.clone();
     let cmp_mention = composer_input.clone();
     let expanded = store.file_preview_expansion() == Some(true);
+    let round_bl = expanded && !store.sidebar_open;
     let mention_path = path.clone();
     let copy_file_code = store.file_tree_preview_content.clone();
     let mention_label = t(locale, UiText::FileTreeMentionBtn);
@@ -1380,14 +1383,20 @@ fn render_file_document(
                 .into_any_element()
         }
     };
-    v_flex()
-        .id("ft-preview-card")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .min_w_0()
-        .bg(palette.bg_canvas)
-        .overflow_hidden()
-        .child(body)
-        .test_support()
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id("ft-preview-card")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .min_w_0()
+            .bg(palette.bg_canvas)
+            .overflow_hidden(),
+        round_bl,
+        true,
+        window,
+        cx,
+    )
+    .child(body)
+    .test_support()
 }

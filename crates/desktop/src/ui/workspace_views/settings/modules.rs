@@ -845,6 +845,7 @@ pub(super) fn render_settings_modules_tab(
                 inspector_w,
                 locale,
                 palette,
+                window,
                 cx,
             )
         })

@@ -149,6 +149,18 @@ impl RenderOnce for DocumentPreview {
         } else {
             None
         };
+        let (dock_round_bl, dock_round_br, modal_inner_r) = match (&dock, &dock_mode) {
+            (Some((_, expanded)), Some(dm)) => {
+                let sidebar_open = dm.app.read(cx).store.sidebar_open;
+                (*expanded && !sidebar_open, true, None)
+            }
+            (Some(_), None) => (false, true, None),
+            (None, _) => (
+                false,
+                false,
+                Some(gpui_kit::px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS)),
+            ),
+        };
         let mut panel = v_flex()
             .w_full()
             .min_w_0()
@@ -160,6 +172,17 @@ impl RenderOnce for DocumentPreview {
             } else {
                 palette.code_theme.bg
             });
+        panel = if let Some(inner_r) = modal_inner_r {
+            panel.rounded_bl(inner_r).rounded_br(inner_r)
+        } else {
+            crate::ui::controls::round_window_bottom_corners(
+                panel,
+                dock_round_bl,
+                dock_round_br,
+                window,
+                cx,
+            )
+        };
         let selector = if rich && !limited {
             let options = vec![
                 SegmentedOption {
@@ -363,15 +386,27 @@ impl RenderOnce for DocumentPreview {
             None => panel.child(body),
         };
         panel.when(truncated || limited, |this| {
+            let notice = div()
+                .id(id("notice"))
+                .px_3()
+                .py_1p5()
+                .flex_shrink_0()
+                .bg(palette.bg_surface)
+                .text_size(palette.fonts.micro)
+                .text_color(palette.text_muted);
+            let notice = if let Some(inner_r) = modal_inner_r {
+                notice.rounded_bl(inner_r).rounded_br(inner_r)
+            } else {
+                crate::ui::controls::round_window_bottom_corners(
+                    notice,
+                    dock_round_bl,
+                    dock_round_br,
+                    window,
+                    cx,
+                )
+            };
             this.child(
-                div()
-                    .id(id("notice"))
-                    .px_3()
-                    .py_1p5()
-                    .flex_shrink_0()
-                    .bg(palette.bg_surface)
-                    .text_size(palette.fonts.micro)
-                    .text_color(palette.text_muted)
+                notice
                     .child(match (limited, truncated) {
                         (true, true) => tr(
                             locale,

@@ -178,6 +178,7 @@ impl DesktopShell {
                     &self.app_state,
                     &pending,
                     palette,
+                    window,
                     cx,
                 ))
             })
@@ -187,11 +188,12 @@ impl DesktopShell {
                     &self.composer_input,
                     &pending,
                     palette,
+                    window,
                     cx,
                 ))
             })
             .when_some(
-                render_runtime_consistency_modal(&self.app_state, palette, cx),
+                render_runtime_consistency_modal(&self.app_state, palette, window, cx),
                 gpui_kit::ParentElement::child,
             )
             .when(git_modal_open, |this| {
@@ -216,6 +218,7 @@ impl DesktopShell {
                     &self.app_state,
                     Some(&self.remote_relay_url_input),
                     palette,
+                    window,
                     cx,
                 ))
             })
@@ -236,7 +239,7 @@ impl DesktopShell {
                 ))
             })
             .when_some(self.welcome_rings.as_ref(), |this, artwork| {
-                this.child(render_welcome_view(&self.app_state, palette, artwork, cx))
+                this.child(render_welcome_view(&self.app_state, palette, artwork, window, cx))
             })
             .when(add_provider_open, |this| {
                 this.child(render_provider_modal(
@@ -265,6 +268,7 @@ impl DesktopShell {
                     &self.app_state,
                     &target,
                     palette,
+                    window,
                     cx,
                 ))
             })
@@ -273,6 +277,7 @@ impl DesktopShell {
                     &self.app_state,
                     &pending,
                     palette,
+                    window,
                     cx,
                 ))
             })

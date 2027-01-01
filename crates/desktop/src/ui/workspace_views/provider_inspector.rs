@@ -12,6 +12,8 @@ pub(super) fn render_provider_inspector(
     inspector_w: gpui_kit::Pixels,
     locale: Locale,
     palette: &DesktopPalette,
+    window: &Window,
+    cx: &App,
 ) -> impl IntoElement {
     let pid_close = app_state.clone();
     let prov_for_edit = prov.clone();
@@ -62,15 +64,21 @@ pub(super) fn render_provider_inspector(
         )
     };
 
-    v_flex()
-        .w(inspector_w)
-        .h_full()
-        .min_h_0()
-        .flex_shrink_0()
-        .overflow_hidden()
-        .bg(palette.bg_sidebar)
-        .border_l_1()
-        .border_color(palette.border_subtle)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .w(inspector_w)
+            .h_full()
+            .min_h_0()
+            .flex_shrink_0()
+            .overflow_hidden()
+            .bg(palette.bg_sidebar)
+            .border_l_1()
+            .border_color(palette.border_subtle),
+        false,
+        true,
+        window,
+        cx,
+    )
         // Refined Inspector Header with brand badge
         .child(
             h_flex()

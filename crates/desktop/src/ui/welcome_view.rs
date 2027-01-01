@@ -4,7 +4,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    div, px,
+    Window, div, px,
 };
 
 use crate::i18n::{Locale, UiText, t, tr};
@@ -21,6 +21,7 @@ pub(super) fn render_welcome_view(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
     artwork: &RingArtwork,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -51,11 +52,15 @@ pub(super) fn render_welcome_view(
     let st_skip = app_state.clone();
     let st_start = app_state.clone();
 
-    div()
-        .id("welcome-overlay")
-        .absolute()
-        .inset_0()
-        .bg(palette.bg_canvas)
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("welcome-overlay")
+            .absolute()
+            .inset_0()
+            .bg(palette.bg_canvas),
+        window,
+        cx,
+    )
         .flex()
         .flex_col()
         .items_center()

@@ -428,12 +428,16 @@ pub fn render_provider_modal(
     let submit_proto = current_proto.clone();
 
     motion::animate_modal_backdrop(
-        div()
-            .id("add-prov-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(palette.modal_scrim())
+        crate::ui::controls::clip_to_window_corners(
+            div()
+                .id("add-prov-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(palette.modal_scrim()),
+            window,
+            cx,
+        )
             .flex()
             .items_center()
             .justify_center()
@@ -1292,12 +1296,16 @@ pub fn render_credential_scan_modal(
     let st_import_all = app_state.clone();
 
     motion::animate_modal_backdrop(
-        div()
-            .id("cred-scan-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(palette.modal_scrim())
+        crate::ui::controls::clip_to_window_corners(
+            div()
+                .id("cred-scan-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(palette.modal_scrim()),
+            window,
+            cx,
+        )
             .flex()
             .items_center()
             .justify_center()
@@ -1685,6 +1693,7 @@ pub fn render_delete_confirm_modal(
     app_state: &Entity<AppState>,
     target: &DeleteConfirmTarget,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let store_ref = &app_state.read(cx).store;
@@ -1955,12 +1964,16 @@ pub fn render_delete_confirm_modal(
     let st_toggle_src = app_state.clone();
 
     motion::animate_modal_backdrop(
-        div()
-            .id("delete-confirm-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(palette.modal_scrim())
+        crate::ui::controls::clip_to_window_corners(
+            div()
+                .id("delete-confirm-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(palette.modal_scrim()),
+            window,
+            cx,
+        )
             .flex()
             .items_center()
             .justify_center()

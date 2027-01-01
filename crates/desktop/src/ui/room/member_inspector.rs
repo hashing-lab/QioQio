@@ -389,14 +389,24 @@ pub fn render_room_member_inspector(
     let reset_tip = tr(locale, "Reset member context", "重置成员上下文");
     let edit_tip = tr(locale, "Edit member settings", "编辑成员设置");
 
-    let panel = v_flex()
-        .id("room-member-inspector")
-        .flex_1()
-        .min_h_0()
-        .min_w_0()
-        .size_full()
-        .overflow_hidden()
-        .bg(palette.bg_canvas)
+    let inspector_round_bl = {
+        let s = &app_state.read(cx).store;
+        s.child_review_expanded && !s.sidebar_open
+    };
+    let panel = crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id("room-member-inspector")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .size_full()
+            .overflow_hidden()
+            .bg(palette.bg_canvas),
+        inspector_round_bl,
+        true,
+        window,
+        cx,
+    )
         // Compact 2-row header matching the main chat header's visual restraint
         .child(
             v_flex()

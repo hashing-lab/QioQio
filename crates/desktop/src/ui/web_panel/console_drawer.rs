@@ -7,8 +7,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Disableable as _, Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _, div,
-    px,
+    App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+    Window, div, px,
 };
 
 use crate::domain::{WebConsoleEntry, WebConsoleLevel, WebTabState};
@@ -48,6 +48,9 @@ pub(super) fn render_console_drawer(
     tab: &WebTabState,
     palette: &DesktopPalette,
     locale: Locale,
+    round_bottom_left: bool,
+    window: &Window,
+    cx: &App,
 ) -> impl IntoElement {
     let tab_id = tab.id.clone();
     let entries = &tab.console_entries;
@@ -89,15 +92,21 @@ pub(super) fn render_console_drawer(
         ),
     ];
 
-    v_flex()
-        .id("web-console-drawer")
-        .w_full()
-        .min_w_0()
-        .h(px(212.0))
-        .flex_shrink_0()
-        .bg(palette.bg_sidebar)
-        .border_t_1()
-        .border_color(palette.border_subtle)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id("web-console-drawer")
+            .w_full()
+            .min_w_0()
+            .h(px(212.0))
+            .flex_shrink_0()
+            .bg(palette.bg_sidebar)
+            .border_t_1()
+            .border_color(palette.border_subtle),
+        round_bottom_left,
+        true,
+        window,
+        cx,
+    )
         .child(
             h_flex()
                 .w_full()

@@ -372,14 +372,18 @@ pub fn render_mcp_add_modal(
 
     let max_body_h = (f32::from(window.viewport_size().height) - 230.0).clamp(280.0, 580.0);
 
-    div()
-        .id("mcp-add-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("mcp-add-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.close_mcp_add_modal();

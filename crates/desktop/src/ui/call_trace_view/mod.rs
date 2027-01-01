@@ -288,6 +288,7 @@ pub fn render_call_trace_view(
         };
 
         if rail_visible {
+            let sidebar_open = app_state.read(cx).store.sidebar_open;
             let left_rail = render_sequence_rail(
                 app_state,
                 &trace,
@@ -295,8 +296,11 @@ pub fn render_call_trace_view(
                 active_filter,
                 selected_item.map(CallTraceItem::id),
                 &search_index,
+                !sidebar_open,
                 locale,
                 &pal,
+                window,
+                cx,
             );
             div()
                 .flex_1()
@@ -333,7 +337,6 @@ pub fn render_call_trace_view(
         .min_h_0()
         .size_full()
         .overflow_hidden()
-        .bg(pal.bg_canvas)
         .child(header)
         .child(body)
         .test_support()
@@ -467,12 +470,11 @@ fn render_empty_trace_state(
         .into_any_element()
 }
 
-fn render_missing_inspector(locale: Locale, pal: &DesktopPalette) -> AnyElement {
+fn render_missing_inspector(locale: Locale, _pal: &DesktopPalette) -> AnyElement {
     v_flex()
         .flex_1()
         .items_center()
         .justify_center()
-        .bg(pal.bg_canvas)
         .child(crate::ui::controls::empty_state(tr(
             locale,
             "Select a conversation from the sidebar and choose View call trace.",

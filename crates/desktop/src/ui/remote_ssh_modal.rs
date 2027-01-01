@@ -835,6 +835,8 @@ pub fn render_remote_ssh_modal(
             .border_t_1()
             .border_color(palette.border_subtle)
             .bg(palette.bg_surface)
+            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
             .child(
                 h_flex()
                     .flex_1()
@@ -931,12 +933,16 @@ pub fn render_remote_ssh_modal(
             ),
     );
 
-    div()
-        .id("remote-ssh-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("remote-ssh-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .flex()
         .items_center()
         .justify_center()

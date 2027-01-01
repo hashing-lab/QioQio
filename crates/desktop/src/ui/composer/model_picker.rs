@@ -752,6 +752,7 @@ pub(super) fn build_model_popover(
                                     .border_r_1()
                                     .border_color(palette.border_subtle)
                                     .bg(palette.bg_sidebar)
+                                    .rounded_tl(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
                                     .overflow_hidden()
                                     .justify_between()
                                     .child(
@@ -1323,6 +1324,7 @@ pub(super) fn build_model_popover(
                                                             .items_center()
                                                             .justify_between()
                                                             .bg(palette.bg_sidebar)
+                                                            .rounded_tr(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
                                                             .border_b_1()
                                                             .border_color(palette.border_subtle)
                                                             .child(
@@ -1636,6 +1638,8 @@ pub(super) fn build_model_popover(
                             .items_center()
                             .justify_between()
                             .bg(palette.bg_sidebar)
+                            .rounded_bl(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
+                            .rounded_br(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
                             .border_t_1()
                             .border_color(palette.border_subtle)
                             .child(if let Some(ext_agent) = selected_external_agent {

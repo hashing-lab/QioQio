@@ -508,11 +508,6 @@ fn render_fact_cloud_surface(
         .min_w_0()
         .h_full()
         .min_h_0()
-        .bg(if compact {
-            pal.bg_sidebar
-        } else {
-            pal.bg_canvas
-        })
         // 1. Header + KPI Strip
         .child(
             v_flex()

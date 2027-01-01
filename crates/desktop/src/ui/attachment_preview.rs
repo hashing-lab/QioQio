@@ -88,6 +88,7 @@ pub fn render_attachment_preview_modal(
             palette,
             locale,
             window,
+            cx,
         )
         .into_any_element();
     }
@@ -104,6 +105,8 @@ pub fn render_attachment_preview_modal(
         restore_focus,
         max_card_width,
         max_card_height,
+        window,
+        cx,
     )
     .into_any_element()
 }
@@ -136,6 +139,7 @@ fn render_pure_image_lightbox(
     palette: &DesktopPalette,
     locale: Locale,
     window: &Window,
+    cx: &App,
 ) -> impl IntoElement {
     let vp = window.viewport_size();
     let (disp_w, disp_h) = compute_lightbox_image_size(
@@ -171,11 +175,15 @@ fn render_pure_image_lightbox(
     let remove_tip = tr(locale, "Remove", "移除");
     let close_tip = tr(locale, "Close", "关闭");
 
-    div()
-        .id("att-preview-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(palette.lightbox_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("att-preview-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(palette.lightbox_scrim()),
+        window,
+        cx,
+    )
         .flex()
         .items_center()
         .justify_center()
@@ -311,6 +319,8 @@ fn render_file_preview_modal(
     restore_focus: Option<FocusHandle>,
     max_card_width: gpui_kit::Pixels,
     max_card_height: gpui_kit::Pixels,
+    window: &Window,
+    cx: &App,
 ) -> impl IntoElement {
     let (resolved_path_opt, meta_badge, copy_text_opt, display_path) = match &data {
         AttachmentPreviewData::Text {
@@ -420,6 +430,8 @@ fn render_file_preview_modal(
             .min_h_0()
             .w_full()
             .bg(palette.bg_surface)
+            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
             .child(
                 v_flex()
                     .id("att-preview-dir-scroll")
@@ -482,6 +494,8 @@ fn render_file_preview_modal(
             .min_h(px(180.0))
             .p_6()
             .bg(palette.bg_surface)
+            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
             .items_center()
             .justify_center()
             .gap_2()
@@ -534,6 +548,8 @@ fn render_file_preview_modal(
             .min_h(px(160.0))
             .p_6()
             .bg(palette.bg_surface)
+            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
             .items_center()
             .justify_center()
             .gap_2()
@@ -557,11 +573,15 @@ fn render_file_preview_modal(
         AttachmentPreviewData::Image { .. } => unreachable!("handled by render_pure_image_lightbox"),
     };
 
-    div()
-        .id("att-preview-backdrop")
-        .absolute()
-        .inset_0()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("att-preview-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .flex()
         .items_center()
         .justify_center()

@@ -274,6 +274,7 @@ pub(super) fn render_settings_sidebar(
         .w_full()
         .bg(palette.bg_sidebar)
         .when(!unified_top, |this| this.rounded_tl(radii.top_left))
+        .rounded_bl(radii.bottom_left)
         .border_r_1()
         .border_color(palette.border_subtle)
         .child(if unified_top {

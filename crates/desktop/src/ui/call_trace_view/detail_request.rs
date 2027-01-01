@@ -362,6 +362,8 @@ fn render_message_card(
         })
         .when(!msg.tool_calls.is_empty(), |card| {
             let ct = pal.code_theme;
+            let tc_len = msg.tool_calls.len();
+            let inner_r = crate::ui::controls::surface_card_inner_radius(pal);
             card.child(
                 v_flex()
                     .w_full()
@@ -371,8 +373,14 @@ fn render_message_card(
                         let args_str = serde_json::to_string_pretty(&tc.arguments)
                             .unwrap_or_else(|_| tc.arguments.to_string());
                         let copy_args = args_str.clone();
+                        let round_bottom = !is_long && tc_ix + 1 == tc_len;
                         style_flat_section(
-                            v_flex().w_full().min_w_0().bg(ct.bg).overflow_hidden(),
+                            v_flex()
+                                .w_full()
+                                .min_w_0()
+                                .bg(ct.bg)
+                                .when(round_bottom, |el| el.rounded_bl(inner_r).rounded_br(inner_r))
+                                .overflow_hidden(),
                             pal,
                         )
                         .child(

@@ -545,6 +545,8 @@ pub fn render_room_member_modal(
             .justify_between()
             .gap_2()
             .bg(palette.bg_surface_elevated)
+            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
             .border_t_1()
             .border_color(palette.border_subtle)
             .child(h_flex().items_center().gap_1p5().when_some(
@@ -773,15 +775,19 @@ pub fn render_room_member_modal(
     )
     .test_support();
 
-    div()
-        .id("room-member-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("room-member-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_mouse_down(MouseButton::Left, move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.close_room_member_modal();

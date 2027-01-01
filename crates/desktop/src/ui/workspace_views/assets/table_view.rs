@@ -291,6 +291,8 @@ pub(super) fn render_assets_table_view(
                         .gap_2()
                         .items_center()
                         .bg(pal.bg_canvas)
+                        .rounded_tl(px(7.0))
+                        .rounded_tr(px(7.0))
                         .border_b_1()
                         .border_color(pal.border_subtle)
                         .text_size(pal.fonts.micro)

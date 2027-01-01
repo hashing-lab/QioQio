@@ -53,21 +53,28 @@ pub(crate) fn render_web_panel(
     inputs: WebPanelInputs<'_>,
     palette: &DesktopPalette,
     locale: Locale,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &inputs.app_state.read(cx).store;
+    let round_bl = inputs.web_expanded && !store.sidebar_open;
     let Some(tab) = store.active_web_tab().cloned() else {
         let st_new = inputs.app_state.clone();
-        return v_flex()
-            .id("web-panel-empty")
-            .flex_1()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .p_6()
-            .gap_3()
-            .bg(palette.bg_canvas)
+        return crate::ui::controls::round_window_bottom_corners(
+            v_flex()
+                .id("web-panel-empty")
+                .flex_1()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .p_6()
+                .gap_3()
+                .bg(palette.bg_canvas),
+            round_bl,
+            true,
+            window,
+            cx,
+        )
             .child(
                 Icon::new(LucideIcon::Globe)
                     .size(palette.icon(28.0))
@@ -106,14 +113,20 @@ pub(crate) fn render_web_panel(
     let tab_id = tab.id.clone();
     let viewport = render_web_viewport(&inputs, &tab, palette, locale);
 
-    v_flex()
-        .id(ElementId::Name(format!("web-panel-{tab_id}").into()))
-        .flex_1()
-        .size_full()
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden()
-        .bg(palette.bg_canvas)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id(ElementId::Name(format!("web-panel-{tab_id}").into()))
+            .flex_1()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(palette.bg_canvas),
+        round_bl,
+        true,
+        window,
+        cx,
+    )
         .child(render_web_toolbar(
             inputs.shell,
             inputs.app_state,
@@ -131,6 +144,9 @@ pub(crate) fn render_web_panel(
                 &tab,
                 palette,
                 locale,
+                round_bl,
+                window,
+                cx,
             ))
         })
         .test_support()
@@ -746,7 +762,6 @@ fn render_occluded_placeholder(
         .items_center()
         .justify_center()
         .overflow_hidden()
-        .bg(palette.bg_canvas)
         .when_some(snapshot, |root, snap| {
             root.child(
                 div()
@@ -811,7 +826,6 @@ fn render_native_wkwebview_slot(
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(palette.bg_canvas)
         .child(
             canvas(
                 move |bounds, window, cx| {
@@ -902,7 +916,6 @@ fn render_cdp_stream_viewport(
         .min_w_0()
         .min_h_0()
         .overflow_hidden()
-        .bg(palette.bg_canvas)
         .track_focus(viewport_focus)
         .child(
             canvas(

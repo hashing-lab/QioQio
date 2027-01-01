@@ -41,6 +41,8 @@ pub fn render_terminal_drawer(
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let term_round_bl = !store.sidebar_open;
+    let term_round_br = !store.right_dock_open;
     let locale = store.active_locale();
     let active_idx = store.active_terminal_idx;
     let active_term = store.terminals.get(active_idx);
@@ -118,12 +120,18 @@ pub fn render_terminal_drawer(
     let last_line_row = line_lengths.len().saturating_sub(1);
     let last_line_col = line_lengths.last().copied().unwrap_or(0);
 
-    v_flex()
-        .relative()
-        .size_full()
-        .bg(palette.bg_terminal)
-        .border_t_1()
-        .border_color(palette.border)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .relative()
+            .size_full()
+            .bg(palette.bg_terminal)
+            .border_t_1()
+            .border_color(palette.border),
+        term_round_bl,
+        term_round_br,
+        window,
+        cx,
+    )
         // The tab strip scrolls independently of the terminal grid and fixed actions.
         .child(
             h_flex()

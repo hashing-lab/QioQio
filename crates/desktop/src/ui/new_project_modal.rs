@@ -534,12 +534,16 @@ pub fn render_new_project_modal(
             ),
     );
 
-    div()
-        .id("new-proj-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("new-proj-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .flex()
         .items_center()
         .justify_center()

@@ -84,7 +84,6 @@ pub(super) fn render_conversation_stream(
             .items_center()
             .justify_center()
             .p_6()
-            .bg(pal.bg_canvas)
             .child(empty_state(if has_query && display_opts.only_matched_calls {
                 tr(
                     locale,
@@ -129,7 +128,6 @@ pub(super) fn render_conversation_stream(
         .size_full()
         .min_h_0()
         .min_w_0()
-        .bg(pal.bg_canvas)
         .child(
             v_flex()
                 .id("trace-stream-scroll-inner")

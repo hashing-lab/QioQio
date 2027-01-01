@@ -4,6 +4,7 @@ pub(super) fn render_agent_switch_modal(
     app_state: &Entity<AppState>,
     pending: &PendingAgentSwitch,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
@@ -55,14 +56,18 @@ pub(super) fn render_agent_switch_modal(
             )
     };
 
-    div()
-        .id("agent-switch-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("agent-switch-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.cancel_agent_backend_switch();
@@ -348,6 +353,7 @@ pub(super) fn render_undo_confirm_modal(
     composer_input: &Entity<TextareaState>,
     pending: &PendingUndoConfirm,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> impl IntoElement {
     let locale = app_state.read(cx).store.active_locale();
@@ -394,14 +400,18 @@ pub(super) fn render_undo_confirm_modal(
         (Locale::EnUs, false) => "Rewind chat ↵",
     };
 
-    div()
-        .id("undo-confirm-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("undo-confirm-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.cancel_pending_undo();

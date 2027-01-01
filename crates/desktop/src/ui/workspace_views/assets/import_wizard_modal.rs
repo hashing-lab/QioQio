@@ -144,12 +144,16 @@ pub fn render_structured_import_modal(
     let modal_max_h = (vp.height - px(32.0)).min(px(710.0)).max(px(300.0));
 
     motion::animate_modal_backdrop(
-        div()
-            .id("assets-import-wizard-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .bg(pal.modal_scrim())
+        crate::ui::controls::clip_to_window_corners(
+            div()
+                .id("assets-import-wizard-backdrop")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(pal.modal_scrim()),
+            window,
+            cx,
+        )
             .flex()
             .items_center()
             .justify_center()
@@ -1033,6 +1037,8 @@ pub fn render_structured_import_modal(
                                                         .py_1()
                                                         .gap_2()
                                                         .bg(pal.bg_surface)
+                                                        .rounded_tl(px(5.0))
+                                                        .rounded_tr(px(5.0))
                                                         .border_b_1()
                                                         .border_color(pal.border_subtle)
                                                         .children(preview_cols.iter().map(|c| {
@@ -1129,6 +1135,8 @@ pub fn render_structured_import_modal(
                             .gap_2()
                             .justify_end()
                             .bg(pal.bg_surface_elevated)
+                            .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+                            .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
                             .border_t_1()
                             .border_color(pal.border_subtle)
                             .child(

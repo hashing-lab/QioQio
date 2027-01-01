@@ -37,10 +37,11 @@ pub fn render_research_panel(
     source_scroll: &gpui_kit::ScrollHandle,
     expanded: bool,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let round_bl = expanded && !store.sidebar_open;
     let locale = store.active_locale();
     let sub_tab = store.research_ui.sub_tab;
     let tier = store.active_research_tier();
@@ -81,13 +82,19 @@ pub fn render_research_panel(
         ResearchSubTab::Report => 2,
     };
 
-    v_flex()
-        .id("research-panel-root")
-        .size_full()
-        .min_w_0()
-        .min_h_0()
-        .overflow_hidden()
-        .bg(palette.bg_canvas)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id("research-panel-root")
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .bg(palette.bg_canvas),
+        round_bl,
+        true,
+        window,
+        cx,
+    )
         .child(
             h_flex()
                 .w_full()

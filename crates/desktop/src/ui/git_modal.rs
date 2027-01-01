@@ -90,12 +90,16 @@ pub fn render_git_modal(
     let inp_pr = commit_input.clone();
     let branch_pr = branch.clone();
 
-    div()
-        .id("git-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("git-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .flex()
         .items_center()
         .justify_center()

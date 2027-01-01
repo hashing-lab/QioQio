@@ -558,6 +558,8 @@ fn render_code_card_shell(
                 .items_center()
                 .justify_between()
                 .bg(ct.header_bg)
+                .rounded_tl(px(7.0))
+                .rounded_tr(px(7.0))
                 .border_b_1()
                 .border_color(ct.border)
                 .child(

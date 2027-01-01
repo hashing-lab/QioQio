@@ -380,6 +380,8 @@ pub fn render_json_card(
                 .items_center()
                 .justify_between()
                 .bg(ct.header_bg)
+                .rounded_tl(px(11.0))
+                .rounded_tr(px(11.0))
                 .border_b_1()
                 .border_color(ct.border)
                 .child(
@@ -505,6 +507,8 @@ pub fn render_smart_payload_card(
                 .items_center()
                 .justify_between()
                 .bg(ct.header_bg)
+                .rounded_tl(px(11.0))
+                .rounded_tr(px(11.0))
                 .border_b_1()
                 .border_color(ct.border)
                 .child(

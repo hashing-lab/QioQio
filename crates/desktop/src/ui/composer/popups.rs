@@ -434,6 +434,8 @@ pub(super) fn render_composer_popup(
         .justify_between()
         .gap_2()
         .bg(palette.bg_surface)
+        .rounded_tl(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
+        .rounded_tr(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
         .border_b_1()
         .border_color(palette.border_subtle)
         .child(
@@ -582,7 +584,7 @@ pub(super) fn render_composer_popup(
             .child(crate::ui::controls::scroll_bottom_fade(
                 popup_scroll,
                 palette.bg_surface_elevated,
-                px(if hints.any() { 0.0 } else { crate::ui::controls::FLOATING_BUBBLE_RADIUS - 1.0 }),
+                px(if hints.any() { 0.0 } else { crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS }),
             ))
             .vertical_scrollbar(popup_scroll)
             .into_any_element()
@@ -599,6 +601,8 @@ pub(super) fn render_composer_popup(
         .justify_between()
         .gap_2()
         .bg(palette.bg_surface)
+        .rounded_bl(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
+        .rounded_br(px(crate::ui::controls::FLOATING_BUBBLE_INNER_RADIUS))
         .border_t_1()
         .border_color(palette.border_subtle)
         .child(

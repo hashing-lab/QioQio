@@ -769,6 +769,10 @@ pub fn code_theme_mini_swatch(theme_pal: CodeThemePalette, border_color: Hsla) -
 
 /// Concentric floating bubble outer radius (`12px = 5px padding + 7px row radius`).
 pub const FLOATING_BUBBLE_RADIUS: f32 = 12.0;
+/// Concentric inner radius for edge-flush children inside `style_floating_bubble` (`12px - 1px`).
+/// GPUI's `overflow_hidden()` uses a rectangular clip, so opaque child surfaces touching outer
+/// corners must match this radius to avoid square triangles bleeding past the 1px border.
+pub const FLOATING_BUBBLE_INNER_RADIUS: f32 = FLOATING_BUBBLE_RADIUS - 1.0;
 /// Outer container padding for unified floating bubbles & context menus (`5px`).
 pub const FLOATING_BUBBLE_PADDING: f32 = 5.0;
 /// Concentric interactive row radius inside floating bubbles & context menus (`7px`).
@@ -938,6 +942,47 @@ pub fn style_workspace_floating_panel<E: gpui_kit::Styled>(
 }
 
 pub(crate) const FLOATING_PANEL_RADIUS: f32 = 14.0;
+/// Concentric inner radius for edge-flush children inside `style_floating_panel` /
+/// `style_dialog_panel` (`14px - 1px`).
+pub const FLOATING_PANEL_INNER_RADIUS: f32 = FLOATING_PANEL_RADIUS - 1.0;
+
+/// Concentric inner radius for edge-flush children inside `style_surface_card` (`radius_lg - 1px`).
+#[must_use]
+pub fn surface_card_inner_radius(palette: &DesktopPalette) -> Pixels {
+    (palette.controls.radius_lg - px(1.0)).max(px(0.0))
+}
+
+/// Rounds all 4 corners of a full-window overlay or modal scrim to match `WindowBorder`,
+/// preventing GPUI's rectangular `overflow_hidden()` clip from bleeding square corners outside
+/// the rounded client-side window frame.
+#[must_use]
+pub fn clip_to_window_corners<E: gpui_kit::Styled>(el: E, window: &Window, cx: &App) -> E {
+    let radii = gpui_kit::component::window_corner_radii(window, cx);
+    el.rounded_tl(radii.top_left)
+        .rounded_tr(radii.top_right)
+        .rounded_bl(radii.bottom_left)
+        .rounded_br(radii.bottom_right)
+}
+
+/// Rounds the bottom-left and/or bottom-right corners of an opaque edge-flush pane to match the
+/// active window frame corners.
+#[must_use]
+pub fn round_window_bottom_corners<E: gpui_kit::Styled>(
+    mut el: E,
+    round_bl: bool,
+    round_br: bool,
+    window: &Window,
+    cx: &App,
+) -> E {
+    let radii = gpui_kit::component::window_corner_radii(window, cx);
+    if round_bl {
+        el = el.rounded_bl(radii.bottom_left);
+    }
+    if round_br {
+        el = el.rounded_br(radii.bottom_right);
+    }
+    el
+}
 
 /// Shared menu-item silhouette. Search and completion retain their row heights
 /// because they contain richer result metadata than context menu choices.

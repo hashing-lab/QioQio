@@ -556,14 +556,27 @@ pub fn render_composer(
         window,
         cx,
     );
-    let composer_wrap = v_flex()
-        .w_full()
-        .flex_shrink_0()
-        .pl(px(gutters.composer_pl))
-        .pr(px(gutters.target_pr))
-        .pb_2p5()
-        .pt_0()
-        .bg(palette.bg_canvas)
+    let (composer_round_bl, composer_round_br) = {
+        let s = &app_state.read(cx).store;
+        (
+            !s.sidebar_open && !s.terminal_open,
+            !s.right_dock_open && !s.terminal_open,
+        )
+    };
+    let composer_wrap = crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .w_full()
+            .flex_shrink_0()
+            .pl(px(gutters.composer_pl))
+            .pr(px(gutters.target_pr))
+            .pb_2p5()
+            .pt_0()
+            .bg(palette.bg_canvas),
+        composer_round_bl,
+        composer_round_br,
+        window,
+        cx,
+    )
         .child(
             v_flex()
                 .relative()

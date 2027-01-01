@@ -914,15 +914,19 @@ pub fn render_feedback_modal(
     )
     .test_support();
 
-    div()
-        .id("feedback-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("feedback-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_drop(move |paths: &ExternalPaths, _, cx| {
             cx.stop_propagation();
             let dropped = paths.paths().to_vec();

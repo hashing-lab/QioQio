@@ -133,6 +133,8 @@ pub(super) fn render_scenario_capabilities_section(
                         .gap_1p5()
                         .items_center()
                         .bg(palette.bg_sidebar)
+                        .rounded_tl(crate::ui::controls::surface_card_inner_radius(palette))
+                        .rounded_tr(crate::ui::controls::surface_card_inner_radius(palette))
                         .border_b_1()
                         .border_color(palette.border_subtle)
                         .child(

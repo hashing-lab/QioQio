@@ -167,14 +167,18 @@ impl gpui_kit::RenderOnce for ModulesPopupModal {
         ModuleScope::Global => LucideIcon::Globe,
     };
 
-    div()
-        .id("modules-popup-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("modules-popup-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.close_modules_popup();
@@ -488,6 +492,8 @@ impl gpui_kit::RenderOnce for ModulesPopupModal {
                         .border_t_1()
                         .border_color(pal.border_subtle)
                         .bg(pal.bg_surface)
+                        .rounded_bl(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
+                        .rounded_br(px(crate::ui::controls::FLOATING_PANEL_INNER_RADIUS))
                         .child(
                             action_button(
                                 "modules-popup-open-settings",

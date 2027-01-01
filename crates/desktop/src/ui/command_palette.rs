@@ -1102,14 +1102,18 @@ pub fn render_command_palette(
         .min((max_height - px(1.0)).max(px(1.0)));
     let results_height = (max_height - header_height - px(2.0)).max(px(1.0));
 
-    div()
-        .id("cmd-palette-backdrop")
-        .absolute()
-        .inset_0()
-        // Match a native modal: descendants still receive wheel events, but
-        // neither a list at its edge nor the scrim scrolls the covered view.
-        .occlude()
-        .bg(palette.search_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("cmd-palette-backdrop")
+            .absolute()
+            .inset_0()
+            // Match a native modal: descendants still receive wheel events, but
+            // neither a list at its edge nor the scrim scrolls the covered view.
+            .occlude()
+            .bg(palette.search_scrim()),
+        window,
+        cx,
+    )
         .flex()
         .items_start()
         .justify_center()

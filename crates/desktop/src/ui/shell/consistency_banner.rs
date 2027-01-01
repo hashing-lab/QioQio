@@ -55,6 +55,7 @@ pub(super) fn is_runtime_consistency_modal_open(store: &crate::state::DesktopSto
 pub(super) fn render_runtime_consistency_modal(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
+    window: &gpui_kit::Window,
     cx: &App,
 ) -> Option<AnyElement> {
     let store = &app_state.read(cx).store;
@@ -134,14 +135,18 @@ pub(super) fn render_runtime_consistency_modal(
     let st_repair = app_state.clone();
 
     Some(
-        div()
-            .id("runtime-consistency-backdrop")
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(palette.modal_scrim())
+        crate::ui::controls::clip_to_window_corners(
+            div()
+                .id("runtime-consistency-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(palette.modal_scrim()),
+            window,
+            cx,
+        )
             .on_click(move |_, _, cx| {
                 if !repairing {
                     st_backdrop.update(cx, |s, cx| {

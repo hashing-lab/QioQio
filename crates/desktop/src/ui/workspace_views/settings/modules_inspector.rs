@@ -235,6 +235,7 @@ pub(super) fn render_module_inspector(
     inspector_w: gpui_kit::Pixels,
     locale: Locale,
     palette: &DesktopPalette,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
     let pal = *palette;
@@ -272,14 +273,20 @@ pub(super) fn render_module_inspector(
     let pid_reset_opts = target_project_id.clone();
     let tid_reset_opts = target_thread_id.clone();
 
-    v_flex()
-        .id(ElementId::Name(format!("set-mod-detail-{mod_id}").into()))
-        .w(inspector_w)
-        .h_full()
-        .flex_shrink_0()
-        .bg(pal.bg_sidebar)
-        .border_l_1()
-        .border_color(pal.border_subtle)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id(ElementId::Name(format!("set-mod-detail-{mod_id}").into()))
+            .w(inspector_w)
+            .h_full()
+            .flex_shrink_0()
+            .bg(pal.bg_sidebar)
+            .border_l_1()
+            .border_color(pal.border_subtle),
+        false,
+        true,
+        window,
+        cx,
+    )
         // Pinned Header
         .child(
             h_flex()

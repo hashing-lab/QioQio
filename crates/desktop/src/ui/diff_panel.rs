@@ -35,10 +35,11 @@ pub fn render_diff_panel(
     review_note: &Entity<InputState>,
     composer_input: &Entity<TextareaState>,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let round_bl = store.diff_review_expanded && !store.sidebar_open;
     let locale = store.active_locale();
     let branch_name = store
         .active_thread_summary()
@@ -114,12 +115,18 @@ pub fn render_diff_panel(
     let st_git = app_state.clone();
     let st_branch = app_state.clone();
 
-    v_flex()
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_hidden()
-        .bg(palette.bg_canvas)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .bg(palette.bg_canvas),
+        round_bl,
+        true,
+        window,
+        cx,
+    )
         // Diff Toolbar (two compact rows so narrow dock widths never overlap diffstat/actions)
         .child(
             v_flex()

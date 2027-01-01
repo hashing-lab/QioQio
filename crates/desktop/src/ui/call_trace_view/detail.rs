@@ -330,7 +330,6 @@ pub(super) fn render_llm_detail(
         .size_full()
         .min_w_0()
         .min_h_0()
-        .bg(pal.bg_canvas)
         .child(summary_header)
         .child(tab_bar)
         .child(

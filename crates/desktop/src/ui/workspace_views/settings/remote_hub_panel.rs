@@ -159,6 +159,7 @@ pub fn render_remote_access_modal(
     app_state: &Entity<AppState>,
     relay_url_in: Option<&Entity<InputState>>,
     palette: &DesktopPalette,
+    window: &gpui_kit::Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
@@ -172,14 +173,18 @@ pub fn render_remote_access_modal(
     let st_close_x = app_state.clone();
     let st_toggle = app_state.clone();
 
-    div()
-        .id("remote-access-modal-backdrop")
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(palette.modal_scrim())
+    crate::ui::controls::clip_to_window_corners(
+        div()
+            .id("remote-access-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(palette.modal_scrim()),
+        window,
+        cx,
+    )
         .on_click(move |_, _, cx| {
             st_backdrop.update(cx, |s, cx| {
                 s.store.remote_access_modal_open = false;

@@ -29,14 +29,20 @@ pub(super) fn render_mcp_inspector(
     let confirm_delete = store.capabilities_ui.confirm_delete_mcp.clone();
 
     let Some(target) = selected else {
-        return v_flex()
-            .w(inspector_w)
-            .flex_shrink_0()
-            .h_full()
-            .min_h_0()
-            .border_l_1()
-            .border_color(palette.border_subtle)
-            .bg(palette.bg_surface)
+        return crate::ui::controls::round_window_bottom_corners(
+            v_flex()
+                .w(inspector_w)
+                .flex_shrink_0()
+                .h_full()
+                .min_h_0()
+                .border_l_1()
+                .border_color(palette.border_subtle)
+                .bg(palette.bg_surface),
+            false,
+            true,
+            window,
+            cx,
+        )
             .p_5()
             .items_center()
             .justify_center()
@@ -100,16 +106,22 @@ pub(super) fn render_mcp_inspector(
                 "connected" | "ready" | "online"
             );
 
-            v_flex()
-                .w(inspector_w)
-                .flex_shrink_0()
-                .h_full()
-                .min_h_0()
-                .border_l_1()
-                .border_color(palette.border_subtle)
-                .bg(palette.bg_surface)
-                .overflow_y_scrollbar()
-                .id("set-mcp-gw-inspector-scroll")
+            crate::ui::controls::round_window_bottom_corners(
+                v_flex()
+                    .w(inspector_w)
+                    .flex_shrink_0()
+                    .h_full()
+                    .min_h_0()
+                    .border_l_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.bg_surface),
+                false,
+                true,
+                window,
+                cx,
+            )
+            .overflow_y_scrollbar()
+            .id("set-mcp-gw-inspector-scroll")
                 .p_5()
                 .gap_4()
                 .child(
@@ -403,16 +415,22 @@ pub(super) fn render_mcp_inspector(
             let rec_copy_g = item.config.clone();
             let rec_copy_p = item.config.clone();
 
-            v_flex()
-                .w(inspector_w)
-                .flex_shrink_0()
-                .h_full()
-                .min_h_0()
-                .border_l_1()
-                .border_color(palette.border_subtle)
-                .bg(palette.bg_surface)
-                .overflow_y_scrollbar()
-                .id("set-mcp-inspector-scroll")
+            crate::ui::controls::round_window_bottom_corners(
+                v_flex()
+                    .w(inspector_w)
+                    .flex_shrink_0()
+                    .h_full()
+                    .min_h_0()
+                    .border_l_1()
+                    .border_color(palette.border_subtle)
+                    .bg(palette.bg_surface),
+                false,
+                true,
+                window,
+                cx,
+            )
+            .overflow_y_scrollbar()
+            .id("set-mcp-inspector-scroll")
                 .p_5()
                 .gap_4()
                 // Header

@@ -53,10 +53,11 @@ pub fn render_blackboard_panel(
     inputs: BlackboardInputs<'_>,
     expanded_wide: bool,
     palette: &DesktopPalette,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &App,
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
+    let round_bl = expanded_wide && !store.sidebar_open;
     let locale = store.active_locale();
     let ui = store.blackboard_ui.clone();
     let bb_activation = store.active_blackboard_activation();
@@ -108,13 +109,19 @@ pub fn render_blackboard_panel(
     let show_m04_empty_hero =
         snapshot.is_empty() && snapshot.load_error.is_none() && !ui.composer_open;
 
-    v_flex()
-        .id("bb-panel-root")
-        .test_support()
-        .size_full()
-        .min_h_0()
-        .min_w_0()
-        .bg(palette.bg_sidebar)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id("bb-panel-root")
+            .test_support()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .bg(palette.bg_sidebar),
+        round_bl,
+        true,
+        window,
+        cx,
+    )
         // Top header + KPI + segmented switcher (pinned above scroll area)
         .child(
             v_flex()

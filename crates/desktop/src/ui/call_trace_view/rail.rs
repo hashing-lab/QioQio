@@ -6,8 +6,8 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    StatefulInteractiveElement as _, Styled as _, div, px,
+    AnyElement, App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 
 use crate::domain::{
@@ -27,8 +27,11 @@ pub(super) fn render_sequence_rail(
     active_filter: CallTraceFilter,
     selected_id: Option<&str>,
     search_index: &TraceSearchIndex,
+    round_bottom_left: bool,
     locale: Locale,
     pal: &DesktopPalette,
+    window: &Window,
+    cx: &App,
 ) -> AnyElement {
     let filter_bar = h_flex()
         .w_full()
@@ -84,12 +87,18 @@ pub(super) fn render_sequence_rail(
         })
         .collect();
 
-    v_flex()
-        .size_full()
-        .min_h_0()
-        .bg(pal.bg_sidebar)
-        .border_r_1()
-        .border_color(pal.border_subtle)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .size_full()
+            .min_h_0()
+            .bg(pal.bg_sidebar)
+            .border_r_1()
+            .border_color(pal.border_subtle),
+        round_bottom_left,
+        false,
+        window,
+        cx,
+    )
         .child(filter_bar)
         .child(
             v_flex()

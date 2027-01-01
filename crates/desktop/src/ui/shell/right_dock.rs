@@ -107,21 +107,29 @@ impl DesktopShell {
         };
         let hide_dock_header = right_dock_tab == RightDockTab::Web && web_expanded;
         let single_tab_focused = expansion.is_some_and(|(_, expanded, _)| expanded);
+        let dock_round_bl =
+            (single_tab_focused || hide_dock_header) && !self.app_state.read(cx).store.sidebar_open;
 
-        v_flex()
-            .id("ws-right-dock")
-            .size_full()
-            .test_support()
-            .min_w_0()
-            .min_h_0()
-            .overflow_hidden()
-            .bg(if right_dock_tab == RightDockTab::ChildConversation {
-                palette.bg_canvas
-            } else {
-                palette.bg_sidebar
-            })
-            .border_l_1()
-            .border_color(palette.border_subtle)
+        crate::ui::controls::round_window_bottom_corners(
+            v_flex()
+                .id("ws-right-dock")
+                .size_full()
+                .test_support()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .bg(if right_dock_tab == RightDockTab::ChildConversation {
+                    palette.bg_canvas
+                } else {
+                    palette.bg_sidebar
+                })
+                .border_l_1()
+                .border_color(palette.border_subtle),
+            dock_round_bl,
+            true,
+            window,
+            cx,
+        )
             .when(!hide_dock_header, |dock| {
                 dock.child(
                     h_flex()

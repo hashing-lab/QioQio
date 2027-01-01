@@ -628,14 +628,20 @@ pub(super) fn render_asset_detail_drawer(
     let drawer_w = px(detail_drawer_width(win_w, in_graph_mode));
     let img_preview_h = if win_h < 820.0 { px(176.0) } else { px(216.0) };
 
-    v_flex()
-        .id("assets-detail-drawer")
-        .w(drawer_w)
-        .flex_shrink_0()
-        .h_full()
-        .bg(pal.bg_surface)
-        .border_l_1()
-        .border_color(pal.border_subtle)
+    crate::ui::controls::round_window_bottom_corners(
+        v_flex()
+            .id("assets-detail-drawer")
+            .w(drawer_w)
+            .flex_shrink_0()
+            .h_full()
+            .bg(pal.bg_surface)
+            .border_l_1()
+            .border_color(pal.border_subtle),
+        false,
+        true,
+        window,
+        cx,
+    )
         // Header
         .child(
             h_flex()
