@@ -210,7 +210,13 @@ pub(crate) fn build_policy_and_pins(
     } else {
         match &inputs.cfg.network_mode {
             OsNetworkMode::Offline => NetworkPolicy::Deny,
-            OsNetworkMode::ScopedWhitelist { .. } => NetworkPolicy::Allow,
+            OsNetworkMode::ScopedWhitelist { .. } => {
+                if inputs.cfg.fail_closed {
+                    NetworkPolicy::Deny
+                } else {
+                    NetworkPolicy::Allow
+                }
+            }
             OsNetworkMode::Unrestricted => {
                 if inputs.cfg.fail_closed {
                     return Err(CoreError::SafetyViolation(
@@ -257,7 +263,7 @@ pub(crate) fn build_policy_and_pins(
     if matches!(
         inputs.cfg.network_mode,
         OsNetworkMode::ScopedWhitelist { .. }
-    ) && net_policy == NetworkPolicy::Allow
+    ) && inputs.network_allowed
     {
         policy = policy.loopback(LoopbackPolicy::Exempt);
     }

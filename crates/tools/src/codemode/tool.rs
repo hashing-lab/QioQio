@@ -301,13 +301,17 @@ impl CodeModeTool {
                 }
             } else {
                 let on_errors: Vec<OnStepError> = wave.iter().map(|s| s.on_error).collect();
+                let mut step_ctx = ctx.clone();
+                if parsed.read_only {
+                    step_ctx.read_only = true;
+                }
                 let futs = wave.into_iter().map(|step| {
                     run_prepared_step(
                         step.id,
                         step.tool_name,
                         runner,
                         step.args,
-                        ctx,
+                        &step_ctx,
                     )
                 });
                 let wave_res = join_all(futs).await;

@@ -174,15 +174,34 @@ pub async fn run_local_sandboxed_pty(
 ) -> CoreResult<SandboxedPtyOutput> {
     let owned_tmp = ScopedSandboxTempDir::create()?;
     let owned_proxy = maybe_start_scoped_proxy(false, &cfg).await?;
-    let eff_env = prepare_env_with_tmp(&env_map, owned_tmp.path(), owned_proxy.as_ref());
+    let mut sanitized_env = env_map;
+    if cfg.fail_closed {
+        sanitized_env.retain(|k, _| !should_strip_secret_env_key(k));
+    }
+    let eff_env = prepare_env_with_tmp(&sanitized_env, owned_tmp.path(), owned_proxy.as_ref());
 
     let sandbox = Sandbox::new(ResourceAuthority::new(ResourceProfile::Expanded));
     let writable = [work_dir.clone()];
+    let default_denied: Vec<PathBuf> = if cfg.fail_closed {
+        let mut d = Vec::new();
+        if let Some(home) = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            let qh = std::env::var_os("QIOQIO_HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
+            d.extend(crate::toolchain_caches::credential_deny_read_paths(&home, qh.as_deref()));
+        }
+        d
+    } else {
+        Vec::new()
+    };
     let inputs = SandboxPolicyInputs {
         workspace_root: &workspace_root,
         work_dir: &work_dir,
         writable_paths: &writable,
-        denied_paths: &[],
+        denied_paths: &default_denied,
         extra_read_paths: &[],
         network_allowed: false,
         read_only_rootfs: false,

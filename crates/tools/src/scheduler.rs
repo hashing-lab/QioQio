@@ -104,6 +104,9 @@ impl ToolDispatcher for ToolScheduler {
                             ),
                             None => None,
                         };
+                        if ctx.is_cancelled() {
+                            return Err(CoreError::Cancelled);
+                        }
                         execute_call(call, ctx, runner).await
                     }
                 });

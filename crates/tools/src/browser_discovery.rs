@@ -103,15 +103,33 @@ fn resolve_override_candidate(
     None
 }
 
+fn is_exec_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn resolve_binary_in_path(name: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
     let path = Path::new(name);
     if path.components().count() > 1 {
-        return path.is_file().then(|| path.to_path_buf());
+        return is_exec_file(path).then(|| path.to_path_buf());
     }
     let paths = path_env?;
     std::env::split_paths(paths)
         .map(|dir| dir.join(name))
-        .find(|cand| cand.is_file())
+        .find(|cand| is_exec_file(cand))
 }
 
 fn expand_tilde_with_home(raw: &str, home_dir: Option<&Path>) -> PathBuf {
@@ -200,6 +218,11 @@ mod tests {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(path, b"#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+        }
     }
 
     #[test]

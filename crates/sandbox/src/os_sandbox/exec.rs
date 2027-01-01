@@ -296,6 +296,9 @@ pub async fn run_sandboxed_exec(
         // workspace-scoped credential read shadow (`base64 .env` stays redacted).
         let offline = !inputs.network_allowed
             || matches!(inputs.cfg.network_mode, OsNetworkMode::Offline);
+        let strict_scoped_whitelist = inputs.cfg.fail_closed
+            && inputs.network_allowed
+            && matches!(inputs.cfg.network_mode, OsNetworkMode::ScopedWhitelist { .. });
         if inputs.cfg.deny_write_only {
             let shadowed = linux_bwrap::collect_denied_files(
                 &[inputs.workspace_root.to_path_buf()],
@@ -336,7 +339,8 @@ pub async fn run_sandboxed_exec(
         {
             let permissive = !inputs.cfg.fail_closed;
             let denied_files = linux_bwrap::collect_denied_files(&scan_roots, inputs.denied_paths);
-            if (permissive || !denied_files.is_empty())
+            if !strict_scoped_whitelist
+                && (permissive || !denied_files.is_empty())
                 && let Some((bwrap_prog, bwrap_args)) = linux_bwrap::wrap_with_bwrap(
                     program,
                     args,

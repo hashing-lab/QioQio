@@ -134,7 +134,7 @@ impl Tool for ScreenshotTool {
                 &[],
             ),
         )
-        .with_read_only(true)
+        .with_read_only(false)
     }
 
     fn is_concurrency_safe(&self) -> bool {
@@ -142,10 +142,33 @@ impl Tool for ScreenshotTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        if ctx.is_cancelled() {
+            return Err(qioqio_core::CoreError::Cancelled);
+        }
+        if ctx.read_only {
+            return Ok(ToolOutput::err(
+                "screenshot is disabled in read-only context because it writes image files to disk",
+            ));
+        }
         let mode = match resolve_capture_mode(&args) {
             Ok(mode) => mode,
             Err(msg) => return Ok(ToolOutput::err(msg)),
         };
+        if let CaptureMode::Web { ref url } = mode {
+            let parsed = match Url::parse(url) {
+                Ok(u) => u,
+                Err(err) => {
+                    return Ok(ToolOutput::err(format!("invalid screenshot url '{url}': {err}")));
+                }
+            };
+            let egress_policy = crate::web::egress::WebEgressPolicy::default();
+            if let Err(err) = crate::web::egress::validate_url_static_policy(&parsed, &egress_policy)
+            {
+                return Ok(ToolOutput::err(format!(
+                    "screenshot url blocked by egress policy: {err}"
+                )));
+            }
+        }
 
         let full_page = args
             .get("full_page")
@@ -307,9 +330,9 @@ fn validate_web_url(raw: &str) -> Result<String, String> {
     let parsed = Url::parse(raw)
         .map_err(|err| format!("invalid screenshot url '{raw}': {err}"))?;
     match parsed.scheme() {
-        "http" | "https" | "file" => Ok(parsed.to_string()),
+        "http" | "https" => Ok(parsed.to_string()),
         scheme => Err(format!(
-            "unsupported screenshot url scheme '{scheme}' (allowed: http, https, file)"
+            "unsupported screenshot url scheme '{scheme}' (allowed: http, https)"
         )),
     }
 }
@@ -346,6 +369,13 @@ async fn run_capture_cmd(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    for (k, _) in std::env::vars_os() {
+        if let Some(key) = k.to_str()
+            && qioqio_sandbox::os_sandbox::should_strip_secret_env_key(key)
+        {
+            cmd.env_remove(key);
+        }
+    }
     if strip_dbus {
         cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     }
@@ -598,10 +628,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn web_capture_produces_valid_png_when_headless_browser_installed() {
-        if find_browser_binary().is_none() {
-            return;
-        }
+    async fn web_capture_rejects_file_ssrf_and_read_only_context() {
         let dir = tempfile::tempdir().expect("tempdir");
         let html = dir.path().join("page.html");
         std::fs::write(&html, "<html><body><h1>Screenshot Test</h1></body></html>").unwrap();
@@ -609,29 +636,27 @@ mod tests {
 
         let tool = ScreenshotTool::with_session_dir(Some(dir.path().join("session")));
         let ctx = ToolContext::new(SessionId::new(), AgentId::new(), dir.path().to_path_buf());
-        let output = tool
-            .execute(
-                json!({
-                    "url": file_url,
-                    "width": 640,
-                    "height": 400,
-                    "caption": "Local test page"
-                }),
-                &ctx,
-            )
+
+        let file_out = tool
+            .execute(json!({ "url": file_url }), &ctx)
             .await
             .expect("tool execute");
-        assert!(!output.is_error, "unexpected error: {}", output.content);
-        let parsed: Value = serde_json::from_str(&output.content).expect("json output");
-        assert_eq!(parsed["ok"], json!(true));
-        assert_eq!(parsed["mode"], json!("web"));
-        assert_eq!(parsed["width"], json!(640));
-        assert_eq!(parsed["height"], json!(400));
-        let shot_path = parsed["path"].as_str().expect("path");
-        assert!(Path::new(shot_path).is_file());
-        assert_eq!(
-            output.metadata.get("image_path").and_then(Value::as_str),
-            Some(shot_path)
-        );
+        assert!(file_out.is_error, "file:// URL must be rejected");
+        assert!(file_out.content.contains("file"));
+
+        let ssrf_out = tool
+            .execute(json!({ "url": "http://169.254.169.254/latest/meta-data/" }), &ctx)
+            .await
+            .expect("tool execute");
+        assert!(ssrf_out.is_error, "metadata URL must be blocked by egress policy");
+        assert!(ssrf_out.content.contains("egress policy"));
+
+        let mut ro_ctx = ctx;
+        ro_ctx.read_only = true;
+        let ro_out = tool
+            .execute(json!({ "url": "https://example.com" }), &ro_ctx)
+            .await
+            .expect("tool execute");
+        assert!(ro_out.is_error, "read_only context must be rejected");
     }
 }

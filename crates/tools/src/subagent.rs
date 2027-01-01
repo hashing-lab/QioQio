@@ -239,15 +239,14 @@ fn validate_work_dir(raw: Option<String>) -> ToolsResult<Option<String>> {
         });
     }
     let path = Path::new(trimmed);
-    if !path.is_absolute()
-        && path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(ToolError::PathTraversal {
             tool: "spawn_subagent".to_owned(),
             path: trimmed.into(),
-            reason: "relative work_dir must not contain '..'".to_owned(),
+            reason: "work_dir must not contain '..'".to_owned(),
         });
     }
     Ok(Some(trimmed.to_owned()))
@@ -272,6 +271,7 @@ fn validate_subagent_env(env: BTreeMap<String, String>) -> ToolsResult<BTreeMap<
         if FORBIDDEN_KEYS
             .iter()
             .any(|blocked| blocked.eq_ignore_ascii_case(key))
+            || key.to_ascii_uppercase().starts_with("QIOQIO_")
         {
             return Err(ToolError::InvalidInput {
                 tool: "spawn_subagent".to_owned(),

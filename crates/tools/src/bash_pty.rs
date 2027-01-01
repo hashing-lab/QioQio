@@ -273,7 +273,11 @@ impl Tool for BashPtyTool {
 
         if let Some(provider) = &ctx.sandbox
             && !allow_local_bg_detach
-            && !unsandboxed_now
+            && (!unsandboxed_now
+                || ctx
+                    .sandbox_handle
+                    .as_ref()
+                    .is_some_and(|h| matches!(h.kind, qioqio_core::SandboxKind::Docker)))
         {
             if parsed.background {
                 return Err(ToolError::InvalidInput {

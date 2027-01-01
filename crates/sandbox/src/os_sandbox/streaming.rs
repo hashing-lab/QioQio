@@ -156,8 +156,20 @@ pub async fn run_confined_streaming(
                 .unwrap_or(-1)
         };
 
-        let stdout_str = out_thread.join().unwrap_or_default();
-        let _ = err_thread.join();
+        let drain_deadline = Instant::now() + Duration::from_millis(200);
+        while (!out_thread.is_finished() || !err_thread.is_finished())
+            && Instant::now() < drain_deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let stdout_str = if out_thread.is_finished() {
+            out_thread.join().unwrap_or_default()
+        } else {
+            String::new()
+        };
+        if err_thread.is_finished() {
+            let _ = err_thread.join();
+        }
 
         Ok(StreamingExecOutcome {
             exit_code,

@@ -351,6 +351,7 @@ impl BuiltinSession {
                     && let Some(child) = guard.as_mut()
                     && let Ok(Some(status)) = child.try_wait()
                 {
+                    let _ = guard.take();
                     self.info.alive = false;
                     self.writer = None;
                     self.exit_code = status.code().or(Some(0));
@@ -362,6 +363,7 @@ impl BuiltinSession {
                     && let Some(child) = guard.as_mut()
                     && let Ok(Some(status)) = child.try_wait()
                 {
+                    let _ = guard.take();
                     self.info.alive = false;
                     self.writer = None;
                     self.exit_code = status.code().or(Some(0));

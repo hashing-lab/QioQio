@@ -1,7 +1,5 @@
 use super::*;
 
-use super::socket_guard::reject_if_docker_sock_str;
-
 #[derive(Clone, Debug)]
 struct ProvisionedDockerState {
     container_work_dir: PathBuf,
@@ -71,9 +69,6 @@ impl SandboxProvider for DockerProvider {
         let args = build_docker_run_args(spec, &self.config, &container_name)?;
 
         let host_env = minimal_docker_host_env();
-        if let Some(docker_host) = host_env.get("DOCKER_HOST") {
-            reject_if_docker_sock_str(docker_host, "host DOCKER_HOST")?;
-        }
 
         let cwd = if spec.workspace_root.is_dir() {
             spec.workspace_root.clone()

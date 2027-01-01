@@ -484,11 +484,13 @@ impl WorktreeMergeQueue for GitWorktreeProvider {
         };
 
         let rebase_res = if has_git_identity(&handle.work_dir).await {
-            run_git(&handle.work_dir, &["rebase", rebase_target]).await?
+            run_git(&handle.work_dir, &["-c", "commit.gpgsign=false", "rebase", rebase_target]).await?
         } else {
             run_git(
                 &handle.work_dir,
                 &[
+                    "-c",
+                    "commit.gpgsign=false",
                     "-c",
                     "user.name=qioqio",
                     "-c",

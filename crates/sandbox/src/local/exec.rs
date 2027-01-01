@@ -111,19 +111,17 @@ async fn collect_reader_task(
     mut handle: tokio::task::JoinHandle<std::io::Result<(Vec<u8>, bool)>>,
     grace_on_timeout: bool,
 ) -> (Vec<u8>, bool) {
-    if grace_on_timeout {
-        match tokio::time::timeout(Duration::from_millis(DRAIN_GRACE_MS), &mut handle).await {
-            Ok(Ok(Ok(res))) => res,
-            Ok(_) => (Vec::new(), false),
-            Err(_) => {
-                handle.abort();
-                (Vec::new(), true)
-            }
-        }
+    let wait_dur = if grace_on_timeout {
+        Duration::from_millis(DRAIN_GRACE_MS.max(250))
     } else {
-        match handle.await {
-            Ok(Ok(res)) => res,
-            _ => (Vec::new(), false),
+        Duration::from_millis(500)
+    };
+    match tokio::time::timeout(wait_dur, &mut handle).await {
+        Ok(Ok(Ok(res))) => res,
+        Ok(_) => (Vec::new(), false),
+        Err(_) => {
+            handle.abort();
+            (Vec::new(), true)
         }
     }
 }
@@ -237,11 +235,11 @@ pub(crate) async fn run_command_with_limits(
     };
 
     let (raw_stdout, stdout_trunc) = match stdout_reader {
-        Some(h) => collect_reader_task(h, timed_out).await,
+        Some(h) => collect_reader_task(h, true).await,
         None => (Vec::new(), false),
     };
     let (raw_stderr, stderr_trunc) = match stderr_reader {
-        Some(h) => collect_reader_task(h, timed_out).await,
+        Some(h) => collect_reader_task(h, true).await,
         None => (Vec::new(), false),
     };
 

@@ -93,23 +93,28 @@ fn read_bounded_line<R: io::BufRead>(
     fold_line_bytes(&mut hash, &mut pending_cr, buf);
     let mut capped = false;
     if buf.len() == MAX_READ_LINE_BYTES {
-        // The line may run past the cap: drain it without ever buffering it.
+        // The line may run past the cap: drain it using fill_buf/consume so bytes
+        // belonging to subsequent lines are never discarded from BufReader.
         let mut extra = 0usize;
-        let mut chunk = [0u8; 64 * 1024];
         loop {
-            let n = reader.read(&mut chunk)?;
-            if n == 0 {
+            let avail = reader.fill_buf()?;
+            if avail.is_empty() {
                 break;
             }
             let was_pending_cr = pending_cr;
-            match fold_line_bytes(&mut hash, &mut pending_cr, &chunk[..n]) {
+            match fold_line_bytes(&mut hash, &mut pending_cr, avail) {
                 // A `\r\n` ending (possibly split across chunks) is not content.
                 Some(lf) => {
-                    let eol_cr = (lf > 0 && chunk[lf - 1] == b'\r') || (lf == 0 && was_pending_cr);
+                    let eol_cr = (lf > 0 && avail[lf - 1] == b'\r') || (lf == 0 && was_pending_cr);
                     extra = extra.saturating_add(lf).saturating_sub(usize::from(eol_cr));
+                    reader.consume(lf + 1);
                     break;
                 }
-                None => extra += n,
+                None => {
+                    let consumed = avail.len();
+                    extra = extra.saturating_add(consumed);
+                    reader.consume(consumed);
+                }
             }
         }
         capped = extra > 0;
@@ -383,5 +388,31 @@ impl Tool for ReadTool {
             output = output.with_metadata("next_offset", json!(next_off));
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qioqio_core::{AgentId, SessionId};
+
+    #[tokio::test]
+    async fn read_long_line_does_not_drop_subsequent_lines() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("long.txt");
+        let long_line = "x".repeat(MAX_READ_LINE_BYTES + 1234);
+        let content = format!("{long_line}\nLINE_TWO_MARKER\nLINE_THREE_MARKER\n");
+        std::fs::write(&path, &content).expect("write");
+
+        let tool = ReadTool;
+        let ctx = ToolContext::new(SessionId::new(), AgentId::new(), dir.path().to_path_buf());
+        let out = tool
+            .execute(json!({ "path": "long.txt", "offset": 1, "limit": 10 }), &ctx)
+            .await
+            .expect("read");
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("LINE_TWO_MARKER"), "lost line 2:\n{}", out.content);
+        assert!(out.content.contains("LINE_THREE_MARKER"), "lost line 3:\n{}", out.content);
+        assert_eq!(out.metadata.get("total_lines").and_then(Value::as_u64), Some(3));
     }
 }

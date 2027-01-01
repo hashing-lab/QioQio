@@ -17,10 +17,14 @@ pub(crate) fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> ToolsResult<()>
         tool: "fs".to_owned(),
         message: format!("path '{}' has no parent directory", target.display()),
     })?;
+    let existing_perms = fs::metadata(target).ok().map(|m| m.permissions());
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
     tmp.as_file().sync_all()?;
+    if let Some(perms) = existing_perms {
+        let _ = tmp.as_file().set_permissions(perms);
+    }
     tmp.persist(target).map_err(|e| ToolError::Io(e.error))?;
     Ok(())
 }

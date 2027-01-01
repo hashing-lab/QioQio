@@ -37,13 +37,17 @@ pub struct CloudWorkerToolsConfig {
     pub max_attach_bytes: u64,
 }
 
+/// Maximum raw attachment size compatible with the broker's 32 MiB JSON body limit
+/// after base64 expansion (~4/3x overhead plus JSON envelope).
+const MAX_JSON_BASE64_ATTACH_BYTES: u64 = 20 * 1024 * 1024;
+
 impl Default for CloudWorkerToolsConfig {
     fn default() -> Self {
         Self {
             broker_url: "http://127.0.0.1:18086".to_owned(),
             admin_token: String::new(),
             isolated_artifacts_dir: std::env::temp_dir().join("qioqio-cloud-worker-artifacts"),
-            max_attach_bytes: DEFAULT_MAX_ARTIFACT_BYTES,
+            max_attach_bytes: DEFAULT_MAX_ARTIFACT_BYTES.min(MAX_JSON_BASE64_ATTACH_BYTES),
         }
     }
 }
@@ -114,8 +118,26 @@ impl CloudWorkerToolsConfig {
 
 fn is_inside_dir(candidate: &Path, root: &Path) -> bool {
     let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let canon_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    canon_cand.starts_with(&canon_root)
+    let mut cur = candidate;
+    let mut tail = Vec::new();
+    let base = loop {
+        if let Ok(canon) = std::fs::canonicalize(cur) {
+            break canon;
+        }
+        let Some(name) = cur.file_name() else {
+            return candidate.starts_with(&canon_root);
+        };
+        tail.push(name);
+        let Some(parent) = cur.parent() else {
+            return candidate.starts_with(&canon_root);
+        };
+        cur = parent;
+    };
+    let mut resolved = base;
+    for seg in tail.into_iter().rev() {
+        resolved.push(seg);
+    }
+    resolved.starts_with(&canon_root)
 }
 
 /// Non-blocking tool to enqueue a Cloud Web Worker task with optional workspace attachments.
@@ -262,6 +284,11 @@ impl Tool for CloudWorkerEnqueueTool {
                     )));
                 }
             };
+            if !meta.is_file() {
+                return Ok(ToolOutput::err(format!(
+                    "attachment '{raw_path}' is not a regular file"
+                )));
+            }
             if meta.len() > self.config.max_attach_bytes {
                 return Ok(ToolOutput::err(format!(
                     "attachment '{raw_path}' ({} bytes) exceeds max_attach_bytes ({})",
@@ -321,8 +348,9 @@ impl Tool for CloudWorkerEnqueueTool {
             {
                 Ok(art) => attached.push(art),
                 Err(err) => {
+                    let _ = client.cancel_task(&task.task_id).await;
                     return Ok(ToolOutput::err(format!(
-                        "task '{}' enqueued, but attaching '{}' failed: {err}",
+                        "task '{}' cancelled because attaching '{}' failed: {err}",
                         task.task_id, fname
                     )));
                 }
@@ -490,12 +518,12 @@ impl Tool for CloudWorkerCollectTool {
             "Collects results and output artifacts from a Cloud Web Worker task. Frames worker text as untrusted_source and saves artifacts strictly outside the workspace with SHA-256 checksums.",
             schema,
         )
-        .with_read_only(true)
-        .with_tags(vec!["cloud_worker".to_owned(), "read_only".to_owned()])
+        .with_read_only(false)
+        .with_tags(vec!["cloud_worker".to_owned()])
     }
 
     fn is_concurrency_safe(&self) -> bool {
-        true
+        false
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {

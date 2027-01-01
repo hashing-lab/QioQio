@@ -233,7 +233,25 @@ pub async fn with_approved_egress_url<F: Future>(url: String, run: F) -> F::Outp
 /// an active task-local one-shot HITL egress grant.
 pub fn is_egress_key_approved(key: &str) -> bool {
     APPROVED_EGRESS_URLS
-        .try_with(|urls| urls.iter().any(|u| u == key || key.starts_with(u.as_str())))
+        .try_with(|urls| {
+            urls.iter().any(|u| {
+                if u == key {
+                    return true;
+                }
+                let Ok(approved) = Url::parse(u) else {
+                    return false;
+                };
+                let Ok(candidate) = Url::parse(key) else {
+                    return false;
+                };
+                approved.origin() == candidate.origin()
+                    && (approved.path() == "/"
+                        || candidate.path() == approved.path()
+                        || candidate
+                            .path()
+                            .starts_with(&format!("{}/", approved.path().trim_end_matches('/'))))
+            })
+        })
         .unwrap_or(false)
 }
 

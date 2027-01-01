@@ -250,7 +250,12 @@ impl SandboxProvider for LocalProcessProvider {
             handle
                 .denied_paths
                 .iter()
-                .filter(|d| !granted_roots.iter().any(|g| d.starts_with(g)))
+                .filter(|d| {
+                    let canon_d = std::fs::canonicalize(d).unwrap_or_else(|_| d.to_path_buf());
+                    !granted_roots
+                        .iter()
+                        .any(|g| d.starts_with(g) || canon_d.starts_with(g))
+                })
                 .cloned()
                 .collect()
         } else {
@@ -294,6 +299,8 @@ impl SandboxProvider for LocalProcessProvider {
             CoreError::InvalidState("LocalProcessProvider state lock poisoned".to_owned())
         })?;
         guard.remove(&handle.id);
+        drop(guard);
+        crate::toolchain_caches::clear_session_roots(&handle.id);
         Ok(())
     }
 }

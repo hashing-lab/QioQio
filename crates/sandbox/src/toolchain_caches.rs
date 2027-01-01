@@ -45,6 +45,8 @@ pub fn guard_deny_write_paths(home: &Path, workspace: &Path) -> Vec<PathBuf> {
         home.join(".gnupg"),
         home.join(".kube"),
         home.join(".oh").join("credentials.toml"),
+        home.join(".qioqio").join("credentials.toml"),
+        home.join(".qioqio").join("credentials"),
         home.join(".bashrc"),
         home.join(".zshrc"),
         home.join(".profile"),
@@ -52,6 +54,11 @@ pub fn guard_deny_write_paths(home: &Path, workspace: &Path) -> Vec<PathBuf> {
         workspace.join(".envrc"),
         workspace.join(".aiignore"),
     ];
+    if let Some(qh) = std::env::var_os("QIOQIO_HOME").filter(|s| !s.is_empty()) {
+        let qh = PathBuf::from(qh);
+        paths.push(qh.join("credentials.toml"));
+        paths.push(qh.join("credentials"));
+    }
     if cfg!(target_os = "macos") {
         paths.push(home.join("Library").join("Keychains"));
     }

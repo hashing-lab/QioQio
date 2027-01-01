@@ -308,16 +308,16 @@ pub fn resolve_workspace_path(
     let resolved = canonicalize_nearest_existing(&cur)?;
     let session_writable =
         crate::approved_write_scope::is_session_writable_root_granted(&ctx.session_id, &resolved);
-    let explicit_read_exempt = !is_write
+    let explicit_denied_read_exempt = !is_write
         && (is_session_read_granted(&ctx.session_id, &resolved)
-            || is_sensitive_read_approved(&ctx.session_id, &resolved)
-            || session_writable);
+            || is_sensitive_read_approved(&ctx.session_id, &resolved));
+    let explicit_read_exempt = explicit_denied_read_exempt || (!is_write && session_writable);
     let is_read_only_tool = !is_write && !matches!(tool, "bash_pty" | "mux_session");
     let external_read_allowed =
         is_read_only_tool && is_external_read_scope_allowed(&ctx.session_id, &resolved);
-    let approved_write = is_write
-        && (crate::approved_write_scope::is_write_approved(&ctx.session_id, &resolved)
-            || session_writable);
+    let explicit_write_approved =
+        is_write && crate::approved_write_scope::is_write_approved(&ctx.session_id, &resolved);
+    let approved_write = explicit_write_approved || (is_write && session_writable);
     let write_boundary = if is_write
         && ctx
             .sandbox_handle
@@ -346,7 +346,7 @@ pub fn resolve_workspace_path(
         } else {
             &effective_root
         };
-        if !explicit_read_exempt && !approved_write {
+        if !explicit_denied_read_exempt && !explicit_write_approved {
             for denied in &handle.denied_paths {
                 let denied_resolved = normalize_sandbox_rule_path(denied, rule_base);
                 if resolved.starts_with(&denied_resolved) {
