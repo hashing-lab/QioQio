@@ -22,7 +22,7 @@ fn admin_required(req_id: String, role: DeviceRole, action: &str) -> RemoteMuxSe
 
 fn map_err_code(err: &DaemonError, fallback: &str) -> String {
     match err {
-        DaemonError::Unauthorized(_) => "unauthorized".to_owned(),
+        DaemonError::Unauthorized(_) => "forbidden".to_owned(),
         DaemonError::InvalidTarget(_) => "invalid_target".to_owned(),
         _ => fallback.to_owned(),
     }

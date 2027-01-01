@@ -195,6 +195,8 @@
     };
   }
 
+  const REPLAY_WINDOW_SIZE = 64n;
+
   class E2eeChannel {
     constructor(roomId, role, txKey, rxKey, sasCode) {
       this.roomId = roomId;
@@ -203,26 +205,75 @@
       this.rxKey = rxKey;
       this.sasCode = sasCode;
       this.txSeq = 0;
-      this.lastRxSeq = 0;
+      this.rxMaxSeq = 0n;
+      this.rxBitmap = 0n;
+      this.sendChain = Promise.resolve();
+      this.recvChain = Promise.resolve();
     }
 
-    async encryptBytes(plaintextBytes) {
-      const subtle = ensureWebCrypto();
-      const seq = ++this.txSeq;
-      const nonce = buildNonce(this.role, seq);
-      const aad = buildAad(this.roomId, this.role, seq);
-      const cipherBuf = await subtle.encrypt(
-        { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
-        this.txKey,
-        plaintextBytes
+    _checkReplay(seqNum) {
+      if (typeof seqNum !== "number" || !Number.isSafeInteger(seqNum) || seqNum <= 0) {
+        throw new Error(`E2EE invalid seq: ${seqNum}`);
+      }
+      const seq = BigInt(seqNum);
+      if (this.rxMaxSeq === 0n) return seq;
+      if (seq > this.rxMaxSeq) return seq;
+      const diff = this.rxMaxSeq - seq;
+      if (diff >= REPLAY_WINDOW_SIZE) {
+        throw new Error(`E2EE replay rejected (seq=${seqNum} too old behind ${this.rxMaxSeq})`);
+      }
+      if ((this.rxBitmap & (1n << diff)) !== 0n) {
+        throw new Error(`E2EE replay rejected (duplicate seq=${seqNum})`);
+      }
+      return seq;
+    }
+
+    _markReceived(seq) {
+      if (this.rxMaxSeq === 0n) {
+        this.rxMaxSeq = seq;
+        this.rxBitmap = 1n;
+        return;
+      }
+      if (seq > this.rxMaxSeq) {
+        const shift = seq - this.rxMaxSeq;
+        if (shift >= REPLAY_WINDOW_SIZE) {
+          this.rxBitmap = 1n;
+        } else {
+          this.rxBitmap = ((this.rxBitmap << shift) | 1n) & ((1n << REPLAY_WINDOW_SIZE) - 1n);
+        }
+        this.rxMaxSeq = seq;
+      } else {
+        const diff = this.rxMaxSeq - seq;
+        if (diff < REPLAY_WINDOW_SIZE) {
+          this.rxBitmap |= 1n << diff;
+        }
+      }
+    }
+
+    encryptBytes(plaintextBytes) {
+      const task = this.sendChain.then(async () => {
+        const subtle = ensureWebCrypto();
+        const seq = ++this.txSeq;
+        const nonce = buildNonce(this.role, seq);
+        const aad = buildAad(this.roomId, this.role, seq);
+        const cipherBuf = await subtle.encrypt(
+          { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
+          this.txKey,
+          plaintextBytes
+        );
+        return {
+          version: E2EE_VERSION,
+          room_id: this.roomId,
+          sender: this.role,
+          seq,
+          ciphertext_b64: bytesToBase64(new Uint8Array(cipherBuf)),
+        };
+      });
+      this.sendChain = task.then(
+        () => undefined,
+        () => undefined
       );
-      return {
-        version: E2EE_VERSION,
-        room_id: this.roomId,
-        sender: this.role,
-        seq,
-        ciphertext_b64: bytesToBase64(new Uint8Array(cipherBuf)),
-      };
+      return task;
     }
 
     async encryptJson(obj) {
@@ -230,34 +281,36 @@
       return this.encryptBytes(bytes);
     }
 
-    async decryptBytes(envelope) {
-      const subtle = ensureWebCrypto();
-      if (!envelope || envelope.version !== E2EE_VERSION) {
-        throw new Error(`Unsupported E2EE version: ${envelope && envelope.version}`);
-      }
-      if (envelope.room_id !== this.roomId) {
-        throw new Error("E2EE room_id mismatch");
-      }
-      if (envelope.sender !== peerRoleOf(this.role)) {
-        throw new Error("E2EE sender role reflection rejected");
-      }
-      if (
-        typeof envelope.seq !== "number" ||
-        !Number.isSafeInteger(envelope.seq) ||
-        envelope.seq <= this.lastRxSeq
-      ) {
-        throw new Error(`E2EE replay rejected (seq=${envelope.seq} <= ${this.lastRxSeq})`);
-      }
-      const cipherBytes = base64ToBytes(envelope.ciphertext_b64);
-      const nonce = buildNonce(envelope.sender, envelope.seq);
-      const aad = buildAad(this.roomId, envelope.sender, envelope.seq);
-      const plainBuf = await subtle.decrypt(
-        { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
-        this.rxKey,
-        cipherBytes
+    decryptBytes(envelope) {
+      const task = this.recvChain.then(async () => {
+        const subtle = ensureWebCrypto();
+        if (!envelope || envelope.version !== E2EE_VERSION) {
+          throw new Error(`Unsupported E2EE version: ${envelope && envelope.version}`);
+        }
+        if (envelope.room_id !== this.roomId) {
+          throw new Error("E2EE room_id mismatch");
+        }
+        if (envelope.sender !== peerRoleOf(this.role)) {
+          throw new Error("E2EE sender role reflection rejected");
+        }
+        const seq = this._checkReplay(envelope.seq);
+        const cipherBytes = base64ToBytes(envelope.ciphertext_b64);
+        const nonce = buildNonce(envelope.sender, envelope.seq);
+        const aad = buildAad(this.roomId, envelope.sender, envelope.seq);
+        const plainBuf = await subtle.decrypt(
+          { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
+          this.rxKey,
+          cipherBytes
+        );
+        // Update sliding window only after AES-GCM authentication succeeds.
+        this._markReceived(seq);
+        return new Uint8Array(plainBuf);
+      });
+      this.recvChain = task.then(
+        () => undefined,
+        () => undefined
       );
-      this.lastRxSeq = envelope.seq;
-      return new Uint8Array(plainBuf);
+      return task;
     }
 
     async decryptJson(envelope) {

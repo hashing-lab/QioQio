@@ -564,6 +564,14 @@ impl MuxStream {
 
 impl Drop for MuxStream {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.shared.streams.try_lock()
+            && let Some(entry) = guard.get(&self.stream_id)
+        {
+            entry.local_closed.store(true, Ordering::Release);
+            if entry.peer_closed.load(Ordering::Acquire) {
+                guard.remove(&self.stream_id);
+            }
+        }
         if !self.write_closed && !self.shared.closed.load(Ordering::Acquire) {
             let _ = self.shared.data_tx.send(MuxFrame {
                 kind: FrameType::Close,
@@ -680,7 +688,12 @@ async fn run_reader_loop<R: AsyncRead + Unpin>(
                         frame.payload[3],
                     ]);
                     if let Some(entry) = shared.streams.lock().await.get(&frame.stream_id) {
-                        entry.send_window.add_permits(delta as usize);
+                        let avail = entry.send_window.available_permits();
+                        let max_add = Semaphore::MAX_PERMITS.saturating_sub(avail);
+                        let safe_add = (delta as usize).min(max_add);
+                        if safe_add > 0 {
+                            entry.send_window.add_permits(safe_add);
+                        }
                     }
                 }
             }

@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use url::Url;
 
@@ -87,6 +87,25 @@ impl WebhookDispatcher {
         let host = parsed
             .host_str()
             .ok_or_else(|| DaemonError::InvalidTarget("webhook URL missing host".to_owned()))?;
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            let blocked_meta = match ip {
+                std::net::IpAddr::V4(v4) => {
+                    v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || v4.is_unspecified()
+                }
+                std::net::IpAddr::V6(v6) => {
+                    v6.is_multicast()
+                        || v6.is_unspecified()
+                        || v6
+                            .to_ipv4_mapped()
+                            .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
+                }
+            };
+            if blocked_meta {
+                return Err(DaemonError::InvalidTarget(format!(
+                    "webhook target IP '{ip}' is forbidden (link-local/metadata/multicast)"
+                )));
+            }
+        }
         let port = parsed.port_or_known_default().unwrap_or(80);
         let host_header = match parsed.port() {
             Some(p) => format!("{host}:{p}"),
@@ -109,6 +128,11 @@ impl WebhookDispatcher {
             body.len()
         );
         if let Some(tok) = &self.config.bearer_token {
+            if tok.contains('\r') || tok.contains('\n') {
+                return Err(DaemonError::InvalidTarget(
+                    "webhook bearer_token must not contain CR/LF characters".to_owned(),
+                ));
+            }
             req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
         }
         req.push_str("\r\n");
@@ -122,7 +146,7 @@ impl WebhookDispatcher {
         .await
         .map_err(|_| DaemonError::Timeout("webhook write timeout".to_owned()))??;
 
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(stream).take(4096);
         let mut status_line = String::new();
         tokio::time::timeout(timeout, reader.read_line(&mut status_line))
             .await

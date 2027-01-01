@@ -876,7 +876,7 @@ impl MissionScheduler {
                 let wait = self
                     .config
                     .release_lock_wait_timeout
-                    .unwrap_or_else(|| Duration::from_secs(5));
+                    .unwrap_or_else(|| Duration::from_secs(15));
                 let _ = tokio::time::timeout(wait, done.notified()).await;
             }
             if let Some(latest) = self.store.get_unit(unit_id)?
@@ -997,7 +997,18 @@ impl MissionScheduler {
         message: String,
     ) -> DaemonResult<MissionSummarySnapshot> {
         let target_unit_id = match unit_id {
-            Some(uid) => uid.to_owned(),
+            Some(uid) => {
+                let unit = self
+                    .store
+                    .get_unit(uid)?
+                    .ok_or_else(|| DaemonError::InvalidTarget(format!("unit '{uid}' not found")))?;
+                if unit.mission_id != mission_id {
+                    return Err(DaemonError::InvalidTarget(format!(
+                        "unit '{uid}' does not belong to mission '{mission_id}'"
+                    )));
+                }
+                uid.to_owned()
+            }
             None => {
                 let units = self.store.list_units(mission_id)?;
                 units
@@ -1076,6 +1087,11 @@ impl MissionScheduler {
                 .store
                 .get_unit(uid)?
                 .ok_or_else(|| DaemonError::InvalidTarget(format!("unit '{uid}' not found")))?;
+            if unit.mission_id != mission_id {
+                return Err(DaemonError::InvalidTarget(format!(
+                    "unit '{uid}' does not belong to mission '{mission_id}'"
+                )));
+            }
             let _ = self.signal_unit_pause(uid, true, true, Some("cancelled"));
             let _ = self.executor.cancel_running_unit(&unit).await;
             self.store.transition_unit(
@@ -1136,7 +1152,14 @@ impl MissionScheduler {
                 reason: Some("daemon_shutdown".to_owned()),
                 updated_at_ms: Some(now_ms()),
             });
-            let _ = tokio::time::timeout(Duration::from_secs(3), handle.join).await;
+            let mut join = handle.join;
+            if tokio::time::timeout(Duration::from_secs(3), &mut join)
+                .await
+                .is_err()
+            {
+                join.abort();
+                let _ = join.await;
+            }
         }
     }
 }

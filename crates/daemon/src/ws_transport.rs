@@ -320,6 +320,24 @@ async fn handle_ws_connection(
                     ));
                 }
             }
+        } else if let Some(origin) = req
+            .headers()
+            .get(header::ORIGIN)
+            .and_then(|v| v.to_str().ok())
+        {
+            // Block cross-site browser pages from opening an unauthenticated loopback WebSocket (CSWSH).
+            let lower = origin.trim().to_ascii_lowercase();
+            let is_loopback_origin = lower.starts_with("http://127.0.0.1")
+                || lower.starts_with("http://localhost")
+                || lower.starts_with("http://[::1]")
+                || lower.starts_with("https://127.0.0.1")
+                || lower.starts_with("https://localhost");
+            if !is_loopback_origin {
+                return Err(error_response(
+                    StatusCode::FORBIDDEN,
+                    "cross-origin unauthenticated websocket rejected",
+                ));
+            }
         }
 
         Ok(resp)

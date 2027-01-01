@@ -182,7 +182,7 @@ impl E2eeKeypair {
                     tx_key,
                     rx_key,
                     next_tx_seq: AtomicU64::new(1),
-                    last_rx_seq: AtomicU64::new(0),
+                    last_rx_seq: std::sync::Mutex::new(ReplayWindow::default()),
                 },
                 sas,
             ))
@@ -275,14 +275,62 @@ fn build_aad(room_id: &str, sender: E2eeRole, seq: u64) -> Vec<u8> {
     aad
 }
 
-/// Authenticated bidirectional E2EE channel with strict replay protection.
+#[derive(Default)]
+struct ReplayWindow {
+    max_seq: u64,
+    bitmap: u64,
+}
+
+impl ReplayWindow {
+    fn check(&self, seq: u64) -> Result<(), String> {
+        if seq == 0 {
+            return Err("E2EE invalid seq 0 rejected".to_owned());
+        }
+        if seq > self.max_seq {
+            return Ok(());
+        }
+        let diff = self.max_seq - seq;
+        if diff >= 64 {
+            return Err(format!(
+                "E2EE replay rejected (seq {seq} older than window max {})",
+                self.max_seq
+            ));
+        }
+        if (self.bitmap & (1u64 << diff)) != 0 {
+            return Err(format!("E2EE duplicate replay rejected (seq {seq})"));
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, seq: u64) {
+        if seq == 0 {
+            return;
+        }
+        if seq > self.max_seq {
+            let shift = seq - self.max_seq;
+            if shift >= 64 {
+                self.bitmap = 1u64;
+            } else {
+                self.bitmap = (self.bitmap << shift) | 1u64;
+            }
+            self.max_seq = seq;
+        } else {
+            let diff = self.max_seq - seq;
+            if diff < 64 {
+                self.bitmap |= 1u64 << diff;
+            }
+        }
+    }
+}
+
+/// Authenticated bidirectional E2EE channel with 64-bit sliding replay window.
 pub struct E2eeChannel {
     room_id: String,
     role: E2eeRole,
     tx_key: LessSafeKey,
     rx_key: LessSafeKey,
     next_tx_seq: AtomicU64,
-    last_rx_seq: AtomicU64,
+    last_rx_seq: std::sync::Mutex<ReplayWindow>,
 }
 
 impl E2eeChannel {
@@ -335,12 +383,14 @@ impl E2eeChannel {
                 "E2EE sender role reflection rejected".to_owned(),
             ));
         }
-        let prev = self.last_rx_seq.load(Ordering::Acquire);
-        if envelope.seq <= prev {
-            return Err(DaemonError::Unauthorized(format!(
-                "E2EE replay rejected (seq {} <= last {})",
-                envelope.seq, prev
-            )));
+        {
+            let win = self
+                .last_rx_seq
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Err(msg) = win.check(envelope.seq) {
+                return Err(DaemonError::Unauthorized(msg));
+            }
         }
 
         let mut buf = base64::engine::general_purpose::STANDARD
@@ -353,7 +403,14 @@ impl E2eeChannel {
             .open_in_place(nonce, Aad::from(&aad_bytes), &mut buf)
             .map_err(|_| DaemonError::Unauthorized("E2EE authentication tag verification failed".to_owned()))?;
         let out = plain.to_vec();
-        self.last_rx_seq.store(envelope.seq, Ordering::Release);
+        {
+            let mut win = self
+                .last_rx_seq
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            win.check(envelope.seq).map_err(DaemonError::Unauthorized)?;
+            win.record(envelope.seq);
+        }
         Ok(out)
     }
 }

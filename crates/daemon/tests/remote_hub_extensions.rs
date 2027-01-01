@@ -259,7 +259,7 @@ async fn direct_and_relay_mux_support_catalog_browse_lifecycle_and_last_revision
     .await;
     assert!(matches!(
         browse_esc,
-        RemoteMuxServerMsg::Error { ref code, .. } if code == "unauthorized"
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
     ));
 
     // SubscribeThread last_revision deduplication on Direct WS v2
@@ -502,7 +502,7 @@ async fn direct_and_relay_mux_support_catalog_browse_lifecycle_and_last_revision
     .await;
     assert!(matches!(
         read_env_blocked,
-        RemoteMuxServerMsg::Error { ref code, .. } if code == "unauthorized"
+        RemoteMuxServerMsg::Error { ref code, .. } if code == "forbidden"
     ));
 
     let commit_denied_op = send_ws_mux(

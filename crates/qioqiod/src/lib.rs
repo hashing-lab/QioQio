@@ -260,6 +260,16 @@ struct StdioBackendState {
 }
 
 /// [`DaemonSessionBackend`] bridging a child `qioqio-harness daemon --stdio` subprocess.
+pub(crate) fn count_persisted_jsonl_lines(path: &Path) -> u64 {
+    let Ok(bytes) = std::fs::read(path) else {
+        return 0;
+    };
+    bytes
+        .split(|&b| b == b'\n')
+        .filter(|line| line.iter().any(|&b| !b.is_ascii_whitespace()))
+        .count() as u64
+}
+
 pub struct StdioDaemonProcessBackend {
     session_id: SessionId,
     events_log_path: PathBuf,
@@ -310,11 +320,12 @@ impl StdioDaemonProcessBackend {
             .take()
             .ok_or_else(|| UnifiedDaemonError::Recovery("child missing stdout".to_owned()))?;
 
+        let initial_persisted = count_persisted_jsonl_lines(Path::new(&entry.canonical_events_log));
         let hello = encode_client_frame(&ClientFrame::Hello {
             protocol_version: PROTOCOL_VERSION,
             auth_token: None,
             client_os: std::env::consts::OS.to_owned(),
-            subscribe_from_seq: 0,
+            subscribe_from_seq: initial_persisted,
         })?;
         stdin
             .write_all(hello.as_bytes())

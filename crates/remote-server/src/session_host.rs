@@ -91,13 +91,52 @@ impl RemoteSessionRegistry {
         })
     }
 
+    /// Shuts down all in-process and external worker sessions tracked by this registry.
+    pub async fn shutdown_all_sessions(&self) {
+        let drained: Vec<(String, HostedEntry)> = self.entries.write().await.drain().collect();
+        for (_, entry) in drained {
+            if let HostedEntry::ExternalWorker(mut worker) = entry {
+                let _ = tokio::time::timeout(Duration::from_secs(2), worker._child.kill()).await;
+                let _ = tokio::time::timeout(Duration::from_secs(2), worker._child.wait()).await;
+                #[cfg(unix)]
+                {
+                    let IpcEndpoint::UnixSocket(ref path) = worker.ipc_endpoint;
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.in_process.shutdown_all()).await;
+    }
+
     /// Returns the number of currently tracked sessions.
     pub async fn active_count(&self) -> usize {
         self.entries.read().await.len()
     }
 
+    /// Removes external workers that have already exited and unlinks their stale Unix sockets.
+    pub async fn prune_dead_external_workers(&self) {
+        let mut guard = self.entries.write().await;
+        guard.retain(|_, entry| {
+            let HostedEntry::ExternalWorker(worker) = entry else {
+                return true;
+            };
+            match worker._child.try_wait() {
+                Ok(None) => true,
+                Ok(Some(_)) | Err(_) => {
+                    #[cfg(unix)]
+                    {
+                        let IpcEndpoint::UnixSocket(ref path) = worker.ipc_endpoint;
+                        let _ = std::fs::remove_file(path);
+                    }
+                    false
+                }
+            }
+        });
+    }
+
     /// Lists all active sessions hosted by this remote server.
     pub async fn list_sessions(&self) -> Vec<RemoteSessionSummary> {
+        self.prune_dead_external_workers().await;
         let mut out = Vec::new();
         let guard = self.entries.read().await;
         for entry in guard.values() {
@@ -154,6 +193,7 @@ impl RemoteSessionRegistry {
         requested_id: Option<String>,
         llm_tunnel_url: Option<&str>,
     ) -> DaemonResult<RemoteSessionSummary> {
+        self.prune_dead_external_workers().await;
         if let Some(ref sid) = requested_id
             && self.entries.read().await.contains_key(sid)
             && let Some(found) = self
@@ -181,6 +221,14 @@ impl RemoteSessionRegistry {
         let sid = requested_id
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("rem-{}", &Uuid::new_v4().simple().to_string()[..12]));
+        if !sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(DaemonError::InvalidTarget(format!(
+                "invalid session_id '{sid}': only ASCII alphanumeric, '-', and '_' are allowed"
+            )));
+        }
         std::fs::create_dir_all(&self.run_dir)?;
 
         #[cfg(unix)]

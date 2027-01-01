@@ -602,10 +602,15 @@ async fn handle_peer_payload(
             return;
         };
 
-        let preserved_ice = peers
-            .remove(&peer_id)
-            .map(|old| old.ice_servers)
-            .unwrap_or_default();
+        let preserved_ice = if let Some(mut old) = peers.remove(&peer_id) {
+            if let Some(rtc) = old.rtc.take() {
+                rtc.close().await;
+            }
+            super::mux_dispatch_terminal::cleanup_peer_terminals(state, &mut old.session).await;
+            old.ice_servers
+        } else {
+            Vec::new()
+        };
         peers.insert(
             peer_id.clone(),
             PeerContext {
@@ -643,7 +648,12 @@ async fn handle_peer_payload(
     };
     let Ok(plaintext) = channel.decrypt(&envelope) else {
         // Tampered, replayed, or wrong-PSK ciphertext -> fail closed & kick peer.
-        peers.remove(&peer_id);
+        if let Some(mut removed) = peers.remove(&peer_id) {
+            if let Some(rtc) = removed.rtc.take() {
+                rtc.close().await;
+            }
+            super::mux_dispatch_terminal::cleanup_peer_terminals(state, &mut removed.session).await;
+        }
         let _ = send_wire(sink, &RelayV2Wire::Kick { peer_id }).await;
         return;
     };
@@ -661,6 +671,9 @@ async fn handle_peer_payload(
         } else {
             // Device was revoked; drop peer immediately and terminate any open host PTYs.
             if let Some(mut removed) = peers.remove(&peer_id) {
+                if let Some(rtc) = removed.rtc.take() {
+                    rtc.close().await;
+                }
                 super::mux_dispatch_terminal::cleanup_peer_terminals(state, &mut removed.session)
                     .await;
             }

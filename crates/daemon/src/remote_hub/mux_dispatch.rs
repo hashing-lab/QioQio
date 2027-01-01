@@ -151,7 +151,7 @@ async fn dispatch_authenticated(
                 Err(err) => vec![RemoteMuxServerMsg::Error {
                     req_id,
                     code: match &err {
-                        DaemonError::Unauthorized(_) => "unauthorized".to_owned(),
+                        DaemonError::Unauthorized(_) => "forbidden".to_owned(),
                         DaemonError::InvalidTarget(_) => "invalid_target".to_owned(),
                         _ => "browse_host_dir_failed".to_owned(),
                     },
@@ -261,7 +261,7 @@ async fn dispatch_authenticated(
                 Err(err) => vec![RemoteMuxServerMsg::Error {
                     req_id,
                     code: match &err {
-                        DaemonError::Unauthorized(_) => "unauthorized".to_owned(),
+                        DaemonError::Unauthorized(_) => "forbidden".to_owned(),
                         DaemonError::InvalidTarget(_) => "invalid_target".to_owned(),
                         _ => "create_thread_failed".to_owned(),
                     },

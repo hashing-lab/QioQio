@@ -20,7 +20,7 @@ use std::time::Duration;
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio_tungstenite::accept_hdr_async;
@@ -118,6 +118,7 @@ struct RelayRoomV1 {
 }
 
 struct ClientSlotV2 {
+    conn_id: u64,
     tx: mpsc::Sender<String>,
     kick_tx: watch::Sender<bool>,
 }
@@ -214,7 +215,9 @@ async fn handle_incoming_tcp(
     stream: TcpStream,
 ) -> DaemonResult<()> {
     let mut peek_buf = vec![0u8; 4096];
-    let n = stream.peek(&mut peek_buf).await?;
+    let n = tokio::time::timeout(Duration::from_secs(10), stream.peek(&mut peek_buf))
+        .await
+        .map_err(|_| DaemonError::Timeout("relay peek timed out".to_owned()))??;
     if n == 0 {
         return Ok(());
     }
@@ -236,20 +239,38 @@ async fn handle_relay_http(
     resolved_web_dist: Arc<Option<PathBuf>>,
     mut stream: TcpStream,
 ) -> DaemonResult<()> {
-    let mut reader = BufReader::new(&mut stream);
+    let mut reader = BufReader::new(&mut stream).take(16 * 1024);
     let mut req_line = String::new();
-    if reader.read_line(&mut req_line).await? == 0 {
-        return Ok(());
-    }
-    loop {
-        let mut h = String::new();
-        let bytes = reader.read_line(&mut h).await?;
-        if bytes == 0 || h == "\r\n" || h == "\n" {
-            break;
+    let head_res = tokio::time::timeout(Duration::from_secs(10), async {
+        if reader.read_line(&mut req_line).await? == 0 {
+            return Ok(false);
         }
+        let mut header_lines = 0usize;
+        loop {
+            header_lines += 1;
+            if header_lines > 64 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "too many HTTP headers",
+                ));
+            }
+            let mut h = String::new();
+            let bytes = reader.read_line(&mut h).await?;
+            if bytes == 0 || h == "\r\n" || h == "\n" {
+                break;
+            }
+        }
+        Ok::<bool, std::io::Error>(true)
+    })
+    .await;
+    let sock = reader.into_inner().into_inner();
+    match head_res {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => return Ok(()),
+        Ok(Err(_)) => return write_http_json(sock, 431, r#"{"error":"headers_too_large"}"#).await,
+        Err(_) => return Ok(()),
     }
     let parts: Vec<&str> = req_line.split_whitespace().collect();
-    let sock = reader.into_inner();
     if parts.len() < 2 {
         return write_http_json(sock, 400, r#"{"error":"bad_request"}"#).await;
     }
@@ -401,7 +422,7 @@ async fn handle_relay_ws(
 
     match route {
         ParsedRoute::V1 { room_id, role } => {
-            serve_v1_socket(registry, conn_id, room_id, role, ws).await
+            serve_v1_socket(registry, config.max_rooms, conn_id, room_id, role, ws).await
         }
         ParsedRoute::V2Host {
             host_id,
@@ -410,26 +431,37 @@ async fn handle_relay_ws(
             serve_v2_host(registry, config, conn_id, host_id, host_secret_sha256, ws).await
         }
         ParsedRoute::V2Client { host_id, peer_id } => {
-            serve_v2_client(registry, config, host_id, peer_id, ws).await
+            serve_v2_client(registry, config, conn_id, host_id, peer_id, ws).await
         }
     }
 }
 
 async fn serve_v1_socket(
     registry: Arc<Mutex<RelayRegistry>>,
+    max_rooms: usize,
     conn_id: u64,
     room_id: String,
     role: E2eeRole,
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
 ) -> DaemonResult<()> {
     let (tx, mut rx) = mpsc::channel::<String>(RELAY_CHANNEL_CAPACITY);
-    {
+    let capacity_exceeded = {
         let mut guard = registry.lock().await;
-        let room = guard.v1_rooms.entry(room_id.clone()).or_default();
-        match role {
-            E2eeRole::Host => room.host = Some(tx),
-            E2eeRole::Client => room.clients.push((conn_id, tx)),
+        if !guard.v1_rooms.contains_key(&room_id) && guard.v1_rooms.len() >= max_rooms {
+            true
+        } else {
+            let room = guard.v1_rooms.entry(room_id.clone()).or_default();
+            match role {
+                E2eeRole::Host => room.host = Some(tx),
+                E2eeRole::Client => room.clients.push((conn_id, tx)),
+            }
+            false
         }
+    };
+    if capacity_exceeded {
+        let mut ws = ws;
+        let _ = ws.close(None).await;
+        return Ok(());
     }
 
     let (mut sink, mut stream) = ws.split();
@@ -626,6 +658,7 @@ async fn serve_v2_host(
 async fn serve_v2_client(
     registry: Arc<Mutex<RelayRegistry>>,
     config: Arc<RelayServerConfig>,
+    conn_id: u64,
     host_id: String,
     peer_id: String,
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
@@ -659,6 +692,7 @@ async fn serve_v2_client(
         if let Some(prev) = room.clients.insert(
             peer_id.clone(),
             ClientSlotV2 {
+                conn_id,
                 tx: tx.clone(),
                 kick_tx,
             },
@@ -764,13 +798,19 @@ async fn serve_v2_client(
     writer_task.abort();
     let mut guard = registry.lock().await;
     if let Some(room) = guard.v2_rooms.get_mut(&host_id) {
-        room.clients.remove(&peer_id);
-        if let Some(ref h_tx) = room.host
-            && let Ok(left) = serde_json::to_string(&RelayV2Wire::PeerLeft {
-                peer_id: peer_id.clone(),
-            })
-        {
-            let _ = h_tx.try_send(left);
+        let is_current = room
+            .clients
+            .get(&peer_id)
+            .is_some_and(|slot| slot.conn_id == conn_id);
+        if is_current {
+            room.clients.remove(&peer_id);
+            if let Some(ref h_tx) = room.host
+                && let Ok(left) = serde_json::to_string(&RelayV2Wire::PeerLeft {
+                    peer_id: peer_id.clone(),
+                })
+            {
+                let _ = h_tx.try_send(left);
+            }
         }
         if room.host.is_none() && room.clients.is_empty() {
             guard.v2_rooms.remove(&host_id);

@@ -954,8 +954,16 @@ fn protocol_golden_frames_roundtrip_and_match_fixture() {
     }
 
     let on_disk = std::fs::read_to_string(&path).expect("read golden_frames.ndjson");
+    let parse_ndjson = |raw: &str| -> Vec<Value> {
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).expect("valid golden JSON line"))
+            .collect()
+    };
+    let on_disk_vals = parse_ndjson(&on_disk);
+    let expected_vals = parse_ndjson(&ndjson);
     assert_eq!(
-        on_disk, ndjson,
+        on_disk_vals, expected_vals,
         "golden_frames.ndjson drifted from Rust protocol definitions; re-run with QIOQIO_UPDATE_GOLDEN=1"
     );
 }

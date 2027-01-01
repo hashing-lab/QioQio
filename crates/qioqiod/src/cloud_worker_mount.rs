@@ -286,7 +286,27 @@ impl CloudWorkerMount for DefaultCloudWorkerMount {
             .config
             .admin_token
             .clone()
-            .unwrap_or_else(|| generate_token("qqa_"));
+            .unwrap_or_else(|| {
+                let tok = generate_token("qqa_");
+                let token_path = self.config.data_dir.join("admin.token");
+                if let Err(err) = std::fs::create_dir_all(&self.config.data_dir) {
+                    tracing::warn!(error = %err, "failed to create cloud-worker data dir for admin.token");
+                } else {
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.create(true).write(true).truncate(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        opts.mode(0o600);
+                    }
+                    if let Ok(mut f) = opts.open(&token_path) {
+                        use std::io::Write;
+                        let _ = f.write_all(tok.as_bytes());
+                        let _ = f.sync_all();
+                    }
+                }
+                tok
+            });
         let mut cw_cfg = CloudWorkerConfig::new(&self.config.data_dir, admin_token);
         cw_cfg.bind_addr = ctx.bind_addr;
         cw_cfg.public_base_url = self.config.public_base_url.clone();
@@ -636,6 +656,10 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
             );
         }
 
+        let initial_persisted_seq = resume_log
+            .as_deref()
+            .map(crate::count_persisted_jsonl_lines)
+            .unwrap_or(0);
         // Complete NDJSON Hello/Welcome handshake before launching the unit's turn (bounded to 30s).
         let mut reader = BufReader::new(stdout_raw);
         let handshake_res: DaemonResult<()> = tokio::time::timeout(Duration::from_secs(30), async {
@@ -645,7 +669,7 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                     protocol_version: PROTOCOL_VERSION,
                     auth_token: None,
                     client_os: std::env::consts::OS.to_owned(),
-                    subscribe_from_seq: 0,
+                    subscribe_from_seq: initial_persisted_seq,
                 },
             )
             .await?;

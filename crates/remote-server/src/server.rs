@@ -323,7 +323,7 @@ impl RemoteServerState {
                 session_id,
             } => match self
                 .sessions
-                .open_or_spawn_session(workdir, profile, session_id)
+                .open_or_spawn_session_with_tunnel(workdir, profile, session_id, llm_tunnel_url)
                 .await
             {
                 Ok(session) => RemoteControlResponse::OpenSession { session },
@@ -577,6 +577,7 @@ pub async fn run_server(config: RemoteServerConfig) -> DaemonResult<()> {
         hub_state.trigger_shutdown();
         let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
     }
+    state.sessions.shutdown_all_sessions().await;
 
     let _ = std::fs::remove_file(&config.paths.pid_file);
     let _ = std::fs::remove_file(&config.paths.token_file);
