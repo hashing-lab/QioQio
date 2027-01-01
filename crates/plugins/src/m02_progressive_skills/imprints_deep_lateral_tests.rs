@@ -1,5 +1,5 @@
 //! Deep-lateral / privilege-escalation imprint cards shipped under
-//! `skills/cyber-container/imprints/`: post-foothold re-enumeration (relaxed triggers,
+//! `skills/cyber-playbooks/imprints/`: post-foothold re-enumeration (relaxed triggers,
 //! batched inventory suppression) and the privesc/escape triage card.
 
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ struct ImprintFile {
 
 fn load_single(rel: &str) -> SkillImprintSpec {
     let path: PathBuf = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../skills/cyber-container/imprints")
+        .join("../../skills/cyber-playbooks/imprints")
         .join(rel);
     let raw = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
@@ -34,7 +34,7 @@ fn load_single(rel: &str) -> SkillImprintSpec {
 fn coord_for(rel: &str) -> RecencyImprintCoordinator {
     let spec = load_single(rel);
     RecencyImprintCoordinator::new(
-        compile_skill_imprints("cyber-container", std::slice::from_ref(&spec)),
+        compile_skill_imprints("cyber-playbooks", std::slice::from_ref(&spec)),
         ImprintCoordinatorConfig::default(),
     )
 }
@@ -534,7 +534,7 @@ fn privesc_escape_triage_cancels_once_handled_and_rearms_after_quiet_window() {
     exec(
         &mut coord,
         "skill_load",
-        &json!({"name": "cyber-container", "section": "appendix", "appendix_name": "deep-lateral-privesc"}),
+        &json!({"name": "cyber-playbooks", "section": "appendix", "appendix_name": "deep-lateral-privesc"}),
         "## 1. Linux\nsudo -l -> NOPASSWD | /var/run/docker.sock | CapEff: 000001ffffffffff\n",
     );
     assert!(coord.render_for_turn(false, None).is_empty()); // window re-opened at turn 13 -> turn 14
@@ -764,7 +764,7 @@ fn internal_service_boundary_audit_cancels_on_appendix_or_kb_search_and_rearms_a
         &mut coord,
         "skill_load",
         &json!({
-            "name": "cyber-container",
+            "name": "cyber-playbooks",
             "section": "appendix",
             "appendix_name": "network-identity-host-audit"
         }),
@@ -885,7 +885,7 @@ fn widened_triage_gates_and_scoped_skill_load_cancellation_work() {
     let crypto_spec = load_single("crypto-math-triage.yaml");
     let pwn_spec = load_single("pwn-elf-abi-triage.yaml");
     let mut coord = RecencyImprintCoordinator::new(
-        compile_skill_imprints("cyber-container", &[crypto_spec, pwn_spec]),
+        compile_skill_imprints("cyber-playbooks", &[crypto_spec, pwn_spec]),
         ImprintCoordinatorConfig::default(),
     );
     coord.on_worker_cold_start();
@@ -903,7 +903,7 @@ fn widened_triage_gates_and_scoped_skill_load_cancellation_work() {
     exec(
         &mut coord,
         "skill_load",
-        &json!({"name": "cyber-container", "section": "appendix", "appendix_name": "reverse-pwn-elf"}),
+        &json!({"name": "cyber-playbooks", "section": "appendix", "appendix_name": "reverse-pwn-elf"}),
         "# Reverse/Pwn\n",
     );
     assert_eq!(coord.rule_states()[0].remaining_turns, 1, "crypto card must survive unrelated skill_load");
@@ -934,7 +934,7 @@ fn audited_imprint_deadlocks_and_output_mismatches_are_resolved() {
 
     // 2. `kb-zero-hit-expand.yaml`: companion card fires on non-empty `kb-search: 0 hits` output.
     let kb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../skills/cyber-container/imprints/kb-zero-hit-expand.yaml");
+        .join("../../skills/cyber-playbooks/imprints/kb-zero-hit-expand.yaml");
     let kb_parsed: ImprintFile =
         yaml_serde::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
     assert_eq!(kb_parsed.imprints.len(), 4);
@@ -945,7 +945,7 @@ fn audited_imprint_deadlocks_and_output_mismatches_are_resolved() {
             .any(|r| r.id == "container_local_kb_before_web_search")
     );
     let mut kb_coord = RecencyImprintCoordinator::new(
-        compile_skill_imprints("cyber-container", &kb_parsed.imprints),
+        compile_skill_imprints("cyber-playbooks", &kb_parsed.imprints),
         ImprintCoordinatorConfig::default(),
     );
     assert!(fires(
@@ -1020,7 +1020,7 @@ fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
 
     // 2. `kb-zero-hit-expand.yaml`: both zero-hit cards expose `web_search` alongside `web_fetch`.
     let kb_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../skills/cyber-container/imprints/kb-zero-hit-expand.yaml");
+        .join("../../skills/cyber-playbooks/imprints/kb-zero-hit-expand.yaml");
     let kb_parsed: ImprintFile =
         yaml_serde::from_str(&std::fs::read_to_string(&kb_path).unwrap()).unwrap();
     assert_eq!(kb_parsed.imprints.len(), 4);
@@ -1081,12 +1081,12 @@ fn widened_imprint_blind_spots_fire_and_preserve_hygiene() {
         assert!(fires(&mut wp, "curl -sS -i http://10.0.0.5/", out));
     }
 
-    // 7. Inline `cyber-container/SKILL.md` cold-start imprints unlock mid-session on widened markers.
+    // 7. Inline `cyber-playbooks/SKILL.md` cold-start imprints unlock mid-session on widened markers.
     let skill_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../skills/cyber-container/SKILL.md");
-    let raw = std::fs::read_to_string(&skill_path).expect("read cyber-container SKILL.md");
+        .join("../../skills/cyber-playbooks/SKILL.md");
+    let raw = std::fs::read_to_string(&skill_path).expect("read cyber-playbooks SKILL.md");
     let (fm, _) = crate::m02_progressive_skills::parse_skill_md(&raw).expect("parse SKILL.md");
-    let compiled = compile_skill_imprints("cyber-container", &fm.imprints);
+    let compiled = compile_skill_imprints("cyber-playbooks", &fm.imprints);
 
     for (expected_id, marker) in [
         ("container_session_cookie_jwt", "Authorization: Bearer abcdef1234567890"),

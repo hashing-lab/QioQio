@@ -1,5 +1,5 @@
 //! Regression tests for Stage-3 reference `media-pipeline-and-cloud-chain` and the two
-//! low-false-positive triage imprints under `skills/cyber-container/imprints/`.
+//! low-false-positive triage imprints under `skills/cyber-playbooks/imprints/`.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -19,7 +19,7 @@ struct ImprintFile {
 }
 
 fn cyber_skill_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/cyber-container")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../skills/cyber-playbooks")
 }
 
 fn load_single(rel: &str) -> SkillImprintSpec {
@@ -34,7 +34,7 @@ fn load_single(rel: &str) -> SkillImprintSpec {
 
 fn coord_for(rel: &str) -> RecencyImprintCoordinator {
     let spec = load_single(rel);
-    let compiled = compile_skill_imprints("cyber-container", std::slice::from_ref(&spec));
+    let compiled = compile_skill_imprints("cyber-playbooks", std::slice::from_ref(&spec));
     assert_eq!(
         compiled.len(),
         1,
@@ -70,7 +70,7 @@ fn fires(coord: &mut RecencyImprintCoordinator, command: &str, output: &str) -> 
 fn cyber_container_skill_wires_media_pipeline_reference_and_both_imprints() {
     let skill_dir = cyber_skill_dir();
     let raw = std::fs::read_to_string(skill_dir.join("SKILL.md")).expect("read SKILL.md");
-    let (fm, body) = parse_skill_md(&raw).expect("parse cyber-container SKILL.md");
+    let (fm, body) = parse_skill_md(&raw).expect("parse cyber-playbooks SKILL.md");
 
     let appendix_rel = fm
         .appendices
@@ -254,7 +254,7 @@ fn media_render_upload_triage_cancels_on_inspection_or_appendix_and_rearms() {
         &mut coord,
         "skill_load",
         &json!({
-            "name": "cyber-container",
+            "name": "cyber-playbooks",
             "section": "appendix",
             "appendix_name": "media-pipeline-and-cloud-chain"
         }),

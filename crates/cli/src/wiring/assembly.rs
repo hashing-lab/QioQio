@@ -65,8 +65,8 @@ use super::DEFAULT_STATIC_PREFIX;
 use super::blackboard::parse_bb_layer;
 use super::frontier_sweep::{FrontierSweepRunner, FrontierSweepTool};
 use super::plugin_configs::{
-    bake_frontier_static_skills, bake_static_skills_bundle, build_m06_sandbox_config_with_session,
-    resolve_session_writable_dirs,
+    bake_frontier_static_skills, bake_static_skills_bundle_with_imprints,
+    build_m06_sandbox_config_with_session, resolve_session_writable_dirs,
     build_m07_post_checks, build_m07_stop_checklist, build_m08_config, build_m09_config,
     build_m11_runtime_options, build_m13_plugin_with_mux, build_m14_plugin, build_m15_plugin,
     build_m16_plugin, build_m17_plugin, build_m18_plugin, build_semantic_sieve_handle,
@@ -730,6 +730,7 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                     .with_interactive_terminal_rule(!is_hosted)
                     .with_untrusted_repo(effective_untrusted)
                     .with_force_enable(m02.force_enable.clone())
+                    .with_imprint_only_skills(m02.imprint_only_skills.clone())
                     .with_quarantine_workspace_skills(m02.quarantine_workspace_skills)
                     .with_imprint_mode(resolved_imprint_mode)
                     .with_inject_forced_skill_body(resolved_inject_forced_body)
@@ -1324,6 +1325,12 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                             .config
                             .m02_progressive_skills
                             .force_enable
+                            .is_empty()
+                        || !profile
+                            .plugins
+                            .config
+                            .m02_progressive_skills
+                            .imprint_only_skills
                             .is_empty());
                 let baked_skills = bake_frontier_static_skills(
                     &base_prefix,
@@ -1332,11 +1339,22 @@ pub(crate) fn assemble_plugins_and_tools_with_handles(
                         .flatten(),
                     workspace_root,
                 );
-                let subagent_baked = if !m11_cfg.subagent_force_skills.is_empty() {
-                    Some(bake_static_skills_bundle(
+                let subagent_baked = if !m11_cfg.subagent_force_skills.is_empty()
+                    || !m11_cfg.subagent_imprint_only_skills.is_empty()
+                {
+                    let sub_imprints = if !m11_cfg.subagent_imprint_only_skills.is_empty() {
+                        Some(m11_cfg.subagent_imprint_only_skills.as_slice())
+                    } else if m11_cfg.subagent_force_skills.is_empty() {
+                        None
+                    } else {
+                        Some(&[][..])
+                    };
+                    Some(bake_static_skills_bundle_with_imprints(
                         &base_prefix,
                         progressive_skills_opt.as_deref(),
-                        Some(&m11_cfg.subagent_force_skills),
+                        (!m11_cfg.subagent_force_skills.is_empty())
+                            .then_some(m11_cfg.subagent_force_skills.as_slice()),
+                        sub_imprints,
                         workspace_root,
                     ))
                 } else {

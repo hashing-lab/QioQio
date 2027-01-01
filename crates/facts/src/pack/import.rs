@@ -25,7 +25,7 @@ use crate::surface::extract_surface_root;
 
 use super::export::{
     FILE_ALIASES, FILE_CURATIONS, FILE_EDGES, FILE_EVIDENCE, FILE_FACTS, FILE_MANIFEST,
-    PackManifest,
+    FILE_SUMMARY, PackManifest,
 };
 use super::tar_gz::read_tar_gz;
 
@@ -68,10 +68,12 @@ pub fn import_pack(
 
     check_pack_version(&manifest.pack_schema_version)?;
 
-    // Fail-closed SHA-256 verification: every present payload file (except manifest itself)
-    // must be declared in manifest.sha256_checksums and match its digest.
+    // Fail-closed SHA-256 verification: every present payload file (except manifest itself and
+    // optional non-payload human-readable `SUMMARY.md`) must be declared in
+    // `manifest.sha256_checksums` and match its digest. If `SUMMARY.md` IS declared in
+    // `sha256_checksums`, the digest loop below still verifies it strictly.
     for filename in files.keys() {
-        if filename == FILE_MANIFEST {
+        if filename == FILE_MANIFEST || filename == FILE_SUMMARY {
             continue;
         }
         if !manifest.sha256_checksums.contains_key(filename) {

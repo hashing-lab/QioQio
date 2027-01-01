@@ -353,6 +353,10 @@ pub struct M02ProgressiveSkillsConfig {
     pub max_inline_skill_bytes: usize,
     #[serde(default)]
     pub force_enable: Vec<String>,
+    /// Skills whose recency imprints are compiled and armed with zero static system-prefix
+    /// body injection (keeps prefix lean while preserving passive domain imprints).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imprint_only_skills: Vec<String>,
     #[serde(default)]
     pub quarantine_workspace_skills: bool,
     /// Recency imprint trigger policy: `"full"` (default), `"reactive_only"`, or `"off"`.
@@ -376,6 +380,7 @@ impl Default for M02ProgressiveSkillsConfig {
             agents_md_paths: vec!["AGENTS.md".to_owned(), "docs/AGENTS.md".to_owned()],
             max_inline_skill_bytes: 16_384,
             force_enable: Vec::new(),
+            imprint_only_skills: Vec::new(),
             quarantine_workspace_skills: false,
             imprint_mode: default_imprint_mode(),
             inject_forced_skill_body: true,
@@ -722,6 +727,11 @@ pub struct M11MultiAgentOrchestratorConfig {
     /// subagents inherit the profile's top-level `m02_progressive_skills.force_enable` skills).
     #[serde(default)]
     pub subagent_force_skills: Vec<String>,
+    /// Optional imprint-only skill names mounted passively into spawned native subagents
+    /// (zero static prefix body injection; inherits `m02_progressive_skills.imprint_only_skills`
+    /// when `subagent_force_skills` is empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subagent_imprint_only_skills: Vec<String>,
     /// When true, live external `mux_session` processes (`tmux`/`rmux`) created by a subagent
     /// are preserved across subagent exit/timeout/rotation and reported in the outcome handoff
     /// manifest rather than killed on subagent teardown.
@@ -809,6 +819,7 @@ impl Default for M11MultiAgentOrchestratorConfig {
             subagent_max_token_budget_pct: default_subagent_max_token_budget_pct(),
             subagent_compaction_max_tokens: None,
             subagent_force_skills: Vec::new(),
+            subagent_imprint_only_skills: Vec::new(),
             preserve_subagent_processes_on_exit: false,
             max_frontier_slots: None,
             sticky_resume_enabled: None,

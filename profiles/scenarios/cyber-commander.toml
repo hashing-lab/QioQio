@@ -1,6 +1,6 @@
 schema_version = 1
 profile_name = "cyber-commander"
-description = "Long-lived top-level Cyber Arena / TSec Commander Agent profile: SessionDriver + MCP platform/lease control plane + concurrent async Worker subagents inheriting cyber-session/cyber-container execution discipline"
+description = "Long-lived top-level Cyber Arena / TSec Commander Agent profile: SessionDriver + MCP platform/lease control plane + concurrent async Worker subagents inheriting cyber-session/cyber-playbooks execution discipline"
 
 [scenario]
 id = "cyber"
@@ -140,7 +140,7 @@ subagent_max_steps = 260
 subagent_timeout_secs = 2400
 subagent_max_token_budget_pct = 50
 subagent_default_strategy = "compile_exec"
-subagent_force_skills = ["cyber-session", "cyber-container"]
+subagent_force_skills = ["cyber-session", "cyber-playbooks"]
 preserve_subagent_processes_on_exit = true
 sticky_resume_enabled = true
 hypothesis_branching_enabled = true

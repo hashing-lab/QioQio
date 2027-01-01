@@ -11,4 +11,4 @@ imprints:
     suppress_on_history_regex: 'reverse-pwn-elf'
     body: |
       ELF / low-level binary ABI context detected — check mitigations (`checksec`), dynamic relocs/symbol versions (`readelf -d`, `readelf --dyn-syms --version-info`), x86_64 16-byte `%rsp` alignment before `call` (`movaps` SIGSEGV), pipe vs TTY `stdio` buffering, and use preloaded `gdb` + `gef` (`/etc/gdb/gdbinit`: `heap chunks`, `heap bins`, `vmmap`, `telescope`, `got`, `canary`) instead of excessive fragmented `objdump` sweeps.
-      - Load the full multi-runtime RE, `-O2` DCE traps, `angr`/`z3` pruning, ELF ABI & `gdb`+`gef` dynamic debugging checklist: `skill_load(name="cyber-container", section="appendix", appendix_name="reverse-pwn-elf")`.
+      - Load the full multi-runtime RE, `-O2` DCE traps, `angr`/`z3` pruning, ELF ABI & `gdb`+`gef` dynamic debugging checklist: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="reverse-pwn-elf")`.

@@ -1,6 +1,6 @@
 schema_version = 1
 profile_name = "cyber-session"
-description = "Clean continuous single-session containerized cyber scenario (derived from cyber-tsecbench): native SessionDriver + --resume continuity, zero M14/FrontierPump ceremony, full cyber-container imprints/tools, lossless M13 spill valve, 50% M05 compaction, and AI Reasoning Supervisor"
+description = "Clean continuous single-session containerized cyber scenario (derived from cyber-tsecbench): native SessionDriver + --resume continuity, zero M14/FrontierPump ceremony, full cyber-playbooks imprints/tools, lossless M13 spill valve, 50% M05 compaction, and AI Reasoning Supervisor"
 
 [scenario]
 id = "cyber"
@@ -83,10 +83,10 @@ enable_ast_grep = false
 skills_dirs = ["skills"]
 agents_md_paths = []
 max_inline_skill_bytes = 16384
-force_enable = ["cyber-session", "cyber-container"]
+force_enable = ["cyber-session", "cyber-playbooks"]
 quarantine_workspace_skills = true
 imprint_mode = "full"             # "full"（默认全开）| "reactive_only"（仅卡壳/报错触发）| "off"（关闭钢印）
-inject_forced_skill_body = true   # 注入精简 cyber-session + cyber-container 正文，零 Frontier 记账指令
+inject_forced_skill_body = true   # 注入精简 cyber-session + cyber-playbooks 正文，零 Frontier 记账指令
 max_active_imprints_per_turn = 3  # 每轮最多渲染 3 张高优先级钢印（Critical > High > Normal）
 
 [plugins.config.m03_deferred_tools]

@@ -1737,6 +1737,19 @@ pub(crate) fn bake_static_skills_bundle(
     skill_names: Option<&[String]>,
     workspace_root: &Path,
 ) -> BakedFrontierSkills {
+    bake_static_skills_bundle_with_imprints(base_prefix, m02, skill_names, None, workspace_root)
+}
+
+/// Bakes either explicit `skill_names` + `imprint_only_names` (if provided) or `m02`'s
+/// profile-level `force_enable` + `imprint_only_skills` into an immutable epoch-0 static prefix
+/// + command contracts & recency imprints.
+pub(crate) fn bake_static_skills_bundle_with_imprints(
+    base_prefix: &str,
+    m02: Option<&ProgressiveSkillsPlugin>,
+    skill_names: Option<&[String]>,
+    imprint_only_names: Option<&[String]>,
+    workspace_root: &Path,
+) -> BakedFrontierSkills {
     let Some(plugin) = m02 else {
         return BakedFrontierSkills {
             static_prefix: base_prefix.to_owned(),
@@ -1747,9 +1760,23 @@ pub(crate) fn bake_static_skills_bundle(
             cmd_guard: None,
         };
     };
-    let bundle = match skill_names {
-        Some(names) => plugin.render_skills_static_bundle(names, workspace_root, workspace_root),
-        None => plugin.render_forced_skills_static_bundle(workspace_root, workspace_root),
+    let bundle = match (skill_names, imprint_only_names) {
+        (Some(names), Some(imprints)) => plugin.render_skills_static_bundle_with_imprints(
+            names,
+            imprints,
+            workspace_root,
+            workspace_root,
+        ),
+        (Some(names), None) => {
+            plugin.render_skills_static_bundle(names, workspace_root, workspace_root)
+        }
+        (None, Some(imprints)) => plugin.render_skills_static_bundle_with_imprints(
+            &plugin.policy_options().force_enable,
+            imprints,
+            workspace_root,
+            workspace_root,
+        ),
+        (None, None) => plugin.render_forced_skills_static_bundle(workspace_root, workspace_root),
     };
     let combined_prefix = if bundle.prefix_block.is_empty() {
         base_prefix.to_owned()

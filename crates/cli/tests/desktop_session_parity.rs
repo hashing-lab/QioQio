@@ -2424,7 +2424,7 @@ async fn desktop_container_cyber_aligns_with_bench_profile_and_live_syncs_plugin
 
     // 1. Hot-switch from `minimal` -> `cyber` inside a container:
     //    - backs `cyber` with `cyber-radix.toml` (`sandbox="off"`, M17 active, M06/M14 off)
-    //    - unlocks cyber skills (`cyber-radix`, `cyber-container`) and forces `cyber-radix`
+    //    - unlocks cyber skills (`cyber-matrix`, `cyber-playbooks`) and forces `cyber-matrix`
     //    - live-switches M13 to lossless valve (no collapsing on 8KB / 120-line output)
     //      and M05 L1 skip-tools (no premature L1 offload)
     //    - bypasses ScopedNetProxy (no `ALL_PROXY=http://qioqio:...`) and exposes `python_repl`
@@ -2559,8 +2559,8 @@ async fn desktop_container_cyber_aligns_with_bench_profile_and_live_syncs_plugin
         .filter_map(|s| s["name"].as_str())
         .collect();
     assert!(
-        avail_skills.contains(&"cyber-radix") && avail_skills.contains(&"cyber-container"),
-        "containerized cyber must expose cyber-radix & cyber-container skills: {avail_skills:?}"
+        avail_skills.contains(&"cyber-matrix") && avail_skills.contains(&"cyber-playbooks"),
+        "containerized cyber must expose cyber-matrix & cyber-playbooks skills: {avail_skills:?}"
     );
     let loaded_skills: Vec<&str> = status_json["skills"]["loaded"]
         .as_array()
@@ -2569,8 +2569,8 @@ async fn desktop_container_cyber_aligns_with_bench_profile_and_live_syncs_plugin
         .filter_map(|s| s.as_str().or_else(|| s["name"].as_str()))
         .collect();
     assert!(
-        loaded_skills.contains(&"cyber-radix"),
-        "containerized cyber must auto-load forced skill cyber-radix: {loaded_skills:?}"
+        loaded_skills.contains(&"cyber-matrix"),
+        "containerized cyber must auto-load forced skill cyber-matrix: {loaded_skills:?}"
     );
 
     let bash_out = result(&frames1, "bash_pty")["output"]
@@ -2623,8 +2623,8 @@ async fn desktop_container_cyber_aligns_with_bench_profile_and_live_syncs_plugin
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        last_messages.contains("Cyber Radix Playbook") || last_messages.contains("cyber-radix"),
-        "resumed container cyber session must inject cyber-radix forced skill"
+        last_messages.contains("Cyber Matrix Runtime Contract") || last_messages.contains("cyber-matrix"),
+        "resumed container cyber session must inject cyber-matrix forced skill"
     );
     assert!(
         last_messages.contains(r#"sandbox="off""#),

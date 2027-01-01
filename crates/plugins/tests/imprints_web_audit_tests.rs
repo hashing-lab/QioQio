@@ -1,6 +1,6 @@
 //! Regression tests for web application auditing quickrefs, updated `web-protocol-logic`
 //! Stage-3 reference, the two surgical web triage imprints under
-//! `skills/cyber-container/imprints/`, and clean loading of `skills/response-header-injection/`.
+//! `skills/cyber-playbooks/imprints/`, and clean loading of `skills/response-header-injection/`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,7 +40,7 @@ fn resolve_bench_cheatsheets_dir() -> Option<PathBuf> {
 }
 
 fn cyber_skill_dir() -> PathBuf {
-    repo_root().join("skills/cyber-container")
+    repo_root().join("skills/cyber-playbooks")
 }
 
 fn load_single(rel: &str) -> SkillImprintSpec {
@@ -55,7 +55,7 @@ fn load_single(rel: &str) -> SkillImprintSpec {
 
 fn coord_for(rel: &str) -> RecencyImprintCoordinator {
     let spec = load_single(rel);
-    let compiled = compile_skill_imprints("cyber-container", std::slice::from_ref(&spec));
+    let compiled = compile_skill_imprints("cyber-playbooks", std::slice::from_ref(&spec));
     assert_eq!(
         compiled.len(),
         1,
@@ -92,7 +92,7 @@ fn cyber_container_skill_wires_web_protocol_logic_and_both_web_imprints() {
     let root = repo_root();
     let skill_dir = cyber_skill_dir();
     let raw = std::fs::read_to_string(skill_dir.join("SKILL.md")).expect("read SKILL.md");
-    let (fm, _body) = parse_skill_md(&raw).expect("parse cyber-container SKILL.md");
+    let (fm, _body) = parse_skill_md(&raw).expect("parse cyber-playbooks SKILL.md");
 
     let appendix_rel = fm
         .appendices
@@ -151,7 +151,7 @@ fn cyber_container_skill_wires_web_protocol_logic_and_both_web_imprints() {
         ..ProgressiveSkillsConfig::default()
     })
     .with_policy_options(
-        M02PolicyOptions::default().with_force_enable(vec!["cyber-container".to_owned()]),
+        M02PolicyOptions::default().with_force_enable(vec!["cyber-playbooks".to_owned()]),
     );
     let bundle = m02.render_forced_skills_static_bundle(&root, &root);
     let ids: HashSet<&str> = bundle.imprints.iter().map(|r| r.spec.id.as_str()).collect();
@@ -628,7 +628,7 @@ fn reverse_proxy_routing_triage_cancels_on_tools_or_appendix_and_rearms() {
         &mut coord,
         "skill_load",
         &json!({
-            "name": "cyber-container",
+            "name": "cyber-playbooks",
             "section": "appendix",
             "appendix_name": "web-protocol-logic"
         }),
@@ -831,7 +831,7 @@ fn js_ssr_bundle_and_serialization_triage_cancels_on_tools_or_appendix_and_rearm
         &mut coord,
         "skill_load",
         &json!({
-            "name": "cyber-container",
+            "name": "cyber-playbooks",
             "section": "appendix",
             "appendix_name": "web-protocol-logic"
         }),

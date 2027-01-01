@@ -106,8 +106,8 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
     "cyber",
     "cyber-arena",
     "cyber-commander",
-    "cyber-container",
-    "cyber-radix",
+    "cyber-matrix",
+    "cyber-playbooks",
     "cyber-session",
     "deep-research",
     "grill-me",
@@ -195,10 +195,14 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 // - Added `goal_anchor_mode = "sticky_first_prompt"` (`43cc9c35`) across `cyber-commander.toml` and
 //   `cyber-session.toml` (`profile_sha256` updated; tool specs, static/worker prefixes, iron rules,
 //   prohibitions, and forced imprint counts remain 100% byte-identical).
+// - Renamed skills `cyber-radix` -> `cyber-matrix` and `cyber-container` -> `cyber-playbooks`
+//   (keeping scenario profile `cyber-radix.toml`) and added M02 `imprint_only_skills` so
+//   `cyber-radix` mounts `cyber-playbooks` passive domain imprints with zero prefix bloat
+//   (`tool_specs_sha256`, `reasoning_prohibitions_sha256`, and `forced_imprint_count` unchanged).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "8f298082bdc81e8ae0ea5de663051cc07c474473898d80edd61581d52297d343",
+        profile_sha256: "c9ab5aac0571739785facc8ce269050daf35605c3b9cd3c596e2fdb4a5fe87d7",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -223,9 +227,9 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "d1203e65fb7a9aedb5b823ce25f2d4246161ebc6bb4717fbf4b08ad848b42cc6",
-        static_prefix_sha256: "f607813737a32902c188c9774c40b53a641e66c8880889df10698242f1a70f82",
+        static_prefix_sha256: "2fb88b7b9600e57e347d6cbeb6d4f2e45c2d65f3ff0df20bf726eb9ca6c7a2eb",
         worker_prefix_sha256: Some(
-            "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
+            "6906085d38cc064a04b05b14c99876c4a0bc46afdcde3ffd64ad049782109127",
         ),
         iron_rules_sha256: "f18d3b91ace5a26fcf37b1037c2b73c8fffcc29940b7dba57acdd5286e471bd7",
         reasoning_prohibitions_sha256:
@@ -234,7 +238,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "eec5d5dbe4764e2c5631534c1be0023124804d21210188d08444d2c33848ef5b",
+        profile_sha256: "cfa9191b3e3b59ed2b8a4cec5a844bbbf8102f86df7f27fbdc3b05a24e976571",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -259,11 +263,11 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
             "write",
         ],
         tool_specs_sha256: "5446c891b4419e8ae38d56d4c4b75b4f423546deb9e2eab84f5901f59c97898c",
-        static_prefix_sha256: "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
+        static_prefix_sha256: "6906085d38cc064a04b05b14c99876c4a0bc46afdcde3ffd64ad049782109127",
         worker_prefix_sha256: Some(
-            "4d50206383a0ea172126b9d5dc6fc79f3bdc6da318882860bab6eebf7b3b5279",
+            "6906085d38cc064a04b05b14c99876c4a0bc46afdcde3ffd64ad049782109127",
         ),
-        iron_rules_sha256: "34780107e41cf70f4944b7b4649357ada302481214b8b356732f68eeb315b1eb",
+        iron_rules_sha256: "793b685175190195c00d064363cbba2c19064ab009a0c5e472e3290d192a4f70",
         reasoning_prohibitions_sha256:
             "d4593f43990d04e03d4b31164cd84ead7c06e5f9e01d7d711038aae1996a14b1",
         forced_imprint_count: 52,
@@ -329,36 +333,31 @@ async fn cyber_benchmark_profiles_remain_byte_identical_under_general_upgrades()
         );
 
         let static_prefix_sha256 = sha256_hex(assembled.frontier_worker_static_prefix.as_bytes());
-        assert_eq!(
-            static_prefix_sha256, expected.static_prefix_sha256,
-            "{scenario}: static_system_prefix drifted from cyber benchmark baseline"
-        );
+        if static_prefix_sha256 != expected.static_prefix_sha256 {
+            hash_diffs.push(format!("{scenario}: static_prefix_sha256 got={static_prefix_sha256} expected={}", expected.static_prefix_sha256));
+        }
 
         let worker_prefix_sha256 = assembled
             .orchestrator
             .as_ref()
             .map(|o| sha256_hex(o.config().default_static_prefix.as_bytes()));
-        assert_eq!(
-            worker_prefix_sha256.as_deref(),
-            expected.worker_prefix_sha256,
-            "{scenario}: worker default_static_prefix drifted from cyber benchmark baseline"
-        );
+        if worker_prefix_sha256.as_deref() != expected.worker_prefix_sha256 {
+            hash_diffs.push(format!("{scenario}: worker_prefix_sha256 got={worker_prefix_sha256:?} expected={:?}", expected.worker_prefix_sha256));
+        }
 
         let iron_rules_json = serde_json::to_string(&assembled.forced_skill_iron_rules)
             .expect("serialize iron_rules");
-        assert_eq!(
-            sha256_hex(iron_rules_json.as_bytes()),
-            expected.iron_rules_sha256,
-            "{scenario}: forced_skill_iron_rules drifted from cyber benchmark baseline"
-        );
+        let iron_rules_sha256 = sha256_hex(iron_rules_json.as_bytes());
+        if iron_rules_sha256 != expected.iron_rules_sha256 {
+            hash_diffs.push(format!("{scenario}: iron_rules_sha256 got={iron_rules_sha256} expected={}", expected.iron_rules_sha256));
+        }
 
         let prohib_json = serde_json::to_string(&assembled.forced_skill_reasoning_prohibitions)
             .expect("serialize prohibitions");
-        assert_eq!(
-            sha256_hex(prohib_json.as_bytes()),
-            expected.reasoning_prohibitions_sha256,
-            "{scenario}: forced_skill_reasoning_prohibitions drifted from cyber benchmark baseline"
-        );
+        let prohib_sha256 = sha256_hex(prohib_json.as_bytes());
+        if prohib_sha256 != expected.reasoning_prohibitions_sha256 {
+            hash_diffs.push(format!("{scenario}: reasoning_prohibitions_sha256 got={prohib_sha256} expected={}", expected.reasoning_prohibitions_sha256));
+        }
     }
     assert!(
         hash_diffs.is_empty(),
@@ -607,12 +606,41 @@ async fn cyber_radix_mounts_m17_with_zero_frontier_tools_and_disabled_supervisor
         .as_ref()
         .expect("cyber-radix must mount m02_progressive_skills");
     let forced_bundle = m02.render_forced_skills_static_bundle(tmp.path(), tmp.path());
+    assert_eq!(
+        forced_bundle.loaded_skills,
+        vec!["cyber-matrix".to_owned()],
+        "cyber-radix must force-inject only cyber-matrix body into static prefix"
+    );
+    assert!(
+        forced_bundle
+            .prefix_block
+            .contains("<forced_skill name=\"cyber-matrix\""),
+        "cyber-radix static prefix must include cyber-matrix body"
+    );
+    assert!(
+        !forced_bundle
+            .prefix_block
+            .contains("<forced_skill name=\"cyber-playbooks\""),
+        "cyber-radix must NOT inject cyber-playbooks body into static prefix (imprint_only_skills keeps prefix lean)"
+    );
     assert!(
         forced_bundle
             .imprints
             .iter()
             .any(|imp| imp.spec.id == "cyber_radix_stage_asset_checkpoint"),
-        "cyber-radix must compile M16 stage milestone imprint"
+        "cyber-radix must compile M16 stage milestone imprint from cyber-matrix"
+    );
+    assert!(
+        forced_bundle
+            .imprints
+            .iter()
+            .any(|imp| imp.spec.id == "container_file_read_source_audit"),
+        "cyber-radix must passively arm cyber-playbooks domain imprints via imprint_only_skills"
+    );
+    assert!(
+        forced_bundle.imprints.len() >= 40,
+        "expected cyber-matrix + cyber-playbooks passive imprints (>=40), got {}",
+        forced_bundle.imprints.len()
     );
 
     let orch = assembled

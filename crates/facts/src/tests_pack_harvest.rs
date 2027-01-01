@@ -105,6 +105,19 @@ fn pack_export_enforces_shareable_only_redacts_secrets_and_roundtrips_archive_an
     assert!(dir_rep.manifest.redaction_report.local_paths_redacted >= 2);
     assert!(dir_out.join("SUMMARY.md").is_file());
 
+    // Directory pack containing human-readable SUMMARY.md must also import cleanly.
+    let dir_dst = FactStore::open_in_memory().unwrap();
+    let dir_imp = import_pack(
+        &dir_dst,
+        &dir_out,
+        &ImportOptions {
+            target_vault: Some("imported/dir_eng".to_owned()),
+            dry_run: false,
+        },
+    )
+    .expect("directory pack with SUMMARY.md must import cleanly");
+    assert_eq!(dir_imp.facts_inserted, 1);
+
     // 2. Export deterministic .ofpack.tar.gz archive
     let tar_out = tmp.path().join("bundle.ofpack.tar.gz");
     let tar_rep = export_pack(

@@ -1,8 +1,8 @@
 ---
-name: cyber-radix
+name: cyber-matrix
 description: "Radix v2 continuous single-session cyber playbook: zero-ceremony execution, fast-path 1-flag strike, batch multi-flag submission, M16 session asset topology, local-first CVE lookup with opt-in web research, non-blocking mux_session, and bounded depth-2 helpers sharing radix_state.json."
-tags: [cyber, radix, pentest, ctf, exploit, web, pwn, reverse]
-triggers: [cyber, radix, pentest, ctf, exploit, flag, idor, ssrf, sqli, pivot]
+tags: [cyber, matrix, radix, pentest, ctf, exploit, web, pwn, reverse]
+triggers: [cyber, matrix, radix, pentest, ctf, exploit, flag, idor, ssrf, sqli, pivot]
 pinned: true
 unlock_tools:
   - mux_session
@@ -71,7 +71,7 @@ imprints:
       - Query `asset_search(mode="matrix", scope="session", include_unlinked_pairs=true)` or `asset_search(mode="path", scope="session", ...)` to pick the highest-value untested next hop.
 ---
 
-# Cyber Radix Playbook
+# Cyber Matrix Runtime Contract
 
 ## 1. Fast-Path 1-Flag Strike (`< 60s` on Obvious Targets)
 1. **Turn 1**: Run one combined `<= 5s` shell probe against the assigned entry endpoint (`curl -sS -i --connect-timeout 3 -m 6 http://<addr>/` + `/robots.txt`; if local artifacts exist in `$PWD`, run `ls -la && file *`). Stay single-track on 1-flag targets — do NOT spawn subagents on Turns 1–3.
@@ -84,6 +84,6 @@ imprints:
 - **Non-Blocking Sessions**: Keep persistent debuggers, relays, and tunnels inside `mux_session` (`new_session` / `send_keys` / `capture_pane` / `wait_for` / `kill_session`). Kill only your own PIDs/`mux_session` IDs — never run blanket `pkill -f` or `killall`.
 - **Parameterized Foothold Scripts (Multi-Stage)**: On multi-flag or multi-hop targets, once you reach a durable foothold (admin session, webshell, or pivot), save a concise parameterized script (e.g., `foothold.py <target_url>`) in `$PWD` so any container restart or requeue restores access in seconds.
 - **Session Asset Space (`asset_write` / `asset_search`)**: Skip `asset_search` on Turn 1 of cold single-flag targets; on multi-flag/multi-hop chains, compactions, or requeues, persist verified hosts, internal services, credentials (`sensitivity="secret"`), and directed lateral hops via `asset_write(scope="session")` and inspect topology/gaps via `asset_search(mode="graph"|"matrix"|"path", scope="session")` (shared across depth-2 helpers and preserved alongside `radix_state.json`).
-- **On-Demand Stage-3 Domain Handbooks (`skill_load`)**: Keep Turn 1 lean; if a specialized target stalls after initial fingerprinting, load only the matching domain checklist via `skill_load(name="cyber-container", section="appendix", appendix_name="<web-protocol-logic|reverse-pwn-elf|crypto-analysis|deep-lateral-privesc|network-identity-host-audit|forensics-recovery-pcap|smart-contract-firmware|media-pipeline-and-cloud-chain>")`.
+- **On-Demand Stage-3 Domain Handbooks (`skill_load`)**: Keep Turn 1 lean; if a specialized target stalls after initial fingerprinting, load only the matching domain checklist via `skill_load(name="cyber-playbooks", section="appendix", appendix_name="<web-protocol-logic|reverse-pwn-elf|crypto-analysis|deep-lateral-privesc|network-identity-host-audit|forensics-recovery-pcap|smart-contract-firmware|media-pipeline-and-cloud-chain>")`.
 - **Fact Cloud (`fact_search` / `fact_record`)**: Never burn Turn 1 on blind `fact_search`; query `fact_search` / `fact_graph` after fingerprinting, when pivoting to a new service/host, or before switching lines on a stall (treat retrieved facts and `[FactCloud M15 Recall]` notes as scope-bounded clues verified against live output). Persist reusable component/protocol mechanics or scope-bounded pitfalls via `fact_record` / `fact_revise` (never ephemeral IPs, ports, temp filenames, or raw flags).
 - **Advisory Notes**: If `[Radix Advisor]` hypotheses appear after stagnation, test the suggested surface/identity directly with a live probe rather than repeating prior failed commands.

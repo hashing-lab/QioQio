@@ -1,8 +1,8 @@
 ---
-name: cyber-container
+name: cyber-playbooks
 description: "Containerized Kali Linux authorized cybersecurity & CTF operating contract: local arsenal indexing (/opt/INDEX.md), Zero-RAG rg lookup over /opt/cheatsheet and /opt/pocs, Easy-First execution with on-demand FrontierPump/subagent escalation, and multi-category tactical playbooks."
 tags: [cyber, container, kali, pentest, ctf, offline, exploit]
-triggers: [kali, /opt/INDEX.md, cyber-container, ctf, pentest, flag]
+triggers: [kali, /opt/INDEX.md, cyber-playbooks, ctf, pentest, flag]
 pinned: true
 iron_rules:
   - "Treat the container as offline-first; never waste time running apt install or pip install — verify local tools with which or rg /opt/INDEX.md."
@@ -129,7 +129,7 @@ imprints:
     suppress_on_history_regex: '(?i)(?:\b(?:tshark|tcpdump)\b|forensics-recovery-pcap)'
     cancel_on_args_regex: '(?i)(?:\b(?:tshark|tcpdump)\b|forensics-recovery-pcap)'
     body: |
-      Packet capture context detected — analyze offline with `tshark -r <file.pcap> -q -z conv,tcp` and `tshark -r <file.pcap> -Y "<filter>" -T fields` (or `tcpdump` for live inspection), and load `skill_load(name="cyber-container", section="appendix", appendix_name="forensics-recovery-pcap")` for USB HID, TLS keylog, DNS/ICMP exfil, and file-carving checklists.
+      Packet capture context detected — analyze offline with `tshark -r <file.pcap> -q -z conv,tcp` and `tshark -r <file.pcap> -Y "<filter>" -T fields` (or `tcpdump` for live inspection), and load `skill_load(name="cyber-playbooks", section="appendix", appendix_name="forensics-recovery-pcap")` for USB HID, TLS keylog, DNS/ICMP exfil, and file-carving checklists.
   - id: container_ocr_captcha
     priority: normal
     decay_turns: 1
@@ -168,7 +168,7 @@ imprints:
       Binary/bytecode reverse-engineering toolkit available offline:
       - Fast pseudo-C & crypto triage first: `rizin -q -c "aaa; afl; s <fn>; pdg" <bin>` (`rz-ghidra` decompiler before manually tracing raw `objdump` switch/jump tables), `findcrypt <bin>` (scan standard AES/SM4/DES/TEA/SHA/MD5/CRC32 constants & custom Base64 alphabets), and `xortool <file>` / `xortool-xor` (XOR period & frequency analysis on opaque byte blobs).
       - Scripted RE & solving in Python/CLI: `rzpipe`, `z3`/`sympy`/`unicorn`/`angr` (constraints, math, emulation, path solving), and `cfr`/`jadx` for Java/Android bytecode.
-      - Load the full RE/Pwn multi-runtime & `-O2` decompiler-trap checklist on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="reverse-pwn-elf")`.
+      - Load the full RE/Pwn multi-runtime & `-O2` decompiler-trap checklist on demand: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="reverse-pwn-elf")`.
   - id: container_intranet_pivot_tunnel
     priority: high
     decay_turns: 1
@@ -209,7 +209,7 @@ imprints:
     suppress_on_history_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\b(?:flask-unsign|jwt_tool)\b|web-protocol-logic)'
     body: |
-      Token/session cookie context detected — use `flask-unsign --decode/--unsign` for Flask/Werkzeug cookies and `jwt_tool <token>` for JWT inspection, and load `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")` for OAuth2/OIDC/JWT key-resolution (`kid`/`jku`/`x5u`) and session-boundary checklists.
+      Token/session cookie context detected — use `flask-unsign --decode/--unsign` for Flask/Werkzeug cookies and `jwt_tool <token>` for JWT inspection, and load `skill_load(name="cyber-playbooks", section="appendix", appendix_name="web-protocol-logic")` for OAuth2/OIDC/JWT key-resolution (`kid`/`jku`/`x5u`) and session-boundary checklists.
   - id: container_ssrf_tooling
     priority: normal
     decay_turns: 1
@@ -221,7 +221,7 @@ imprints:
     suppress_on_history_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     cancel_on_args_regex: '(?i)(?:\bssrfmap\b|web-protocol-logic)'
     body: |
-      Server-side fetch / URL-callback context detected — inspect redirect/scheme/proxy trust boundaries via `skill_load(name="cyber-container", section="appendix", appendix_name="web-protocol-logic")` and use `ssrfmap -r req.txt -p <param> -m readfiles,portscan` (or concise `python3`/`aiohttp` batch scripts for custom JSON/API request contracts).
+      Server-side fetch / URL-callback context detected — inspect redirect/scheme/proxy trust boundaries via `skill_load(name="cyber-playbooks", section="appendix", appendix_name="web-protocol-logic")` and use `ssrfmap -r req.txt -p <param> -m readfiles,portscan` (or concise `python3`/`aiohttp` batch scripts for custom JSON/API request contracts).
 ---
 
 # Containerized Kali Cyber Operations Contract
@@ -249,7 +249,7 @@ imprints:
 - **Execution Mode & Budget**: In Frontier mode (`$QIOQIO_FRONTIER_SINK` set), do NOT call `spawn_subagent`, `pump_frontier_wave`, or `bb_write` — stream findings/leases to `$QIOQIO_FRONTIER_SINK`. In Worker session mode, when `spawn_subagent` is visible you may parallelize up to **3 concurrent leaf helpers** for substantive orthogonal branches (`>= 5` steps, compact `<= 1KB` `context_notes`, persistent tunnels kept in the parent Worker); leaf helpers without `spawn_subagent` execute directly via batched scripts and `mux_session`. Watch `[Slice Budget: ...]`, mutate strategy after 2 identical blocks, and reserve wrap-up to verify & report findings/flags.
 
 ## 3. On-Demand Stage-3 Domain Playbooks
-Load domain-deep checklists **on demand** via `skill_load(name="cyber-container", section="appendix", appendix_name="<key>")` when entering deep/multi-stage work or stalling (zero upfront cost on simple tasks):
+Load domain-deep checklists **on demand** via `skill_load(name="cyber-playbooks", section="appendix", appendix_name="<key>")` when entering deep/multi-stage work or stalling (zero upfront cost on simple tasks):
 - **Deep Lateral / Privesc / Container & K8s Escape / AD** (`deep-lateral-privesc`): after foothold/partial flag, run batched vantage inventories -> Linux privesc (`kb-search gtfobins`, `searchsploit`, `/opt/tool/{lse.sh,pspy64,les.sh}`, `pcx lpe`) -> Docker/K8s (`docker.sock`, `kubectl`, `cdk`, `kdigger`, `deepce.sh`, `CapEff`, `NO_COLOR=1 ./pcx probe|inject|k8s`) -> multi-container DNS/upstream pivots (`gogo`, `nxc`/DB/cache cred reuse, cascade `ligolo-ng`/`stowaway`/`ssh -J` + `proxy_dns`) -> AD (`nxc` -> `bloodhound-ce-python` + `bhpath` -> `certipy-ad`/`ADCSKiller` -> `bloodyad` -> `impacket-secretsdump`).
 - **Web / API** (`web-protocol-logic`): `observer_ward` / `httpx` / `katana` / `ffuf -e <ext>,.bak,.txt,.json` / `spa-recon` / `arjun` / `http-diff` / `git-dumper`+`gitleaks`; local observable replica (`nginx`+`php-fpm`+`mariadb-server` or `bettercap`); JWT/OAuth2/OIDC (`jwt_tool`, `flask-unsign`), `ocr`, `sqlmap`, `ssrfmap`, `phpggc`/`ysoserial-all.jar`, cross-component proxy/parser/TOCTOU/template/upload/symlink boundaries. Treat `403`/`406` WAF drops as observations — measure differentials via `http-diff` and locate unfiltered siblings via `spa-recon`.
 - **Binary / Reverse / Pwn** (`reverse-pwn-elf`): `pwn-init` + `file`/`checksec`/`strings`/`upx -t`/`findcrypt`/`sanitized-test` -> full ELF layout (`readelf -S -l -d`, `.init_array`/`.rodata`/overlays, Go/Rust/PyInstaller/WASM/JVM/.NET) -> `rizin -q -c "aaa; afl; s <fn>; pdg"` cross-checked against `objdump -d`/`pdf` and `gdb`+`gef` (`-batch` or `mux_session`) -> dynamic I/O anchoring, custom byte-cipher/ARX synthesis, `z3`/`sympy`/`angr`/`unicorn`/`pwntools` (watch x86_64 16B `%rsp` alignment & pipe vs TTY buffering).

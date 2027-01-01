@@ -1582,3 +1582,115 @@ fn persisted_plugin_context_messages_do_not_trigger_context_gates_or_skill_menti
         "internal plugin context blocks must not trigger explicit skill mentions"
     );
 }
+
+#[tokio::test]
+async fn imprint_only_skills_arm_imprints_without_injecting_body_or_contracts() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use qioqio_core::{
+        AgentId, BudgetLimits, ChatMessage, DefaultSessionState, EventLog, ExecutorKind,
+        HarnessPlugin, InMemoryBlackboardStore, InMemoryEventLog, ModelHookContext, PluginContext,
+        SessionId, SessionState,
+    };
+    use crate::m02_progressive_skills::{
+        M02PolicyOptions, ProgressiveSkillsConfig, ProgressiveSkillsPlugin,
+    };
+
+    let tmp = std::env::temp_dir().join(format!(
+        "qioqio_imprint_only_test_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let forced_dir = tmp.join("skills/forced-ops");
+    let passive_dir = tmp.join("skills/passive-playbooks");
+    std::fs::create_dir_all(&forced_dir).unwrap();
+    std::fs::create_dir_all(&passive_dir).unwrap();
+    std::fs::write(
+        forced_dir.join("SKILL.md"),
+        "---\nname: forced-ops\ndescription: lean ops\n---\nLEAN_OPS_BODY\n",
+    )
+    .unwrap();
+    std::fs::write(
+        passive_dir.join("SKILL.md"),
+        r#"---
+name: passive-playbooks
+description: heavy playbooks
+iron_rules:
+  - "SHOULD_NOT_BE_PINNED_FROM_IMPRINT_ONLY"
+imprints:
+  - id: passive_cold_start_card
+    priority: high
+    decay_turns: 1
+    trigger:
+      kind: worker_cold_start
+    body: "PASSIVE_IMPRINT_FIRED"
+---
+HEAVY_PLAYBOOK_BODY_MUST_NOT_APPEAR
+"#,
+    )
+    .unwrap();
+
+    let plugin = ProgressiveSkillsPlugin::new(ProgressiveSkillsConfig {
+        skill_roots: vec![tmp.join("skills")],
+        ..ProgressiveSkillsConfig::default()
+    })
+    .with_policy_options(
+        M02PolicyOptions::default()
+            .with_force_enable(vec!["forced-ops".to_owned()])
+            .with_imprint_only_skills(vec!["passive-playbooks".to_owned()]),
+    );
+    plugin.refresh_index(&tmp, &tmp).await;
+
+    // 1. Static bundle path (subagents / Frontier workers)
+    let bundle = plugin.render_forced_skills_static_bundle(&tmp, &tmp);
+    assert!(bundle.prefix_block.contains("LEAN_OPS_BODY"));
+    assert!(!bundle.prefix_block.contains("HEAVY_PLAYBOOK_BODY_MUST_NOT_APPEAR"));
+    assert!(bundle.iron_rules.is_empty());
+    assert!(bundle.imprints.iter().any(|r| r.spec.id == "passive_cold_start_card"));
+
+    // 2. Live session before_model path
+    let sid = SessionId::from_string("imprint-only-live-1");
+    let log: Arc<dyn EventLog> = Arc::new(InMemoryEventLog::new());
+    let session: Arc<dyn SessionState> = Arc::new(DefaultSessionState::new(
+        sid.clone(),
+        Arc::clone(&log),
+        BudgetLimits::default(),
+        Vec::new(),
+    ));
+    let pctx = PluginContext {
+        session_id: sid.clone(),
+        agent_id: AgentId::from_string("planner"),
+        executor_kind: ExecutorKind::Native,
+        workspace_root: tmp.clone(),
+        work_dir: tmp.clone(),
+        blackboard: Arc::new(InMemoryBlackboardStore::new()),
+        session,
+        event_log: log,
+        sandbox: None,
+        sandbox_handle: None,
+        metadata: BTreeMap::new(),
+    };
+    let mut prefix = String::new();
+    let mut pinned = Vec::new();
+    let mut mask = None;
+    let mut msgs = vec![ChatMessage::user("start task")];
+    let mut mctx = ModelHookContext {
+        step: 0,
+        static_system_prefix: &mut prefix,
+        pinned_constraints: &mut pinned,
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        role: "planner",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+    let joined: String = msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(joined.contains("LEAN_OPS_BODY"));
+    assert!(!joined.contains("HEAVY_PLAYBOOK_BODY_MUST_NOT_APPEAR"));
+    assert!(joined.contains("PASSIVE_IMPRINT_FIRED"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

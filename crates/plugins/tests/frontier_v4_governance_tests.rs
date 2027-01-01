@@ -470,7 +470,7 @@ fn real_cyber_skills_compile_modular_imprint_files_synthesizer_rules_and_new_tri
     })
     .with_policy_options(
         M02PolicyOptions::default()
-            .with_force_enable(vec!["cyber".to_owned(), "cyber-container".to_owned()]),
+            .with_force_enable(vec!["cyber".to_owned(), "cyber-playbooks".to_owned()]),
     );
     let bundle = m02.render_forced_skills_static_bundle(&repo_root, &repo_root);
     assert!(

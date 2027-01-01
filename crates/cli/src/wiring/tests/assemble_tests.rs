@@ -413,7 +413,7 @@ async fn cyber_radix_worker_executes_skill_load_appendix_end_to_end() {
         "cold Frontier worker must see skill_load; got {mask:?}"
     );
 
-    // 2. Execute `skill_load(name="cyber-container", section="appendix", appendix_name="crypto-analysis")`
+    // 2. Execute `skill_load(name="cyber-playbooks", section="appendix", appendix_name="crypto-analysis")`
     //    through SubagentScopePlugin + ToolRegistry WITHOUT calling refresh_index() manually.
     let skill_tool = reg
         .read()
@@ -425,7 +425,7 @@ async fn cyber_radix_worker_executes_skill_load_appendix_end_to_end() {
         call_id: ToolCallId::from("call-skill-e2e"),
         name: "skill_load".to_owned(),
         arguments: json!({
-            "name": "cyber-container",
+            "name": "cyber-playbooks",
             "section": "appendix",
             "appendix_name": "crypto-analysis"
         }),
@@ -470,7 +470,7 @@ fn cyber_tsecbench_worker_cold_start_imprints_zero_false_positives_on_boilerplat
     .with_policy_options(
         M02PolicyOptions::default().with_force_enable(vec![
             "cyber".to_owned(),
-            "cyber-container".to_owned(),
+            "cyber-playbooks".to_owned(),
         ]),
     );
     let bundle = m02.render_forced_skills_static_bundle(dir.path(), dir.path());
@@ -605,7 +605,7 @@ async fn cyber_radix_wires_m05_compaction_to_workers_and_loads_overlay_appendice
     let skills_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../skills");
     let overlay_dir = TestTempDir::new("tsecbench-overlay-root");
     let overlay_root = overlay_dir.path().to_path_buf();
-    let overlay_refs = overlay_root.join("cyber-container").join("references");
+    let overlay_refs = overlay_root.join("cyber-playbooks").join("references");
     std::fs::create_dir_all(&overlay_refs).unwrap();
     std::fs::write(
         overlay_refs.join("custom-overlay-note.md"),
@@ -624,7 +624,7 @@ async fn cyber_radix_wires_m05_compaction_to_workers_and_loads_overlay_appendice
         ..ProgressiveSkillsConfig::default()
     })
     .with_policy_options(
-        M02PolicyOptions::default().with_force_enable(vec!["cyber-container".to_owned()]),
+        M02PolicyOptions::default().with_force_enable(vec!["cyber-playbooks".to_owned()]),
     );
     let _ = m02.render_forced_skills_static_bundle(dir.path(), dir.path());
     let tools = m02.tools();
@@ -640,7 +640,7 @@ async fn cyber_radix_wires_m05_compaction_to_workers_and_loads_overlay_appendice
 
     let out_new = skill_load
         .execute(
-            json!({"name": "cyber-container", "section": "appendix", "appendix_name": "references/custom-overlay-note.md"}),
+            json!({"name": "cyber-playbooks", "section": "appendix", "appendix_name": "references/custom-overlay-note.md"}),
             &tctx,
         )
         .await
@@ -649,7 +649,7 @@ async fn cyber_radix_wires_m05_compaction_to_workers_and_loads_overlay_appendice
 
     let out_override = skill_load
         .execute(
-            json!({"name": "cyber-container", "section": "appendix", "appendix_name": "crypto-analysis"}),
+            json!({"name": "cyber-playbooks", "section": "appendix", "appendix_name": "crypto-analysis"}),
             &tctx,
         )
         .await

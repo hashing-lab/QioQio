@@ -11,4 +11,4 @@ imprints:
     suppress_on_history_regex: 'network-identity-host-audit'
     body: |
       Internal network, cloud/directory identity, or host-baseline audit context detected — inspect policy routing (`ip rule`), asymmetric routing/split-DNS, K8s RBAC/Capabilities/SA tokens, AD tiering/delegation/SPN/GPO/AD CS templates, and host autostart/FIM baselines systematically.
-      - Load the full Network, Identity & Host Audit checklists: `skill_load(name="cyber-container", section="appendix", appendix_name="network-identity-host-audit")`.
+      - Load the full Network, Identity & Host Audit checklists: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="network-identity-host-audit")`.

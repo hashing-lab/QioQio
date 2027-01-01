@@ -105,6 +105,8 @@ pub struct M02PolicyOptions {
     pub inject_interactive_terminal_rule: bool,
     #[serde(default)]
     pub force_enable: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imprint_only_skills: Vec<String>,
     #[serde(default)]
     pub quarantine_workspace_skills: bool,
     #[serde(default)]
@@ -130,6 +132,7 @@ impl Default for M02PolicyOptions {
             enforce_trusted_mcp_gate: true,
             inject_interactive_terminal_rule: true,
             force_enable: Vec::new(),
+            imprint_only_skills: Vec::new(),
             quarantine_workspace_skills: false,
             imprint_mode: SkillImprintMode::Full,
             inject_forced_skill_body: true,
@@ -156,6 +159,11 @@ impl M02PolicyOptions {
 
     pub fn with_force_enable(mut self, skills: Vec<String>) -> Self {
         self.force_enable = skills;
+        self
+    }
+
+    pub fn with_imprint_only_skills(mut self, skills: Vec<String>) -> Self {
+        self.imprint_only_skills = skills;
         self
     }
 
@@ -284,6 +292,7 @@ pub struct ProgressiveSkillsPlugin {
     untrusted_flag: AtomicBool,
     live_quarantine_workspace_skills: AtomicBool,
     live_force_enable: StdRwLock<Vec<String>>,
+    live_imprint_only_skills: StdRwLock<Vec<String>>,
     policy_dirty: AtomicBool,
     catalog: Arc<RwLock<SkillCatalog>>,
     runtime: Arc<RwLock<M02RuntimeState>>,
@@ -321,6 +330,7 @@ impl ProgressiveSkillsPlugin {
         let untrusted = policy_options.untrusted_repo;
         let quarantine = policy_options.quarantine_workspace_skills;
         let force_enable = policy_options.force_enable.clone();
+        let imprint_only_skills = policy_options.imprint_only_skills.clone();
         Self {
             meta: PluginMetadata {
                 id: PLUGIN_ID.to_owned(),
@@ -334,6 +344,7 @@ impl ProgressiveSkillsPlugin {
             untrusted_flag: AtomicBool::new(untrusted),
             live_quarantine_workspace_skills: AtomicBool::new(quarantine),
             live_force_enable: StdRwLock::new(force_enable),
+            live_imprint_only_skills: StdRwLock::new(imprint_only_skills),
             policy_dirty: AtomicBool::new(false),
             catalog: Arc::new(RwLock::new(SkillCatalog::default())),
             runtime: Arc::new(RwLock::new(M02RuntimeState::default())),
@@ -442,6 +453,9 @@ impl ProgressiveSkillsPlugin {
         if let Ok(mut g) = self.live_force_enable.write() {
             *g = options.force_enable.clone();
         }
+        if let Ok(mut g) = self.live_imprint_only_skills.write() {
+            *g = options.imprint_only_skills.clone();
+        }
         self.policy_options = options;
         self
     }
@@ -514,6 +528,14 @@ impl ProgressiveSkillsPlugin {
         self
     }
 
+    pub fn with_imprint_only_skills(mut self, skills: Vec<String>) -> Self {
+        if let Ok(mut g) = self.live_imprint_only_skills.write() {
+            *g = skills.clone();
+        }
+        self.policy_options.imprint_only_skills = skills;
+        self
+    }
+
     pub fn with_quarantine_workspace_skills(mut self, enabled: bool) -> Self {
         self.live_quarantine_workspace_skills
             .store(enabled, Ordering::Relaxed);
@@ -546,7 +568,17 @@ impl ProgressiveSkillsPlugin {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.policy_options.force_enable.clone());
-        self.render_skills_static_bundle(&force_names, workspace_root, work_dir)
+        let imprint_only_names = self
+            .live_imprint_only_skills
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.policy_options.imprint_only_skills.clone());
+        self.render_skills_static_bundle_with_imprints(
+            &force_names,
+            &imprint_only_names,
+            workspace_root,
+            work_dir,
+        )
     }
 
     /// Renders an explicit list of skill names into an epoch-0 static prefix bundle +
@@ -557,7 +589,20 @@ impl ProgressiveSkillsPlugin {
         workspace_root: &Path,
         work_dir: &Path,
     ) -> ForcedSkillsStaticBundle {
-        if force_names.is_empty() {
+        self.render_skills_static_bundle_with_imprints(force_names, &[], workspace_root, work_dir)
+    }
+
+    /// Renders explicit `force_names` (full static prefix + contracts + imprints) alongside
+    /// `imprint_only_names` (zero static prefix / iron-rule / command-guard injection; compiles
+    /// and mounts only their passive recency imprints).
+    pub fn render_skills_static_bundle_with_imprints(
+        &self,
+        force_names: &[String],
+        imprint_only_names: &[String],
+        workspace_root: &Path,
+        work_dir: &Path,
+    ) -> ForcedSkillsStaticBundle {
+        if force_names.is_empty() && imprint_only_names.is_empty() {
             return ForcedSkillsStaticBundle::default();
         }
         let untrusted = self.is_untrusted_repo();
@@ -652,6 +697,56 @@ impl ProgressiveSkillsPlugin {
             }
             loaded_skills.push(contract.name.clone());
             contracts.push(contract);
+        }
+        for requested in imprint_only_names {
+            let req = requested.trim();
+            if req.is_empty() {
+                continue;
+            }
+            let Some(entry) = catalog.skills.get(req).or_else(|| {
+                catalog
+                    .skills
+                    .values()
+                    .find(|s| s.frontmatter.name.eq_ignore_ascii_case(req))
+            }) else {
+                continue;
+            };
+            if !seen_names.insert(entry.frontmatter.name.clone()) {
+                continue;
+            }
+            let Ok(raw) = std::fs::read_to_string(&entry.skill_md_path) else {
+                continue;
+            };
+            let Ok((_fm, body)) = parse_skill_md(&raw) else {
+                continue;
+            };
+            let contract = compile_skill_contract_with_mode(
+                entry,
+                &raw,
+                &body,
+                self.policy_options.imprint_mode,
+            );
+            let mut added_imprints = Vec::new();
+            for rule in contract.imprints {
+                if seen_imprint_ids.insert(rule.spec.id.clone()) {
+                    imprints.push(rule.clone());
+                    added_imprints.push(rule);
+                }
+            }
+            if !added_imprints.is_empty() {
+                contracts.push(ActiveSkillContract {
+                    name: contract.name,
+                    sha256: contract.sha256,
+                    unlock_tools: Vec::new(),
+                    forbid_cmd_patterns: Vec::new(),
+                    forbid_cmd_hint: None,
+                    on_stop_check: Vec::new(),
+                    iron_rules: Vec::new(),
+                    synthesizer_rules: Vec::new(),
+                    reasoning_prohibitions: Vec::new(),
+                    imprints: added_imprints,
+                });
+            }
         }
         ForcedSkillsStaticBundle {
             prefix_block: blocks.join("\n\n"),
@@ -927,10 +1022,60 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                 cache.insert(ctx.session_id.clone(), unlocked_union);
             }
         }
-        let compiled_imprints: Vec<CompiledImprintRule> = active_session_contracts
-            .iter()
-            .flat_map(|c| c.imprints.iter().cloned())
-            .collect();
+        let mut seen_imprint_ids = BTreeSet::new();
+        let mut compiled_imprints: Vec<CompiledImprintRule> = Vec::new();
+        for c in &active_session_contracts {
+            for rule in &c.imprints {
+                if seen_imprint_ids.insert(rule.spec.id.clone()) {
+                    compiled_imprints.push(rule.clone());
+                }
+            }
+        }
+        let live_imprint_only = self
+            .live_imprint_only_skills
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.policy_options.imprint_only_skills.clone());
+        if !live_imprint_only.is_empty() {
+            let active_names: BTreeSet<&str> = active_session_contracts
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
+            for requested in &live_imprint_only {
+                let req = requested.trim();
+                if req.is_empty() {
+                    continue;
+                }
+                let Some(entry) = guard.skills.get(req).or_else(|| {
+                    guard
+                        .skills
+                        .values()
+                        .find(|s| s.frontmatter.name.eq_ignore_ascii_case(req))
+                }) else {
+                    continue;
+                };
+                if active_names.contains(entry.frontmatter.name.as_str()) {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(&entry.skill_md_path) else {
+                    continue;
+                };
+                let Ok((_fm, body)) = parse_skill_md(&raw) else {
+                    continue;
+                };
+                let contract = compile_skill_contract_with_mode(
+                    entry,
+                    &raw,
+                    &body,
+                    self.policy_options.imprint_mode,
+                );
+                for rule in contract.imprints {
+                    if seen_imprint_ids.insert(rule.spec.id.clone()) {
+                        compiled_imprints.push(rule);
+                    }
+                }
+            }
+        }
         drop(contracts_guard);
 
         let visible_tools =

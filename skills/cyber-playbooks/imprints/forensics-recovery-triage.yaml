@@ -11,4 +11,4 @@ imprints:
     suppress_on_history_regex: 'forensics-recovery-pcap'
     body: |
       Forensics / file-format / protocol recovery context detected — check common blind spots early (PNG IHDR CRC excludes length field & trailing IEND; ZIP pseudo-encryption; PDF multiple `%%EOF`; USB HID modifier byte + signed mouse deltas; Docker `.wh.` lower layers; read-only disk imaging before carving).
-      - Load the full Forensics, PCAP & Data Recovery handbook: `skill_load(name="cyber-container", section="appendix", appendix_name="forensics-recovery-pcap")`.
+      - Load the full Forensics, PCAP & Data Recovery handbook: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="forensics-recovery-pcap")`.

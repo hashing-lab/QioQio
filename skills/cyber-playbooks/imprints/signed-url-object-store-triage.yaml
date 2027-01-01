@@ -19,7 +19,7 @@ imprints:
     cancel_on_args_regex: '(?i)(?:media-pipeline-and-cloud-chain|\baws\s+[^\n]*--endpoint-url\b|\b(?:grpcurl|websocat)\b|\bkb-search\s+[^\n]*(?:s3|minio|presign|signed|hmac|grpc|websocket|graphql|x-accel|bucket))'
     body: |
       Object-storage, signed-URL, or internal-RPC boundary detected — verify access policies, signature scope, and service contracts systematically:
-      1. **Load the Stage-3 checklist on demand**: `skill_load(name="cyber-container", section="appendix", appendix_name="media-pipeline-and-cloud-chain")`.
+      1. **Load the Stage-3 checklist on demand**: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="media-pipeline-and-cloud-chain")`.
       2. **Audit S3 / MinIO endpoints directly**: inspect buckets, versions, and policies with `aws --endpoint-url http://<host>:<port> s3 ls` (`--no-sign-request` for anonymous checks), `s3api list-object-versions`, and `get-bucket-policy`, checking path-style vs virtual-host routing.
       3. **Verify signed URLs & internal RPC endpoints**: check signature coverage against path normalization, duplicate query parameters, unsigned state fields, and MAC construction (`jwt_tool` / `flask-unsign` / Python HMAC checks); inspect gRPC/WebSocket services with `grpcurl -plaintext <host>:<port> list` and `websocat`.
       4. **Record confirmed internal topology**: stream verified endpoints, buckets, and RPC services into `$QIOQIO_FRONTIER_SINK` (`record_kind: "evidence"`, `"reopen_scope": "cross_surface"`) when set, or persist them as nodes & `AssetLink` edges via `asset_write(scope="session")`.

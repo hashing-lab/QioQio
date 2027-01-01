@@ -105,13 +105,29 @@ pub(crate) fn hosted_builtin_skill_roots(profile: &ProfileConfig) -> Vec<PathBuf
     for forced in &profile.plugins.config.m02_progressive_skills.force_enable {
         push_sub(forced);
     }
+    for imprint_only in &profile
+        .plugins
+        .config
+        .m02_progressive_skills
+        .imprint_only_skills
+    {
+        push_sub(imprint_only);
+    }
+    for sub_imprint_only in &profile
+        .plugins
+        .config
+        .m11_multi_agent_orchestrator
+        .subagent_imprint_only_skills
+    {
+        push_sub(sub_imprint_only);
+    }
     match profile.scenario.id.as_str() {
         "cyber" | "pentest-ctf" => {
             for name in [
                 "cyber",
-                "cyber-radix",
+                "cyber-matrix",
                 "cyber-session",
-                "cyber-container",
+                "cyber-playbooks",
                 "ctf-pentest",
                 "code-audit",
                 "smart-contract-audit",

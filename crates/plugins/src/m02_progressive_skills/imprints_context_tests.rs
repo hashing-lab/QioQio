@@ -565,7 +565,7 @@ fn rolling_window_suppression_rearms_after_window_turns() {
 fn post_foothold_reenum_yaml_parses_and_enforces_target_scoped_inventory_suppression() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let yaml_path = manifest_dir
-        .join("../../skills/cyber-container/imprints/post-foothold-reenum.yaml");
+        .join("../../skills/cyber-playbooks/imprints/post-foothold-reenum.yaml");
     let raw = std::fs::read_to_string(&yaml_path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", yaml_path.display()));
 
@@ -583,7 +583,7 @@ fn post_foothold_reenum_yaml_parses_and_enforces_target_scoped_inventory_suppres
     assert_eq!(spec.decay_turns, 1);
     assert_eq!(spec.cooldown_turns, 6);
 
-    let compiled = compile_skill_imprints("cyber-container", &parsed.imprints);
+    let compiled = compile_skill_imprints("cyber-playbooks", &parsed.imprints);
     let mut coord = RecencyImprintCoordinator::new(compiled, ImprintCoordinatorConfig::default());
     let empty_meta = BTreeMap::new();
 

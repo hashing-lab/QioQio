@@ -11,4 +11,4 @@ imprints:
     suppress_on_history_regex: 'crypto-analysis'
     body: |
       Applied-crypto context detected — triage solver first (`sympy`/`gmpy2` for exact algebra/CRT, `z3` for `BitVec` bounded rounds, LLL/BKZ/CVP when unknown bits << modulus bits). Never hand-simulate math.
-      - Load the full RSA/ECC/Lattice/Mode/PRNG + Orthogonal Math Failure checklist on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="crypto-analysis")`.
+      - Load the full RSA/ECC/Lattice/Mode/PRNG + Orthogonal Math Failure checklist on demand: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="crypto-analysis")`.

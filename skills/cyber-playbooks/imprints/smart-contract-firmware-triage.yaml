@@ -11,4 +11,4 @@ imprints:
     suppress_on_history_regex: 'smart-contract-firmware'
     body: |
       Smart-contract (EVM) or embedded-firmware context detected — verify EVM storage packing/EIP-1967 proxy slots & state invariants (`forge inspect`/`cast storage`), or firmware entropy (`binwalk3 -E` before `-Me`) + exact arch/endianness/sysroot (`qemu-<arch> -L ./rootfs`, `LD_PRELOAD` NVRAM shim).
-      - Load the full Smart Contract & Embedded Firmware handbook on demand: `skill_load(name="cyber-container", section="appendix", appendix_name="smart-contract-firmware")`.
+      - Load the full Smart Contract & Embedded Firmware handbook on demand: `skill_load(name="cyber-playbooks", section="appendix", appendix_name="smart-contract-firmware")`.

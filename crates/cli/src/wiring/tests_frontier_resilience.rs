@@ -325,7 +325,7 @@ async fn static_skill_baking_injects_worker_prefix_isolates_synthesizer_and_enfo
     })
     .with_policy_options(
         M02PolicyOptions::default()
-            .with_force_enable(vec!["cyber".to_owned(), "cyber-container".to_owned()]),
+            .with_force_enable(vec!["cyber".to_owned(), "cyber-playbooks".to_owned()]),
     );
     m02.set_builtin_skill_roots(vec![repo_skills]);
 
@@ -336,7 +336,7 @@ async fn static_skill_baking_injects_worker_prefix_isolates_synthesizer_and_enfo
     let iron_rules = baked.iron_rules;
     let cmd_guard = baked.cmd_guard;
     assert!(worker_prefix.contains("<forced_skill name=\"cyber\""));
-    assert!(worker_prefix.contains("<forced_skill name=\"cyber-container\""));
+    assert!(worker_prefix.contains("<forced_skill name=\"cyber-playbooks\""));
     assert!(worker_prefix.contains("## 0. Hard Prohibitions"));
     assert!(worker_prefix.contains("Delta-only"));
     assert!(!iron_rules.is_empty());

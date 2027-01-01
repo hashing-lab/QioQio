@@ -80,7 +80,7 @@ Use this Stage-3 reference when auditing web applications, APIs, auth/session la
 - **Response header & browser-parser escalation**: When HTTP/1.1 response header reflection (`%0d%0a` CRLF or `%0a` bare LF) is present, load `skill_load(name="response-header-injection")` to audit response splitting, `No-Vary-Search` cache poisoning, `Clear-Site-Data` session interactions, reporting/NEL headers, and `Content-Encoding` boundaries.
 
 ## 13. Multi-Step Chained Boundary Auditing & Offline Lookup
-- **Correlate read-only leaks with control-plane boundaries**: Map leaked configs, source dumps, error traces, or SourceMaps onto signing keys, reverse-proxy/vhost routing, template/parser/write-path handlers, and backend data-plane services (`skill_load(name="cyber-container", section="appendix", appendix_name="network-identity-host-audit")`).
+- **Correlate read-only leaks with control-plane boundaries**: Map leaked configs, source dumps, error traces, or SourceMaps onto signing keys, reverse-proxy/vhost routing, template/parser/write-path handlers, and backend data-plane services (`skill_load(name="cyber-playbooks", section="appendix", appendix_name="network-identity-host-audit")`).
 - **Targeted offline reference lookup**: Whenever concrete frameworks, proxies, databases, or serialization libraries appear, query local quickrefs and advisories first:
   - `kb-search nextjs express prototype sourcemap --limit 8`
   - `kb-search nginx alias h2c cache deception cors --limit 8`
