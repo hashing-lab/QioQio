@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, CoreResult, Durability, EventId, EventLog, HarnessPlugin,
-    HookDecision, LlmProvider, ModelHookContext, PluginContext, PluginMetadata, StopContext, Tool,
-    ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
+    AgentRunOutcome, AgentStartContext, CompactContext, CoreResult, Durability, EventId, EventLog,
+    HarnessPlugin, HookDecision, LlmProvider, ModelHookContext, PluginContext, PluginMetadata,
+    StopContext, Tool, ToolCallNext, ToolCallSpec, ToolContext, ToolOutput,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -59,6 +59,14 @@ pub const PLUGIN_ID: &str = "m17_radix_control";
 
 fn default_max_compactions_before_yield() -> usize {
     4
+}
+
+fn default_max_passive_fact_recalls_per_epoch() -> usize {
+    4
+}
+
+fn default_passive_fact_recall_cooldown_steps() -> usize {
+    2
 }
 
 fn default_stage2_milestone_secs_single() -> u64 {
@@ -103,6 +111,10 @@ pub struct RadixControlConfig {
     pub max_nudge_chars: usize,
     #[serde(default = "default_max_compactions_before_yield")]
     pub max_compactions_before_yield: usize,
+    #[serde(default = "default_max_passive_fact_recalls_per_epoch")]
+    pub max_passive_fact_recalls_per_epoch: usize,
+    #[serde(default = "default_passive_fact_recall_cooldown_steps")]
+    pub passive_fact_recall_cooldown_steps: usize,
     #[serde(default = "default_true")]
     pub trace_enabled: bool,
     /// When enabled (via `[plugins.semantic_sieve]`), extends Layer-2 SemanticMapper to emit
@@ -141,6 +153,8 @@ impl Default for RadixControlConfig {
             max_stop_retries: 3,
             max_nudge_chars: 1_500,
             max_compactions_before_yield: default_max_compactions_before_yield(),
+            max_passive_fact_recalls_per_epoch: default_max_passive_fact_recalls_per_epoch(),
+            passive_fact_recall_cooldown_steps: default_passive_fact_recall_cooldown_steps(),
             trace_enabled: true,
             semantic_sieve_cues_enabled: false,
             untrusted_repo: false,
@@ -927,6 +941,17 @@ impl HarnessPlugin for RadixControlPlugin {
             self.mapper_model.as_deref(),
         );
         Ok(output)
+    }
+
+    async fn pre_compact(
+        &self,
+        _ctx: &PluginContext,
+        _compact_ctx: &mut CompactContext,
+    ) -> CoreResult<HookDecision> {
+        if !self.config.is_subagent {
+            self.shared.reset_recall_epoch();
+        }
+        Ok(HookDecision::Continue)
     }
 
     async fn on_stop(

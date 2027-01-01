@@ -29,8 +29,6 @@ use super::state::{
 use super::trace::trace_event_from_state;
 use super::{PLUGIN_ID, RadixControlConfig};
 
-const MAX_PASSIVE_FACT_RECALLS: usize = 4;
-
 /// Typed classification of steering directives produced by `M17` so external (ACP)
 /// supervisors can distinguish zero-cost advisory notes from hard-cancel-worthy signals
 /// without string-prefix heuristics.
@@ -671,7 +669,16 @@ pub async fn handle_before_model_classified(
         let has_advisor = advisor_llm.is_some()
             && advisor_model.is_some_and(|m| !m.trim().is_empty());
         let mut notice = clip_chars(&build_stage2_notice(shared, has_advisor), config.max_nudge_chars);
-        append_fact_guidance(&mut notice, shared, fact_recall, ctx, &task_ctx_hint).await;
+        append_fact_guidance(
+            &mut notice,
+            config,
+            shared,
+            fact_recall,
+            ctx,
+            &task_ctx_hint,
+            model_ctx.step,
+        )
+        .await;
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, notice));
@@ -823,7 +830,16 @@ pub async fn handle_before_model_classified(
     {
         shared.record_nudge_emitted(stag, frontier_hash, has_open_frontier, is_low_spec_only);
         let mut rendered = clip_chars(&msg, config.max_nudge_chars);
-        append_fact_guidance(&mut rendered, shared, fact_recall, ctx, &task_ctx_hint).await;
+        append_fact_guidance(
+            &mut rendered,
+            config,
+            shared,
+            fact_recall,
+            ctx,
+            &task_ctx_hint,
+            model_ctx.step,
+        )
+        .await;
         model_ctx
             .messages
             .push(ChatMessage::plugin_context(PLUGIN_ID, rendered));
@@ -837,10 +853,15 @@ pub async fn handle_before_model_classified(
     }
 
     // Priority 4: Event-driven Fact Cloud recall when newly observed component/semantic
-    // cues match (untruncated complete facts bounded by scenario `max_recall_items`).
+    // cues match (untruncated complete facts bounded by scenario `max_recall_items`,
+    // per-epoch recall cap, and step cooldown).
     if let Some(provider) = fact_recall
         && provider.is_recall_enabled()
-        && shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS
+        && shared.can_emit_fact_recall(
+            model_ctx.step,
+            config.max_passive_fact_recalls_per_epoch,
+            config.passive_fact_recall_cooldown_steps,
+        )
     {
         let new_cues = shared.take_pending_recall_cues();
         if !new_cues.is_empty() {
@@ -849,7 +870,7 @@ pub async fn handle_before_model_classified(
                 .select_facts_for_context(ctx, &task_ctx_hint, &new_cues, recall_limit, usize::MAX)
                 .await
             {
-                shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
+                shared.record_fact_recall_emitted(model_ctx.step);
                 let msg = format!(
                     "[FactCloud M15 Recall] (prior-session reference notes, NOT verified on current target) Matched observed cues [{}]:\n{hits}\n(Prior-session clues only; verify directly in the active target/workspace before treating as confirmed. Call `fact_get` / `fact_search` for full evidence.)",
                     new_cues.join(", ")
@@ -886,15 +907,21 @@ fn build_recall_task_context(model_ctx: &ModelHookContext<'_>, shared: &RadixSha
 
 async fn append_fact_guidance(
     out: &mut String,
+    config: &RadixControlConfig,
     shared: &RadixSharedState,
     fact_recall: Option<&Arc<dyn FactRecallProvider>>,
     ctx: &PluginContext,
     task_ctx_hint: &str,
+    current_step: usize,
 ) {
     let Some(provider) = fact_recall.filter(|p| p.is_recall_enabled()) else {
         return;
     };
-    if shared.fact_recalls_emitted.load(Ordering::Acquire) < MAX_PASSIVE_FACT_RECALLS {
+    if shared.can_emit_fact_recall(
+        current_step,
+        config.max_passive_fact_recalls_per_epoch,
+        config.passive_fact_recall_cooldown_steps,
+    ) {
         let new_cues = shared.take_pending_recall_cues();
         let recall_limit = provider.default_recall_limit();
         if !new_cues.is_empty()
@@ -902,7 +929,7 @@ async fn append_fact_guidance(
                 .select_facts_for_context(ctx, task_ctx_hint, &new_cues, recall_limit, usize::MAX)
                 .await
         {
-            shared.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
+            shared.record_fact_recall_emitted(current_step);
             let _ = write!(
                 out,
                 "\n[FactCloud M15 Recall] (prior-session reference notes, NOT verified on current target)\n{hits}"

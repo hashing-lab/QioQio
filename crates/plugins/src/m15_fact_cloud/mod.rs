@@ -26,9 +26,9 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
 use async_trait::async_trait;
 use qioqio_core::{
-    AgentRunOutcome, AgentStartContext, BlackboardEntryKind, ChatMessage, CoreError, CoreResult,
-    Durability, EventPayload, HarnessPlugin, HookDecision, ModelHookContext, PluginContext,
-    PluginMetadata, SessionId, Tool,
+    AgentRunOutcome, AgentStartContext, BlackboardEntryKind, ChatMessage, CompactContext,
+    CoreError, CoreResult, Durability, EventPayload, HarnessPlugin, HookDecision, ModelHookContext,
+    PluginContext, PluginMetadata, SessionId, Tool,
 };
 use qioqio_facts::{
     FactKind, FactQuery, FactSearchHit, FactStore, M14HarvestOptions, QueryStatus, Visibility,
@@ -316,6 +316,32 @@ impl FactCloudPlugin {
     fn clear_session_recall_state(&self, session_id: &SessionId) {
         if let Ok(mut guard) = self.injected_fact_ids.lock() {
             guard.remove(session_id);
+        }
+        if let Ok(mut guard) = self.evaluated_cue_tokens.lock() {
+            guard.remove(session_id);
+        }
+        if let Ok(mut guard) = self.sieve_zero_fts_scans.lock() {
+            guard.remove(session_id);
+        }
+    }
+
+    /// Unlocks only those previously-injected `fact_id`s whose messages are in the pruned prefix
+    /// passed to `pre_compact`, preserving deduplication for any facts that remain live in the
+    /// retained tail. Also clears session cue-token and zero-FTS scan caches so post-compaction
+    /// observations can re-evaluate cleanly without re-arming the Turn-1 catalog hint.
+    fn unlock_pruned_recall_state(&self, session_id: &SessionId, pruned_messages: &[ChatMessage]) {
+        if !pruned_messages.is_empty()
+            && let Ok(mut guard) = self.injected_fact_ids.lock()
+            && let Some(injected) = guard.get_mut(session_id)
+        {
+            injected.retain(|fact_id| {
+                !pruned_messages
+                    .iter()
+                    .any(|m| message_contains_fact_id(&m.content, fact_id))
+            });
+            if injected.is_empty() {
+                guard.remove(session_id);
+            }
         }
         if let Ok(mut guard) = self.evaluated_cue_tokens.lock() {
             guard.remove(session_id);
@@ -687,6 +713,15 @@ impl HarnessPlugin for FactCloudPlugin {
                 .push(ChatMessage::plugin_context(PLUGIN_ID, msg));
         }
 
+        Ok(HookDecision::Continue)
+    }
+
+    async fn pre_compact(
+        &self,
+        ctx: &PluginContext,
+        compact_ctx: &mut CompactContext,
+    ) -> CoreResult<HookDecision> {
+        self.unlock_pruned_recall_state(&ctx.session_id, &compact_ctx.messages);
         Ok(HookDecision::Continue)
     }
 
@@ -1093,6 +1128,25 @@ fn stratify_sample<T>(mut items: Vec<T>, max_items: usize) -> Vec<T> {
         .enumerate()
         .filter_map(|(idx, item)| keep_indices.contains(&idx).then_some(item))
         .collect()
+}
+
+fn message_contains_fact_id(content: &str, fact_id: &str) -> bool {
+    if fact_id.is_empty() {
+        return false;
+    }
+    if content.contains(fact_id) {
+        return true;
+    }
+    let short_id: String = fact_id.chars().take(8).collect();
+    if short_id.len() >= 6 {
+        let pipe_pipe = format!("|{short_id}|");
+        let pipe_bracket = format!("|{short_id}]");
+        let bracket_both = format!("[{short_id}]");
+        return content.contains(&pipe_pipe)
+            || content.contains(&pipe_bracket)
+            || content.contains(&bracket_both);
+    }
+    false
 }
 
 fn normalize_inline_text(raw: &str) -> String {

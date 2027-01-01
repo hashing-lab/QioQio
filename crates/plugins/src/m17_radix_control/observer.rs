@@ -383,6 +383,12 @@ pub fn observe_tool_call(
             );
         }
         for reopen in &signals.reopens {
+            if matches!(
+                reopen.trigger,
+                ReopenTrigger::NewVantage { .. } | ReopenTrigger::EnvEpochBump { .. }
+            ) {
+                shared.reset_fact_recall_quota();
+            }
             let count = state.apply_reopen_trigger(
                 reopen.trigger.clone(),
                 reopen.target_surface.as_deref(),

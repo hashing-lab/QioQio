@@ -1050,6 +1050,8 @@ pub(crate) fn build_m17_plugin_with(
         max_nudge_chars: m17_ref.max_nudge_chars.max(256),
         max_compactions_before_yield: parse_usize_env("QIOQIO_RADIX_MAX_COMPACTIONS_BEFORE_YIELD")
             .unwrap_or(m17_ref.max_compactions_before_yield),
+        max_passive_fact_recalls_per_epoch: m17_ref.max_passive_fact_recalls_per_epoch,
+        passive_fact_recall_cooldown_steps: m17_ref.passive_fact_recall_cooldown_steps,
         trace_enabled: m17_ref.trace_enabled,
         semantic_sieve_cues_enabled: false,
         untrusted_repo,

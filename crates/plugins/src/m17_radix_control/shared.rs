@@ -50,6 +50,7 @@ pub struct RadixSharedState {
     pending_recall_cues: StdMutex<Vec<String>>,
     recalled_cue_keys: StdMutex<BTreeSet<String>>,
     pub fact_recalls_emitted: AtomicUsize,
+    pub last_fact_recall_step: AtomicUsize,
     pub clock_override_ms: AtomicU64,
     trace_sink: StdMutex<Option<RadixTraceSink>>,
     last_plugin_ctx: StdMutex<Option<PluginContext>>,
@@ -93,6 +94,7 @@ impl RadixSharedState {
             pending_recall_cues: StdMutex::new(Vec::new()),
             recalled_cue_keys: StdMutex::new(BTreeSet::new()),
             fact_recalls_emitted: AtomicUsize::new(0),
+            last_fact_recall_step: AtomicUsize::new(usize::MAX),
             clock_override_ms: AtomicU64::new(0),
             trace_sink: StdMutex::new(None),
             last_plugin_ctx: StdMutex::new(None),
@@ -159,6 +161,7 @@ impl RadixSharedState {
 
     pub fn reset_recall_state(&self) {
         self.fact_recalls_emitted.store(0, Ordering::Release);
+        self.last_fact_recall_step.store(usize::MAX, Ordering::Release);
         if let Ok(mut g) = self.observed_recall_cues.lock() {
             g.clear();
         }
@@ -168,6 +171,54 @@ impl RadixSharedState {
         if let Ok(mut g) = self.recalled_cue_keys.lock() {
             g.clear();
         }
+    }
+
+    /// Resets per-compaction-epoch passive recall quota and deduplication keys without
+    /// backfilling historical `observed_recall_cues` into `pending_recall_cues`.
+    /// Post-compaction turns stay silent until fresh tool output actually observes a cue again.
+    pub fn reset_recall_epoch(&self) {
+        self.fact_recalls_emitted.store(0, Ordering::Release);
+        self.last_fact_recall_step.store(usize::MAX, Ordering::Release);
+        if let Ok(mut g) = self.pending_recall_cues.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.recalled_cue_keys.lock() {
+            g.clear();
+        }
+    }
+
+    /// Resets the passive fact-recall quota (e.g. upon `NewVantage` / `EnvEpochBump`) so
+    /// subsequent hosts or environment epochs are not starved by prior hops.
+    pub fn reset_fact_recall_quota(&self) {
+        self.fact_recalls_emitted.store(0, Ordering::Release);
+        self.last_fact_recall_step.store(usize::MAX, Ordering::Release);
+    }
+
+    /// Checks whether a passive fact recall is permitted at `current_step` under the configured
+    /// per-epoch quota (`0` disables passive recall) and minimum step cooldown.
+    pub fn can_emit_fact_recall(
+        &self,
+        current_step: usize,
+        max_per_epoch: usize,
+        cooldown_steps: usize,
+    ) -> bool {
+        if max_per_epoch == 0 {
+            return false;
+        }
+        if self.fact_recalls_emitted.load(Ordering::Acquire) >= max_per_epoch {
+            return false;
+        }
+        let last_step = self.last_fact_recall_step.load(Ordering::Acquire);
+        if last_step == usize::MAX || cooldown_steps == 0 {
+            return true;
+        }
+        current_step.saturating_sub(last_step) >= cooldown_steps
+    }
+
+    /// Records an emitted passive fact recall at `current_step`.
+    pub fn record_fact_recall_emitted(&self, current_step: usize) {
+        self.fact_recalls_emitted.fetch_add(1, Ordering::AcqRel);
+        self.last_fact_recall_step.store(current_step, Ordering::Release);
     }
 
     pub fn record_recall_cues(&self, cues: &[String]) {

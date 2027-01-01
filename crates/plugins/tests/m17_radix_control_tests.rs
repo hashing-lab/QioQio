@@ -3833,3 +3833,342 @@ async fn stage2_suppresses_stale_nudge_decays_exhausted_surfaces_and_exposes_sup
         "tactical [Radix Nudge] must be suppressed during Stage-2 advisor grace window: {msgs:?}"
     );
 }
+
+#[tokio::test]
+async fn passive_fact_recall_uses_configured_epoch_cap_and_resets_on_compaction() {
+    use qioqio_core::CompactContext;
+    use qioqio_facts::{
+        AnalysisAspect, FactKind, FactStore, LifecycleState, NewFactInput, OriginRef, OutcomeClass,
+        ScopeSpec, Testability, VerificationStatus, Visibility,
+    };
+    use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
+    use qioqio_plugins::state_bridge::FactRecallProvider;
+
+    let facts_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let store = FactStore::open_dir(facts_dir.path()).unwrap();
+    for (comp, title, claim) in [
+        (
+            "alphasrv",
+            "AlphaSrv routing quirk",
+            "AlphaSrv normalizes duplicate slashes before route matching.",
+        ),
+        (
+            "betasrv",
+            "BetaSrv header behavior",
+            "BetaSrv forwards X-Forwarded-Host verbatim to backend workers.",
+        ),
+        (
+            "gammasrv",
+            "GammaSrv cache rule",
+            "GammaSrv caches 200 responses keyed only by request path.",
+        ),
+    ] {
+        store
+            .record_fact(NewFactInput {
+                vault: "global".to_owned(),
+                visibility: Visibility::Shareable,
+                kind: FactKind::Mechanism,
+                title: title.to_owned(),
+                claim: claim.to_owned(),
+                excerpt: None,
+                surface: format!("{comp}::core"),
+                dimension: AnalysisAspect::StructureAndSurface,
+                sub_anchors: vec![],
+                scope: ScopeSpec {
+                    subject: comp.to_owned(),
+                    component: comp.to_owned(),
+                    ..Default::default()
+                },
+                testability: Testability::TestableNow,
+                requested_status: Some(VerificationStatus::Verified),
+                lifecycle: Some(LifecycleState::Active),
+                closure_proof: None,
+                tested_scope: None,
+                untested_gap: None,
+                outcome_class: OutcomeClass::TargetBehavior,
+                wait_condition: None,
+                skill_refs: vec![],
+                tags: vec![comp.to_owned()],
+                origin: OriginRef::human("tester"),
+                evidence: vec![],
+                host_verified_evidence: true,
+                source_bundle_id: None,
+                ext: Default::default(),
+            })
+            .unwrap();
+    }
+
+    let m15 = Arc::new(FactCloudPlugin::with_store(
+        FactCloudPluginConfig {
+            facts_dir: facts_dir.path().to_path_buf(),
+            read_vaults: vec!["global".to_owned()],
+            write_vault: "global".to_owned(),
+            inject_session_hint: true,
+            max_recall_items: 3,
+            allow_agent_writes: false,
+            ..FactCloudPluginConfig::default()
+        },
+        store,
+    ));
+
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 50,
+        max_passive_fact_recalls_per_epoch: 2,
+        passive_fact_recall_cooldown_steps: 0,
+        ..Default::default()
+    })
+    .with_fact_recall(Arc::clone(&m15) as Arc<dyn FactRecallProvider>);
+
+    let ctx = make_plugin_ctx(ws_dir.path());
+    let mut start = make_start_ctx(ws_dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Recall #1 (alphasrv)
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.10/"}),
+        "HTTP/1.1 200 OK\r\nServer: alphasrv/1.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs1 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs1, 1).await;
+    assert_eq!(msgs1.len(), 1);
+    assert!(msgs1[0].content.contains("AlphaSrv routing quirk"));
+    assert_eq!(
+        plugin.shared_state().fact_recalls_emitted.load(Ordering::Acquire),
+        1
+    );
+
+    // Recall #2 (betasrv) -> reaches configured epoch cap = 2
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.11/"}),
+        "HTTP/1.1 200 OK\r\nServer: betasrv/2.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs2 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs2, 2).await;
+    assert_eq!(msgs2.len(), 1);
+    assert!(msgs2[0].content.contains("BetaSrv header behavior"));
+    assert_eq!(
+        plugin.shared_state().fact_recalls_emitted.load(Ordering::Acquire),
+        2
+    );
+
+    // Recall #3 (gammasrv) -> blocked by configured epoch cap = 2
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.12/"}),
+        "HTTP/1.1 200 OK\r\nServer: gammasrv/3.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs3 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs3, 3).await;
+    assert!(
+        msgs3.is_empty(),
+        "recall #3 must be blocked once configured max_passive_fact_recalls_per_epoch=2 is reached"
+    );
+
+    // Compaction fires pre_compact on M15 (pruning alphasrv recall msg) and M17 (resetting epoch).
+    let mut compact_ctx = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: msgs1.clone(),
+        target_token_budget: 2000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: false,
+    };
+    m15.pre_compact(&ctx, &mut compact_ctx).await.unwrap();
+    plugin.pre_compact(&ctx, &mut compact_ctx).await.unwrap();
+    assert_eq!(
+        plugin.shared_state().fact_recalls_emitted.load(Ordering::Acquire),
+        0,
+        "M17 pre_compact must reset epoch recall quota"
+    );
+
+    // Immediately after pre_compact with ZERO new observations: must NOT burst-replay old cues.
+    let mut msgs_post_idle = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs_post_idle, 4).await;
+    assert!(
+        msgs_post_idle.is_empty(),
+        "post-compaction turn without fresh observations must stay silent: {msgs_post_idle:?}"
+    );
+
+    // Fresh observation of alphasrv after compaction -> recalls cleanly again!
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.10/again"}),
+        "HTTP/1.1 200 OK\r\nServer: alphasrv/1.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs4 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs4, 5).await;
+    assert_eq!(msgs4.len(), 1);
+    assert!(msgs4[0].content.contains("AlphaSrv routing quirk"));
+
+    // Fresh observation of gammasrv -> recalls cleanly under the new epoch!
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.12/again"}),
+        "HTTP/1.1 200 OK\r\nServer: gammasrv/3.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs5 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs5, 6).await;
+    assert_eq!(msgs5.len(), 1);
+    assert!(msgs5[0].content.contains("GammaSrv cache rule"));
+}
+
+#[tokio::test]
+async fn passive_fact_recall_honors_cooldown_steps() {
+    use qioqio_facts::{
+        AnalysisAspect, FactKind, FactStore, LifecycleState, NewFactInput, OriginRef, OutcomeClass,
+        ScopeSpec, Testability, VerificationStatus, Visibility,
+    };
+    use qioqio_plugins::m15_fact_cloud::{FactCloudPlugin, FactCloudPluginConfig};
+    use qioqio_plugins::state_bridge::FactRecallProvider;
+
+    let facts_dir = tempfile::tempdir().unwrap();
+    let ws_dir = tempfile::tempdir().unwrap();
+    let store = FactStore::open_dir(facts_dir.path()).unwrap();
+    for (comp, title, claim) in [
+        (
+            "deltasrv",
+            "DeltaSrv parser rule",
+            "DeltaSrv rejects duplicate Content-Length headers.",
+        ),
+        (
+            "epsilonsrv",
+            "EpsilonSrv proxy rule",
+            "EpsilonSrv strips unknown hop-by-hop headers.",
+        ),
+    ] {
+        store
+            .record_fact(NewFactInput {
+                vault: "global".to_owned(),
+                visibility: Visibility::Shareable,
+                kind: FactKind::Mechanism,
+                title: title.to_owned(),
+                claim: claim.to_owned(),
+                excerpt: None,
+                surface: format!("{comp}::core"),
+                dimension: AnalysisAspect::StructureAndSurface,
+                sub_anchors: vec![],
+                scope: ScopeSpec {
+                    subject: comp.to_owned(),
+                    component: comp.to_owned(),
+                    ..Default::default()
+                },
+                testability: Testability::TestableNow,
+                requested_status: Some(VerificationStatus::Verified),
+                lifecycle: Some(LifecycleState::Active),
+                closure_proof: None,
+                tested_scope: None,
+                untested_gap: None,
+                outcome_class: OutcomeClass::TargetBehavior,
+                wait_condition: None,
+                skill_refs: vec![],
+                tags: vec![comp.to_owned()],
+                origin: OriginRef::human("tester"),
+                evidence: vec![],
+                host_verified_evidence: true,
+                source_bundle_id: None,
+                ext: Default::default(),
+            })
+            .unwrap();
+    }
+
+    let m15 = Arc::new(FactCloudPlugin::with_store(
+        FactCloudPluginConfig {
+            facts_dir: facts_dir.path().to_path_buf(),
+            read_vaults: vec!["global".to_owned()],
+            write_vault: "global".to_owned(),
+            inject_session_hint: true,
+            max_recall_items: 3,
+            allow_agent_writes: false,
+            ..FactCloudPluginConfig::default()
+        },
+        store,
+    ));
+
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 50,
+        max_passive_fact_recalls_per_epoch: 4,
+        passive_fact_recall_cooldown_steps: 2,
+        ..Default::default()
+    })
+    .with_fact_recall(Arc::clone(&m15) as Arc<dyn FactRecallProvider>);
+
+    let ctx = make_plugin_ctx(ws_dir.path());
+    let mut start = make_start_ctx(ws_dir.path(), BTreeMap::new());
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+    let tctx = make_tool_ctx(&ctx, BTreeMap::new());
+
+    // Step 1: deltasrv fires recall #1.
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.20/"}),
+        "HTTP/1.1 200 OK\r\nServer: deltasrv/1.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs1 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs1, 1).await;
+    assert_eq!(msgs1.len(), 1);
+    assert!(msgs1[0].content.contains("DeltaSrv parser rule"));
+
+    // Step 2: epsilonsrv arrives 1 step later (< cooldown=2) -> throttled without losing pending cue!
+    call_wrap(
+        &plugin,
+        &ctx,
+        &tctx,
+        "bash_pty",
+        json!({"command": "curl -sS -i http://10.0.0.21/"}),
+        "HTTP/1.1 200 OK\r\nServer: epsilonsrv/2.0\r\n\r\nok",
+        false,
+    )
+    .await;
+    let mut msgs2 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs2, 2).await;
+    assert!(
+        msgs2.is_empty(),
+        "step 2 (delta=1 < cooldown=2) must throttle passive recall: {msgs2:?}"
+    );
+
+    // Step 3: cooldown elapsed (3 - 1 = 2 >= 2) -> queued epsilonsrv cue now recalls cleanly!
+    let mut msgs3 = Vec::new();
+    call_before_model(&plugin, &ctx, &mut msgs3, 3).await;
+    assert_eq!(
+        msgs3.len(),
+        1,
+        "step 3 (delta=2 >= cooldown=2) must flush queued passive recall"
+    );
+    assert!(msgs3[0].content.contains("EpsilonSrv proxy rule"));
+}

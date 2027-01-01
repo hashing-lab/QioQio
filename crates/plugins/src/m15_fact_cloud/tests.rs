@@ -1682,3 +1682,303 @@ fn recall_returns_untruncated_claims_and_honors_configured_max_recall_items() {
         recalled.len()
     );
 }
+
+#[tokio::test]
+async fn pre_compact_unlocks_pruned_facts_and_keeps_retained_facts_deduped() {
+    use super::PLUGIN_ID;
+    use crate::state_bridge::FactRecallProvider;
+    use qioqio_core::{ChatMessage, CompactContext};
+    use qioqio_facts::*;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let facts_dir = tmp.path().join("facts");
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+
+    let (pruned_fact, _) = store
+        .record_fact(NewFactInput {
+            vault: "global".to_owned(),
+            visibility: Visibility::Shareable,
+            kind: FactKind::Mechanism,
+            title: "Alpha pruned mechanism".to_owned(),
+            claim: "Alpha engine detail that gets pruned on compaction.".to_owned(),
+            excerpt: None,
+            surface: "alpha-srv::pruned".to_owned(),
+            dimension: AnalysisAspect::ComputationAndTransform,
+            sub_anchors: vec![],
+            scope: ScopeSpec {
+                subject: "alpha-srv".to_owned(),
+                component: "alpha-srv".to_owned(),
+                ..Default::default()
+            },
+            testability: Testability::TestableNow,
+            requested_status: Some(VerificationStatus::Verified),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: OutcomeClass::TargetBehavior,
+            wait_condition: None,
+            skill_refs: vec![],
+            tags: vec!["alpha-srv".to_owned()],
+            origin: OriginRef::human("tester"),
+            evidence: vec![],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let (kept_fact, _) = store
+        .record_fact(NewFactInput {
+            vault: "global".to_owned(),
+            visibility: Visibility::Shareable,
+            kind: FactKind::Mechanism,
+            title: "Beta kept mechanism".to_owned(),
+            claim: "Beta engine detail that stays in kept tail.".to_owned(),
+            excerpt: None,
+            surface: "beta-srv::kept".to_owned(),
+            dimension: AnalysisAspect::ComputationAndTransform,
+            sub_anchors: vec![],
+            scope: ScopeSpec {
+                subject: "beta-srv".to_owned(),
+                component: "beta-srv".to_owned(),
+                ..Default::default()
+            },
+            testability: Testability::TestableNow,
+            requested_status: Some(VerificationStatus::Verified),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: OutcomeClass::TargetBehavior,
+            wait_condition: None,
+            skill_refs: vec![],
+            tags: vec!["beta-srv".to_owned()],
+            origin: OriginRef::human("tester"),
+            evidence: vec![],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["global".to_owned()],
+        write_vault: "global".to_owned(),
+        inject_session_hint: true,
+        max_recall_items: 5,
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    });
+    let pctx = test_plugin_ctx(&ws);
+
+    // 1. Recall both facts so both are recorded in `injected_fact_ids`.
+    let alpha_recall = plugin
+        .recall_compact(&pctx, &["alpha-srv/1.0".to_owned()], 3, usize::MAX)
+        .expect("alpha fact should recall");
+    let _beta_recall = plugin
+        .recall_compact(&pctx, &["beta-srv/1.0".to_owned()], 3, usize::MAX)
+        .expect("beta fact should recall");
+    assert!(
+        plugin
+            .recall_compact(&pctx, &["alpha-srv/1.0".to_owned()], 3, usize::MAX)
+            .is_none(),
+        "alpha should be deduped before compaction"
+    );
+    assert!(
+        plugin
+            .recall_compact(&pctx, &["beta-srv/1.0".to_owned()], 3, usize::MAX)
+            .is_none(),
+        "beta should be deduped before compaction"
+    );
+
+    // 2. Simulate compaction where ONLY alpha's recall message is in the pruned prefix
+    //    (`compact_ctx.messages`), while beta's recall message survives in the retained tail.
+    let mut compact_ctx = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: vec![
+            ChatMessage::user("initial probe"),
+            ChatMessage::plugin_context(
+                PLUGIN_ID,
+                format!("[FactCloud M15 Recall] Matched observed cues [alpha-srv/1.0]:\n{alpha_recall}"),
+            ),
+        ],
+        target_token_budget: 2000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: false,
+    };
+    plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
+
+    // 3. Pruned alpha fact is unlocked for recall; retained beta fact stays deduped.
+    let alpha_again = plugin
+        .recall_compact(&pctx, &["alpha-srv/1.0".to_owned()], 3, usize::MAX)
+        .expect("pruned alpha fact must be unlocked after pre_compact");
+    let short_alpha: String = pruned_fact.id.chars().take(8).collect();
+    assert!(alpha_again.contains(&short_alpha));
+    assert!(
+        plugin
+            .recall_compact(&pctx, &["beta-srv/1.0".to_owned()], 3, usize::MAX)
+            .is_none(),
+        "retained beta fact {} must stay deduped after pre_compact",
+        kept_fact.id
+    );
+
+    // 4. pre_compact must NOT re-arm Turn-1 catalog hint.
+    let mut msgs = vec![ChatMessage::user("continue")];
+    let mut mask = None;
+    let mut mctx = qioqio_core::ModelHookContext {
+        step: 10,
+        static_system_prefix: "",
+        messages: &mut msgs,
+        tools: &[],
+        visible_tool_mask: &mut mask,
+        pinned_constraints: &[],
+        role: "planner",
+    };
+    plugin.before_model(&pctx, &mut mctx).await.unwrap();
+    assert!(
+        !msgs
+            .iter()
+            .any(|m| m.content.contains("[FactCloud M15 Catalog]")),
+        "pre_compact must not re-arm Turn-1 catalog summary"
+    );
+}
+
+#[tokio::test]
+async fn pre_compact_clears_evaluated_cue_tokens_and_zero_fts_scans() {
+    use crate::semantic_sieve::SemanticSieveHandle;
+    use crate::state_bridge::FactRecallProvider;
+    use qioqio_core::{ChatMessage, CompactContext, FinishReason, LlmProvider, LlmRequest, LlmResponse, TokenUsage};
+    use qioqio_facts::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingEmptySieveLlm {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for CountingEmptySieveLlm {
+        fn provider_id(&self) -> &str {
+            "counting-empty-sieve"
+        }
+
+        async fn complete(&self, req: LlmRequest) -> qioqio_core::CoreResult<LlmResponse> {
+            self.calls.fetch_add(1, Ordering::AcqRel);
+            Ok(LlmResponse {
+                model: req.model,
+                content: r#"{"selected_ids":[]}"#.to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let facts_dir = tmp.path().join("facts");
+    let store = FactStore::open_dir(&facts_dir).unwrap();
+    store
+        .record_fact(NewFactInput {
+            vault: "global".to_owned(),
+            visibility: Visibility::Shareable,
+            kind: FactKind::Mechanism,
+            title: "Quartz scheduler nuance".to_owned(),
+            claim: "Quartz cron jobs serialize state into job data maps.".to_owned(),
+            excerpt: None,
+            surface: "quartz::scheduler".to_owned(),
+            dimension: AnalysisAspect::ComputationAndTransform,
+            sub_anchors: vec![],
+            scope: ScopeSpec {
+                subject: "quartz".to_owned(),
+                component: "quartz".to_owned(),
+                ..Default::default()
+            },
+            testability: Testability::TestableNow,
+            requested_status: Some(VerificationStatus::Verified),
+            lifecycle: Some(LifecycleState::Active),
+            closure_proof: None,
+            tested_scope: None,
+            untested_gap: None,
+            outcome_class: OutcomeClass::TargetBehavior,
+            wait_condition: None,
+            skill_refs: vec![],
+            tags: vec!["quartz".to_owned()],
+            origin: OriginRef::human("tester"),
+            evidence: vec![],
+            host_verified_evidence: true,
+            source_bundle_id: None,
+            ext: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let llm = Arc::new(CountingEmptySieveLlm {
+        calls: AtomicUsize::new(0),
+    });
+    let plugin = FactCloudPlugin::new(FactCloudPluginConfig {
+        facts_dir,
+        read_vaults: vec!["global".to_owned()],
+        write_vault: "global".to_owned(),
+        allow_agent_writes: false,
+        ..FactCloudPluginConfig::default()
+    })
+    .with_semantic_sieve(
+        SemanticSieveHandle::new(llm.clone(), "flash-sieve", 5_000),
+        false,
+        true,
+    );
+    let pctx = test_plugin_ctx(&ws);
+
+    // Exhaust zero-FTS5 scans (cap = 2) and evaluate "quartz" cue once.
+    for cue in ["alpha-miss", "beta-miss", "gamma-miss"] {
+        let _ = plugin
+            .select_facts_for_context(&pctx, "context", &[cue.to_owned()], 3, usize::MAX)
+            .await;
+    }
+    assert_eq!(llm.calls.load(Ordering::Acquire), 2);
+    let _ = plugin
+        .select_facts_for_context(&pctx, "context", &["quartz".to_owned()], 3, usize::MAX)
+        .await;
+    assert_eq!(llm.calls.load(Ordering::Acquire), 3);
+    // Repeated same-vocabulary cue is suppressed before compaction.
+    let _ = plugin
+        .select_facts_for_context(&pctx, "context", &["quartz".to_owned()], 3, usize::MAX)
+        .await;
+    assert_eq!(llm.calls.load(Ordering::Acquire), 3);
+
+    // Trigger pre_compact -> clears evaluated_cue_tokens and sieve_zero_fts_scans.
+    let mut compact_ctx = CompactContext {
+        pinned_constraints: Vec::new(),
+        messages: vec![ChatMessage::user("old turn")],
+        target_token_budget: 2000,
+        compacted_summary: None,
+        pruned_up_to: None,
+        allow_semantic_llm: false,
+    };
+    plugin.pre_compact(&pctx, &mut compact_ctx).await.unwrap();
+
+    // Both same-vocabulary cue and zero-FTS5 cue can evaluate through SemanticSieve again.
+    let _ = plugin
+        .select_facts_for_context(&pctx, "context", &["quartz".to_owned()], 3, usize::MAX)
+        .await;
+    assert_eq!(
+        llm.calls.load(Ordering::Acquire),
+        4,
+        "same cue vocabulary must re-evaluate via SemanticSieve after pre_compact"
+    );
+    let _ = plugin
+        .select_facts_for_context(&pctx, "context", &["delta-miss".to_owned()], 3, usize::MAX)
+        .await;
+    assert_eq!(
+        llm.calls.load(Ordering::Acquire),
+        5,
+        "zero-FTS5 catalog scan budget must reset after pre_compact"
+    );
+}

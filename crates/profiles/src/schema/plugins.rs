@@ -1296,6 +1296,14 @@ fn default_m17_max_compactions_before_yield() -> usize {
     4
 }
 
+fn default_m17_max_passive_fact_recalls_per_epoch() -> usize {
+    4
+}
+
+fn default_m17_passive_fact_recall_cooldown_steps() -> usize {
+    2
+}
+
 fn default_m17_trace_enabled() -> bool {
     true
 }
@@ -1308,6 +1316,16 @@ fn is_default_m17_objective_mode(mode: &RadixObjectiveMode) -> bool {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 fn is_default_m17_max_compactions_before_yield(value: &usize) -> bool {
     *value == default_m17_max_compactions_before_yield()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m17_max_passive_fact_recalls_per_epoch(value: &usize) -> bool {
+    *value == default_m17_max_passive_fact_recalls_per_epoch()
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_default_m17_passive_fact_recall_cooldown_steps(value: &usize) -> bool {
+    *value == default_m17_passive_fact_recall_cooldown_steps()
 }
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1351,6 +1369,19 @@ pub struct M17RadixControlConfig {
         skip_serializing_if = "is_default_m17_max_compactions_before_yield"
     )]
     pub max_compactions_before_yield: usize,
+    /// Per-compaction-epoch quota for passive M15 FactCloud recalls (`0` disables passive recall;
+    /// resets automatically on `pre_compact` and `NewVantage`/`EnvEpochBump` transitions).
+    #[serde(
+        default = "default_m17_max_passive_fact_recalls_per_epoch",
+        skip_serializing_if = "is_default_m17_max_passive_fact_recalls_per_epoch"
+    )]
+    pub max_passive_fact_recalls_per_epoch: usize,
+    /// Minimum number of model steps between consecutive passive M15 FactCloud recalls.
+    #[serde(
+        default = "default_m17_passive_fact_recall_cooldown_steps",
+        skip_serializing_if = "is_default_m17_passive_fact_recall_cooldown_steps"
+    )]
+    pub passive_fact_recall_cooldown_steps: usize,
     #[serde(default = "default_m17_trace_enabled", skip_serializing_if = "is_true")]
     pub trace_enabled: bool,
 }
@@ -1381,6 +1412,8 @@ impl Default for M17RadixControlConfig {
             max_stop_retries: 3,
             max_nudge_chars: 1_500,
             max_compactions_before_yield: default_m17_max_compactions_before_yield(),
+            max_passive_fact_recalls_per_epoch: default_m17_max_passive_fact_recalls_per_epoch(),
+            passive_fact_recall_cooldown_steps: default_m17_passive_fact_recall_cooldown_steps(),
             trace_enabled: default_m17_trace_enabled(),
         }
     }

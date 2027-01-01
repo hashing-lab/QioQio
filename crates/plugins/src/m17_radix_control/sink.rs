@@ -15,7 +15,9 @@ use crate::state_bridge::{
 };
 
 use super::observer::{parse_frontier_status, parse_reopen_trigger_value};
-use super::state::{FrontierStatus, RadixSharedState, normalize_vantage, surfaces_equivalent};
+use super::state::{
+    FrontierStatus, RadixSharedState, ReopenTrigger, normalize_vantage, surfaces_equivalent,
+};
 use super::trace::trace_event_from_state;
 
 pub struct RadixFrontierSinkHandle {
@@ -64,6 +66,12 @@ impl FrontierSinkHandle for RadixFrontierSinkHandle {
                     && let Some(trigger) = parse_reopen_trigger_value(rt_val)
                 {
                     let target = (!uri.is_empty()).then_some(uri);
+                    if matches!(
+                        trigger,
+                        ReopenTrigger::NewVantage { .. } | ReopenTrigger::EnvEpochBump { .. }
+                    ) {
+                        self.shared.reset_fact_recall_quota();
+                    }
                     let reopened = state.apply_reopen_trigger(trigger.clone(), target, now_ms);
                     report.records_ingested += 1;
                     report.cells_updated += reopened;
