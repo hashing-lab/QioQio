@@ -46,7 +46,12 @@ pub const DEFAULT_SUPERVISOR_TIMEOUT_SECS: u64 = 15;
 pub const DEFAULT_SUPERVISOR_MAX_TOKENS: u32 = 2_048;
 
 const MAX_CONTEXT_SNIPPET_CHARS: usize = 800;
+const MAX_EXTERNAL_STATE_CHARS: usize = 1_400;
 const MAX_GUIDANCE_CHARS: usize = 400;
+
+/// Optional dynamic callback supplying bounded session-level state constraints
+/// (such as high-attempt exhausted surfaces or active strategic advice) to the supervisor.
+pub type SupervisorContextHook = Arc<dyn Fn() -> Option<String> + Send + Sync>;
 
 const SUPERVISOR_SYSTEM_PROMPT: &str = "\
 You are an online reasoning-trace supervisor for an autonomous tool-using agent.
@@ -61,6 +66,9 @@ ABORT ONLY FOR CLEAR PATHOLOGIES:
 2. \"circular_loop\": Repeating the same hypotheses or oscillating back and forth over the same decision without new evidence or convergence.
 3. \"context_echo\": Restating the prompt or prior tool output near-verbatim without advancing analysis.
 4. \"other\": Severe runaway derailment (for example, endlessly re-summarizing when no tools are available and the final answer is already formed).
+
+GUIDANCE DISCIPLINE:
+- If <session_state_constraints> is provided (listing already-exhausted high-attempt surfaces or active strategic advice), NEVER direct the agent back to repeat those exhausted surfaces; instruct it to break the loop and pivot to an orthogonal untested angle instead.
 
 When uncertain, ALWAYS return \"continue\".
 Respond with ONLY a single compact JSON object matching this exact schema (no prose outside JSON):
@@ -271,6 +279,7 @@ pub struct SupervisorSnapshot {
     pub reasoning_head: String,
     pub reasoning_tail: String,
     pub prohibitions: Vec<String>,
+    pub external_state_summary: Option<String>,
 }
 
 /// Extracts a bounded excerpt of the latest user or tool message for supervisor context.
@@ -337,6 +346,16 @@ pub fn build_supervisor_request(
             }
         }
         user_body.push_str("</active_prohibitions>\n");
+    }
+    if let Some(ext) = snapshot
+        .external_state_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        user_body.push_str("\n<session_state_constraints>\n");
+        user_body.push_str(&clamp_chars(ext, MAX_EXTERNAL_STATE_CHARS));
+        user_body.push_str("\n</session_state_constraints>\n");
     }
     if !snapshot.context_snippet.is_empty() {
         user_body.push_str("\n<latest_turn_context>\n");
@@ -442,34 +461,72 @@ fn extract_json_object(text: &str) -> Option<&str> {
     None
 }
 
+fn is_reasoning_effort_param_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    let mentions_effort = lower.contains("reasoning_effort")
+        || lower.contains("reasoning effort")
+        || lower.contains("thinking")
+        || lower.contains("minimal");
+    let is_rejection = lower.contains("unsupported")
+        || lower.contains("invalid")
+        || lower.contains("unknown")
+        || lower.contains("not allowed")
+        || lower.contains("400")
+        || lower.contains("bad request");
+    mentions_effort && is_rejection
+}
+
 /// Evaluates `snapshot` asynchronously against `provider`, enforcing timeout and fail-open semantics.
+/// If the backend rejects `ReasoningEffort::Minimal` as an unsupported parameter, retries once with
+/// `reasoning_effort: None` within the remaining timeout budget.
 pub async fn evaluate_reasoning_snapshot(
     provider: Arc<dyn LlmProvider>,
     model: &str,
     cfg: &ReasoningSupervisorConfig,
     snapshot: &SupervisorSnapshot,
 ) -> SupervisorOutcome {
+    let started = std::time::Instant::now();
     let req = build_supervisor_request(model, cfg, snapshot);
-    let call = crate::refusal::scope_suppress_refusal_check(
-        true,
-        scope_suppress_reasoning_salvage(true, provider.complete(req)),
-    );
-    let response = if cfg.timeout_secs > 0 {
-        match tokio::time::timeout(Duration::from_secs(cfg.timeout_secs), call).await {
-            Ok(Ok(resp)) => resp,
-            Ok(Err(err)) => return SupervisorOutcome::Failed(format!("provider error: {err}")),
-            Err(_) => {
-                return SupervisorOutcome::Failed(format!(
-                    "supervisor timed out after {}s",
-                    cfg.timeout_secs
-                ));
+    let invoke = |request: LlmRequest, rem: Option<Duration>| {
+        let p = Arc::clone(&provider);
+        async move {
+            let fut = crate::refusal::scope_suppress_refusal_check(
+                true,
+                scope_suppress_reasoning_salvage(true, p.complete(request)),
+            );
+            match rem {
+                Some(dur) => match tokio::time::timeout(dur, fut).await {
+                    Ok(res) => res.map_err(|e| (false, format!("provider error: {e}"))),
+                    Err(_) => Err((
+                        true,
+                        format!("supervisor timed out after {}s", cfg.timeout_secs),
+                    )),
+                },
+                None => fut
+                    .await
+                    .map_err(|e| (false, format!("provider error: {e}"))),
             }
         }
-    } else {
-        match call.await {
-            Ok(resp) => resp,
-            Err(err) => return SupervisorOutcome::Failed(format!("provider error: {err}")),
+    };
+
+    let initial_budget = (cfg.timeout_secs > 0).then(|| Duration::from_secs(cfg.timeout_secs));
+    let response = match invoke(req.clone(), initial_budget).await {
+        Ok(resp) => resp,
+        Err((false, err_msg))
+            if req.reasoning_effort.is_some() && is_reasoning_effort_param_error(&err_msg) =>
+        {
+            let remaining = initial_budget.map(|b| b.saturating_sub(started.elapsed()));
+            if remaining.is_some_and(|r| r.as_millis() < 500) {
+                return SupervisorOutcome::Failed(err_msg);
+            }
+            let mut fallback_req = req;
+            fallback_req.reasoning_effort = None;
+            match invoke(fallback_req, remaining).await {
+                Ok(resp) => resp,
+                Err((_, err2)) => return SupervisorOutcome::Failed(err2),
+            }
         }
+        Err((_, err_msg)) => return SupervisorOutcome::Failed(err_msg),
     };
 
     match parse_supervisor_verdict(&response.content) {
@@ -555,6 +612,10 @@ mod tests {
             reasoning_head: "First hypothesis...".to_owned(),
             reasoning_tail: "Now computing 0x1a ^ 0x2b...".to_owned(),
             prohibitions: vec!["Do not hand-calculate.".to_owned()],
+            external_state_summary: Some(
+                "High-Attempt Surfaces:\n- http://primary/api/admin [method:GET] attempts=12"
+                    .to_owned(),
+            ),
         };
         let req = build_supervisor_request("model-x", &cfg, &snap);
         assert!(req.tools.is_empty());
@@ -563,6 +624,78 @@ mod tests {
         assert_eq!(req.max_tokens, Some(DEFAULT_SUPERVISOR_MAX_TOKENS));
         assert!(req.messages[0].content.contains("deterministic_spin_signal: symbolic_density"));
         assert!(req.messages[0].content.contains("<active_prohibitions>"));
+        assert!(req.messages[0].content.contains("<session_state_constraints>"));
+        assert!(req.messages[0].content.contains("attempts=12"));
+    }
+
+    #[tokio::test]
+    async fn evaluate_retries_without_reasoning_effort_when_backend_rejects_minimal() {
+        use std::sync::Mutex;
+        use qioqio_core::{CoreError, CoreResult, FinishReason, LlmResponse, TokenUsage};
+
+        struct RejectMinimalLlm {
+            efforts: Mutex<Vec<Option<ReasoningEffort>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmProvider for RejectMinimalLlm {
+            fn provider_id(&self) -> &str {
+                "reject-minimal-mock"
+            }
+
+            async fn complete(&self, req: LlmRequest) -> CoreResult<LlmResponse> {
+                self.efforts.lock().unwrap().push(req.reasoning_effort);
+                if req.reasoning_effort.is_some() {
+                    return Err(CoreError::Model(
+                        "HTTP 400 invalid reasoning_effort value: minimal".to_owned(),
+                    ));
+                }
+                Ok(LlmResponse {
+                    content: r#"{"verdict":"continue","pathology":"none","guidance":"ok"}"#
+                        .to_owned(),
+                    reasoning_content: None,
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage::default(),
+                    model: req.model,
+                    finish_reason: FinishReason::Stop,
+                    opaque_state: None,
+                })
+            }
+        }
+
+        let llm = Arc::new(RejectMinimalLlm {
+            efforts: Mutex::new(Vec::new()),
+        });
+        let cfg = ReasoningSupervisorConfig {
+            enabled: true,
+            timeout_secs: 10,
+            ..Default::default()
+        };
+        let snap = SupervisorSnapshot {
+            tier: ReasoningGuardTier::Focus,
+            total_chars: 10_000,
+            elapsed_secs: 15.0,
+            check_index: 1,
+            has_tools: true,
+            spin_signal: None,
+            spin_score: 0.0,
+            context_snippet: String::new(),
+            reasoning_head: "head".to_owned(),
+            reasoning_tail: "tail".to_owned(),
+            prohibitions: Vec::new(),
+            external_state_summary: None,
+        };
+        let out = evaluate_reasoning_snapshot(llm.clone(), "m", &cfg, &snap).await;
+        assert_eq!(
+            out,
+            SupervisorOutcome::Verdict(SupervisorVerdict::Continue {
+                reason: "ok".to_owned()
+            })
+        );
+        assert_eq!(
+            *llm.efforts.lock().unwrap(),
+            vec![Some(ReasoningEffort::Minimal), None]
+        );
     }
 }
 

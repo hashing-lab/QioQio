@@ -12,6 +12,7 @@ pub mod advisor;
 pub mod controller;
 pub mod cyber_extractor;
 pub(crate) mod endpoint_map;
+pub(crate) mod gating;
 pub mod observer;
 pub mod semantic_mapper;
 pub mod shared;
@@ -60,6 +61,14 @@ fn default_max_compactions_before_yield() -> usize {
     4
 }
 
+fn default_stage2_milestone_secs_single() -> u64 {
+    360
+}
+
+fn default_stage2_milestone_secs_multi() -> u64 {
+    540
+}
+
 fn default_true() -> bool {
     true
 }
@@ -82,6 +91,10 @@ pub struct RadixControlConfig {
     pub stagnation_steps_nudge: usize,
     pub stage2_trigger_secs_single: u64,
     pub stage2_trigger_secs_multi: u64,
+    #[serde(default = "default_stage2_milestone_secs_single")]
+    pub stage2_milestone_secs_single: u64,
+    #[serde(default = "default_stage2_milestone_secs_multi")]
+    pub stage2_milestone_secs_multi: u64,
     pub yield_stagnation_secs_single: u64,
     pub yield_stagnation_secs_multi: u64,
     pub advisor_cooldown_secs: u64,
@@ -119,6 +132,8 @@ impl Default for RadixControlConfig {
             stagnation_steps_nudge: 5,
             stage2_trigger_secs_single: 240,
             stage2_trigger_secs_multi: 360,
+            stage2_milestone_secs_single: default_stage2_milestone_secs_single(),
+            stage2_milestone_secs_multi: default_stage2_milestone_secs_multi(),
             yield_stagnation_secs_single: 660,
             yield_stagnation_secs_multi: 1140,
             advisor_cooldown_secs: 240,
@@ -361,6 +376,14 @@ impl RadixControlPlugin {
         self.advisor_llm = Some(provider);
         self.advisor_model = Some(model.into());
         self
+    }
+
+    /// Returns a compact summary of heavily-attempted surfaces and recently delivered
+    /// strategic advisor hypotheses so external supervisors (e.g. M09 reasoning supervisor)
+    /// avoid steering the agent back into already-exhausted directions.
+    pub fn supervisor_context_summary(&self) -> Option<String> {
+        self.shared
+            .read_state(|s| s.format_supervisor_constraints(1_200))
     }
 
     /// Attaches an optional `SemanticSieve` handle: enables extended `semantic_cues` +
@@ -704,9 +727,12 @@ impl HarnessPlugin for RadixControlPlugin {
                         let delta_ms = now_ms.saturating_sub(paused_at);
                         compensate_paused_duration(state, delta_ms);
                     }
+                    state.ensure_milestone_clock(now_ms);
                     state.telemetry.stagnation_steps = 0;
                     state.telemetry.stagnation_secs =
                         now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
+                    state.telemetry.milestone_stagnation_secs =
+                        now_ms.saturating_sub(state.telemetry.last_milestone_ms) / 1000;
                     state.telemetry.consecutive_goal_rejections = 0;
                     state.telemetry.consecutive_transient_errors = 0;
                     state.telemetry.yield_requested = false;
@@ -719,9 +745,11 @@ impl HarnessPlugin for RadixControlPlugin {
                     state.telemetry.last_advisor_call_ms = None;
                     state.telemetry.stagnation_steps = 0;
                     state.telemetry.stagnation_secs = 0;
+                    state.telemetry.milestone_stagnation_secs = 0;
                     state.telemetry.consecutive_goal_rejections = 0;
                     state.telemetry.consecutive_transient_errors = 0;
                     state.telemetry.last_progress_ms = now_ms;
+                    state.telemetry.last_milestone_ms = now_ms;
                     state.telemetry.started_at_ms = now_ms;
                     state.telemetry.paused_at_ms = None;
                     state.telemetry.yield_requested = false;
@@ -732,7 +760,10 @@ impl HarnessPlugin for RadixControlPlugin {
                     *state = RadixState::new(now_ms, target_goals, initial_verified);
                 } else if state.telemetry.total_steps == 0 {
                     state.telemetry.last_progress_ms = now_ms;
+                    state.telemetry.last_milestone_ms = now_ms;
                     state.telemetry.started_at_ms = now_ms;
+                } else {
+                    state.ensure_milestone_clock(now_ms);
                 }
                 if let Some(rq) = env_requeue {
                     state.telemetry.requeue_count = state.telemetry.requeue_count.max(rq);
@@ -789,16 +820,17 @@ impl HarnessPlugin for RadixControlPlugin {
                                 .map(String::as_str)
                                 .unwrap_or("asset_sync");
                             if item.kind.eq_ignore_ascii_case("surface") {
-                                state.upsert_frontier_entry_status(
+                                state.upsert_frontier_entry_status_with_mode(
                                     &item.title,
                                     cond,
                                     &item.vantage,
                                     80,
                                     status,
                                     now_ms,
+                                    false,
                                 );
                             } else if status == FrontierStatus::Explored {
-                                state.record_verified_asset(&item.title, now_ms);
+                                state.record_verified_asset_with_mode(&item.title, now_ms, false);
                             }
                         }
                         state.recompute_frontier_counts();

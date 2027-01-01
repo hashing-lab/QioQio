@@ -960,7 +960,8 @@ pub fn resolve_named_tier_env_llm_chain(tier: &str) -> Option<EnvLlmChainSpec> {
 }
 
 /// Resolves the async strategic advisor LLM chain for `m17_radix_control` from
-/// `QIOQIO_RADIX_ADVISOR_*`, falling back to `resolve_named_tier_env_llm_chain_with("frontier", ...)`.
+/// `QIOQIO_RADIX_ADVISOR_*`, falling back to `resolve_named_tier_env_llm_chain_with("frontier", ...)`
+/// and finally the primary `QIOQIO_LLM_*` chain so single-model setups still receive Stage-2 advice.
 pub fn resolve_radix_advisor_env_llm_chain_with(
     get_env: impl Fn(&str) -> Option<String>,
 ) -> Option<EnvLlmChainSpec> {
@@ -982,6 +983,7 @@ pub fn resolve_radix_advisor_env_llm_chain_with(
         )
     })
     .or_else(|| resolve_named_tier_env_llm_chain_with("frontier", get_env))
+    .or(base_chain)
 }
 
 pub fn resolve_radix_advisor_env_llm_chain() -> Option<EnvLlmChainSpec> {
@@ -1982,5 +1984,17 @@ mod tests {
         let secrets = collect_env_llm_chain_secrets_with(&env);
         assert!(secrets.contains(&"sk-advisor-secret-2222".to_owned()));
         assert!(secrets.contains(&"sk-mapper-secret-3333".to_owned()));
+
+        // Single-model deployment without explicit advisor/frontier tier falls back to base chain.
+        let single_env = env_lookup(&[
+            ("QIOQIO_LLM_URL", "https://single.local/v1"),
+            ("QIOQIO_LLM_MODEL", "qwen4-35b"),
+            ("QIOQIO_LLM_KEY", "sk-single-9999"),
+            ("QIOQIO_LLM_PROTOCOL", "openai"),
+        ]);
+        let single_advisor =
+            resolve_radix_advisor_env_llm_chain_with(&single_env).expect("single-model advisor fallback");
+        assert_eq!(single_advisor.primary().model, "qwen4-35b");
+        assert_eq!(single_advisor.primary().url, "https://single.local/v1");
     }
 }

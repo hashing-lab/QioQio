@@ -96,6 +96,7 @@ pub use reasoning_supervisor::{
     DEFAULT_SUPERVISOR_SNAPSHOT_HEAD_CHARS, DEFAULT_SUPERVISOR_SNAPSHOT_TAIL_CHARS,
     DEFAULT_SUPERVISOR_SYNTHESIZER_CHECK_CHARS, DEFAULT_SUPERVISOR_TIMEOUT_SECS,
     DEFAULT_SUPERVISOR_WRAPUP_CHECK_CHARS, ReasoningSupervisorConfig, ReasoningSupervisorOverride,
-    SupervisorOutcome, SupervisorPathology, SupervisorSnapshot, SupervisorVerdict,
-    build_supervisor_request, evaluate_reasoning_snapshot, parse_supervisor_verdict,
+    SupervisorContextHook, SupervisorOutcome, SupervisorPathology, SupervisorSnapshot,
+    SupervisorVerdict, build_supervisor_request, evaluate_reasoning_snapshot,
+    parse_supervisor_verdict,
 };

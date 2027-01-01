@@ -1001,6 +1001,7 @@ pub(crate) fn build_m17_plugin_with(
         .unwrap_or(m17_ref.initial_verified_goals);
 
     let stage2_override = parse_u64_env("QIOQIO_RADIX_STAGE2_SECS");
+    let stage2_milestone_override = parse_u64_env("QIOQIO_RADIX_MILESTONE_STAGE2_SECS");
     let yield_override = parse_u64_env("QIOQIO_RADIX_YIELD_SECS");
 
     let stage2_trigger_secs_single = stage2_override
@@ -1009,6 +1010,12 @@ pub(crate) fn build_m17_plugin_with(
     let stage2_trigger_secs_multi = stage2_override
         .or_else(|| parse_u64_env("QIOQIO_RADIX_MULTI_STAGE2_SECS"))
         .unwrap_or(m17_ref.stage2_trigger_secs_multi);
+    let stage2_milestone_secs_single = stage2_milestone_override
+        .or_else(|| parse_u64_env("QIOQIO_RADIX_SINGLE_MILESTONE_STAGE2_SECS"))
+        .unwrap_or(m17_ref.stage2_milestone_secs_single);
+    let stage2_milestone_secs_multi = stage2_milestone_override
+        .or_else(|| parse_u64_env("QIOQIO_RADIX_MULTI_MILESTONE_STAGE2_SECS"))
+        .unwrap_or(m17_ref.stage2_milestone_secs_multi);
     let yield_stagnation_secs_single = yield_override
         .or_else(|| parse_u64_env("QIOQIO_RADIX_SINGLE_YIELD_SECS"))
         .unwrap_or(m17_ref.yield_stagnation_secs_single);
@@ -1032,6 +1039,8 @@ pub(crate) fn build_m17_plugin_with(
         stagnation_steps_nudge: m17_ref.stagnation_steps_nudge,
         stage2_trigger_secs_single,
         stage2_trigger_secs_multi,
+        stage2_milestone_secs_single,
+        stage2_milestone_secs_multi,
         yield_stagnation_secs_single,
         yield_stagnation_secs_multi,
         advisor_cooldown_secs: m17_ref.advisor_cooldown_secs,

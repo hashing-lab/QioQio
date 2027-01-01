@@ -44,7 +44,7 @@ fn default_l1_max_line_bytes() -> usize {
 }
 
 fn default_semantic_summary_timeout_secs() -> u64 {
-    15
+    60
 }
 
 /// Strategy used by `M05` (`ContextHygienePlugin`) when building L2 compaction summaries.

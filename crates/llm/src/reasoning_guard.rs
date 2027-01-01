@@ -45,9 +45,9 @@ use crate::reasoning_spin::{
     ReasoningSpinDetector, SpinDetectorConfig, SpinDetectorOverride, SpinSignalKind,
 };
 use crate::reasoning_supervisor::{
-    ReasoningSupervisorConfig, ReasoningSupervisorOverride, SupervisorOutcome, SupervisorPathology,
-    SupervisorSnapshot, SupervisorVerdict, evaluate_reasoning_snapshot,
-    extract_latest_context_snippet,
+    ReasoningSupervisorConfig, ReasoningSupervisorOverride, SupervisorContextHook,
+    SupervisorOutcome, SupervisorPathology, SupervisorSnapshot, SupervisorVerdict,
+    evaluate_reasoning_snapshot, extract_latest_context_snippet,
 };
 
 pub const DEFAULT_PROBE_MAX_REASONING_CHARS: usize = 16_000;
@@ -762,6 +762,7 @@ pub type SalvageEventSink = Arc<dyn Fn(ReasoningSalvageEvent) + Send + Sync>;
 pub struct ReasoningPhaseGuardProvider {
     inner: Arc<dyn LlmProvider>,
     supervisor_provider: Option<Arc<dyn LlmProvider>>,
+    supervisor_context_hook: Option<SupervisorContextHook>,
     salvage_sink: Option<SalvageEventSink>,
     config: ReasoningPhaseGuardConfig,
     metrics: Arc<ReasoningPhaseGuardMetrics>,
@@ -790,6 +791,7 @@ impl ReasoningPhaseGuardProvider {
         Self {
             inner,
             supervisor_provider: None,
+            supervisor_context_hook: None,
             salvage_sink: None,
             config,
             metrics: Arc::new(ReasoningPhaseGuardMetrics::default()),
@@ -808,6 +810,14 @@ impl ReasoningPhaseGuardProvider {
     /// supervision so supervisor calls never collide with a worker's `PrefixStabilityGuard`.
     pub fn with_supervisor_provider(mut self, provider: Arc<dyn LlmProvider>) -> Self {
         self.supervisor_provider = Some(provider);
+        self
+    }
+
+    /// Attaches an optional callback providing compact session-level constraints (e.g.
+    /// exhausted high-attempt surfaces and active strategic advice from M17) to each
+    /// supervisor evaluation snapshot.
+    pub fn with_supervisor_context_hook(mut self, hook: SupervisorContextHook) -> Self {
+        self.supervisor_context_hook = Some(hook);
         self
     }
 
@@ -956,6 +966,7 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             .as_ref()
             .map(Arc::clone)
             .unwrap_or_else(|| Arc::clone(&self.inner));
+        let supervisor_context_hook = self.supervisor_context_hook.clone();
         let metrics = Arc::clone(&self.metrics);
         let downshift_remaining = Arc::clone(&self.effort_downshift_remaining);
         let salvage_sink = self.salvage_sink.clone();
@@ -1230,6 +1241,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                         supervisor_cfg.snapshot_head_chars,
                                         supervisor_cfg.snapshot_tail_chars,
                                     );
+                                    let external_state_summary = supervisor_context_hook
+                                        .as_ref()
+                                        .and_then(|hook| hook())
+                                        .filter(|s| !s.trim().is_empty());
                                     let snapshot = SupervisorSnapshot {
                                         tier,
                                         total_chars: acc.total_chars(),
@@ -1242,6 +1257,7 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                         reasoning_head,
                                         reasoning_tail,
                                         prohibitions: prohibitions.clone(),
+                                        external_state_summary,
                                     };
                                     let (sup_tx, sup_rx) = tokio::sync::oneshot::channel();
                                     let sup_provider = Arc::clone(&supervisor_provider);

@@ -19,7 +19,7 @@ use crate::state_bridge::SpillRegistry;
 
 const MAX_TRANSCRIPT_CHARS: usize = 32_000;
 const MAX_HARD_ANCHOR_REF_CHARS: usize = 4_000;
-const MAX_SEMANTIC_OUTPUT_TOKENS: u32 = 1_200;
+const MAX_SEMANTIC_OUTPUT_TOKENS: u32 = 2_400;
 const MAX_SEMANTIC_OUTPUT_CHARS: usize = 6_000;
 
 const SEMANTIC_HANDOFF_SYSTEM_PROMPT: &str = "\
@@ -188,6 +188,21 @@ pub(crate) fn build_compact_transcript(
     clip_head_and_tail(&joined, MAX_TRANSCRIPT_CHARS / 3, (MAX_TRANSCRIPT_CHARS * 2) / 3)
 }
 
+fn is_reasoning_effort_param_rejection(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    let mentions = lower.contains("reasoning_effort")
+        || lower.contains("reasoning effort")
+        || lower.contains("thinking")
+        || lower.contains("effort");
+    let rejected = lower.contains("unsupported")
+        || lower.contains("invalid")
+        || lower.contains("unknown")
+        || lower.contains("not allowed")
+        || lower.contains("400")
+        || lower.contains("bad request");
+    mentions && rejected
+}
+
 pub(crate) async fn synthesize_semantic_handoff(
     compactor: &SemanticCompactor,
     pruned_messages: &[ChatMessage],
@@ -211,12 +226,15 @@ pub(crate) async fn synthesize_semantic_handoff(
          <pruned_conversation_transcript>\n{transcript}\n</pruned_conversation_transcript>\n\n\
          Produce the 4-section handoff note now."
     );
+    let started = std::time::Instant::now();
     let req = LlmRequest {
         model: compactor.model.clone(),
         static_system_prefix: SEMANTIC_HANDOFF_SYSTEM_PROMPT.to_owned(),
         messages: vec![ChatMessage::user(user_prompt)],
         tools: Vec::new(),
         visible_tool_mask: None,
+        // Use `Low` (not `Zero`/`Minimal`) so mandatory-thinking models never reject disabling
+        // reasoning; if a backend rejects `reasoning_effort` outright, fall back once to `None`.
         reasoning_effort: Some(ReasoningEffort::Low),
         cache_hint: None,
         temperature: Some(0.1),
@@ -224,7 +242,29 @@ pub(crate) async fn synthesize_semantic_handoff(
         timeout_ms: Some(compactor.timeout.as_millis() as u64),
     };
 
-    match tokio::time::timeout(compactor.timeout, compactor.llm.complete(req)).await {
+    let first_attempt =
+        tokio::time::timeout(compactor.timeout, compactor.llm.complete(req.clone())).await;
+    let final_attempt = match first_attempt {
+        Ok(Err(ref err)) if is_reasoning_effort_param_rejection(&err.to_string()) => {
+            let remaining = compactor.timeout.saturating_sub(started.elapsed());
+            if remaining.as_millis() >= 1_000 {
+                tracing::info!(
+                    provider = compactor.llm.provider_id(),
+                    model = %compactor.model,
+                    "semantic compaction provider rejected reasoning_effort=low; retrying with reasoning_effort omitted"
+                );
+                let mut fallback_req = req;
+                fallback_req.reasoning_effort = None;
+                fallback_req.timeout_ms = Some(remaining.as_millis() as u64);
+                tokio::time::timeout(remaining, compactor.llm.complete(fallback_req)).await
+            } else {
+                first_attempt
+            }
+        }
+        other => other,
+    };
+
+    match final_attempt {
         Ok(Ok(resp)) => {
             let trimmed = resp.content.trim();
             if trimmed.is_empty() {
@@ -260,5 +300,64 @@ pub(crate) async fn synthesize_semantic_handoff(
             );
             SemanticHandoffOutcome::Fallback("timeout")
         }
+    }
+}
+
+#[cfg(test)]
+mod effort_fallback_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use qioqio_core::{CoreError, CoreResult, FinishReason, LlmResponse, TokenUsage};
+
+    struct RejectEffortLlm {
+        efforts_seen: Mutex<Vec<Option<ReasoningEffort>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmProvider for RejectEffortLlm {
+        fn provider_id(&self) -> &str {
+            "reject-effort-mock"
+        }
+
+        async fn complete(&self, request: LlmRequest) -> CoreResult<LlmResponse> {
+            self.efforts_seen.lock().unwrap().push(request.reasoning_effort);
+            if request.reasoning_effort.is_some() {
+                return Err(CoreError::Model(
+                    "HTTP 400 Bad Request: unsupported parameter reasoning_effort".to_owned(),
+                ));
+            }
+            Ok(LlmResponse {
+                content: "### Completed Work (Do Not Re-Run)\n- Done".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                usage: TokenUsage::default(),
+                model: request.model,
+                finish_reason: FinishReason::Stop,
+                opaque_state: None,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_without_reasoning_effort_when_provider_rejects_param() {
+        let llm = Arc::new(RejectEffortLlm {
+            efforts_seen: Mutex::new(Vec::new()),
+        });
+        let compactor = SemanticCompactor::new(llm.clone(), "model-no-effort", 30);
+        let msgs = vec![
+            ChatMessage::user("Inspect target"),
+            ChatMessage::assistant("Checked config"),
+        ];
+        let out = synthesize_semantic_handoff(&compactor, &msgs, "ledger", None).await;
+        match out {
+            SemanticHandoffOutcome::Synthesized(text) => {
+                assert!(text.contains("Completed Work"));
+            }
+            SemanticHandoffOutcome::Fallback(reason) => {
+                panic!("expected synthesized handoff after fallback, got fallback({reason})");
+            }
+        }
+        let seen = llm.efforts_seen.lock().unwrap();
+        assert_eq!(*seen, vec![Some(ReasoningEffort::Low), None]);
     }
 }

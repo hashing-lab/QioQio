@@ -13,6 +13,7 @@ use qioqio_core::{ChatMessage, LlmProvider, LlmRequest, ReasoningEffort};
 use serde::Deserialize;
 
 use super::RadixControlConfig;
+use super::gating::is_reasoning_effort_param_rejection;
 use super::observer::clip_chars;
 use super::semantic_mapper::strip_json_fences;
 use super::state::{AdvisorHypothesis, RadixSharedState, RadixStage};
@@ -76,11 +77,19 @@ pub fn maybe_spawn_advisor(
                 && !s.pending_advice.iter().any(|h| !h.delivered);
             return (false, needs_terminal);
         }
-        if !force_on_requeue
-            && let Some(last_ms) = s.telemetry.last_advisor_call_ms
-            && (now_ms.saturating_sub(last_ms) / 1000) < config.advisor_cooldown_secs
-        {
-            return (false, false);
+        if !force_on_requeue {
+            if s.pending_advice.iter().any(|h| !h.delivered) {
+                return (false, false);
+            }
+            let ref_ms = s
+                .telemetry
+                .advisor_absorbed_ms
+                .or(s.telemetry.last_advisor_call_ms);
+            if let Some(last_ms) = ref_ms
+                && (now_ms.saturating_sub(last_ms) / 1000) < config.advisor_cooldown_secs
+            {
+                return (false, false);
+            }
         }
         (true, false)
     });
@@ -118,6 +127,9 @@ pub fn maybe_spawn_advisor(
     shared.write_state(|s| {
         s.telemetry.advisor_invocations = s.telemetry.advisor_invocations.saturating_add(1);
         s.telemetry.last_advisor_call_ms = Some(now_ms);
+        // Clear prior absorption mark so YieldSuggested waits for this new in-flight advisor
+        // call to complete and be delivered before suggesting a yield.
+        s.telemetry.advisor_absorbed_ms = None;
     });
     shared.persist();
 
@@ -129,28 +141,58 @@ pub fn maybe_spawn_advisor(
         let _guard = AdvisorInFlightGuard {
             shared: Arc::clone(&shared_cloned),
         };
+        let started = std::time::Instant::now();
+        let budget = Duration::from_secs(160);
         let req = LlmRequest {
             model,
             static_system_prefix: ADVISOR_SYSTEM_PROMPT.to_owned(),
             messages: vec![ChatMessage::user(briefing)],
             tools: Vec::new(),
             visible_tool_mask: None,
-            reasoning_effort: Some(ReasoningEffort::Medium),
+            reasoning_effort: Some(ReasoningEffort::Low),
             cache_hint: None,
             temperature: None,
             max_tokens: None,
-            timeout_ms: Some(45_000),
+            timeout_ms: Some(150_000),
         };
 
-        let result = tokio::time::timeout(Duration::from_secs(50), llm_cloned.complete(req)).await;
+        let first = tokio::time::timeout(budget, llm_cloned.complete(req.clone())).await;
+        let result = match first {
+            Ok(Err(ref err)) if is_reasoning_effort_param_rejection(&err.to_string()) => {
+                let rem = budget.saturating_sub(started.elapsed());
+                if rem.as_millis() >= 2_000 {
+                    let mut fb = req;
+                    fb.reasoning_effort = None;
+                    fb.timeout_ms = Some(rem.as_millis() as u64);
+                    tokio::time::timeout(rem, llm_cloned.complete(fb)).await
+                } else {
+                    first
+                }
+            }
+            other => other,
+        };
         if shared_cloned.is_cancelled() {
             return;
         }
         let done_ms = shared_cloned.now_ms();
         match result {
             Ok(Ok(resp)) => {
-                let items = parse_advisor_hypotheses(&resp.content);
+                let mut items = parse_advisor_hypotheses(&resp.content);
+                if items.is_empty()
+                    && let Some(ref rc) = resp.reasoning_content
+                {
+                    items = parse_advisor_hypotheses(rc);
+                }
                 if items.is_empty() {
+                    shared_cloned.emit_state_trace(
+                        "advisor_result",
+                        "",
+                        serde_json::json!({
+                            "status": "parse_empty",
+                            "content_len": resp.content.len(),
+                            "reasoning_len": resp.reasoning_content.as_ref().map_or(0, String::len),
+                        }),
+                    );
                     mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
                 } else {
                     let pushed = shared_cloned.write_state(|s| {
@@ -171,6 +213,14 @@ pub fn maybe_spawn_advisor(
                         }
                         count
                     });
+                    shared_cloned.emit_state_trace(
+                        "advisor_result",
+                        "",
+                        serde_json::json!({
+                            "status": if pushed > 0 { "ok" } else { "queue_full" },
+                            "hypotheses": pushed,
+                        }),
+                    );
                     if pushed == 0 {
                         mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
                     } else {
@@ -181,7 +231,26 @@ pub fn maybe_spawn_advisor(
                     }
                 }
             }
-            Ok(Err(_)) | Err(_) => {
+            Ok(Err(err)) => {
+                shared_cloned.emit_state_trace(
+                    "advisor_result",
+                    "",
+                    serde_json::json!({
+                        "status": "error",
+                        "error": err.to_string(),
+                    }),
+                );
+                mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
+            }
+            Err(_) => {
+                    shared_cloned.emit_state_trace(
+                        "advisor_result",
+                        "",
+                        serde_json::json!({
+                            "status": "timeout",
+                            "timeout_secs": 160,
+                        }),
+                    );
                 mark_advisor_terminal_unavailable(&shared_cloned, done_ms);
             }
         }
@@ -203,10 +272,13 @@ fn mark_advisor_terminal_unavailable(shared: &RadixSharedState, now_ms: u64) {
 
 const ADVISOR_SYSTEM_PROMPT: &str = "\
 You are a read-only strategic advisor reviewing structured conditional state and raw evidence \
-slices for a stalled investigation. Propose 1 to 3 concrete, high-signal hypotheses focusing on \
-untested (surface, identity, condition) combinations, newly reopened access-denied paths, or \
-alternative mechanisms. NEVER write unconditional negative impossibility claims (never claim a \
-surface is impossible or completely immune). Output JSON ONLY:\n\
+slices for a stalled investigation (no strategic milestone or verified goal achieved despite \
+many tool calls). Identify what lines of inquiry have already been hammered repeatedly without \
+breakthrough, then propose 1 to 3 concrete, ORTHOGONAL, high-signal hypotheses focusing on \
+untested mechanisms, alternate primitives, unexploited capabilities already confirmed in evidence, \
+or different (surface, identity, condition) pairs. Do NOT tell the operator to repeat the same \
+brute-force/enumeration loop already shown in High-Attempt Surfaces. NEVER write unconditional \
+negative impossibility claims. Output JSON ONLY:\n\
 {\"hypotheses\":[{\"id\":\"h1\",\"summary\":\"...\",\"target_surface\":\"...\",\
 \"suggested_identity\":\"...\",\"confidence\":0.8}]}";
 
@@ -216,9 +288,11 @@ fn build_advisor_briefing(shared: &RadixSharedState) -> String {
     shared.read_state(|s| {
         let _ = writeln!(
             out,
-            "State: stage={}, epoch={}, steps={}, verified_goals={}/{}, requeue={}, goal_rejections={}, transient_errors={}",
+            "State: stage={}, epoch={}, milestone_epoch={}, milestone_stag_secs={}, steps={}, verified_goals={}/{}, requeue={}, goal_rejections={}, transient_errors={}",
             s.telemetry.stage.as_str(),
             s.telemetry.progress_epoch,
+            s.telemetry.milestone_epoch,
+            s.telemetry.milestone_stagnation_secs,
             s.telemetry.total_steps,
             s.telemetry.verified_goals,
             s.telemetry.target_goals,
@@ -244,12 +318,33 @@ fn build_advisor_briefing(shared: &RadixSharedState) -> String {
 
         let _ = writeln!(out, "\nDiscovered identities ({}):", s.identities.len());
         for id in &s.identities {
+            let eph_tag = if id.ephemeral { ", ephemeral" } else { ", durable" };
             let stale_tag = if id.stale { ", STALE - re-authenticate" } else { "" };
             let _ = writeln!(
                 out,
-                "- {} (kind={}, label={}{stale_tag})",
+                "- {} (kind={}, label={}{eph_tag}{stale_tag})",
                 id.id, id.kind, id.label
             );
+        }
+
+        let mut high_attempt: Vec<&super::state::FrontierEntry> = s
+            .frontier
+            .iter()
+            .filter(|f| f.attempts >= 3)
+            .collect();
+        high_attempt.sort_by_key(|a| std::cmp::Reverse(a.attempts));
+        if !high_attempt.is_empty() {
+            let _ = writeln!(
+                out,
+                "\nHigh-Attempt Surfaces (already hammered without goal — avoid repeating the same angle):"
+            );
+            for f in high_attempt.into_iter().take(10) {
+                let _ = writeln!(
+                    out,
+                    "- {} [{}] status={:?} attempts={} reopens={} last_outcome={:?}",
+                    f.surface, f.condition, f.status, f.attempts, f.reopen_count, f.last_outcome_class
+                );
+            }
         }
 
         let _ = writeln!(out, "\nConditional observations (latest 24):");

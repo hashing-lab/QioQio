@@ -430,7 +430,7 @@ impl Default for M04StateBlackboardConfig {
 }
 
 fn default_semantic_summary_timeout_secs() -> u64 {
-    15
+    60
 }
 
 /// Strategy used by `m05_context_hygiene` when generating L2 compaction summaries.
@@ -1254,6 +1254,14 @@ pub enum RadixObjectiveMode {
     Coverage,
 }
 
+fn default_m17_stage2_milestone_secs_single() -> u64 {
+    360
+}
+
+fn default_m17_stage2_milestone_secs_multi() -> u64 {
+    540
+}
+
 fn default_m17_max_compactions_before_yield() -> usize {
     4
 }
@@ -1298,6 +1306,10 @@ pub struct M17RadixControlConfig {
     pub stagnation_steps_nudge: usize,
     pub stage2_trigger_secs_single: u64,
     pub stage2_trigger_secs_multi: u64,
+    #[serde(default = "default_m17_stage2_milestone_secs_single")]
+    pub stage2_milestone_secs_single: u64,
+    #[serde(default = "default_m17_stage2_milestone_secs_multi")]
+    pub stage2_milestone_secs_multi: u64,
     pub yield_stagnation_secs_single: u64,
     pub yield_stagnation_secs_multi: u64,
     pub advisor_cooldown_secs: u64,
@@ -1330,6 +1342,8 @@ impl Default for M17RadixControlConfig {
             stagnation_steps_nudge: 5,
             stage2_trigger_secs_single: 240,
             stage2_trigger_secs_multi: 360,
+            stage2_milestone_secs_single: default_m17_stage2_milestone_secs_single(),
+            stage2_milestone_secs_multi: default_m17_stage2_milestone_secs_multi(),
             yield_stagnation_secs_single: 660,
             yield_stagnation_secs_multi: 1140,
             advisor_cooldown_secs: 240,

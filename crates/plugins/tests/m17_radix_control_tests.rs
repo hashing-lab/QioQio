@@ -3629,3 +3629,207 @@ async fn audit_p0_p1_regressions_semantic_closure_primary_grounding_and_tunnel_r
         );
     });
 }
+
+#[tokio::test]
+async fn milestone_stagnation_triggers_stage2_despite_micro_activity_and_ephemeral_rotation() {
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stage2_trigger_secs_single: 240,
+        stage2_milestone_secs_single: 300,
+        yield_stagnation_secs_single: 660,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    let shared = plugin.shared_state();
+    let t0 = 1_700_000_000_000u64;
+    shared.clock_override_ms.store(t0, Ordering::Release);
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    // Seed a 403 surface and rotate 10 ephemeral session cookies under the same family.
+    shared.write_state(|s| {
+        s.record_observation(
+            ScopedObservation {
+                surface: "http://primary/.git/HEAD".to_owned(),
+                identity: "anonymous".to_owned(),
+                condition: "method:GET".to_owned(),
+                outcome_code: Some(403),
+                outcome_class: OutcomeClass::AccessDenied,
+                raw_evidence_ref: "step:1".to_owned(),
+                observed_at_step: 1,
+                timestamp_ms: t0 + 1_000,
+            },
+            t0 + 1_000,
+        );
+        for idx in 0..10u64 {
+            s.register_identity(
+                IdentityScope {
+                    id: format!("cookie:phpsessid:rot{idx:04}"),
+                    label: format!("PHPSESSID=rot{idx:04}"),
+                    kind: "session_cookie".to_owned(),
+                    discovered_at_step: (idx + 2) as usize,
+                    ephemeral: true,
+                    stale: false,
+                },
+                t0 + 2_000 + idx * 1_000,
+            );
+        }
+        // Bulk-flood 30 Unexplored siblings under the same structural prefix bucket.
+        for idx in 0..30u64 {
+            s.upsert_frontier(
+                &format!("http://primary/api/admin/item_{idx}.php"),
+                "method:GET",
+                80,
+                t0 + 20_000 + idx * 1_000,
+            );
+        }
+        // Synthetic step titles must not pollute verified_assets or reset milestone clock.
+        assert!(!s.record_verified_asset("step_293", t0 + 60_000));
+    });
+
+    shared.read_state(|s| {
+        let eph_count = s.identities.iter().filter(|i| i.ephemeral).count();
+        assert!(
+            eph_count <= 2,
+            "same-family ephemeral cookie rotation must be bounded (got {eph_count})"
+        );
+        let reopened_git = s
+            .frontier
+            .iter()
+            .filter(|e| e.surface == "http://primary/.git/HEAD" && e.status == FrontierStatus::Reopened)
+            .count();
+        assert_eq!(
+            reopened_git, 1,
+            "only the first active handle in an ephemeral family may reopen 403 surfaces"
+        );
+        let admin_unexplored = s
+            .frontier
+            .iter()
+            .filter(|e| {
+                e.surface.starts_with("http://primary/api/admin/")
+                    && e.status == FrontierStatus::Unexplored
+            })
+            .count();
+        assert_eq!(
+            admin_unexplored, 12,
+            "bulk Unexplored siblings in one structural bucket must be capped at 12"
+        );
+        assert_eq!(
+            s.telemetry.milestone_epoch, 0,
+            "ephemeral rotation and bulk frontier churn must never advance milestone_epoch"
+        );
+    });
+
+    // Keep micro-activity fresh at t0 + 290s (so activity stagnation_secs stays < 240s),
+    // yet advance past stage2_milestone_secs_single (300s) with 0 strategic milestones.
+    shared.write_state(|s| {
+        s.upsert_frontier("http://primary/other/page.php", "method:GET", 80, t0 + 290_000);
+    });
+    shared.clock_override_ms.store(t0 + 310_000, Ordering::Release);
+    let mut msgs = vec![ChatMessage::user("continue")];
+    call_before_model(&plugin, &ctx, &mut msgs, 20).await;
+
+    shared.read_state(|s| {
+        assert_eq!(
+            s.telemetry.stage,
+            RadixStage::Stage2AdvisorActive,
+            "milestone stagnation cap must enter Stage2AdvisorActive even while micro-activity keeps resetting stagnation_secs"
+        );
+        assert!(s.telemetry.stagnation_secs < 240);
+        assert!(s.telemetry.milestone_stagnation_secs >= 300);
+    });
+}
+
+#[tokio::test]
+async fn stage2_suppresses_stale_nudge_decays_exhausted_surfaces_and_exposes_supervisor_summary() {
+    use qioqio_plugins::m17_radix_control::{AdvisorHypothesis, FrontierEntry};
+
+    let dir = TempDir::new().unwrap();
+    let plugin = RadixControlPlugin::new(RadixControlConfig {
+        extractor_mode: ExtractorMode::Cyber,
+        stagnation_steps_nudge: 5,
+        ..Default::default()
+    });
+    let ctx = make_plugin_ctx(dir.path());
+    let mut start = make_start_ctx(dir.path(), BTreeMap::new());
+    let shared = plugin.shared_state();
+    let t0 = 1_700_000_000_000u64;
+    shared.clock_override_ms.store(t0, Ordering::Release);
+    plugin.before_agent(&ctx, &mut start).await.unwrap();
+
+    shared.write_state(|s| {
+        // Heavily hammered surface (total_attempts = 8 across two entries) vs fresh unexplored surface.
+        s.frontier.push(FrontierEntry {
+            surface: "http://primary/api/admin".to_owned(),
+            condition: "method:GET".to_owned(),
+            vantage: String::new(),
+            priority: 95,
+            status: FrontierStatus::Explored,
+            reopened_by_identity: None,
+            last_outcome_class: Some(OutcomeClass::AccessDenied),
+            last_evidence_ref: Some("step:10".to_owned()),
+            attempts: 8,
+            reopen_count: 1,
+        });
+        s.frontier.push(FrontierEntry {
+            surface: "http://primary/api/admin".to_owned(),
+            condition: "auth:cred:admin".to_owned(),
+            vantage: String::new(),
+            priority: 95,
+            status: FrontierStatus::Reopened,
+            reopened_by_identity: Some("cred:admin".to_owned()),
+            last_outcome_class: Some(OutcomeClass::AccessDenied),
+            last_evidence_ref: Some("step:11".to_owned()),
+            attempts: 0,
+            reopen_count: 1,
+        });
+        s.frontier.push(FrontierEntry {
+            surface: "http://primary/export".to_owned(),
+            condition: "method:GET".to_owned(),
+            vantage: String::new(),
+            priority: 80,
+            status: FrontierStatus::Unexplored,
+            reopened_by_identity: None,
+            last_outcome_class: None,
+            last_evidence_ref: None,
+            attempts: 0,
+            reopen_count: 0,
+        });
+        s.telemetry.stage = RadixStage::Stage2AdvisorActive;
+        s.telemetry.advisor_absorbed_ms = Some(t0 + 10_000);
+        s.telemetry.stagnation_steps = 12;
+        s.pending_advice.push(AdvisorHypothesis {
+            id: "h1".to_owned(),
+            summary: "Pivot from webroot enumeration to reading non-webroot system files.".to_owned(),
+            target_surface: Some("http://primary/download.php".to_owned()),
+            suggested_identity: None,
+            confidence: 0.8,
+            delivered: true,
+        });
+    });
+
+    // 1. Fresh unexplored surface must outrank heavily-hammered reopened surface (total_attempts=8).
+    shared.read_state(|s| {
+        let top = s.prioritized_open_frontier(5);
+        assert_eq!(top[0].surface, "http://primary/export");
+    });
+
+    // 2. Supervisor context summary exposes High-Attempt Surfaces + active Advisor guidance.
+    let summary = plugin
+        .supervisor_context_summary()
+        .expect("supervisor summary should be non-empty");
+    assert!(summary.contains("High-Attempt Surfaces"));
+    assert!(summary.contains("http://primary/api/admin"));
+    assert!(summary.contains("total_attempts=8"));
+    assert!(summary.contains("Active Strategic Advisor Guidance"));
+
+    // 3. Within 180s after advisor delivery, tactical [Radix Nudge] must be suppressed.
+    shared.clock_override_ms.store(t0 + 60_000, Ordering::Release);
+    let mut msgs = vec![ChatMessage::user("next")];
+    call_before_model(&plugin, &ctx, &mut msgs, 20).await;
+    assert!(
+        !msgs.iter().any(|m| m.content.contains("[Radix Nudge]")),
+        "tactical [Radix Nudge] must be suppressed during Stage-2 advisor grace window: {msgs:?}"
+    );
+}

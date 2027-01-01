@@ -14,6 +14,10 @@ use super::endpoint_map::{
     migrate_frontier_for_tunnel, migrate_observations_for_tunnel, normalize_local_tunnel_key,
     normalize_remote_tunnel_target, resolve_surface_through_tunnels, surface_to_host_port,
 };
+use super::gating::{
+    MAX_EPHEMERAL_IDENTITIES, MAX_EPHEMERAL_PER_FAMILY, MAX_UNEXPLORED_PER_BUCKET,
+    can_reopen_entry, ephemeral_family_key, is_synthetic_step_asset, structural_surface_bucket,
+};
 use super::observer::{
     canonicalize_surface_with_aliases, contains_ident_token, normalize_identity_id, now_epoch_ms,
 };
@@ -63,9 +67,17 @@ pub fn is_valid_identity_id(id: &str) -> bool {
 pub fn is_ephemeral_identity(id: &str, kind: &str) -> bool {
     let id_l = id.trim().to_ascii_lowercase();
     let kind_l = kind.trim().to_ascii_lowercase();
-    matches!(kind_l.as_str(), "cookie" | "session")
+    matches!(
+        kind_l.as_str(),
+        "cookie" | "session" | "session_cookie" | "csrf" | "nonce" | "ephemeral"
+    ) || kind_l.starts_with("cookie:")
+        || kind_l.starts_with("session:")
+        || kind_l.contains("cookie")
+        || kind_l.contains("session")
         || id_l.starts_with("cookie:")
         || id_l.starts_with("jwt:")
+        || id_l.starts_with("session:")
+        || id_l.starts_with("csrf:")
         || id_l.starts_with("cred:session")
         || id_l.starts_with("cred:access_token")
         || id_l.starts_with("cred:token:")
@@ -235,6 +247,12 @@ pub struct AdvisorHypothesis {
 pub struct ProgressTelemetry {
     pub progress_epoch: u64,
     pub last_progress_ms: u64,
+    #[serde(default)]
+    pub milestone_epoch: u64,
+    #[serde(default)]
+    pub last_milestone_ms: u64,
+    #[serde(default)]
+    pub milestone_stagnation_secs: u64,
     pub started_at_ms: u64,
     pub total_steps: usize,
     pub stagnation_steps: usize,
@@ -316,6 +334,9 @@ pub fn compensate_paused_duration(state: &mut RadixState, delta_ms: u64) {
     }
     let t = &mut state.telemetry;
     t.last_progress_ms = t.last_progress_ms.saturating_add(delta_ms);
+    if t.last_milestone_ms > 0 {
+        t.last_milestone_ms = t.last_milestone_ms.saturating_add(delta_ms);
+    }
     t.started_at_ms = t.started_at_ms.saturating_add(delta_ms);
     if let Some(ref mut ms) = t.stage2_entered_ms {
         *ms = ms.saturating_add(delta_ms);
@@ -507,6 +528,7 @@ impl RadixState {
             verified_assets: Vec::new(),
             telemetry: ProgressTelemetry {
                 last_progress_ms: now_ms,
+                last_milestone_ms: now_ms,
                 started_at_ms: now_ms,
                 verified_goals: initial_verified_goals,
                 target_goals,
@@ -621,6 +643,23 @@ impl RadixState {
         stale_ids.len()
     }
 
+    pub fn ensure_milestone_clock(&mut self, fallback_ms: u64) {
+        if self.telemetry.last_milestone_ms == 0 {
+            self.telemetry.last_milestone_ms = if self.telemetry.started_at_ms > 0 {
+                self.telemetry.started_at_ms
+            } else {
+                fallback_ms
+            };
+        }
+    }
+
+    pub fn mark_milestone(&mut self, now_ms: u64) {
+        self.telemetry.milestone_epoch = self.telemetry.milestone_epoch.saturating_add(1);
+        self.telemetry.last_milestone_ms = now_ms;
+        self.telemetry.milestone_stagnation_secs = 0;
+        self.mark_progress(now_ms);
+    }
+
     pub fn mark_progress(&mut self, now_ms: u64) {
         self.telemetry.progress_epoch = self.telemetry.progress_epoch.saturating_add(1);
         self.telemetry.last_progress_ms = now_ms;
@@ -644,8 +683,10 @@ impl RadixState {
             .count();
     }
 
-    /// Registers a new `IdentityScope`, auto-reopening all prior `AccessDenied`
-    /// surfaces recorded under other identities into `FrontierStatus::Reopened` (`prio >= 90`).
+    /// Registers a new `IdentityScope`. Durable (`!ephemeral`) identities advance the strategic
+    /// milestone clock and reopen prior `AccessDenied` surfaces (bounded by reopen caps).
+    /// Ephemeral session handles (`cookie:*`, `jwt:*`, etc.) are tracked with bounded retention
+    /// but NEVER trigger global reopen fan-out or reset stagnation clocks.
     pub fn register_identity(&mut self, mut scope: IdentityScope, now_ms: u64) -> bool {
         scope.id = normalize_identity_id(&scope.id);
         if !is_valid_identity_id(&scope.id) {
@@ -653,7 +694,18 @@ impl RadixState {
         }
         scope.stale = false;
         scope.ephemeral = scope.ephemeral || is_ephemeral_identity(&scope.id, &scope.kind);
+        let is_ephemeral = scope.ephemeral;
         let new_id = scope.id.clone();
+        let eph_family = if is_ephemeral {
+            Some(ephemeral_family_key(&new_id, &scope.kind))
+        } else {
+            None
+        };
+        let had_active_same_family = eph_family.as_deref().is_some_and(|fam| {
+            self.identities.iter().any(|i| {
+                i.ephemeral && !i.stale && ephemeral_family_key(&i.id, &i.kind) == fam
+            })
+        });
         if let Some(existing) = self.identities.iter_mut().find(|i| i.id == new_id) {
             if !existing.stale {
                 return false;
@@ -664,7 +716,34 @@ impl RadixState {
             existing.discovered_at_step = scope.discovered_at_step;
             existing.ephemeral = scope.ephemeral;
         } else {
+            if let Some(ref fam) = eph_family {
+                let same_fam_count = self
+                    .identities
+                    .iter()
+                    .filter(|i| i.ephemeral && ephemeral_family_key(&i.id, &i.kind) == *fam)
+                    .count();
+                if same_fam_count >= MAX_EPHEMERAL_PER_FAMILY
+                    && let Some(oldest_fam_idx) = self
+                        .identities
+                        .iter()
+                        .position(|i| i.ephemeral && ephemeral_family_key(&i.id, &i.kind) == *fam)
+                {
+                    self.identities.remove(oldest_fam_idx);
+                }
+                let eph_count = self.identities.iter().filter(|i| i.ephemeral).count();
+                if eph_count >= MAX_EPHEMERAL_IDENTITIES
+                    && let Some(oldest_idx) = self.identities.iter().position(|i| i.ephemeral)
+                {
+                    self.identities.remove(oldest_idx);
+                }
+            }
             self.identities.push(scope);
+        }
+
+        // Rotating handles within an already-seen ephemeral family (e.g. fresh PHPSESSID per curl)
+        // must NOT trigger global reopen fan-out or reset stagnation clocks.
+        if is_ephemeral && had_active_same_family {
+            return true;
         }
 
         let mut seen = BTreeSet::new();
@@ -680,7 +759,11 @@ impl RadixState {
             self.reopen_for_identity(&surface, &new_cond, Some(&new_id), Some(ev_ref), 95);
         }
         self.recompute_frontier_counts();
-        self.mark_progress(now_ms);
+        if is_ephemeral {
+            self.mark_progress(now_ms);
+        } else {
+            self.mark_milestone(now_ms);
+        }
         true
     }
 
@@ -724,7 +807,11 @@ impl RadixState {
             .iter_mut()
             .find(|e| entry_matches_key(e, &norm_surface, condition, &vantage))
         {
+            let strategic = identity_id.is_some() || !vantage.is_empty();
             if e.status != FrontierStatus::Reopened {
+                if !can_reopen_entry(e.reopen_count, strategic) {
+                    return;
+                }
                 e.reopen_count = e.reopen_count.saturating_add(1);
             }
             e.status = FrontierStatus::Reopened;
@@ -799,6 +886,7 @@ impl RadixState {
     /// `(surface, condition)` behavior when `vantage` is empty). Cross-format code surfaces
     /// (`code://path#sym` <-> `path::sym`) deduplicate in place across all statuses.
     /// Returns `(created, updated)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_frontier_entry_status(
         &mut self,
         raw_surface: &str,
@@ -807,6 +895,28 @@ impl RadixState {
         prio: u8,
         status: FrontierStatus,
         now_ms: u64,
+    ) -> (bool, bool) {
+        self.upsert_frontier_entry_status_with_mode(
+            raw_surface,
+            raw_cond,
+            raw_vantage,
+            prio,
+            status,
+            now_ms,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_frontier_entry_status_with_mode(
+        &mut self,
+        raw_surface: &str,
+        raw_cond: &str,
+        raw_vantage: &str,
+        prio: u8,
+        status: FrontierStatus,
+        now_ms: u64,
+        mark_activity: bool,
     ) -> (bool, bool) {
         let surface = self.normalize_surface(raw_surface);
         let condition = raw_cond.trim().to_owned();
@@ -958,9 +1068,25 @@ impl RadixState {
         {
             return (false, false);
         }
+        if status == FrontierStatus::Unexplored
+            && let Some(bucket) = structural_surface_bucket(&surface)
+        {
+            let same_bucket_unexplored = self
+                .frontier
+                .iter()
+                .filter(|e| {
+                    e.status == FrontierStatus::Unexplored
+                        && structural_surface_bucket(&e.surface).as_deref() == Some(bucket.as_str())
+                })
+                .count();
+            if same_bucket_unexplored >= MAX_UNEXPLORED_PER_BUCKET {
+                return (false, false);
+            }
+        }
         if self.frontier.len() >= MAX_FRONTIER_ENTRIES {
             return (false, false);
         }
+        let is_pivot_host = condition == "pivot:host";
         let reopen_count = u32::from(status == FrontierStatus::Reopened);
         self.frontier.push(FrontierEntry {
             surface,
@@ -975,8 +1101,14 @@ impl RadixState {
             reopen_count,
         });
         self.recompute_frontier_counts();
-        if prio >= 70 && matches!(status, FrontierStatus::Unexplored | FrontierStatus::Reopened) {
-            self.mark_progress(now_ms);
+        if mark_activity {
+            if is_pivot_host {
+                self.mark_milestone(now_ms);
+            } else if prio >= 70
+                && matches!(status, FrontierStatus::Unexplored | FrontierStatus::Reopened)
+            {
+                self.mark_progress(now_ms);
+            }
         }
         (true, false)
     }
@@ -1057,6 +1189,7 @@ impl RadixState {
                     e.status,
                     FrontierStatus::Explored | FrontierStatus::Deferred | FrontierStatus::Unexplored
                 )
+                && can_reopen_entry(e.reopen_count, false)
             {
                 e.status = FrontierStatus::Reopened;
                 e.priority = e.priority.max(prio);
@@ -1064,12 +1197,14 @@ impl RadixState {
                 changed = true;
             }
         }
-        if !changed {
+        if !changed && !self.frontier.iter().any(|e| surfaces_equivalent(&e.surface, &surface)) {
             self.reopen_for_identity(&surface, "reopen:semantic", None, None, prio);
             changed = true;
         }
         self.recompute_frontier_counts();
-        self.mark_progress(now_ms);
+        if changed {
+            self.mark_progress(now_ms);
+        }
         changed
     }
 
@@ -1086,6 +1221,7 @@ impl RadixState {
             .map(|s| self.normalize_surface(s))
             .filter(|s| !s.is_empty());
         let mut reopened = 0usize;
+        let mut strategic_milestone = false;
 
         match trigger {
             ReopenTrigger::NewIdentity { identity_id } => {
@@ -1093,9 +1229,9 @@ impl RadixState {
                 if !is_valid_identity_id(&id_norm) {
                     return 0;
                 }
+                let ephemeral = is_ephemeral_identity(&id_norm, "reopen_identity");
                 if !self.identities.iter().any(|i| i.id == id_norm) {
                     let step = self.telemetry.total_steps;
-                    let ephemeral = is_ephemeral_identity(&id_norm, "reopen_identity");
                     self.identities.push(IdentityScope {
                         id: id_norm.clone(),
                         label: id_norm.clone(),
@@ -1105,6 +1241,10 @@ impl RadixState {
                         stale: false,
                     });
                 }
+                if ephemeral {
+                    return 0;
+                }
+                strategic_milestone = true;
                 for e in &mut self.frontier {
                     if let Some(ref ts) = norm_target
                         && !surfaces_equivalent(&e.surface, ts)
@@ -1116,7 +1256,8 @@ impl RadixState {
                         FrontierStatus::Explored
                             | FrontierStatus::Deferred
                             | FrontierStatus::Blocked
-                    ) {
+                    ) && can_reopen_entry(e.reopen_count, true)
+                    {
                         e.status = FrontierStatus::Reopened;
                         e.reopened_by_identity = Some(id_norm.clone());
                         e.reopen_count = e.reopen_count.saturating_add(1);
@@ -1130,6 +1271,7 @@ impl RadixState {
                 if v_norm.is_empty() {
                     return 0;
                 }
+                strategic_milestone = true;
                 let mut surfaces_to_seed = Vec::new();
                 for e in &mut self.frontier {
                     if let Some(ref ts) = norm_target
@@ -1142,7 +1284,8 @@ impl RadixState {
                         FrontierStatus::Explored
                             | FrontierStatus::Deferred
                             | FrontierStatus::Blocked
-                    ) {
+                    ) || !can_reopen_entry(e.reopen_count, true)
+                    {
                         continue;
                     }
                     if e.vantage == v_norm || e.vantage.is_empty() {
@@ -1208,6 +1351,7 @@ impl RadixState {
             }
             ReopenTrigger::NewSecretOrKey { key_id } => {
                 let tag = key_id.trim();
+                strategic_milestone = true;
                 for e in &mut self.frontier {
                     if let Some(ref ts) = norm_target
                         && !surfaces_equivalent(&e.surface, ts)
@@ -1219,7 +1363,8 @@ impl RadixState {
                         FrontierStatus::Explored
                             | FrontierStatus::Deferred
                             | FrontierStatus::Blocked
-                    ) {
+                    ) && can_reopen_entry(e.reopen_count, true)
+                    {
                         e.status = FrontierStatus::Reopened;
                         e.reopen_count = e.reopen_count.saturating_add(1);
                         e.priority = e.priority.max(90);
@@ -1244,7 +1389,9 @@ impl RadixState {
                     {
                         continue;
                     }
-                    if matches!(e.status, FrontierStatus::Explored | FrontierStatus::Deferred) {
+                    if matches!(e.status, FrontierStatus::Explored | FrontierStatus::Deferred)
+                        && can_reopen_entry(e.reopen_count, false)
+                    {
                         e.status = FrontierStatus::Reopened;
                         e.reopen_count = e.reopen_count.saturating_add(1);
                         e.priority = e.priority.max(88);
@@ -1265,7 +1412,9 @@ impl RadixState {
                     {
                         continue;
                     }
-                    if matches!(e.status, FrontierStatus::Explored | FrontierStatus::Deferred) {
+                    if matches!(e.status, FrontierStatus::Explored | FrontierStatus::Deferred)
+                        && can_reopen_entry(e.reopen_count, false)
+                    {
                         e.status = FrontierStatus::Reopened;
                         e.reopen_count = e.reopen_count.saturating_add(1);
                         e.priority = e.priority.max(88);
@@ -1278,7 +1427,11 @@ impl RadixState {
 
         self.recompute_frontier_counts();
         if reopened > 0 {
-            self.mark_progress(now_ms);
+            if strategic_milestone {
+                self.mark_milestone(now_ms);
+            } else {
+                self.mark_progress(now_ms);
+            }
         }
         reopened
     }
@@ -1547,7 +1700,9 @@ impl RadixState {
             let others: Vec<String> = self
                 .identities
                 .iter()
-                .filter(|id| !id.stale && id.id != obs.identity && id.id != "anonymous")
+                .filter(|id| {
+                    !id.stale && !id.ephemeral && id.id != obs.identity && id.id != "anonymous"
+                })
                 .map(|id| id.id.clone())
                 .collect();
             for other in others {
@@ -1676,15 +1831,25 @@ impl RadixState {
     }
 
     pub fn record_verified_asset(&mut self, raw_asset: &str, now_ms: u64) -> bool {
+        self.record_verified_asset_with_mode(raw_asset, now_ms, true)
+    }
+
+    pub fn record_verified_asset_with_mode(
+        &mut self,
+        raw_asset: &str,
+        now_ms: u64,
+        mark_activity: bool,
+    ) -> bool {
         let asset = raw_asset.trim();
         if asset.is_empty()
+            || is_synthetic_step_asset(asset)
             || self.verified_assets.iter().any(|a| a == asset)
             || self.verified_assets.len() >= MAX_VERIFIED_ASSETS
         {
             return false;
         }
         self.verified_assets.push(asset.to_owned());
-        if !asset.starts_with("artifact:") {
+        if mark_activity && !asset.starts_with("artifact:") {
             self.mark_progress(now_ms);
         }
         true
@@ -1706,7 +1871,7 @@ impl RadixState {
         if next > self.telemetry.verified_goals {
             self.telemetry.verified_goals = next;
             self.telemetry.consecutive_goal_rejections = 0;
-            self.mark_progress(now_ms);
+            self.mark_milestone(now_ms);
             true
         } else {
             false
@@ -1722,22 +1887,99 @@ impl RadixState {
         }
     }
 
+    pub fn surface_total_attempts(&self, surface: &str) -> u32 {
+        self.frontier
+            .iter()
+            .filter(|e| surfaces_equivalent(&e.surface, surface))
+            .fold(0u32, |acc, e| acc.saturating_add(e.attempts))
+    }
+
+    /// Formats a bounded summary of already-exhausted high-attempt surfaces and recently
+    /// delivered advisor guidance for external reasoning supervisors.
+    pub fn format_supervisor_constraints(&self, max_chars: usize) -> Option<String> {
+        let mut by_surface: BTreeMap<String, (u32, Option<OutcomeClass>)> = BTreeMap::new();
+        for f in &self.frontier {
+            if f.attempts == 0 {
+                continue;
+            }
+            let entry = by_surface
+                .entry(f.surface.clone())
+                .or_insert((0, f.last_outcome_class));
+            entry.0 = entry.0.saturating_add(f.attempts);
+            if f.last_outcome_class.is_some() {
+                entry.1 = f.last_outcome_class;
+            }
+        }
+        let mut high_attempt: Vec<(String, u32, Option<OutcomeClass>)> = by_surface
+            .into_iter()
+            .filter(|(_, (att, _))| *att >= 3)
+            .map(|(surf, (att, oc))| (surf, att, oc))
+            .collect();
+        high_attempt.sort_by_key(|(_, att, _)| std::cmp::Reverse(*att));
+
+        let delivered_advice: Vec<&AdvisorHypothesis> = self
+            .pending_advice
+            .iter()
+            .rev()
+            .filter(|h| h.delivered && !h.summary.trim().is_empty())
+            .take(2)
+            .collect();
+
+        if high_attempt.is_empty() && delivered_advice.is_empty() {
+            return None;
+        }
+
+        let mut out = String::new();
+        if !high_attempt.is_empty() {
+            out.push_str(
+                "High-Attempt Surfaces (already hammered without verified goal — do NOT steer back to repeat these):\n",
+            );
+            for (surf, att, oc) in high_attempt.into_iter().take(8) {
+                let oc_s = oc.map_or("unknown", OutcomeClass::as_str);
+                out.push_str(&format!("- {surf} (total_attempts={att}, last={oc_s})\n"));
+            }
+        }
+        if !delivered_advice.is_empty() {
+            out.push_str("Active Strategic Advisor Guidance:\n");
+            for h in delivered_advice {
+                let clipped: String = h.summary.trim().chars().take(220).collect();
+                out.push_str(&format!("- [{}] {clipped}\n", h.id));
+            }
+        }
+        let trimmed = out.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.chars().take(max_chars).collect())
+        }
+    }
+
     pub fn prioritized_open_frontier(&self, limit: usize) -> Vec<&FrontierEntry> {
-        let mut items: Vec<&FrontierEntry> = self
+        let mut items: Vec<(&FrontierEntry, u32)> = self
             .frontier
             .iter()
             .filter(|e| matches!(e.status, FrontierStatus::Reopened | FrontierStatus::Unexplored))
+            .map(|e| (e, self.surface_total_attempts(&e.surface)))
             .collect();
-        items.sort_by(|a, b| {
-            u8::from(b.status == FrontierStatus::Reopened)
-                .cmp(&u8::from(a.status == FrontierStatus::Reopened))
-                .then_with(|| b.priority.cmp(&a.priority))
+        items.sort_by(|(a, a_tot), (b, b_tot)| {
+            let a_exhausted = *a_tot >= 6;
+            let b_exhausted = *b_tot >= 6;
+            let a_eff_prio = a.priority.saturating_sub((*a_tot).min(12).saturating_mul(3) as u8);
+            let b_eff_prio = b.priority.saturating_sub((*b_tot).min(12).saturating_mul(3) as u8);
+            a_exhausted
+                .cmp(&b_exhausted)
+                .then_with(|| {
+                    u8::from(b.status == FrontierStatus::Reopened)
+                        .cmp(&u8::from(a.status == FrontierStatus::Reopened))
+                })
+                .then_with(|| b_eff_prio.cmp(&a_eff_prio))
+                .then_with(|| a_tot.cmp(b_tot))
                 .then_with(|| a.attempts.cmp(&b.attempts))
                 .then_with(|| a.surface.cmp(&b.surface))
                 .then_with(|| a.vantage.cmp(&b.vantage))
         });
         items.truncate(limit);
-        items
+        items.into_iter().map(|(e, _)| e).collect()
     }
 
     pub fn hud_snapshot(&self) -> RadixHudSnapshot {

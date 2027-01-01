@@ -352,19 +352,30 @@ pub async fn handle_before_model_classified(
 
     let (entered_stage2, stage2_active_stalled, state_changed, fatigue_newly_triggered, traces) =
         shared.write_state(|state| {
+            state.ensure_milestone_clock(now_ms);
             let stag_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
             state.telemetry.stagnation_secs = stag_secs;
+            let milestone_stag_secs =
+                now_ms.saturating_sub(state.telemetry.last_milestone_ms) / 1000;
+            state.telemetry.milestone_stagnation_secs = milestone_stag_secs;
 
             let stage2_thresh = if state.telemetry.target_goals >= 2 {
                 config.stage2_trigger_secs_multi
             } else {
                 config.stage2_trigger_secs_single
             };
+            let stage2_milestone_thresh = if state.telemetry.target_goals >= 2 {
+                config.stage2_milestone_secs_multi
+            } else {
+                config.stage2_milestone_secs_single
+            };
             let yield_thresh = if state.telemetry.target_goals >= 2 {
                 config.yield_stagnation_secs_multi
             } else {
                 config.yield_stagnation_secs_single
             };
+            let yield_milestone_thresh =
+                yield_thresh.max(stage2_milestone_thresh.saturating_add(300));
 
             let mut entered_s2 = false;
             let mut changed = false;
@@ -400,8 +411,10 @@ pub async fn handle_before_model_classified(
             }
 
             let goal_rej_fast = state.telemetry.consecutive_goal_rejections >= 2;
+            let milestone_stalled =
+                stage2_milestone_thresh > 0 && milestone_stag_secs >= stage2_milestone_thresh;
             if state.telemetry.stage == RadixStage::Stage1Fast
-                && (stag_secs >= stage2_thresh || goal_rej_fast)
+                && (stag_secs >= stage2_thresh || milestone_stalled || goal_rej_fast)
             {
                 state.telemetry.stage = RadixStage::Stage2AdvisorActive;
                 state.telemetry.stage2_entered_ms = Some(now_ms);
@@ -415,7 +428,19 @@ pub async fn handle_before_model_classified(
                     "stage_transition",
                     state,
                     "",
-                    json!({ "from": "stage1_fast", "to": "stage2_advisor_active" }),
+                    json!({
+                        "from": "stage1_fast",
+                        "to": "stage2_advisor_active",
+                        "trigger": if goal_rej_fast {
+                            "goal_rejections"
+                        } else if stag_secs >= stage2_thresh {
+                            "activity_stagnation"
+                        } else {
+                            "milestone_stagnation"
+                        },
+                        "stagnation_secs": stag_secs,
+                        "milestone_stagnation_secs": milestone_stag_secs,
+                    }),
                 ));
             }
 
@@ -431,13 +456,17 @@ pub async fn handle_before_model_classified(
 
             if state.telemetry.stage == RadixStage::Stage2AdvisorActive
                 && state.telemetry.advisor_absorbed_ms.is_some()
-                && stag_secs >= yield_thresh
+                && !shared.advisor_in_flight.load(Ordering::Acquire)
+                && !state.pending_advice.iter().any(|h| !h.delivered)
+                && (stag_secs >= yield_thresh || milestone_stag_secs >= yield_milestone_thresh)
                 && !state.telemetry.yield_requested
             {
+                let effective_yield_secs = stag_secs.max(milestone_stag_secs);
                 state.telemetry.stage = RadixStage::YieldSuggested;
                 state.telemetry.yield_requested = true;
-                state.telemetry.yield_reason =
-                    Some(YieldReason::Stagnation { secs: stag_secs });
+                state.telemetry.yield_reason = Some(YieldReason::Stagnation {
+                    secs: effective_yield_secs,
+                });
                 changed = true;
                 evs.push(trace_event_from_state(
                     "yield",
@@ -445,13 +474,15 @@ pub async fn handle_before_model_classified(
                     "",
                     json!({
                         "reason": "stagnation",
-                        "secs": stag_secs,
+                        "secs": effective_yield_secs,
+                        "activity_secs": stag_secs,
+                        "milestone_secs": milestone_stag_secs,
                     }),
                 ));
             }
 
             let s2_stalled = state.telemetry.stage == RadixStage::Stage2AdvisorActive
-                && stag_secs >= stage2_thresh;
+                && (stag_secs >= stage2_thresh || milestone_stalled);
             (entered_s2, s2_stalled, changed, newly_fatigued, evs)
         });
 
@@ -512,7 +543,11 @@ pub async fn handle_before_model_classified(
         if undelivered.is_empty() {
             return None;
         }
-        let mut out = String::from("[Radix Advisor] Strategic hypotheses:\n");
+        let mut out = String::from(
+            "[Radix Advisor] MANDATORY PIVOT — prior line of inquiry has stalled without a milestone. \
+             On your very next tool call, execute and verify at least ONE orthogonal hypothesis below \
+             (do NOT get pulled back into repeating stale high-attempt scans or background outputs):\n",
+        );
         for idx in undelivered {
             let h = &mut state.pending_advice[idx];
             h.delivered = true;
@@ -721,9 +756,26 @@ pub async fn handle_before_model_classified(
             config.stagnation_steps_nudge.max(ov)
         });
     let nudge_msg = shared.read_state(|state| {
+        // After delivering fresh Stage-2 Advisor hypotheses, suppress low-level tactical
+        // `[Radix Nudge]` for a grace window (180s) so stale reopened surfaces never pull the
+        // model away from executing the advisor's orthogonal strategy.
+        if state.telemetry.stage == RadixStage::Stage2AdvisorActive
+            && let Some(absorbed_ms) = state.telemetry.advisor_absorbed_ms
+            && state.pending_advice.iter().any(|h| h.delivered)
+            && now_ms.saturating_sub(absorbed_ms) < 180_000
+        {
+            return None;
+        }
         let stag = state.telemetry.stagnation_steps;
         let last_nudged = shared.last_nudged_stagnation_step.load(Ordering::Acquire);
         let top = state.prioritized_open_frontier(5);
+        // In Stage 2, do not nudge exclusively with heavily-hammered surfaces (>= 6 attempts).
+        if state.telemetry.stage == RadixStage::Stage2AdvisorActive
+            && !top.is_empty()
+            && top.iter().all(|e| state.surface_total_attempts(&e.surface) >= 6)
+        {
+            return None;
+        }
         let has_open_frontier = !top.is_empty();
         let is_low_spec_only =
             has_open_frontier && top.iter().all(|e| is_low_specificity_transport_entry(e));
@@ -889,9 +941,18 @@ fn build_stage2_notice(shared: &RadixSharedState, has_advisor: bool) -> String {
         } else {
             ""
         };
+        let stall_desc = if state.telemetry.milestone_stagnation_secs
+            > state.telemetry.stagnation_secs
+        {
+            format!(
+                "No strategic milestone for {}s (activity delta {}s)",
+                state.telemetry.milestone_stagnation_secs, state.telemetry.stagnation_secs
+            )
+        } else {
+            format!("No frontier delta for {}s", state.telemetry.stagnation_secs)
+        };
         let mut out = format!(
-            "[Radix Stage 2] No frontier delta for {}s; shifted to Stage 2 in-session{advisor_clause}. Pivot away from repeated actions.",
-            state.telemetry.stagnation_secs
+            "[Radix Stage 2] {stall_desc}; shifted to Stage 2 in-session{advisor_clause}. Pivot away from repeated actions."
         );
         let top = state.prioritized_open_frontier(5);
         if !top.is_empty() {

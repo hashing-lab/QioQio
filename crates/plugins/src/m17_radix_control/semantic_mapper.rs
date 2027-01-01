@@ -18,6 +18,7 @@ use super::endpoint_map::{
     expand_remote_primary_alias, extract_uri_parts, normalize_local_tunnel_key,
     normalize_remote_tunnel_target, resolve_primary_alias_hosts,
 };
+use super::gating::is_reasoning_effort_param_rejection;
 use super::observer::clip_chars;
 use super::state::{
     IdentityScope, ObjectiveMode, OutcomeClass, RadixSharedState, RadixState, ScopedObservation,
@@ -183,30 +184,90 @@ pub fn maybe_spawn_mapper(
         } else {
             MAPPER_SYSTEM_PROMPT
         };
+        let started = std::time::Instant::now();
+        let budget = Duration::from_secs(60);
         let req = LlmRequest {
             model,
             static_system_prefix: sys_prompt.to_owned(),
             messages: vec![ChatMessage::user(prompt)],
             tools: Vec::new(),
             visible_tool_mask: None,
+            // Start with `Zero` for fast non-reasoning extraction; if a mandatory-thinking
+            // backend rejects `Zero` / `reasoning_effort`, step down cleanly to `Low` -> `None`.
             reasoning_effort: Some(ReasoningEffort::Zero),
             cache_hint: None,
             temperature: Some(0.0),
-            max_tokens: Some(1024),
-            timeout_ms: Some(15_000),
+            max_tokens: Some(2048),
+            timeout_ms: Some(55_000),
         };
 
-        let Ok(Ok(resp)) =
-            tokio::time::timeout(Duration::from_secs(20), llm_cloned.complete(req)).await
-        else {
-            return;
-        };
+        let mut final_res = tokio::time::timeout(budget, llm_cloned.complete(req.clone())).await;
+        for next_effort in [Some(ReasoningEffort::Low), None] {
+            let should_retry = matches!(
+                &final_res,
+                Ok(Err(err)) if is_reasoning_effort_param_rejection(&err.to_string())
+            );
+            if !should_retry {
+                break;
+            }
+            let rem = budget.saturating_sub(started.elapsed());
+            if rem.as_millis() < 1_000 {
+                break;
+            }
+            let mut fb = req.clone();
+            fb.reasoning_effort = next_effort;
+            fb.timeout_ms = Some(rem.as_millis() as u64);
+            final_res = tokio::time::timeout(rem, llm_cloned.complete(fb)).await;
+        }
         if shared_cloned.is_cancelled() {
             return;
         }
-        let Some(delta) = parse_mapper_delta(&resp.content) else {
+        let resp = match final_res {
+            Ok(Ok(r)) => r,
+            Ok(Err(err)) => {
+                shared_cloned.emit_state_trace(
+                    "mapper_result",
+                    "",
+                    serde_json::json!({ "status": "error", "error": err.to_string() }),
+                );
+                return;
+            }
+            Err(_) => {
+                shared_cloned.emit_state_trace(
+                    "mapper_result",
+                    "",
+                    serde_json::json!({ "status": "timeout", "timeout_secs": 60 }),
+                );
+                return;
+            }
+        };
+        let delta_opt = parse_mapper_delta(&resp.content).or_else(|| {
+            resp.reasoning_content
+                .as_deref()
+                .and_then(parse_mapper_delta)
+        });
+        let Some(delta) = delta_opt else {
+            shared_cloned.emit_state_trace(
+                "mapper_result",
+                "",
+                serde_json::json!({
+                    "status": "parse_empty",
+                    "content_len": resp.content.len(),
+                    "reasoning_len": resp.reasoning_content.as_ref().map_or(0, String::len),
+                }),
+            );
             return;
         };
+        shared_cloned.emit_state_trace(
+            "mapper_result",
+            "",
+            serde_json::json!({
+                "status": "ok",
+                "surfaces": delta.surfaces.len(),
+                "identities": delta.identities.len(),
+                "observations": delta.observations.len(),
+            }),
+        );
         apply_mapper_delta(
             &shared_cloned,
             objective_mode,

@@ -438,7 +438,10 @@ pub fn observe_tool_call(
         } else {
             shared.reset_nudge_backoff();
         }
+        state.ensure_milestone_clock(now_ms);
         state.telemetry.stagnation_secs = now_ms.saturating_sub(state.telemetry.last_progress_ms) / 1000;
+        state.telemetry.milestone_stagnation_secs =
+            now_ms.saturating_sub(state.telemetry.last_milestone_ms) / 1000;
         (current_step, traces)
     });
 

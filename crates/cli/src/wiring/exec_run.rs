@@ -1019,14 +1019,20 @@ pub(super) async fn exec_run_inner(
                                         "reasoning-supervisor",
                                         Arc::clone(&llm_trace),
                                     );
-                                    Arc::new(
+                                    let mut guard_provider =
                                         qioqio_llm::ReasoningPhaseGuardProvider::new(
                                             raw_llm,
                                             guard_cfg.clone(),
                                         )
                                         .with_supervisor_provider(sup_llm)
-                                        .with_salvage_sink(llm_trace.salvage_sink(role_name.clone())),
-                                    )
+                                        .with_salvage_sink(llm_trace.salvage_sink(role_name.clone()));
+                                    if let Some(m17) = &assembled_radix_control {
+                                        let m17_ref = Arc::clone(m17);
+                                        guard_provider = guard_provider.with_supervisor_context_hook(
+                                            Arc::new(move || m17_ref.supervisor_context_summary()),
+                                        );
+                                    }
+                                    Arc::new(guard_provider)
                                 }
                                 Err(_) => Arc::new(
                                     qioqio_llm::ReasoningPhaseGuardProvider::new(
