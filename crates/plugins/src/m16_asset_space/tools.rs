@@ -677,12 +677,50 @@ impl AssetWriteTool {
                 )
             };
 
+        let check_source_allowed = |resolved: &Path| -> Result<PathBuf, String> {
+            let canon = std::fs::canonicalize(resolved)
+                .map_err(|e| format!("cannot resolve path '{}': {e}", resolved.display()))?;
+            let canon_ws = std::fs::canonicalize(&ctx.workspace_root)
+                .unwrap_or_else(|_| ctx.workspace_root.clone());
+            if canon.starts_with(&canon_ws) {
+                return Ok(canon);
+            }
+            if let Some(ref roots) = self.shared.config.allowed_external_roots {
+                for root in roots {
+                    if let Ok(canon_root) = std::fs::canonicalize(root)
+                        && canon.starts_with(&canon_root)
+                    {
+                        return Ok(canon);
+                    }
+                }
+            }
+            Err(format!(
+                "path '{}' is outside workspace root '{}' and allowed_external_roots",
+                canon.display(),
+                canon_ws.display()
+            ))
+        };
+
+        let max_redact_bytes = self.shared.config.max_blob_bytes.min(4 * 1024 * 1024);
         let (source_bytes, source_path, external_path, inline_text) = match storage_mode {
             StorageMode::ManagedBlob => {
-                if let Some(ref sp) = source_path_raw {
-                    (None, Some(resolve_tool_path(sp, &ctx.work_dir)), None, content_redacted)
-                } else if let Some(ref ep) = external_path_raw {
-                    (None, Some(resolve_tool_path(ep, &ctx.work_dir)), None, content_redacted)
+                if let Some(raw_p) = source_path_raw.as_ref().or(external_path_raw.as_ref()) {
+                    let resolved = resolve_tool_path(raw_p, &ctx.work_dir);
+                    let canon = match check_source_allowed(&resolved) {
+                        Ok(c) => c,
+                        Err(e) => return Ok(ToolOutput::err(e)),
+                    };
+                    if sensitivity != Sensitivity::Secret
+                        && std::fs::metadata(&canon)
+                            .is_ok_and(|m| m.is_file() && m.len() <= max_redact_bytes)
+                        && let Ok(raw_bytes) = std::fs::read(&canon)
+                        && let Ok(txt) = String::from_utf8(raw_bytes)
+                    {
+                        let redacted = self.shared.redact(&txt).await;
+                        (Some(redacted.into_bytes()), None, None, content_redacted)
+                    } else {
+                        (None, Some(canon), None, content_redacted)
+                    }
                 } else if let Some(txt) = content_redacted {
                     (Some(txt.into_bytes()), None, None, None)
                 } else {
@@ -698,12 +736,12 @@ impl AssetWriteTool {
                         "external_ref requires external_path or source_path",
                     ));
                 };
-                (
-                    None,
-                    None,
-                    Some(resolve_tool_path(&rp, &ctx.work_dir)),
-                    content_redacted,
-                )
+                let resolved = resolve_tool_path(&rp, &ctx.work_dir);
+                let canon = match check_source_allowed(&resolved) {
+                    Ok(c) => c,
+                    Err(e) => return Ok(ToolOutput::err(e)),
+                };
+                (None, None, Some(canon), content_redacted)
             }
             StorageMode::Inline => {
                 let txt = if let Some(txt) = content_redacted {

@@ -564,11 +564,21 @@ pub async fn ingest_frontier_sink_delta_extended(
     const MAX_DELTA_READ_BYTES: u64 = 4 * 1024 * 1024;
     let mut raw_buf = Vec::new();
     let _ = file.take(MAX_DELTA_READ_BYTES).read_to_end(&mut raw_buf);
+    let read_capped = raw_buf.len() as u64 >= MAX_DELTA_READ_BYTES;
+    let effective_end = if read_capped || start_offset.saturating_add(raw_buf.len() as u64) < file_len {
+        raw_buf.iter().rposition(|&b| b == b'\n').map_or(0, |idx| idx + 1)
+    } else if raw_buf.last() == Some(&b'\n') {
+        raw_buf.len()
+    } else {
+        raw_buf.iter().rposition(|&b| b == b'\n').map_or(raw_buf.len(), |idx| idx + 1)
+    };
+    let next_cursor = start_offset.saturating_add(effective_end as u64);
+    raw_buf.truncate(effective_end);
     {
         let mut g = cursors
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.insert(sink_path.to_path_buf(), file_len);
+        g.insert(sink_path.to_path_buf(), next_cursor);
     }
 
     let text = String::from_utf8_lossy(&raw_buf);

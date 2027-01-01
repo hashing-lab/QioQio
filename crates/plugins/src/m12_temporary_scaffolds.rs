@@ -206,8 +206,13 @@ impl HarnessPlugin for TemporaryScaffoldsPlugin {
         ctx: &PluginContext,
         resp: &mut LlmResponse,
     ) -> CoreResult<HookDecision> {
+        let tool_sigs: Vec<(&str, &serde_json::Value)> = resp
+            .tool_calls
+            .iter()
+            .map(|c| (c.name.as_str(), &c.arguments))
+            .collect();
         let model_sig = fnv1a_hex(
-            serde_json::to_string(&(&resp.content, &resp.tool_calls))
+            serde_json::to_string(&(&resp.content, &tool_sigs))
                 .unwrap_or_default()
                 .as_bytes(),
         );
@@ -516,10 +521,13 @@ mod tests {
         assert!(session.pinned_constraints().await.is_empty());
 
         let events = log.all_events().await.unwrap();
-        assert!(events.iter().any(|e| matches!(
-            &e.payload,
-            EventPayload::ToolResult { output, .. } if output.content.contains("[LoopDetection]")
-        )));
+        assert!(events.iter().any(|e| match &e.payload {
+            EventPayload::ToolResult { output, .. } => output.content.contains("[LoopDetection]"),
+            EventPayload::HookDecision { plugin_id, decision, reason: Some(r), .. } => {
+                plugin_id == PLUGIN_ID && decision == "retry" && r.contains("[LoopDetection]")
+            }
+            _ => false,
+        }));
         assert!(events.iter().any(|e| matches!(
             &e.payload,
             EventPayload::HookDecision { plugin_id, decision, reason: Some(r), .. }

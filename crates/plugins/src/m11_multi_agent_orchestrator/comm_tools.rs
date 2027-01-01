@@ -280,7 +280,15 @@ impl Tool for SteerSubagentTool {
                 if let Some(bg) = exact_bg_match {
                     let is_oldest_for_role = running_for_role
                         .iter()
-                        .min_by_key(|s| s.subagent_id.as_str())
+                        .min_by_key(|s| {
+                            let sid = s.subagent_id.as_str();
+                            let num = sid
+                                .rsplit('-')
+                                .next()
+                                .and_then(|p| p.parse::<u64>().ok())
+                                .unwrap_or(u64::MAX);
+                            (num, sid)
+                        })
                         .is_none_or(|first| first.subagent_id == bg.subagent_id);
                     let hub_cancelled = self.comm_hub.cancel_subagent(&bg.subagent_id).is_some();
                     // Only signal the live member slot when cancelling the oldest/sole running

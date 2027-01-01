@@ -486,6 +486,14 @@ impl HarnessPlugin for AssetSpacePlugin {
         ctx: &PluginContext,
         _outcome: &mut AgentRunOutcome,
     ) -> CoreResult<()> {
+        let ctx_env = self.session_env_for(&ctx.session_id);
+        if let Some(session_dir) =
+            resolve_scope_dir(&self.config, AssetScope::Session, &ctx_env, &ctx.workspace_root)
+            && let Ok(key_path) = canonicalize_store_key(&session_dir)
+            && let Ok(mut guard) = self.stores.lock()
+        {
+            guard.remove(&(key_path, AssetScope::Session));
+        }
         self.clear_session_env(&ctx.session_id);
         self.clear_catalog_pending(&ctx.session_id);
         Ok(())

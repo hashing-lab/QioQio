@@ -111,19 +111,33 @@ fn format_agents_map(raw: &str, max_lines: usize, max_bytes: usize) -> String {
 }
 
 fn collect_skill_md_files(root: &Path, out: &mut Vec<PathBuf>) {
+    collect_skill_md_files_bounded(root, 0, out);
+}
+
+fn collect_skill_md_files_bounded(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    const MAX_SKILL_SCAN_DEPTH: usize = 16;
+    if depth > MAX_SKILL_SCAN_DEPTH {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(root) else {
         return;
     };
     let mut paths: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
     paths.sort();
     for path in paths {
-        if path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             let skip = path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| matches!(n, ".git" | "target" | "node_modules"));
             if !skip {
-                collect_skill_md_files(&path, out);
+                collect_skill_md_files_bounded(&path, depth + 1, out);
             }
         } else if path.file_name().and_then(|n| n.to_str()) == Some("SKILL.md") {
             out.push(path);

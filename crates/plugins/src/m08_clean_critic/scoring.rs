@@ -191,7 +191,13 @@ pub(super) async fn score_anonymized_candidate(
                     )
                 })??
         } else {
-            member.provider.complete(req).await?
+            tokio::time::timeout(std::time::Duration::from_secs(120), member.provider.complete(req))
+                .await
+                .map_err(|_| {
+                    CoreError::BudgetExceeded(
+                        "critic call timed out after default 120s".to_owned(),
+                    )
+                })??
         };
         let json_slice = extract_json_block(&resp.content);
         let parsed: CriticRawResponse = serde_json::from_str(json_slice).map_err(|e| {

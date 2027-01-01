@@ -315,7 +315,23 @@ pub fn render_lossless_head_tail_with_lines(
     let tail_keep = tail_lines.max(1);
     let lines: Vec<&str> = raw.lines().collect();
     if lines.len() <= head_keep + tail_keep {
-        return raw.to_owned();
+        const MAX_INLINE_VALVE_CHARS: usize = 16 * 1024;
+        if raw.len() <= MAX_INLINE_VALVE_CHARS {
+            return raw.to_owned();
+        }
+        let h: String = raw.chars().take(VALVE_MINIFIED_HEAD_CHARS).collect();
+        let t: String = raw
+            .chars()
+            .rev()
+            .take(VALVE_MINIFIED_TAIL_CHARS)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let omitted = raw.chars().count().saturating_sub(VALVE_MINIFIED_HEAD_CHARS + VALVE_MINIFIED_TAIL_CHARS);
+        return format!(
+            "{h}\n... [{omitted} chars omitted; inspect spill via read/rg] ...\n{t}"
+        );
     }
     let head = lines[..head_keep].join("\n");
     let tail = lines[lines.len() - tail_keep..].join("\n");

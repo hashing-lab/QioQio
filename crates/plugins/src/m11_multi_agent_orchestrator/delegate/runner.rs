@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -745,19 +745,24 @@ impl OrchestratorSubagentDelegate {
         } else {
             resolve_subagent_work_dir(ctx, req)?
         };
-        if spawned_depth >= 2 {
-            let canon_parent_ws = std::fs::canonicalize(&ctx.workspace_root)
-                .unwrap_or_else(|_| ctx.workspace_root.clone());
-            if !sub_work_dir.starts_with(&canon_parent_ws) {
-                return Err(CoreError::tool(
-                    "spawn_subagent",
-                    format!(
-                        "nested subagent work_dir '{}' must stay inside parent workspace '{}'",
-                        sub_work_dir.display(),
-                        canon_parent_ws.display()
-                    ),
-                ));
-            }
+        let canon_parent_ws = std::fs::canonicalize(&ctx.workspace_root)
+            .unwrap_or_else(|_| ctx.workspace_root.clone());
+        let parent_reads =
+            qioqio_tools::explicit_read_grants::list_session_read_grants(&ctx.session_id);
+        let parent_writes =
+            qioqio_tools::approved_write_scope::list_session_writable_roots(&ctx.session_id);
+        let allowed_by_parent = sub_work_dir.starts_with(&canon_parent_ws)
+            || parent_writes.iter().any(|r| sub_work_dir.starts_with(r))
+            || parent_reads.iter().any(|r| sub_work_dir.starts_with(r));
+        if !allowed_by_parent {
+            return Err(CoreError::tool(
+                "spawn_subagent",
+                format!(
+                    "subagent work_dir '{}' must stay inside parent workspace '{}'",
+                    sub_work_dir.display(),
+                    canon_parent_ws.display()
+                ),
+            ));
         }
         let mut effective_req_env = persisted_env;
         for (k, v) in &req.env {
@@ -773,8 +778,7 @@ impl OrchestratorSubagentDelegate {
                 effective_req_env.clone(),
             );
         }
-        let _sub_grants =
-            SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id, &sub_work_dir);
+        let _sub_grants = SubagentPathGrantsGuard::inherit_from(&ctx.session_id, &session_id);
 
         // Mint an isolated per-subagent MuxSessionManager when configured so concurrent
         // subagents never leak `[Background Jobs]`, collide on `mux_session` IDs, or contend on
@@ -1649,19 +1653,11 @@ Leader action: Summarize the verified stage progress above for the user, and use
 struct SubagentPathGrantsGuard(SessionId);
 
 impl SubagentPathGrantsGuard {
-    fn inherit_from(parent_sid: &SessionId, child_sid: &SessionId, extra_writable: &Path) -> Self {
-        let mut parent_reads =
+    fn inherit_from(parent_sid: &SessionId, child_sid: &SessionId) -> Self {
+        let parent_reads =
             qioqio_tools::explicit_read_grants::list_session_read_grants(parent_sid);
-        let mut parent_writes =
+        let parent_writes =
             qioqio_tools::approved_write_scope::list_session_writable_roots(parent_sid);
-        let canon_wd = std::fs::canonicalize(extra_writable)
-            .unwrap_or_else(|_| extra_writable.to_path_buf());
-        if !parent_reads.contains(&canon_wd) {
-            parent_reads.push(canon_wd.clone());
-        }
-        if !parent_writes.contains(&canon_wd) {
-            parent_writes.push(canon_wd);
-        }
         if !parent_reads.is_empty() {
             qioqio_tools::explicit_read_grants::grant_session_read_paths(child_sid, parent_reads);
         }

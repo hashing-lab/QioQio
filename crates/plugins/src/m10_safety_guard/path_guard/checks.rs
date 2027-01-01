@@ -18,6 +18,8 @@ pub const STRUCTURED_FILE_TOOLS: &[&str] = &[
     "apply_patch",
     "audited_rg",
     "ast_grep_wrapper",
+    "spawn_subagent",
+    "asset_write",
 ];
 pub const WRITE_FILE_TOOLS: &[&str] = &["write", "edit", "apply_patch"];
 
@@ -82,7 +84,16 @@ pub fn extract_structured_tool_paths(tool_name: &str, args: &Value) -> Vec<Strin
         return Vec::new();
     }
     let mut out = BTreeSet::new();
-    for key in ["path", "file_path", "cwd", "dir", "target"] {
+    for key in [
+        "path",
+        "file_path",
+        "cwd",
+        "dir",
+        "target",
+        "work_dir",
+        "source_path",
+        "external_path",
+    ] {
         if let Some(s) = args
             .get(key)
             .and_then(Value::as_str)

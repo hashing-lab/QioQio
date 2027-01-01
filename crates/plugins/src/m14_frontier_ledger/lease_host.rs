@@ -252,7 +252,8 @@ fn spawn_detached_command(
         };
         if let Some(setsid) = setsid_bin {
             let mut cmd = Command::new(setsid);
-            cmd.arg(program)
+            cmd.arg("--wait")
+                .arg(program)
                 .args(args)
                 .envs(env)
                 .stdin(Stdio::null())
@@ -275,6 +276,15 @@ fn spawn_detached_command(
 }
 
 fn terminate_managed_process(mut proc: ManagedLeaseProcess) {
+    #[cfg(unix)]
+    if proc.pid > 0 {
+        let _ = Command::new("kill")
+            .args(["-TERM", &format!("-{}", proc.pid)])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
     if let Some(mut child) = proc.child.take() {
         let _ = child.kill();
         let _ = child.wait();

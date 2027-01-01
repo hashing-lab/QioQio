@@ -572,6 +572,7 @@ Omit `roster_role` (or use an unnamed role) for private ephemeral subagents.\n\
         ctx: &PluginContext,
         _outcome: &mut AgentRunOutcome,
     ) -> CoreResult<()> {
+        let _ = self.comm_hub.cancel_all_running();
         let intents = ctx.blackboard.list_intents().await?;
         for claim in intents {
             if claim.owner == ctx.agent_id {

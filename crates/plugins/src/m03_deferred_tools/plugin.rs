@@ -189,11 +189,10 @@ impl HarnessPlugin for DeferredToolsPlugin {
             })
             .await
         } else {
-            execute_code_mode_batch(&call.arguments, &self.config, |sub_call| {
-                let next_clone = next.clone();
-                Box::pin(async move { next_clone.call(sub_call).await })
-            })
-            .await
+            Err(qioqio_core::CoreError::InvalidState(
+                "code_mode_batch requires tool_runner so sub-calls traverse all security plugins"
+                    .to_owned(),
+            ))
         }
     }
 

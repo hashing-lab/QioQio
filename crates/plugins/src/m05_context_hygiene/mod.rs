@@ -127,6 +127,7 @@ pub struct ContextHygienePlugin {
     spill_registry: Option<Arc<SpillRegistry>>,
     compaction_counter: Option<CompactionFatigueCounter>,
     semantic_compactor: StdRwLock<Option<SemanticCompactor>>,
+    redactor: StdRwLock<Option<Arc<crate::m10_safety_guard::Redactor>>>,
 }
 
 impl ContextHygienePlugin {
@@ -159,6 +160,18 @@ impl ContextHygienePlugin {
             spill_registry: None,
             compaction_counter: None,
             semantic_compactor: StdRwLock::new(None),
+            redactor: StdRwLock::new(None),
+        }
+    }
+
+    pub fn with_redactor(self, redactor: Arc<crate::m10_safety_guard::Redactor>) -> Self {
+        self.set_redactor(Some(redactor));
+        self
+    }
+
+    pub fn set_redactor(&self, redactor: Option<Arc<crate::m10_safety_guard::Redactor>>) {
+        if let Ok(mut guard) = self.redactor.write() {
+            *guard = redactor;
         }
     }
 
@@ -391,8 +404,13 @@ impl HarnessPlugin for ContextHygienePlugin {
         let call_seg = sanitize_filename_segment(call.call_id.as_str());
         let tool_seg = sanitize_filename_segment(&call.name);
         let file_name = format!("{seq:04}_{call_seg}_{tool_seg}.txt");
+        let redactor = self.redactor.read().ok().and_then(|g| g.clone());
+        let spill_text: std::borrow::Cow<'_, str> = match redactor {
+            Some(r) => std::borrow::Cow::Owned(r.redact_str_sync(&out.content)),
+            None => std::borrow::Cow::Borrowed(&out.content),
+        };
         let (spill_root, spill_path) = if tokio::fs::create_dir_all(&primary_root).await.is_ok()
-            && tokio::fs::write(primary_root.join(&file_name), out.content.as_bytes())
+            && tokio::fs::write(primary_root.join(&file_name), spill_text.as_bytes())
                 .await
                 .is_ok()
         {
@@ -404,7 +422,7 @@ impl HarnessPlugin for ContextHygienePlugin {
                 .join(sanitize_filename_segment(ctx.session_id.as_str()));
             tokio::fs::create_dir_all(&fallback_root).await?;
             let p = fallback_root.join(&file_name);
-            tokio::fs::write(&p, out.content.as_bytes()).await?;
+            tokio::fs::write(&p, spill_text.as_bytes()).await?;
             (fallback_root, p)
         };
         let _ = enforce_spills_dir_quota(&spill_root, DEFAULT_SESSION_SPILLS_QUOTA_BYTES);
@@ -462,6 +480,9 @@ impl HarnessPlugin for ContextHygienePlugin {
 
         for msg in &compact_ctx.messages {
             if !matches!(msg.role, Role::System | Role::User) {
+                continue;
+            }
+            if msg.plugin_context_source().is_some() {
                 continue;
             }
             for raw_line in msg.content.lines() {

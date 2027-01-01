@@ -77,7 +77,17 @@ pub(crate) fn resolve_candidate(raw: &str, work_dir: &Path) -> PathBuf {
 /// `*** Add/Update/Delete File:` targets emitted by `apply_patch`.
 pub(crate) fn extract_candidate_paths(tool_name: &str, args: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for key in ["path", "file_path", "target", "cwd", "dir", "file"] {
+    for key in [
+        "path",
+        "file_path",
+        "target",
+        "cwd",
+        "dir",
+        "file",
+        "work_dir",
+        "source_path",
+        "external_path",
+    ] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             out.push(s.to_owned());
         }

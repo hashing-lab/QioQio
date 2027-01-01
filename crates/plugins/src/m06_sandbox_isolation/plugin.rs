@@ -32,7 +32,7 @@ pub(super) type ActiveSandboxHandles = AsyncRwLock<BTreeMap<SessionId, ActiveSan
 
 /// Structured write tools whose path arguments are subject to the guard escalation
 /// flow. `bash_pty` writes are opaque and stay OS-enforced.
-const WRITE_INTENT_TOOLS: [&str; 2] = ["write", "edit"];
+const WRITE_INTENT_TOOLS: [&str; 4] = ["write", "edit", "apply_patch", "mux_session"];
 
 struct OnceGrants<'a> {
     runtime: &'a RwLock<SandboxRuntimeState>,
@@ -136,6 +136,10 @@ impl SandboxIsolationPlugin {
         }
         if let Ok(mut rt) = self.runtime.write() {
             rt.mode = mode;
+            if matches!(mode, SandboxMode::StrictUntrusted) {
+                rt.session_allowed_paths.clear();
+                rt.session_metadata_bypass.clear();
+            }
             if matches!(mode, SandboxMode::Off) {
                 rt.backend = "off".to_owned();
             } else if rt.backend == "off" {
@@ -573,23 +577,20 @@ impl HarnessPlugin for SandboxIsolationPlugin {
         ctx: &PluginContext,
         start: &mut AgentStartContext,
     ) -> CoreResult<HookDecision> {
-        if self.config.is_off()
-            || matches!(
-                self.runtime.read().map(|rt| rt.mode),
-                Ok(SandboxMode::Off)
-            )
-        {
+        if matches!(
+            self.runtime.read().map(|rt| rt.mode),
+            Ok(SandboxMode::Off)
+        ) {
             self.record_backend("off", None);
             return Ok(HookDecision::Continue);
         }
 
         let resolved_provider = self.provider.as_ref().or(ctx.sandbox.as_ref()).cloned();
 
-        let guard = self.config.is_guard()
-            && matches!(
-                self.runtime.read().map(|rt| rt.mode),
-                Ok(SandboxMode::Guard)
-            );
+        let guard = matches!(
+            self.runtime.read().map(|rt| rt.mode),
+            Ok(SandboxMode::Guard)
+        );
 
         let Some(provider) = resolved_provider else {
             if guard && self.config.fallback_policy == SandboxFallbackPolicy::Warn {
@@ -900,6 +901,7 @@ impl HarnessPlugin for SandboxIsolationPlugin {
         }
 
         if self.config.teardown_on_exit {
+            qioqio_sandbox::toolchain_caches::clear_session_roots(&handle.id);
             provider.teardown(&handle).await?;
         }
 

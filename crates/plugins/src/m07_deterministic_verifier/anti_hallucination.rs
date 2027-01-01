@@ -301,6 +301,9 @@ pub async fn audit_stop_lineage(
                 summary,
                 ..
             } => {
+                if verifier == "m08_clean_critic" || verifier.contains("clean_critic") {
+                    continue;
+                }
                 let non_empty = !summary.trim().is_empty();
                 let ok = *passed && (!require_non_empty_output || non_empty);
                 latest_verif = Some(VerificationEvidence {

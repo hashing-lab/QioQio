@@ -60,7 +60,7 @@ fn collect_command_strings(val: &Value, depth: usize, out: &mut Vec<String>) {
             for (k, v) in map {
                 if matches!(
                     k.as_str(),
-                    "command" | "cmd" | "script" | "program" | "args" | "arguments"
+                    "command" | "cmd" | "script" | "program" | "args" | "arguments" | "keys" | "code"
                 ) {
                     collect_command_strings(v, depth + 1, out);
                 }

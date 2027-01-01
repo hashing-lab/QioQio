@@ -246,20 +246,6 @@ fn row_to_intent(row: &rusqlite::Row<'_>) -> rusqlite::Result<IntentClaim> {
     })
 }
 
-fn escape_like_prefix(prefix: &str) -> String {
-    let mut out = String::with_capacity(prefix.len());
-    for ch in prefix.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 fn map_sql_err(err: rusqlite::Error) -> CoreError {
     CoreError::Blackboard(err.to_string())
 }
@@ -373,11 +359,11 @@ impl BlackboardStore for SqliteWalStore {
                 values.push(rusqlite::types::Value::Text(kind_to_str(kind).to_owned()));
             }
             if let Some(prefix) = &query.prefix {
-                clauses.push("key LIKE ? ESCAPE '\\'");
-                values.push(rusqlite::types::Value::Text(format!(
-                    "{}%",
-                    escape_like_prefix(prefix)
-                )));
+                clauses.push("substr(key, 1, ?) = ?");
+                values.push(rusqlite::types::Value::Integer(
+                    i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX),
+                ));
+                values.push(rusqlite::types::Value::Text(prefix.clone()));
             }
 
             if !clauses.is_empty() {
@@ -499,32 +485,17 @@ impl BlackboardStore for SqliteWalStore {
     async fn list_intents(&self) -> CoreResult<Vec<IntentClaim>> {
         self.run_blocking(move |conn| {
             let now = Utc::now();
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
+            let mut stmt = conn
+                .prepare("SELECT key, owner, acquired_at, lease_secs, note FROM bb_intents ORDER BY key ASC")
                 .map_err(map_sql_err)?;
-
-            let all: Vec<IntentClaim> = {
-                let mut stmt = tx
-                    .prepare("SELECT key, owner, acquired_at, lease_secs, note FROM bb_intents ORDER BY key ASC")
-                    .map_err(map_sql_err)?;
-                let rows = stmt.query_map([], row_to_intent).map_err(map_sql_err)?;
-                let mut items = Vec::new();
-                for r in rows {
-                    items.push(r.map_err(map_sql_err)?);
-                }
-                items
-            };
-
+            let rows = stmt.query_map([], row_to_intent).map_err(map_sql_err)?;
             let mut active = Vec::new();
-            for claim in all {
-                if claim.is_expired_at(now) {
-                    tx.execute("DELETE FROM bb_intents WHERE key = ?1", params![&claim.key])
-                        .map_err(map_sql_err)?;
-                } else {
+            for r in rows {
+                let claim = r.map_err(map_sql_err)?;
+                if !claim.is_expired_at(now) {
                     active.push(claim);
                 }
             }
-            tx.commit().map_err(map_sql_err)?;
             Ok(active)
         })
         .await

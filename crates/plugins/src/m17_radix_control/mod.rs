@@ -450,6 +450,11 @@ impl RadixControlPlugin {
         if let Some(sdir) = self.resolve_session_dir(start_env) {
             return sdir.join("radix_state.json");
         }
+        if self.config.untrusted_repo {
+            return std::env::temp_dir()
+                .join("qioqio-radix-untrusted")
+                .join(format!("{}.json", ctx.session_id));
+        }
         ctx.workspace_root.join(".qioqio").join("radix_state.json")
     }
 

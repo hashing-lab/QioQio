@@ -1,4 +1,4 @@
-//! Standard hot-pluggable M01–M12 `HarnessPlugin` implementations for `qioqio-harness`.
+//! Standard hot-pluggable M01–M18 `HarnessPlugin` implementations for `qioqio-harness`.
 
 pub mod error;
 pub mod m01_exact_search;

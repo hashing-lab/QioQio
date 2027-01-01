@@ -375,11 +375,27 @@ impl ProgressiveSkillsPlugin {
         *self.frozen_skills.write().await = None;
     }
 
+    /// Helper constructing a session imprint slot honoring `policy_options.max_active_imprints_per_turn`.
+    fn new_imprint_state(&self) -> SessionImprintState {
+        SessionImprintState {
+            coordinator: RecencyImprintCoordinator::new(
+                Vec::new(),
+                ImprintCoordinatorConfig {
+                    max_active_per_turn: self.policy_options.max_active_imprints_per_turn,
+                    ..ImprintCoordinatorConfig::default()
+                },
+            ),
+            ..SessionImprintState::default()
+        }
+    }
+
     /// Marks `session_id` as resumed from persisted history so `session_resume` imprints
     /// activate cleanly on the first model turn after skill contracts sync.
     pub fn on_session_resume(&self, session_id: &SessionId) {
         if let Ok(mut map) = self.imprints.write() {
-            let slot = map.entry(session_id.clone()).or_default();
+            let slot = map
+                .entry(session_id.clone())
+                .or_insert_with(|| self.new_imprint_state());
             if slot.coordinator.is_empty() {
                 slot.pending_session_resume = true;
             } else {
@@ -826,7 +842,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             .write()
             .map(|mut map| {
                 map.entry(ctx.session_id.clone())
-                    .or_default()
+                    .or_insert_with(|| self.new_imprint_state())
                     .compaction
                     .observe(model_ctx.messages)
             })
@@ -924,7 +940,9 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
             .last()
             .is_some_and(|m| m.content.contains("[FINAL WRAP-UP STEP]"));
         if let Ok(mut map) = self.imprints.write() {
-            let slot = map.entry(ctx.session_id.clone()).or_default();
+            let slot = map
+                .entry(ctx.session_id.clone())
+                .or_insert_with(|| self.new_imprint_state());
             slot.last_observed_step = Some(model_ctx.step);
             slot.coordinator.sync_rules(compiled_imprints);
             if !slot.coordinator.is_empty() {
@@ -984,7 +1002,7 @@ impl HarnessPlugin for ProgressiveSkillsPlugin {
                 if !approved {
                     if let Ok(mut map) = self.imprints.write() {
                         map.entry(ctx.session_id.clone())
-                            .or_default()
+                            .or_insert_with(|| self.new_imprint_state())
                             .coordinator
                             .on_contract_rejected(&skill_name, &call.name, &blocked_msg);
                     }

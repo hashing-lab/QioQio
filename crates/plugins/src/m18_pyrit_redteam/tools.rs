@@ -219,7 +219,12 @@ pub fn extract_external_target_url(args: &Value) -> Option<String> {
             parts.next().unwrap_or("").trim(),
         );
         if name.eq_ignore_ascii_case("host") && !value.is_empty() {
-            return Some(format!("https://{value}"));
+            let scheme = if args.get("use_tls").and_then(Value::as_bool) == Some(false) {
+                "http"
+            } else {
+                "https"
+            };
+            return Some(format!("{scheme}://{value}"));
         }
     }
     None
