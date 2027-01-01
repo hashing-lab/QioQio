@@ -192,10 +192,13 @@ const EXPECTED_CYBER_CATALOG_SKILLS: &[&str] = &[
 //   `profile_sha256` with M18 schema fields (`tool_specs`, static/worker prefixes, iron rules,
 //   prohibitions, and imprints unchanged), and strengthened `cyber-radix` with native M16 Asset Space
 //   and an explicit opt-in `web_research` switch.
+// - Added `goal_anchor_mode = "sticky_first_prompt"` (`43cc9c35`) across `cyber-commander.toml` and
+//   `cyber-session.toml` (`profile_sha256` updated; tool specs, static/worker prefixes, iron rules,
+//   prohibitions, and forced imprint counts remain 100% byte-identical).
 const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     CyberExpected {
         scenario: "cyber-commander",
-        profile_sha256: "17a1e76462ed922620e51dc1710ecccba0eb6b251d3c257872c5533da38994b9",
+        profile_sha256: "8f298082bdc81e8ae0ea5de663051cc07c474473898d80edd61581d52297d343",
         tool_names: &[
             "audited_rg",
             "bash_pty",
@@ -231,7 +234,7 @@ const CYBER_GOLDEN_SNAPSHOTS: &[CyberExpected] = &[
     },
     CyberExpected {
         scenario: "cyber-session",
-        profile_sha256: "a89d50817e4d562000954c1598e52bb001cfff51fe1fe4b86b3bf75e1972bf31",
+        profile_sha256: "eec5d5dbe4764e2c5631534c1be0023124804d21210188d08444d2c33848ef5b",
         tool_names: &[
             "audited_rg",
             "bash_pty",
