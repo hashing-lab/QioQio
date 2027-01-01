@@ -2,7 +2,7 @@ import type { HostDirListing } from "@qioqio/protocol";
 import { ArrowUp, Check, Folder, GitBranch, RefreshCw } from "lucide-react";
 
 export interface BrowseHostDirPanelProps {
-  allowedRoots: string[];
+  allowedRoots?: string[];
   listing: HostDirListing | null;
   loading: boolean;
   error: string | null;
@@ -12,7 +12,7 @@ export interface BrowseHostDirPanelProps {
 }
 
 export function BrowseHostDirPanel({
-  allowedRoots,
+  allowedRoots = [],
   listing,
   loading,
   error,

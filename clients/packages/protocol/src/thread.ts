@@ -69,6 +69,7 @@ export const RemoteThreadSummarySchema = z.object({
   queued_count: z.number().int().nonnegative().optional(),
   task_done: z.number().int().nonnegative().optional(),
   task_total: z.number().int().nonnegative().optional(),
+  participant_count: z.number().int().nonnegative().optional(),
 });
 export type RemoteThreadSummary = z.infer<typeof RemoteThreadSummarySchema>;
 
@@ -101,6 +102,7 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     text: z.string(),
     chips: z.array(RemoteContextChipSchema).optional(),
     timestamp: z.string(),
+    target_member_handles: z.array(z.string()).optional(),
   }),
   z.object({
     kind: z.literal("assistant_turn"),
@@ -118,6 +120,11 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     tokens_out: z.number().int().nonnegative(),
     cached_tokens: z.number().int().nonnegative().optional(),
     cost_usd: z.number().optional(),
+    participant_handle: z.string().nullish(),
+    participant_member_id: z.string().nullish(),
+    participant_display_name: z.string().nullish(),
+    participant_accent_slot: z.number().int().nonnegative().nullish(),
+    task_worktree_id: z.string().nullish(),
   }),
   z.object({
     kind: z.literal("approval_card"),
@@ -129,6 +136,7 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     reason: z.string(),
     supports_session: z.boolean(),
     resolution: z.string().nullish(),
+    participant_handle: z.string().nullish(),
   }),
   z.object({
     kind: z.literal("ask_user_card"),
@@ -139,6 +147,7 @@ export const RemoteTimelineItemSchema = z.discriminatedUnion("kind", [
     selected_ids: z.array(z.string()),
     custom_note: z.string(),
     submitted: z.boolean(),
+    participant_handle: z.string().nullish(),
   }),
   z.object({
     kind: z.literal("proposed_plan_card"),
@@ -213,12 +222,49 @@ export const RemoteDiffFileSchema = z.object({
 });
 export type RemoteDiffFile = z.infer<typeof RemoteDiffFileSchema>;
 
+export const RoomMemberSpecSchema = z.object({
+  id: z.string(),
+  handle: z.string(),
+  display_name: z.string(),
+  executor: z.string(),
+  provider: z.string().nullish(),
+  model_id: z.string().nullish(),
+  effort: z.string().nullish(),
+  role_prompt: z.string().nullish(),
+  read_only: z.boolean().optional(),
+  is_lead: z.boolean().optional(),
+  context_window: z.number().int().nonnegative().nullish(),
+});
+export type RoomMemberSpec = z.infer<typeof RoomMemberSpecSchema>;
+
+export const RoomTaskWorktreeSchema = z.object({
+  task_id: z.string(),
+  branch: z.string(),
+  path: z.string(),
+  member_id: z.string().nullish(),
+  member_handle: z.string().nullish(),
+  summary: z.string().optional(),
+});
+export type RoomTaskWorktree = z.infer<typeof RoomTaskWorktreeSchema>;
+
+export const RemoteRoomMemberRuntimeSchema = z.object({
+  member_id: z.string(),
+  state: z.string(),
+  active_tool: z.string().nullish(),
+  active_turn_id: z.string().nullish(),
+});
+export type RemoteRoomMemberRuntime = z.infer<typeof RemoteRoomMemberRuntimeSchema>;
+
 export const RemoteThreadSnapshotSchema = z.object({
   thread: RemoteThreadSummarySchema,
   timeline: z.array(RemoteTimelineItemSchema),
   diffs: z.array(RemoteDiffFileSchema),
   queued_messages: z.array(RemoteQueuedMessageSchema).optional(),
   next_suggestion: z.string().nullish(),
+  room_members: z.array(RoomMemberSpecSchema).optional(),
+  default_target_member_id: z.string().nullish(),
+  task_worktrees: z.array(RoomTaskWorktreeSchema).optional(),
+  member_runtime: z.array(RemoteRoomMemberRuntimeSchema).optional(),
 });
 export type RemoteThreadSnapshot = z.infer<typeof RemoteThreadSnapshotSchema>;
 

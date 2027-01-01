@@ -179,6 +179,9 @@ export class E2eeChannel {
   private readonly rxKey: Uint8Array;
   private txSeq = 0;
   private lastRxSeq = 0;
+  private rxBitmap = 0n;
+  private sendChain: Promise<unknown> = Promise.resolve();
+  private recvChain: Promise<unknown> = Promise.resolve();
 
   constructor(
     crypto: CryptoAdapter,
@@ -196,48 +199,92 @@ export class E2eeChannel {
     this.sasCode = sasCode;
   }
 
-  async encryptBytes(plaintext: Uint8Array): Promise<E2eeEnvelope> {
-    const seq = ++this.txSeq;
-    const nonce = buildNonce(this.role, seq);
-    const aad = buildAad(this.roomId, this.role, seq);
-    const cipherBytes = await this.crypto.aesGcmEncrypt(this.txKey, nonce, aad, plaintext);
-    return {
-      version: E2EE_VERSION,
-      room_id: this.roomId,
-      sender: this.role,
-      seq,
-      ciphertext_b64: bytesToBase64(cipherBytes),
+  encryptBytes(plaintext: Uint8Array): Promise<E2eeEnvelope> {
+    const run = async () => {
+      const seq = ++this.txSeq;
+      const nonce = buildNonce(this.role, seq);
+      const aad = buildAad(this.roomId, this.role, seq);
+      const cipherBytes = await this.crypto.aesGcmEncrypt(this.txKey, nonce, aad, plaintext);
+      return {
+        version: E2EE_VERSION,
+        room_id: this.roomId,
+        sender: this.role,
+        seq,
+        ciphertext_b64: bytesToBase64(cipherBytes),
+      };
     };
+    const next = this.sendChain.then(run, run);
+    this.sendChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   async encryptJson(obj: unknown): Promise<E2eeEnvelope> {
     return this.encryptBytes(utf8Encode(JSON.stringify(obj)));
   }
 
-  async decryptBytes(rawEnvelope: unknown): Promise<Uint8Array> {
-    const parsed = E2eeEnvelopeSchema.safeParse(rawEnvelope);
-    if (!parsed.success) {
-      throw new Error(`Invalid E2EE envelope: ${parsed.error.message}`);
+  private checkReplayWindow(seq: number): void {
+    if (!Number.isSafeInteger(seq) || seq <= 0) {
+      throw new Error(`E2EE invalid seq rejected (seq=${seq})`);
     }
-    const envelope = parsed.data;
-    if (envelope.version !== E2EE_VERSION) {
-      throw new Error(`Unsupported E2EE version: ${envelope.version}`);
+    if (seq > this.lastRxSeq) {
+      return;
     }
-    if (envelope.room_id !== this.roomId) {
-      throw new Error("E2EE room_id mismatch");
+    const diff = this.lastRxSeq - seq;
+    if (diff >= 64) {
+      throw new Error(`E2EE replay rejected (seq=${seq} older than window max ${this.lastRxSeq})`);
     }
-    if (envelope.sender !== peerRoleOf(this.role)) {
-      throw new Error("E2EE sender role reflection rejected");
+    if ((this.rxBitmap & (1n << BigInt(diff))) !== 0n) {
+      throw new Error(`E2EE duplicate replay rejected (seq=${seq})`);
     }
-    if (!Number.isSafeInteger(envelope.seq) || envelope.seq <= this.lastRxSeq) {
-      throw new Error(`E2EE replay rejected (seq=${envelope.seq} <= ${this.lastRxSeq})`);
+  }
+
+  private recordReplayWindow(seq: number): void {
+    if (seq > this.lastRxSeq) {
+      const shift = seq - this.lastRxSeq;
+      this.rxBitmap = shift >= 64 ? 1n : ((this.rxBitmap << BigInt(shift)) | 1n);
+      this.lastRxSeq = seq;
+    } else {
+      const diff = this.lastRxSeq - seq;
+      if (diff < 64) {
+        this.rxBitmap |= 1n << BigInt(diff);
+      }
     }
-    const cipherBytes = base64ToBytes(envelope.ciphertext_b64);
-    const nonce = buildNonce(envelope.sender, envelope.seq);
-    const aad = buildAad(this.roomId, envelope.sender, envelope.seq);
-    const plainBytes = await this.crypto.aesGcmDecrypt(this.rxKey, nonce, aad, cipherBytes);
-    this.lastRxSeq = envelope.seq;
-    return plainBytes;
+  }
+
+  decryptBytes(rawEnvelope: unknown): Promise<Uint8Array> {
+    const run = async () => {
+      const parsed = E2eeEnvelopeSchema.safeParse(rawEnvelope);
+      if (!parsed.success) {
+        throw new Error(`Invalid E2EE envelope: ${parsed.error.message}`);
+      }
+      const envelope = parsed.data;
+      if (envelope.version !== E2EE_VERSION) {
+        throw new Error(`Unsupported E2EE version: ${envelope.version}`);
+      }
+      if (envelope.room_id !== this.roomId) {
+        throw new Error("E2EE room_id mismatch");
+      }
+      if (envelope.sender !== peerRoleOf(this.role)) {
+        throw new Error("E2EE sender role reflection rejected");
+      }
+      this.checkReplayWindow(envelope.seq);
+      const cipherBytes = base64ToBytes(envelope.ciphertext_b64);
+      const nonce = buildNonce(envelope.sender, envelope.seq);
+      const aad = buildAad(this.roomId, envelope.sender, envelope.seq);
+      const plainBytes = await this.crypto.aesGcmDecrypt(this.rxKey, nonce, aad, cipherBytes);
+      this.checkReplayWindow(envelope.seq);
+      this.recordReplayWindow(envelope.seq);
+      return plainBytes;
+    };
+    const next = this.recvChain.then(run, run);
+    this.recvChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
   }
 
   async decryptJson(rawEnvelope: unknown): Promise<unknown> {

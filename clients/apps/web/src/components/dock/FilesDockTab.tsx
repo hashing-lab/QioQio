@@ -270,7 +270,7 @@ export function FilesDockTab({ dock, listingActive = false, restoredTabs, onReme
       const report = (reason: "unsent" | "unknown") => {
         if (attempt === readAttempt.current && desiredPath.current === path) setReadError(reason);
       };
-      void dock.readFile(path).then(sent => {
+      void Promise.resolve(dock.readFile(path)).then(sent => {
         if (sent === false) report("unsent");
       }, () => report("unknown"));
     }

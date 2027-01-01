@@ -112,6 +112,7 @@ export const RemoteMuxClientMsgSchema = z.discriminatedUnion("type", [
     thread_id: z.string(),
     prompt: z.string(),
     chips: z.array(RemoteContextChipSchema).optional(),
+    target_member_ids: z.array(z.string()).optional(),
   }),
   z.object({
     type: z.literal("set_thread_config"),

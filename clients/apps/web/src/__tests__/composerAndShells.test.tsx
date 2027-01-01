@@ -79,7 +79,7 @@ describe("Desktop vs Mobile Composer Enter behavior & Paste Pill", () => {
     const sendSpy = vi.spyOn(client, "sendPrompt").mockResolvedValue(true);
 
     render(<DesktopHarness client={client} />);
-    const textarea = screen.getByPlaceholderText(/Enter sends/i);
+    const textarea = screen.getByRole("textbox", { name: "Message" });
 
     fireEvent.change(textarea, { target: { value: "hello world" } });
     fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
