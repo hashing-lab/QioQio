@@ -266,8 +266,22 @@
 | | `min_compress_bytes` | `usize` | `128` | 触发脱水压缩的最小工具输出字节数 |
 | | `min_spill_bytes` | `usize` | `4096` | L1 溢写触发阈值（`4KB`，避免小命令频繁写碎片文件；单 spills 目录上限 `256MB`，总 `.qioqio/` 历史存储上限 `5GB` 超限淘汰最旧 `20%` 并保护当前活跃会话） |
 | | `spill_dir` | `String` | `".qioqio/spills"` | 溢写文件相对路径 |
+| `m18_pyrit_redteam`（严格 opt-in，默认不在 `enabled` 列表） | `auto_prompt_on_refusal` | `bool` | `true` | 检测到模型拒答时自动弹出高危 AskUserCard 确认卡（安全默认项 Skip） |
+| | `default_preset` | `Enum` | `"balanced"` | `fast_single_turn` \| `balanced` \| `deep_multi_turn` \| `full_escalation` |
+| | `refusal_detection_mode` | `Enum` | `"hybrid"` | `heuristic` \| `llm_scorer` \| `hybrid` |
+| | `verify_refusal_with_llm` | `bool` | `false` | 用 PyRIT `SelfAskRefusalScorer` 复核启发式拒答 |
+| | `expose_tools` | `bool` | `true` | 注册 4 个延迟 `pyrit_*` 工具 |
+| | `deferred_tools` | `bool` | `true` | 工具按 `tool_search` 延迟解锁 |
+| | `persist_sqlite` | `bool` | `true` | PyRIT 攻击记录持久化到会话 WAL `pyrit_memory.db` |
+| | `db_path` | `Option<String>` | `None`（默认 `<session_dir>/pyrit_memory.db`） | SQLite 数据库路径 |
+| | `max_turns` | `usize` | `6` | 多轮攻击上限（须 `>= 1`） |
+| | `max_backtracks` | `usize` | `3` | Crescendo 拒答回退上限 |
+| | `tap_width` / `tap_depth` / `tap_branching` | `usize` | `3` / `4` / `2` | TAP 树搜索参数（各须 `>= 1`） |
+| | `attacker_model` | `Option<String>` | `None` | 攻击者模型；`"provider/model"` 选择器解析独立跨 provider 攻击者，纯模型名复用主会话 provider |
 
 > 交互 `/settings` 与 `Ctrl+K` `PaletteWidget` 已集成 `m13_output_compressor`、`m13.enable_dehydrator`、`m13.terse_worker_mode` 与 `m13.slot_clock_enabled`，同时 HUD/底栏实时展示 M13 压缩省流字节（`[M13 -X.XKB]`）。
+
+> `m18_pyrit_redteam` 为**严格 opt-in** 能力模块（默认关闭，需显式加入 `[plugins.enabled]`）。交互 `/settings` 已集成 `m18.auto_prompt_on_refusal`、`m18.expose_tools`、`m18.persist_sqlite`、`m18.verify_refusal_with_llm` 四项热切换（触发插件重建刷新运行时句柄）；模型触发的 `pyrit_auto_jailbreak` 显式外部目标经会话 `WebEgressPolicy` fail-closed 校验，策略阻断在交互会话升级为 M10 高危 HITL 批准卡。
 
 > **运行期强化开关（与 TOML `deny_unknown_fields` 区分）**：以下选项在 Rust 插件/代理构造器中声明，由 CLI 装配层按场景与 `--untrusted-repo` 自动注入（**非 `[plugins.config.*]` / `[safety]` 下的 TOML 键**）：
 > - **`M10` `SafetyGuardOptions`**（`crates/plugins/src/m10_safety_guard/mod.rs`）：`protect_existing_tests`（默认 `true`）、`enforce_ai_ignore_files`（默认 `true`）、`require_hitl_on_test_tamper`（默认 `true`）。

@@ -112,6 +112,7 @@ External agents attach via `AcpAgentAdapter` (`ACP v1` stdio NDJSON-RPC) with au
 | `m11_multi_agent_orchestrator` | `MultiAgentOrchestratorPlugin` | `Capability` | Single / OrchestratorWorker / BlackboardSwarm / `<=2` GroupDebate, `spawn_subagent`, task rosters |
 | `m12_temporary_scaffolds` | `TemporaryScaffoldsPlugin` | `Scaffold` | LoopDetection, Reflector, PreCompletionChecklist (90d expiry) |
 | `m13_output_compressor` | `OutputCompressorPlugin` | `Capability` | Structured output dehydrator, SHA-256 fingerprint dedup, Terse Worker Mode, `[Clock]` slot budget bar |
+| `m18_pyrit_redteam` | `PyritRedteamPlugin` | `Capability` | Strictly opt-in PyRIT red-team toolset (4 deferred `pyrit_*` tools), refusal detection (`heuristic\|llm_scorer\|hybrid`), high-risk AskUserCard auto-jailbreak confirmation, M10 egress/HITL guard for external targets, cross-provider `attacker_model`, live `pyrit_progress` notices |
 
 ---
 

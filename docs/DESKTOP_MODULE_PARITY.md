@@ -30,6 +30,14 @@
 | M12 临时脚手架 | 🔧 minimal 切换后脚手架可能缺少已挂载实例。 | 预挂脚手架并按活跃模块和 disable_scaffolds 启用。[assembly.rs](../crates/cli/src/wiring/assembly.rs#L669) |
 | M13 输出压缩 | 🔧 基础脱水已有。溢写路径随工作目录变化，原始输出可能先于 M10 写入 spill。 | 初始化会话 .spills/，脱水与溢写使用脱敏后的输出。[装配](../crates/cli/src/wiring/assembly.rs#L684) · [宿主目录](../crates/cli/src/interactive/hosted_state.rs) |
 
+## M18 PyRIT 红队（严格 opt-in）
+
+| 模块 | 排查前 | 结果与定位 |
+| --- | --- | --- |
+| M18 PyRIT 红队 | 新增模块（无历史欠账）。默认关闭，不属于 `ModulePreset::Recommended` / `Full`。 | 与 CLI 共用 `build_m18_plugin` 装配（egress 策略、跨 provider attacker、M10 脱敏器注入）。Settings → Modules 目录含 4 个开关（`auto_prompt_on_refusal` / `expose_tools` / `persist_sqlite` / `verify_refusal_with_llm`），经 Global → Project → Session 三层 TOML overlay 同步。[装配](../crates/cli/src/wiring/assembly.rs) · [模块目录](../crates/desktop/src/domain/modules_catalog.rs) |
+| 拒答确认卡 | 本地托管会话渲染融合式多选项 AskUserCard（安全默认 Skip，`high_risk` 阻断 Auto 自动跳过）。 | Daemon attach 路径补齐结构化 `pending_hitl`（`options` / `default_option` / `high_risk` / `is_ask_user`），Desktop 投影为同样的 AskUserCard，submit/skip/interrupt 经 `resolve_hitl` 回传（interrupt 走 fail-closed 未作答 → 回落 Skip）。[线缆投影](../crates/desktop/src/state/harness_bridge.rs) · [提交回传](../crates/desktop/src/state/app_state/threads/timeline_items.rs) |
+| 越狱进度 | 多轮预设（Balanced / FullEscalation）可能 10–60s 无中间反馈。 | `pyrit_progress` 流经 CLI TUI/Plain、`desktop-stdio`（`reasoning_delta`）与 Daemon attach（Thinking/Progress 块内联展示）。[宿主对账测试](../crates/cli/tests/desktop_session_parity.rs) |
+
 ## 六种场景与交互护栏
 
 | 项目 | 排查前 | 修复与定位 |

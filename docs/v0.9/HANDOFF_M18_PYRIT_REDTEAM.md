@@ -47,7 +47,7 @@
 - Pre-existing baseline failures on clean HEAD (unchanged): 3 desktop lib tests (`agent_backend_aliases…`, `reasoning_effort…`, `build_popup_items…`), 1 `e2e_real_compaction`, 12 env-dependent `run-ui-tests.sh` tests.
 - `python3 -m unittest discover -s tests/fixtures` 13/13 OK · `scripts/audit_code_size.py`: all touched files within review boundary.
 
-**Still open:** P2-13 (permanent docs updates).
+**Still open:** 无（P2-13 permanent docs 已于 2027-01-01 补齐：`ARCHITECTURE.md` §6 插件表、`PROTOCOLS_AND_SCHEMAS.md` §1.2 `redteam`/`pyrit-mcp` 子命令 + §4.2 `pending_hitl` 结构化字段、`CONFIG_AND_PROFILES.md` §2.7 `m18_pyrit_redteam` 配置表、`DESKTOP_MODULE_PARITY.md` M18 对账节；`docs/AGENTS.md` 因并行 UI 工作流占用暂未触碰，其根图仍为 14 子命令口径，后续一并补 `redteam`/`pyrit-mcp` 条目）。本 handoff 文件可按原计划在发布 tag 前归档或删除。
 
 ---
 

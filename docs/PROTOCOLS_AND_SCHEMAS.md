@@ -33,6 +33,8 @@
 | `bb-mcp` | 不适用（运行 MCP stdio 服务） | 经由 `stdin` / `stdout` 传输 NDJSON-RPC 2.0 帧 |
 | `curate` | `--json` 输出 JSON 摘要；否则输出人类可读报告 | 无头馆长巡检：`--workdir <d>`（默认 `cwd`）、`--dry-run`（零写入预览）、`--force`（绕过冷却门限立即执行可逆归档）、`--json`；普通调用严格遵守脏标记 0 消耗短路、双门限、`72h` 冷却、内置与 `pinned: true` 只读锁及 5 次新手保护期；JSON 字段 `status` (`ok|skipped|dry_run|noop`)、`archived`、`merged`、`skipped_changed`、`report` |
 | `eval` | `--json` 或 `--format json` 输出 JSON；`--out *.md` 默认输出 Markdown；版本化离线回归集见 `evals/core_regression_suite.json` 与 `docs/EVAL_BASELINE_REPORT.md` | `EvalSuiteReport`: `schema_version`, `suite_name`, `scaffolds_disabled`, `pass_at_1`, `pass_k`, `total_tokens`, `latency_ms`, `tasks`, 可选 `comparison`（仅传入 `--compare-deletion` 进行两轮对比时填充；单独 `--disable-scaffolds` 只跑单轮禁用脚手架评测，不输出 `comparison`） |
+| `redteam` | `--json` 输出 JSON；否则 `convert` 输出转换后文本、`run` 输出 `outcome=... strategy=... turns=...` 摘要 | 离线 PyRIT 红队子命令族：`list`（能力清单 `module_id`/`presets`/`converters`）、`convert --prompt <p> --converters <c1,c2>`（21 个确定性转换器链）、`score --response <r> [--scorer substring\|regex\|non_refusal\|refusal_llm\|objective_llm] [--pattern <p>]`、`run --objective <o> [--preset ...] [--target-endpoint\|--raw-http-request ...] [--scorer-substring\|--scorer-regex ...] [--db <path>] [--mock-script <path>]`（显式外部目标免出站策略校验：操作者手输端点；模型触发的插件路径经 `WebEgressPolicy` fail-closed 校验并由 M10 升级 HITL） |
+| `pyrit-mcp` | 不适用（运行 MCP stdio 服务） | 内置 stdio MCP Server（`HarnessMcpServer`），暴露 `pyrit_auto_jailbreak`/`pyrit_convert_prompt`/`pyrit_score_response`/`pyrit_get_transcript`/`pyrit_list_capabilities` 五个工具；支持 `--db <path>`、`--preset`、`--profile` |
 
 ### 1.3 `chat` 交互协议、Slash 命令与异步 `ChannelHitlApprover`
 
@@ -67,7 +69,8 @@
 - **后端路由**：`MuxBackendKind::{Auto, Tmux, Rmux, Builtin}`；Unix `Auto`：宿主 `tmux`（私有 `-S` socket）-> 宿主 `rmux`（`rmux-sdk` 原生异步客户端优先，CLI + `RMUX_DISABLE_TMUX_FALLBACK=1` 次选）-> 内置 `rightkit-pty` + `vt100` 兜底；Windows `Auto`：`rmux`（ConPTY + Named Pipe）-> `tmux` -> 内置。
 - **输入传输**：`send_keys` 以 `<= 512B` UTF-8 字符边界分块 + 块间 `2ms` 异步让出，绕过内核 `ICANON` 4096B（Linux）/1024B（macOS）单行截断；载荷 `> 3072B` 或 `send_mode = "paste_buffer"` 时自动经沙箱私有临时文件 `load-buffer` / `paste-buffer -d` 桥接（用完即删）。注意：处于 canonical 模式的读者（如 `cat`）其单行上限是内核物理极限，任何复用器均无法越过；raw 模式读者（REPL/调试器/bracketed-paste 前端）可零丢失接收全部分块流。
 - **`wait_for`**：`pattern`（子串或 `pattern_kind = "regex"` 正则）+ `timeout_ms`（`50..=60000`）；`rmux-sdk` 后端的子串等待走守护进程原生 wait 流，`tmux`/内置后端走有界指数退避轮询（`25ms -> 200ms`）；命中返回命中时刻的 pane 快照，超时返回 `Timeout` 错误。
-- **内置 `vt100` 仿真**：内置后端同时维护原始滚动环形缓冲与 `vt100::Parser` 屏幕状态机；`capture_pane` 在请求行数 `<=` 可见行数时返回仿真净化后的干净画面（`` 覆写、退格、光标移动均已解析），更深历史回退原始缓冲。
+- **内置 `vt100` 仿真**：内置后端同时维护原始滚动环形缓冲与 `vt100::Parser` 屏幕状态机；`capture_pane` 在请求行数 `<=` 可见行数时返回仿真净化后的干净画面（`
+` 覆写、退格、光标移动均已解析），更深历史回退原始缓冲。
 
 ## 二、`bb-mcp` MCP Server 工具契约
 
@@ -162,7 +165,7 @@
 |---|---|---|
 | `welcome` | `session_id`, `server_os`, `current_head_seq`, `status_snapshot` | 返回服务端快照 `SessionStatusSnapshot`（含 `status`, `head_event_id?`, `current_seq`, `pending_hitl_count`, `attached_clients`, `active_agent?`, `summary?`） |
 | `event_delta` | `seq`, `event: EventEnvelope` | 增量推送事件信封 |
-| `pending_hitl` | `request_id`, `prompt`, `high_risk_reason` | 投递高危操作 HITL 审批请求 |
+| `pending_hitl` | `request_id`, `prompt`, `high_risk_reason`, `options?`, `default_option?`, `high_risk?`, `is_ask_user?` | 投递 HITL 审批/问询请求；结构化字段（serde default，线缆向后兼容）用于 `ask_user` 工具与 M18 拒答卡：客户端渲染多选项 AskUserCard 并以 `HitlDecision.user_input` 回传选项文本（`approved:false` + 空 `user_input` = 未作答，M18 回落 Skip） |
 | `actionable_alert` | `kind`, `message`, `options` | 推送可操作拦截/`/distill` 等交互横幅提醒 |
 | `error` | `code`, `message` | 协议/权限/执行错误帧 |
 | `pong` | `ts_ms` | 心跳响应 |
