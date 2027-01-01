@@ -190,6 +190,17 @@ pub struct ReasoningPhaseGuardConfig {
     /// [`Self::focus`] (including any matched model override on `focus`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub synthesizer: Option<ReasoningPhaseLimits>,
+    /// Optional explicit pure-reasoning char cap for salvage retry streams; when `None`, inherits
+    /// `wrapup.max_reasoning_chars`. Decouples salvage retry capping from primary `WrapUp` limits
+    /// (e.g. [`Self::lightweight_repetition_guard`] leaves all primary tiers unbounded while still
+    /// capping salvage retries).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub salvage_max_reasoning_chars: Option<usize>,
+    /// When `true` (default), explicit [`ReasoningGuardTier::WrapUp`] salvage retries append the
+    /// structured-JSON wrap-up directive used by FrontierPump workers. Interactive sessions disable
+    /// this so salvaged turns never force an unwanted JSON-only reply.
+    #[serde(default = "default_structured_wrapup_directive")]
+    pub structured_wrapup_directive: bool,
     pub salvage_head_chars: usize,
     pub salvage_tail_chars: usize,
     /// Brief settle pause after dropping a runaway upstream stream before opening the salvage
@@ -229,6 +240,8 @@ impl Default for ReasoningPhaseGuardConfig {
                 max_reasoning_secs: DEFAULT_WRAPUP_MAX_REASONING_SECS,
             },
             synthesizer: None,
+            salvage_max_reasoning_chars: None,
+            structured_wrapup_directive: default_structured_wrapup_directive(),
             salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
             salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
             salvage_settle_delay_ms: default_salvage_settle_delay_ms(),
@@ -246,6 +259,10 @@ fn default_salvage_settle_delay_ms() -> u64 {
     350
 }
 
+fn default_structured_wrapup_directive() -> bool {
+    true
+}
+
 impl ReasoningPhaseGuardConfig {
     pub fn disabled() -> Self {
         Self {
@@ -254,10 +271,12 @@ impl ReasoningPhaseGuardConfig {
         }
     }
 
-    /// Lightweight guard for interactive sessions: leaves healthy reasoning completely unbounded
-    /// (`probe` and `focus` char/sec limits are `0`), while still aborting & salvaging sustained
-    /// repetitive reasoning loops (structural skeleton repetition or 4-gram novelty collapse) and
-    /// capping any salvage retry at `DEFAULT_WRAPUP_MAX_REASONING_CHARS`.
+    /// Lightweight guard for interactive sessions: leaves healthy primary reasoning completely
+    /// unbounded across all tiers (`probe`, `focus`, and `wrapup` char/sec limits are `0`), while
+    /// still aborting & salvaging sustained repetitive reasoning loops (structural skeleton
+    /// repetition or 4-gram novelty collapse), capping any salvage retry at
+    /// `DEFAULT_WRAPUP_MAX_REASONING_CHARS`, and never injecting FrontierPump's structured-JSON
+    /// wrap-up directive into interactive conversations.
     pub fn lightweight_repetition_guard() -> Self {
         Self {
             enabled: true,
@@ -270,10 +289,12 @@ impl ReasoningPhaseGuardConfig {
                 max_reasoning_secs: 0,
             },
             wrapup: ReasoningPhaseLimits {
-                max_reasoning_chars: DEFAULT_WRAPUP_MAX_REASONING_CHARS,
+                max_reasoning_chars: 0,
                 max_reasoning_secs: 0,
             },
             synthesizer: None,
+            salvage_max_reasoning_chars: Some(DEFAULT_WRAPUP_MAX_REASONING_CHARS),
+            structured_wrapup_directive: false,
             salvage_head_chars: DEFAULT_SALVAGE_HEAD_CHARS,
             salvage_tail_chars: DEFAULT_SALVAGE_TAIL_CHARS,
             salvage_settle_delay_ms: default_salvage_settle_delay_ms(),
@@ -615,11 +636,24 @@ impl HeadTailAccumulator {
 
 /// Classifies an incoming [`LlmRequest`] into a [`ReasoningGuardTier`] using only typed request
 /// parameters (zero text inspection).
+///
+/// Tool-bearing turns (`!req.effective_tools().is_empty()`) are never inferred as
+/// [`ReasoningGuardTier::WrapUp`] — interactive sessions commonly pair `ReasoningEffort::Low` (or
+/// `Minimal`/`Zero`) with a default `temperature` while keeping tools enabled. Unscoped `WrapUp`
+/// inference is restricted to tool-less/masked requests; callers needing `WrapUp` semantics on
+/// structured worker wrap-ups scope [`ReasoningGuardTier::WrapUp`] explicitly.
 pub fn classify_request_tier(req: &LlmRequest) -> ReasoningGuardTier {
+    let has_tools = !req.effective_tools().is_empty();
     match req.reasoning_effort {
-        Some(ReasoningEffort::Zero | ReasoningEffort::Minimal) => ReasoningGuardTier::WrapUp,
+        Some(ReasoningEffort::Zero | ReasoningEffort::Minimal) => {
+            if has_tools {
+                ReasoningGuardTier::Probe
+            } else {
+                ReasoningGuardTier::WrapUp
+            }
+        }
         Some(ReasoningEffort::Low) => {
-            if req.temperature.is_some() {
+            if !has_tools && req.temperature.is_some() {
                 ReasoningGuardTier::WrapUp
             } else {
                 ReasoningGuardTier::Probe
@@ -635,9 +669,11 @@ pub fn classify_request_tier(req: &LlmRequest) -> ReasoningGuardTier {
 /// byte-identically (`PrefixStabilityGuard` epoch 0) and setting `ReasoningEffort::Minimal`
 /// (relayed as `"low"` on Anthropic-compatible gateways, bypassing provider `min_reasoning_effort`
 /// floors while staying compatible with mandatory-thinking endpoints).
+#[allow(clippy::too_many_arguments)]
 fn build_salvage_request(
     original: &LlmRequest,
     tier: ReasoningGuardTier,
+    use_structured_wrapup_directive: bool,
     reason: SalvageTrigger,
     spin_signal: Option<SpinSignalKind>,
     excerpt: &str,
@@ -647,7 +683,7 @@ fn build_salvage_request(
     let mut req = original.clone();
     req.reasoning_effort = Some(ReasoningEffort::Minimal);
     let is_wrapup = tier == ReasoningGuardTier::WrapUp || original.effective_tools().is_empty();
-    let action_directive = if tier == ReasoningGuardTier::WrapUp {
+    let action_directive = if use_structured_wrapup_directive {
         "Stop deliberating immediately and emit ONLY the required final structured JSON response now."
     } else if is_wrapup {
         "Stop deliberating immediately and emit your concise final answer now."
@@ -845,7 +881,10 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         if !eff_cfg.enabled || is_reasoning_salvage_suppressed() {
             return self.inner.stream(request).await;
         }
-        let tier = current_reasoning_guard_tier().unwrap_or_else(|| classify_request_tier(&request));
+        let explicit_tier = current_reasoning_guard_tier();
+        let tier = explicit_tier.unwrap_or_else(|| classify_request_tier(&request));
+        let use_structured_wrapup_directive = eff_cfg.structured_wrapup_directive
+            && explicit_tier == Some(ReasoningGuardTier::WrapUp);
         let limits =
             current_reasoning_phase_limits().unwrap_or_else(|| eff_cfg.limits_for(tier));
         let call_hook = current_call_hook();
@@ -922,7 +961,9 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
         let salvage_sink = self.salvage_sink.clone();
         let head_limit = eff_cfg.salvage_head_chars;
         let tail_limit = eff_cfg.salvage_tail_chars;
-        let salvage_max_chars = eff_cfg.wrapup.max_reasoning_chars;
+        let salvage_max_chars = eff_cfg
+            .salvage_max_reasoning_chars
+            .unwrap_or(eff_cfg.wrapup.max_reasoning_chars);
         let settle_delay_ms = eff_cfg.salvage_settle_delay_ms;
         let repetition_cfg = eff_cfg.repetition;
         let supervisor_cfg = eff_cfg.supervisor;
@@ -1504,6 +1545,7 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
             let salvage_req = build_salvage_request(
                 &request,
                 tier,
+                use_structured_wrapup_directive,
                 reason,
                 spin_signal,
                 &excerpt,

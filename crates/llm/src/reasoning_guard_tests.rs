@@ -987,3 +987,218 @@ async fn lightweight_repetition_guard_allows_long_healthy_reasoning_and_aborts_n
         "salvage excerpt must preserve opening anchor: {nudge}"
     );
 }
+
+#[test]
+fn classify_request_tier_never_infers_wrapup_for_tool_bearing_turns() {
+    for effort in [
+        ReasoningEffort::Zero,
+        ReasoningEffort::Minimal,
+        ReasoningEffort::Low,
+    ] {
+        let mut req = sample_request(effort);
+        req.temperature = Some(0.2);
+        assert_eq!(
+            classify_request_tier(&req),
+            ReasoningGuardTier::Probe,
+            "tool-bearing {effort:?} + temperature request must classify as Probe, not WrapUp"
+        );
+    }
+
+    // Tool-less / fully-masked requests preserve unscoped WrapUp classification.
+    let mut masked_low_temp = sample_request(ReasoningEffort::Low);
+    masked_low_temp.temperature = Some(0.2);
+    masked_low_temp.visible_tool_mask = Some(std::collections::BTreeSet::new());
+    assert_eq!(
+        classify_request_tier(&masked_low_temp),
+        ReasoningGuardTier::WrapUp
+    );
+
+    let mut masked_minimal = sample_request(ReasoningEffort::Minimal);
+    masked_minimal.visible_tool_mask = Some(std::collections::BTreeSet::new());
+    assert_eq!(
+        classify_request_tier(&masked_minimal),
+        ReasoningGuardTier::WrapUp
+    );
+
+    let mut masked_low_no_temp = sample_request(ReasoningEffort::Low);
+    masked_low_no_temp.visible_tool_mask = Some(std::collections::BTreeSet::new());
+    assert_eq!(
+        classify_request_tier(&masked_low_no_temp),
+        ReasoningGuardTier::Probe
+    );
+}
+
+#[tokio::test]
+async fn interactive_lightweight_guard_low_effort_with_temperature_never_misclassifies_as_json_wrapup()
+{
+    // Regression for th-cde765a6: interactive session with default_reasoning_effort="low",
+    // temperature=Some(0.2), and active tools previously classified as WrapUp, hit the 12k
+    // wrapup char cap on healthy reasoning, and injected "emit ONLY the required final structured
+    // JSON response now." into the salvage prompt.
+    let subjects = [
+        "frame", "stack", "register", "offset", "symbol", "segment", "pointer", "guard",
+        "layout", "buffer", "canary", "address", "binary", "loader", "entry", "table",
+    ];
+    let verbs = [
+        "aligns", "shifts", "resolves", "maps", "bounds", "anchors", "tracks", "verifies",
+        "calibrates", "measures", "inspects", "compares", "confirms",
+    ];
+    let objects = [
+        "argv slot index relative to caller frame base",
+        "saved callee registers inside the wrapper prologue",
+        "environment vector boundaries during process startup",
+        "format string argument slots on x86_64 SysV ABI",
+        "heap chunk alignment before expansion write",
+        "runtime relocation entries across glibc builds",
+        "crash fault address against candidate slot table",
+        "probe stride intervals across deterministic runs",
+        "debugger catchpoint state at syscall boundary",
+    ];
+    let mut healthy_chunks = Vec::new();
+    let mut total_chars = 0usize;
+    let mut idx = 0usize;
+    while total_chars < 15_000 {
+        let s = subjects[idx % subjects.len()];
+        let v = verbs[(idx / subjects.len() + idx * 3) % verbs.len()];
+        let o = objects[(idx * 5 + idx / 7) % objects.len()];
+        let extra = subjects[(idx * 7 + 3) % subjects.len()];
+        let line = format!("Step {idx}: the {s} {v} {o} alongside {extra} observations.\n");
+        total_chars += line.len();
+        healthy_chunks.push(LlmStreamChunk::ReasoningDelta(line));
+        idx += 1;
+    }
+    healthy_chunks.push(LlmStreamChunk::TextDelta("tool step ready".to_owned()));
+    healthy_chunks.push(LlmStreamChunk::Done(text_response(
+        "tool step ready",
+        "test-model",
+    )));
+
+    let mut cfg = ReasoningPhaseGuardConfig::lightweight_repetition_guard();
+    cfg.salvage_settle_delay_ms = 0;
+
+    // 1. Tool-bearing Low + temperature=0.2 with >12k healthy reasoning must NOT salvage.
+    let inner_tools = Arc::new(ScriptedStreamProvider::new(
+        vec![healthy_chunks.clone()],
+        Duration::ZERO,
+    ));
+    let guard_tools = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner_tools) as Arc<dyn LlmProvider>,
+        cfg.clone(),
+    );
+    let mut req_tools = sample_request(ReasoningEffort::Low);
+    req_tools.temperature = Some(0.2);
+    let mut s1 = guard_tools.stream(req_tools).await.unwrap();
+    let mut resp1 = String::new();
+    while let Some(item) = s1.recv().await {
+        if let LlmStreamChunk::Done(resp) = item.unwrap() {
+            resp1 = resp.content;
+        }
+    }
+    assert_eq!(resp1, "tool step ready");
+    assert_eq!(guard_tools.salvaged_count(), 0);
+
+    // 2. Even a tool-less Low + temperature=0.2 interactive turn with >12k healthy reasoning
+    // must NOT hit a primary WrapUp char cap under lightweight_repetition_guard().
+    let inner_toolless = Arc::new(ScriptedStreamProvider::new(
+        vec![healthy_chunks],
+        Duration::ZERO,
+    ));
+    let guard_toolless = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner_toolless) as Arc<dyn LlmProvider>,
+        cfg.clone(),
+    );
+    let mut req_toolless = sample_request(ReasoningEffort::Low);
+    req_toolless.temperature = Some(0.2);
+    req_toolless.tools.clear();
+    let mut s2 = guard_toolless.stream(req_toolless).await.unwrap();
+    let mut resp2 = String::new();
+    while let Some(item) = s2.recv().await {
+        if let LlmStreamChunk::Done(resp) = item.unwrap() {
+            resp2 = resp.content;
+        }
+    }
+    assert_eq!(resp2, "tool step ready");
+    assert_eq!(guard_toolless.salvaged_count(), 0);
+
+    // 3. When a salvage DOES fire under lightweight_repetition_guard() (even on a tool-less turn),
+    // it must never inject FrontierPump's structured-JSON directive, whereas an explicit scoped
+    // WrapUp under default config still does.
+    let mut rep_chunks = vec![LlmStreamChunk::ReasoningDelta(
+        "OPENING_ANCHOR: summarize findings concisely.\n".to_owned(),
+    )];
+    for k in 0..16 {
+        rep_chunks.push(LlmStreamChunk::ReasoningDelta(format!(
+            "trial {k}: 11 22 33 44 55 -> repeat row {k} = {}\n",
+            k + 70
+        )));
+    }
+    rep_chunks.push(LlmStreamChunk::Done(text_response("never", "test-model")));
+    let salvage_ok = vec![
+        LlmStreamChunk::TextDelta("plain summary".to_owned()),
+        LlmStreamChunk::Done(text_response("plain summary", "test-model")),
+    ];
+
+    let mut interactive_rep_cfg = cfg;
+    interactive_rep_cfg.repetition = RepetitionDetectorConfig {
+        warmup_chars: 120,
+        window_segments: 24,
+        min_single_skeleton_repeats: 8,
+        min_numeric_segments_for_ratio: 12,
+        max_unique_ratio_pct: 35,
+    };
+    let inner_rep = Arc::new(ScriptedStreamProvider::new(
+        vec![rep_chunks.clone(), salvage_ok.clone()],
+        Duration::ZERO,
+    ));
+    let guard_rep = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner_rep) as Arc<dyn LlmProvider>,
+        interactive_rep_cfg,
+    );
+    let mut req_rep = sample_request(ReasoningEffort::Low);
+    req_rep.temperature = Some(0.2);
+    req_rep.tools.clear();
+    let mut s3 = guard_rep.stream(req_rep).await.unwrap();
+    while s3.recv().await.is_some() {}
+    assert_eq!(guard_rep.salvaged_count(), 1);
+    let rep_calls = inner_rep.recorded_calls();
+    let interactive_nudge = &rep_calls[1].messages.last().unwrap().content;
+    assert!(
+        !interactive_nudge.contains("structured JSON"),
+        "interactive salvage must never demand structured JSON: {interactive_nudge}"
+    );
+    assert!(
+        interactive_nudge.contains("emit your concise final answer now"),
+        "tool-less interactive salvage should request a concise final answer: {interactive_nudge}"
+    );
+
+    // 4. Explicit scoped FrontierPump WrapUp under default config keeps structured JSON directive.
+    let inner_fp = Arc::new(ScriptedStreamProvider::new(
+        vec![rep_chunks, salvage_ok],
+        Duration::ZERO,
+    ));
+    let guard_fp = ReasoningPhaseGuardProvider::new(
+        Arc::clone(&inner_fp) as Arc<dyn LlmProvider>,
+        ReasoningPhaseGuardConfig {
+            enabled: true,
+            wrapup: ReasoningPhaseLimits {
+                max_reasoning_chars: 80,
+                max_reasoning_secs: 0,
+            },
+            salvage_settle_delay_ms: 0,
+            repetition: RepetitionDetectorConfig::disabled(),
+            ..ReasoningPhaseGuardConfig::default()
+        },
+    );
+    let mut req_fp = sample_request(ReasoningEffort::Low);
+    req_fp.visible_tool_mask = Some(std::collections::BTreeSet::new());
+    let mut s4 = scope_reasoning_guard_tier(ReasoningGuardTier::WrapUp, guard_fp.stream(req_fp))
+        .await
+        .unwrap();
+    while s4.recv().await.is_some() {}
+    let fp_calls = inner_fp.recorded_calls();
+    let fp_nudge = &fp_calls[1].messages.last().unwrap().content;
+    assert!(
+        fp_nudge.contains("emit ONLY the required final structured JSON response now"),
+        "explicit FrontierPump WrapUp salvage must preserve structured JSON directive: {fp_nudge}"
+    );
+}
