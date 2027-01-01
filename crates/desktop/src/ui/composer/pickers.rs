@@ -336,7 +336,7 @@ pub(super) fn build_backend_popover(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_mode_popover(
     app_state: &Entity<AppState>,
-    active_backend: AgentBackend,
+    has_native_agent: bool,
     current: WorkMode,
     mode_text: &str,
     trigger_max_w: Option<gpui_kit::Pixels>,
@@ -346,7 +346,7 @@ pub(super) fn build_mode_popover(
 ) -> FloatingPopover {
     let app = app_state.clone();
     let cur_adaptive = app_state.read(cx).store.config.adaptive_plugin_routing;
-    let is_native = active_backend == AgentBackend::Native;
+    let is_native = has_native_agent;
     let modes = [
         (
             WorkMode::Act,

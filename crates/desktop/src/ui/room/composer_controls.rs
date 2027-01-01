@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::{Align, Placement, TestSupportExt as _};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     StatefulInteractiveElement as _, Styled as _, px,
@@ -207,31 +208,33 @@ pub fn build_room_target_popover(
                                 },
                             )
                         }))
-                        .child(bubble_divider(&palette))
-                        .child(bubble_menu_row(
-                            "pop-room-target-all",
-                            Some(
-                                Icon::new(LucideIcon::Users)
-                                    .size(palette.controls.icon_sm)
-                                    .text_color(palette.text_secondary)
-                                    .into_any_element(),
-                            ),
-                            ROOM_TARGET_ALL,
-                            Some(all_meta),
-                            None,
-                            is_all,
-                            Some(palette.mono_font_family),
-                            &palette,
-                            move |window, cx| {
-                                st_all.update(cx, |s, cx| {
-                                    let _ = s
-                                        .store
-                                        .set_default_room_target(&tid_all, Some(ROOM_TARGET_ALL));
-                                    cx.notify();
-                                });
-                                pop_all.update(cx, |p, cx| p.dismiss(window, cx));
-                            },
-                        )),
+                        .when(member_count > 1, |menu| {
+                            menu.child(bubble_divider(&palette)).child(bubble_menu_row(
+                                "pop-room-target-all",
+                                Some(
+                                    Icon::new(LucideIcon::Users)
+                                        .size(palette.controls.icon_sm)
+                                        .text_color(palette.text_secondary)
+                                        .into_any_element(),
+                                ),
+                                ROOM_TARGET_ALL,
+                                Some(all_meta),
+                                None,
+                                is_all,
+                                Some(palette.mono_font_family),
+                                &palette,
+                                move |window, cx| {
+                                    st_all.update(cx, |s, cx| {
+                                        let _ = s.store.set_default_room_target(
+                                            &tid_all,
+                                            Some(ROOM_TARGET_ALL),
+                                        );
+                                        cx.notify();
+                                    });
+                                    pop_all.update(cx, |p, cx| p.dismiss(window, cx));
+                                },
+                            ))
+                        }),
                     &palette,
                 ),
                 "anim-pop-room-target",

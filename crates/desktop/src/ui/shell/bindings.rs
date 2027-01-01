@@ -483,7 +483,14 @@ pub(super) fn with_shell_actions(
                     dismiss_thread_search_and_restore_focus(this, window, cx);
                     return;
                 }
-                if this.app_state.read(cx).store.active_child().is_some() {
+                if this.app_state.read(cx).store.active_child().is_some()
+                    || this
+                        .app_state
+                        .read(cx)
+                        .store
+                        .active_room_inspector()
+                        .is_some()
+                {
                     this.app_state.update(cx, |s, cx| {
                         if s.store.child_review_expanded {
                             s.store.child_review_expanded = false;
@@ -518,6 +525,7 @@ pub(super) fn with_shell_actions(
                         s.store.diff_review_expanded = false;
                         s.store.blackboard_expanded = false;
                         s.store.fact_cloud_expanded = false;
+                        s.store.child_review_expanded = false;
                         s.store.research_expanded = false;
                         s.store.web_expanded = false;
                         cx.notify();
@@ -828,6 +836,7 @@ pub(super) fn with_shell_actions(
                             || s.new_project_modal.open
                             || s.add_provider_open
                             || s.delete_confirm_modal.is_some()
+                            || s.room_member_modal.is_some()
                             || s.active_context_menu.is_some()
                             || s.pending_undo_confirm.is_some()
                     };

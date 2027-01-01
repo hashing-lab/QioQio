@@ -34,7 +34,8 @@ use crate::ui::motion;
 
 use super::member_modal_fields::{
     MemberModelChoice, MemberModelSectionState, render_backend_selector_section,
-    render_field_label, render_model_section, render_presets_section, render_role_toggles_section,
+    render_effort_selector_section, render_field_label, render_model_section,
+    render_presets_section, render_role_toggles_section,
 };
 
 struct MemberModalInputs {
@@ -46,6 +47,65 @@ struct MemberModalInputs {
     _subs: Vec<Subscription>,
 }
 
+fn submit_room_member_modal(
+    app_state: &Entity<AppState>,
+    handle_in: &Entity<InputState>,
+    name_in: &Entity<InputState>,
+    model_in: &Entity<InputState>,
+    role_in: &Entity<TextareaState>,
+    cx: &mut App,
+) {
+    let typed_handle = handle_in.read(cx).value().to_string();
+    let typed_name = name_in.read(cx).value().to_string();
+    let typed_model = model_in.read(cx).value().trim().to_owned();
+    let typed_role = role_in.read(cx).value().trim().to_owned();
+    app_state.update(cx, |s, cx| {
+        let Some(cur_modal) = s.store.room_member_modal.clone() else {
+            return;
+        };
+        let eff_handle = if typed_handle.trim().is_empty() && !cur_modal.handle.trim().is_empty() {
+            cur_modal.handle.clone()
+        } else {
+            typed_handle
+        };
+        let eff_name = if typed_name.trim().is_empty() && !cur_modal.display_name.trim().is_empty()
+        {
+            cur_modal.display_name.clone()
+        } else {
+            typed_name
+        };
+        let participant = RoomParticipant {
+            id: cur_modal.editing_member_id.clone().unwrap_or_default(),
+            handle: eff_handle,
+            display_name: eff_name,
+            backend: cur_modal.backend,
+            model_id: (!typed_model.is_empty())
+                .then_some(typed_model)
+                .or(cur_modal.model_id),
+            reasoning_effort: cur_modal.reasoning_effort,
+            role_prompt: (!typed_role.is_empty()).then_some(typed_role),
+            read_only: cur_modal.backend == AgentBackend::Native && cur_modal.read_only,
+            is_lead: cur_modal.is_lead,
+        };
+        let res = if cur_modal.editing_member_id.is_some() {
+            s.store.update_room_member(&cur_modal.thread_id, participant)
+        } else {
+            s.store.add_room_member(&cur_modal.thread_id, participant)
+        };
+        match res {
+            Ok(_) => {
+                s.store.close_room_member_modal();
+            }
+            Err(err) => {
+                if let Some(m) = s.store.room_member_modal.as_mut() {
+                    m.error = Some(err);
+                }
+            }
+        }
+        cx.notify();
+    });
+}
+
 fn collect_member_model_choices(
     store: &crate::state::DesktopStore,
     backend: AgentBackend,
@@ -54,7 +114,14 @@ fn collect_member_model_choices(
     let mut seen = std::collections::HashSet::new();
     if backend == AgentBackend::Native {
         for row in assemble_model_picker_catalog_for_backend(store, AgentBackend::Native) {
-            if row.requires_agent_switch.is_some() || !seen.insert(row.id.clone()) {
+            if row.requires_agent_switch.is_some()
+                || crate::infra::env_check::is_forbidden_abuse_provider_id(&row.id)
+                || row
+                    .source_tag
+                    .as_deref()
+                    .is_some_and(crate::infra::env_check::is_forbidden_abuse_provider_id)
+                || !seen.insert(row.id.clone())
+            {
                 continue;
             }
             out.push(MemberModelChoice {
@@ -64,9 +131,12 @@ fn collect_member_model_choices(
                 tooltip: row.tooltip_detail,
             });
         }
-        if out.is_empty() {
+        if out.is_empty() && store.is_dev_mode() {
             for m in catalog_models() {
-                if seen.insert(m.id.clone()) {
+                if !crate::infra::env_check::is_forbidden_abuse_provider_id(&m.id)
+                    && !crate::infra::env_check::is_forbidden_abuse_provider_id(&m.provider)
+                    && seen.insert(m.id.clone())
+                {
                     out.push(MemberModelChoice {
                         tooltip: format!("{} ({}) · {}", m.display_name, m.id, m.provider),
                         id: m.id,
@@ -78,7 +148,10 @@ fn collect_member_model_choices(
         }
     } else {
         for choice in store.dynamic_acp_models_for_backend(backend) {
-            if !seen.insert(choice.value.clone()) {
+            if (backend != AgentBackend::AcpAntigravity
+                && crate::infra::env_check::is_forbidden_abuse_provider_id(&choice.value))
+                || !seen.insert(choice.value.clone())
+            {
                 continue;
             }
             let label = clean_model_display_label(&choice.label, &choice.value);
@@ -114,7 +187,14 @@ pub fn render_room_member_modal(
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
-    let (locale, existing_participants, model_choices, is_probing_acp, acp_probe_error) = {
+    let (
+        locale,
+        existing_participants,
+        acp_backends,
+        model_choices,
+        is_probing_acp,
+        acp_probe_error,
+    ) = {
         let store = &app_state.read(cx).store;
         let participants = store
             .threads
@@ -130,13 +210,14 @@ pub fn render_room_member_modal(
         (
             store.active_locale(),
             participants,
+            store.local_acp_backends.clone(),
             collect_member_model_choices(store, modal.backend),
             probing,
             probe_err,
         )
     };
     let is_editing = modal.editing_member_id.is_some();
-    let show_presets = !is_editing && existing_participants.len() <= 1;
+    let show_presets = !is_editing && existing_participants.is_empty();
 
     let app_for_init = app_state.clone();
     let inputs_entity = window.use_keyed_state("room-member-modal-inputs", cx, move |window, cx| {
@@ -150,40 +231,70 @@ pub fn render_room_member_modal(
         });
         let mut subs = Vec::new();
         let st_h = app_for_init.clone();
+        let h_for_h = handle.clone();
+        let n_for_h = display_name.clone();
+        let m_for_h = model_id.clone();
+        let r_for_h = role_prompt.clone();
         subs.push(cx.subscribe_in(&handle, window, move |_, inp, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let val = inp.read(cx).value().to_string();
-                st_h.update(cx, |s, cx| {
-                    if let Some(m) = s.store.room_member_modal.as_mut() {
-                        m.handle = val;
-                        if m.error.take().is_some() {
-                            cx.notify();
+            match ev {
+                InputEvent::Change => {
+                    let val = inp.read(cx).value().to_string();
+                    st_h.update(cx, |s, cx| {
+                        if let Some(m) = s.store.room_member_modal.as_mut() {
+                            m.handle = val;
+                            if m.error.take().is_some() {
+                                cx.notify();
+                            }
                         }
-                    }
-                });
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    submit_room_member_modal(&st_h, &h_for_h, &n_for_h, &m_for_h, &r_for_h, cx);
+                }
+                _ => {}
             }
         }));
         let st_n = app_for_init.clone();
+        let h_for_n = handle.clone();
+        let n_for_n = display_name.clone();
+        let m_for_n = model_id.clone();
+        let r_for_n = role_prompt.clone();
         subs.push(cx.subscribe_in(&display_name, window, move |_, inp, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let val = inp.read(cx).value().to_string();
-                st_n.update(cx, |s, _| {
-                    if let Some(m) = s.store.room_member_modal.as_mut() {
-                        m.display_name = val;
-                    }
-                });
+            match ev {
+                InputEvent::Change => {
+                    let val = inp.read(cx).value().to_string();
+                    st_n.update(cx, |s, _| {
+                        if let Some(m) = s.store.room_member_modal.as_mut() {
+                            m.display_name = val;
+                        }
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    submit_room_member_modal(&st_n, &h_for_n, &n_for_n, &m_for_n, &r_for_n, cx);
+                }
+                _ => {}
             }
         }));
         let st_m = app_for_init.clone();
+        let h_for_m = handle.clone();
+        let n_for_m = display_name.clone();
+        let m_for_m = model_id.clone();
+        let r_for_m = role_prompt.clone();
         subs.push(cx.subscribe_in(&model_id, window, move |_, inp, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                let val = inp.read(cx).value().trim().to_owned();
-                st_m.update(cx, |s, cx| {
-                    if let Some(m) = s.store.room_member_modal.as_mut() {
-                        m.model_id = (!val.is_empty()).then_some(val);
-                    }
-                    cx.notify();
-                });
+            match ev {
+                InputEvent::Change => {
+                    let val = inp.read(cx).value().trim().to_owned();
+                    st_m.update(cx, |s, cx| {
+                        if let Some(m) = s.store.room_member_modal.as_mut() {
+                            m.model_id = (!val.is_empty()).then_some(val);
+                        }
+                        cx.notify();
+                    });
+                }
+                InputEvent::PressEnter { .. } => {
+                    submit_room_member_modal(&st_m, &h_for_m, &n_for_m, &m_for_m, &r_for_m, cx);
+                }
+                _ => {}
             }
         }));
         let st_r = app_for_init.clone();
@@ -286,9 +397,7 @@ pub fn render_room_member_modal(
     let st_reset = app_state.clone();
     let st_remove = app_state.clone();
 
-    let tid_save = modal.thread_id.clone();
-    let edit_id_save = modal.editing_member_id.clone();
-    let reasoning_save = modal.reasoning_effort;
+    let current_effort = modal.reasoning_effort;
     let handle_for_save = handle_in.clone();
     let name_for_save = name_in.clone();
     let model_for_save = model_in.clone();
@@ -391,6 +500,7 @@ pub fn render_room_member_modal(
                 current_backend,
                 is_editing,
                 &existing_participants,
+                &acp_backends,
                 locale,
                 palette,
             ))
@@ -469,6 +579,13 @@ pub fn render_room_member_modal(
                     compact_list: show_presets,
                     locale,
                 },
+                palette,
+            ))
+            // Per-member Reasoning Effort override
+            .child(render_effort_selector_section(
+                app_state,
+                current_effort,
+                locale,
                 palette,
             ))
             // Optional Role Prompt
@@ -589,7 +706,6 @@ pub fn render_room_member_modal(
                             let tid_confirm = tid_d.clone();
                             let mid_confirm = mid_d.clone();
                             let member_lbl = member_label_for_remove.clone();
-                            let dissolves_room = existing_count <= 2;
                             let is_last_member = existing_count <= 1;
                             window.open_alert_dialog(cx, move |dialog, _, cx| {
                                 let loc = st_confirm.read(cx).store.active_locale();
@@ -603,14 +719,8 @@ pub fn render_room_member_modal(
                                 let detail = if is_last_member {
                                     tr(
                                         loc,
-                                        "Removing the last member will dissolve this multi-agent Room.",
-                                        "移除最后一位成员将解散当前多智能体协作房间。",
-                                    )
-                                } else if dissolves_room {
-                                    tr(
-                                        loc,
-                                        "Only one member will remain, which will dissolve the multi-agent Room and return to a single-agent conversation.",
-                                        "移除后仅剩 1 位成员，将解散多智能体协作房间并退回单 Agent 对话。",
+                                        "Removing the last member will dissolve this multi-agent Room and return to a single-agent conversation.",
+                                        "移除最后一位成员将解散当前多智能体协作房间，并退回单 Agent 对话。",
                                     )
                                 } else {
                                     tr(
@@ -716,59 +826,14 @@ pub fn render_room_member_modal(
                             palette,
                         )
                         .on_click(move |_, _, cx| {
-                            let typed_handle = handle_for_save.read(cx).value().to_string();
-                            let typed_name = name_for_save.read(cx).value().to_string();
-                            let typed_model = model_for_save.read(cx).value().trim().to_owned();
-                            let typed_role = role_for_save.read(cx).value().trim().to_owned();
-                            st_save.update(cx, |s, cx| {
-                                let Some(cur_modal) = s.store.room_member_modal.clone() else {
-                                    return;
-                                };
-                                let eff_handle = if typed_handle.trim().is_empty()
-                                    && !cur_modal.handle.trim().is_empty()
-                                {
-                                    cur_modal.handle.clone()
-                                } else {
-                                    typed_handle
-                                };
-                                let eff_name = if typed_name.trim().is_empty()
-                                    && !cur_modal.display_name.trim().is_empty()
-                                {
-                                    cur_modal.display_name.clone()
-                                } else {
-                                    typed_name
-                                };
-                                let participant = RoomParticipant {
-                                    id: edit_id_save.clone().unwrap_or_default(),
-                                    handle: eff_handle,
-                                    display_name: eff_name,
-                                    backend: cur_modal.backend,
-                                    model_id: (!typed_model.is_empty())
-                                        .then_some(typed_model)
-                                        .or(cur_modal.model_id),
-                                    reasoning_effort: reasoning_save,
-                                    role_prompt: (!typed_role.is_empty()).then_some(typed_role),
-                                    read_only: cur_modal.backend == AgentBackend::Native
-                                        && cur_modal.read_only,
-                                    is_lead: cur_modal.is_lead,
-                                };
-                                let res = if edit_id_save.is_some() {
-                                    s.store.update_room_member(&tid_save, participant)
-                                } else {
-                                    s.store.add_room_member(&tid_save, participant)
-                                };
-                                match res {
-                                    Ok(_) => {
-                                        s.store.close_room_member_modal();
-                                    }
-                                    Err(err) => {
-                                        if let Some(m) = s.store.room_member_modal.as_mut() {
-                                            m.error = Some(err);
-                                        }
-                                    }
-                                }
-                                cx.notify();
-                            });
+                            submit_room_member_modal(
+                                &st_save,
+                                &handle_for_save,
+                                &name_for_save,
+                                &model_for_save,
+                                &role_for_save,
+                                cx,
+                            );
                         }),
                     ),
             ),

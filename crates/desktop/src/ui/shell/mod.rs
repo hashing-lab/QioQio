@@ -1251,8 +1251,11 @@ impl Render for DesktopShell {
             .text_color(palette.text_primary)
             .track_focus(&self.focus_handle)
             .on_modifiers_changed(cx.listener(|_, _, _, cx| cx.notify()))
-            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                use gpui_kit::component::WindowExt as _;
                 if event.keystroke.key == "escape"
+                    && !window.has_active_dialog(cx)
+                    && this.app_state.read(cx).store.active_context_menu.is_none()
                     && this.app_state.read(cx).store.room_member_modal.is_some()
                 {
                     this.app_state.update(cx, |s, cx| {

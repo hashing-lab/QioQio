@@ -196,7 +196,7 @@ pub(super) fn render_orca_thread_row(
     let is_unbound = project.is_none();
     let is_working = thread.status.is_active_work();
     let room_member_count = thread.room_participants().len();
-    let is_room_thread = thread.is_multi_agent_room() && room_member_count > 1;
+    let is_room_thread = thread.is_multi_agent_room();
     let st_sel = app_state.clone();
     let st_mid = app_state.clone();
     let st_archive_btn = app_state.clone();
@@ -227,7 +227,13 @@ pub(super) fn render_orca_thread_row(
     };
     let room_hint = if is_room_thread {
         match locale {
-            Locale::EnUs => format!(" · {room_member_count} agents"),
+            Locale::EnUs => {
+                if room_member_count == 1 {
+                    " · 1 agent".to_owned()
+                } else {
+                    format!(" · {room_member_count} agents")
+                }
+            }
             Locale::ZhCn => format!(" · {room_member_count} 个协作成员"),
         }
     } else {

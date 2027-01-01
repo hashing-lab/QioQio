@@ -14,10 +14,11 @@ use gpui_kit::{
 };
 
 use crate::domain::{
-    BuiltInTeamPreset, RoomParticipant, default_handle_for_backend, unique_room_handle,
+    BuiltInTeamPreset, ReasoningEffort, RoomParticipant, default_handle_for_backend,
+    unique_room_handle,
 };
 use crate::i18n::{Locale, tr};
-use crate::infra::service::AgentBackend;
+use crate::infra::service::{AcpBackendStatus, AgentBackend};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_agent_runtime_icon;
@@ -130,6 +131,7 @@ pub(super) fn render_backend_selector_section(
     current_backend: AgentBackend,
     is_editing: bool,
     existing_participants: &[RoomParticipant],
+    acp_backends: &[AcpBackendStatus],
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
@@ -149,7 +151,35 @@ pub(super) fn render_backend_selector_section(
                 let m_inp = model_in.clone();
                 let existing_for_b = existing_participants.to_vec();
                 let prev_backend = current_backend;
-                let tip = format!("{} · {}", backend.display_name(), backend.command_summary());
+                let acp_status = (backend != AgentBackend::Native)
+                    .then(|| acp_backends.iter().find(|item| item.backend == backend))
+                    .flatten();
+                let acp_dot_color = acp_status.map(|status| {
+                    if status.installed {
+                        palette.success
+                    } else if status.via_npx_fallback {
+                        palette.warning
+                    } else {
+                        palette.text_muted.opacity(0.45)
+                    }
+                });
+                let availability_hint = acp_status.map(|status| {
+                    if status.installed {
+                        tr(locale, "Detected locally", "本地已检测")
+                    } else if status.via_npx_fallback {
+                        tr(locale, "Available via npx", "可通过 npx 运行")
+                    } else {
+                        tr(locale, "CLI not detected locally", "本地未检测到 CLI")
+                    }
+                });
+                let tip = match availability_hint {
+                    Some(avail) => format!(
+                        "{} · {} ({avail})",
+                        backend.display_name(),
+                        backend.command_summary()
+                    ),
+                    None => format!("{} · {}", backend.display_name(), backend.command_summary()),
+                };
                 h_flex()
                     .id(ElementId::Name(
                         format!("room-modal-backend-{backend:?}").into(),
@@ -174,7 +204,8 @@ pub(super) fn render_backend_selector_section(
                     .hover(|s| s.border_color(palette.accent))
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .on_click(move |_, window, cx| {
-                        if !is_editing {
+                        let backend_changed = backend != prev_backend;
+                        if !is_editing && backend_changed {
                             let cur_h = h_inp.read(cx).value().trim().to_owned();
                             let prev_def = default_handle_for_backend(prev_backend);
                             if cur_h.is_empty()
@@ -195,6 +226,9 @@ pub(super) fn render_backend_selector_section(
                             }
                         }
                         m_inp.update(cx, |i, cx| {
+                            if backend_changed {
+                                i.set_value("", window, cx);
+                            }
                             i.set_placeholder(
                                 if backend == AgentBackend::Native {
                                     tr(
@@ -216,6 +250,9 @@ pub(super) fn render_backend_selector_section(
                         st.update(cx, |s, cx| {
                             if let Some(m) = s.store.room_member_modal.as_mut() {
                                 m.backend = backend;
+                                if backend_changed {
+                                    m.model_id = None;
+                                }
                                 if backend != AgentBackend::Native {
                                     m.read_only = false;
                                 }
@@ -241,6 +278,9 @@ pub(super) fn render_backend_selector_section(
                             })
                             .text_color(palette.text_primary),
                     )
+                    .when_some(acp_dot_color, |chip, dot_color| {
+                        chip.child(div().flex_shrink_0().size(px(5.0)).rounded_full().bg(dot_color))
+                    })
                     .test_support()
             }),
         ))
@@ -752,6 +792,93 @@ pub(super) fn render_model_section(
                 palette,
             ))
         })
+        .into_any_element()
+}
+
+pub(super) fn render_effort_selector_section(
+    app_state: &Entity<AppState>,
+    current_effort: Option<ReasoningEffort>,
+    locale: Locale,
+    palette: &DesktopPalette,
+) -> AnyElement {
+    let options: [(Option<ReasoningEffort>, &'static str, &'static str); 5] = [
+        (
+            None,
+            "default",
+            tr(locale, "Default", "默认"),
+        ),
+        (
+            Some(ReasoningEffort::Low),
+            "low",
+            ReasoningEffort::Low.label_for(locale),
+        ),
+        (
+            Some(ReasoningEffort::Medium),
+            "medium",
+            ReasoningEffort::Medium.label_for(locale),
+        ),
+        (
+            Some(ReasoningEffort::High),
+            "high",
+            ReasoningEffort::High.label_for(locale),
+        ),
+        (
+            Some(ReasoningEffort::Max),
+            "max",
+            ReasoningEffort::Max.label_for(locale),
+        ),
+    ];
+
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .child(render_field_label(
+            tr(locale, "Reasoning effort (optional)", "推理强度（可选）"),
+            palette,
+        ))
+        .child(h_flex().w_full().flex_wrap().gap_1p5().children(
+            options.into_iter().map(|(effort, key, label)| {
+                let selected = current_effort == effort;
+                let st = app_state.clone();
+                h_flex()
+                    .id(ElementId::Name(format!("room-modal-effort-{key}").into()))
+                    .cursor_pointer()
+                    .px_2p5()
+                    .py_1()
+                    .items_center()
+                    .rounded(palette.controls.radius_md)
+                    .bg(if selected {
+                        palette.bg_row_active
+                    } else {
+                        palette.bg_surface
+                    })
+                    .border_1()
+                    .border_color(if selected {
+                        palette.accent
+                    } else {
+                        palette.border_subtle
+                    })
+                    .hover(|s| s.border_color(palette.accent))
+                    .on_click(move |_, _, cx| {
+                        st.update(cx, |s, cx| {
+                            if let Some(m) = s.store.room_member_modal.as_mut() {
+                                m.reasoning_effort = effort;
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .child(
+                        inline_label(label, palette.fonts.xs, palette)
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(palette.text_primary),
+                    )
+                    .test_support()
+            }),
+        ))
         .into_any_element()
 }
 

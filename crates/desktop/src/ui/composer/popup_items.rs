@@ -13,10 +13,11 @@ use crate::infra::config::DesktopConfig;
 use crate::state::{AppState, ComposerPopupKind, DesktopStore};
 
 pub(crate) use super::popup_fuzzy::{
-    detect_composer_popup_trigger, fuzzy_match_scored, shift_ranges, split_path_highlights,
+    byte_offset_to_position, detect_composer_popup_trigger_at, fuzzy_match_scored,
+    position_to_byte_offset, shift_ranges, split_path_highlights,
 };
 #[cfg(test)]
-pub(crate) use super::popup_fuzzy::DetectedPopupTrigger;
+pub(crate) use super::popup_fuzzy::{DetectedPopupTrigger, detect_composer_popup_trigger};
 
 /// Maximum number of ranked workspace files shown in the scrollable `@` popup.
 pub(crate) const MAX_MENTION_ITEMS: usize = 50;
@@ -265,52 +266,59 @@ fn build_room_member_mention_items(
     if participants.is_empty() {
         return (0, Vec::new());
     }
-    let member_total = 1 + participants.len();
+    let show_all = participants.len() > 1;
+    let member_total = if show_all {
+        1 + participants.len()
+    } else {
+        participants.len()
+    };
     let mut scored: Vec<(i32, usize, ComposerPopupItem)> = Vec::new();
 
-    // 1. Mention `@all`
-    let all_desc = tr(
-        locale,
-        "Mention all room members",
-        "在消息中提及全体成员",
-    )
-    .to_owned();
-    let all_sec = tr(locale, "Everyone", "全体成员").to_owned();
-    let all_match = if query.is_empty() {
-        Some((0, Vec::new(), Vec::new()))
-    } else if let Some(hm) = fuzzy_match_scored("all", query) {
-        Some((hm.score + 90, shift_ranges(hm.ranges, 1), Vec::new()))
-    } else if let Some(em) = fuzzy_match_scored("everyone", query) {
-        Some((em.score + 55, Vec::new(), Vec::new()))
-    } else if let Some(dm) = fuzzy_match_scored(&all_desc, query) {
-        Some((dm.score - 15, Vec::new(), dm.ranges))
-    } else {
-        None
-    };
-    if let Some((score, pri_hl, desc_hl)) = all_match {
-        let count_badge = match locale {
-            Locale::EnUs => format!("{} members", participants.len()),
-            Locale::ZhCn => format!("{} 位成员", participants.len()),
+    // 1. Mention `@all` (only meaningful when 2+ members participate)
+    if show_all {
+        let all_desc = tr(
+            locale,
+            "Mention all room members",
+            "在消息中提及全体成员",
+        )
+        .to_owned();
+        let all_sec = tr(locale, "Everyone", "全体成员").to_owned();
+        let all_match = if query.is_empty() {
+            Some((0, Vec::new(), Vec::new()))
+        } else if let Some(hm) = fuzzy_match_scored("all", query) {
+            Some((hm.score + 90, shift_ranges(hm.ranges, 1), Vec::new()))
+        } else if let Some(em) = fuzzy_match_scored("everyone", query) {
+            Some((em.score + 55, Vec::new(), Vec::new()))
+        } else if let Some(dm) = fuzzy_match_scored(&all_desc, query) {
+            Some((dm.score - 15, Vec::new(), dm.ranges))
+        } else {
+            None
         };
-        scored.push((
-            score,
-            0,
-            ComposerPopupItem {
-                id: "rm-all".to_owned(),
-                icon: LucideIcon::Users,
-                primary: "@all".to_owned(),
-                primary_highlights: pri_hl,
-                secondary: Some(all_sec),
-                secondary_highlights: Vec::new(),
-                description: all_desc,
-                description_highlights: desc_hl,
-                badge: Some(count_badge),
-                is_room_member: true,
-                commit: ComposerPopupCommit::InsertRoomMention {
-                    mention: "@all".to_owned(),
+        if let Some((score, pri_hl, desc_hl)) = all_match {
+            let count_badge = match locale {
+                Locale::EnUs => format!("{} members", participants.len()),
+                Locale::ZhCn => format!("{} 位成员", participants.len()),
+            };
+            scored.push((
+                score,
+                0,
+                ComposerPopupItem {
+                    id: "rm-all".to_owned(),
+                    icon: LucideIcon::Users,
+                    primary: "@all".to_owned(),
+                    primary_highlights: pri_hl,
+                    secondary: Some(all_sec),
+                    secondary_highlights: Vec::new(),
+                    description: all_desc,
+                    description_highlights: desc_hl,
+                    badge: Some(count_badge),
+                    is_room_member: true,
+                    commit: ComposerPopupCommit::InsertRoomMention {
+                        mention: "@all".to_owned(),
+                    },
                 },
-            },
-        ));
+            ));
+        }
     }
 
     // 2. Each configured room member `@handle`
@@ -980,9 +988,17 @@ pub(crate) fn commit_composer_popup_item(
         }
         ComposerPopupCommit::InsertRoomMention { mention } => {
             let inserted = format!("{mention} ");
+            let adjusted_range = token_range.as_ref().map(|range| {
+                let cur = composer_input.read(cx).value();
+                if cur.get(range.end..).is_some_and(|rest| rest.starts_with(' ')) {
+                    range.start..(range.end + 1)
+                } else {
+                    range.clone()
+                }
+            });
             replace_trigger_in_composer_input(
                 composer_input,
-                token_range.as_ref(),
+                adjusted_range.as_ref(),
                 '@',
                 &inserted,
                 window,
@@ -1349,5 +1365,57 @@ mod asset_mention_tests {
         assert_eq!(store.composer_chips[1].kind, ContextChipKind::Asset);
         assert_eq!(store.composer_chips[1].label, "API Contract");
         assert!(store.composer_chips[1].detail.contains(&format!("project | document | {}", doc_rec.id)));
+    }
+
+    #[test]
+    fn cursor_position_mention_trigger_and_single_member_room_hides_all() {
+        let text = "请帮我 @cod 检查一下\n第二行 @rev 复核";
+        let mid_byte = text.find(" 检查").expect("mid offset");
+        let mid_pos = byte_offset_to_position(text, mid_byte);
+        assert_eq!(position_to_byte_offset(text, mid_pos), mid_byte);
+
+        let mid = detect_composer_popup_trigger_at(text, mid_byte).expect("mid-sentence @cod");
+        assert_eq!(mid.kind, ComposerPopupKind::MentionFile);
+        assert_eq!(mid.query, "cod");
+        assert_eq!(&text[mid.token_range], "@cod");
+
+        let line2_byte = text.find(" 复核").expect("line2 offset");
+        let line2_pos = byte_offset_to_position(text, line2_byte);
+        assert_eq!(line2_pos.line, 1);
+        assert_eq!(position_to_byte_offset(text, line2_pos), line2_byte);
+        let line2 = detect_composer_popup_trigger_at(text, line2_byte).expect("line2 @rev");
+        assert_eq!(line2.query, "rev");
+        assert_eq!(&text[line2.token_range], "@rev");
+
+        // 1-member room hides redundant `@all`; 2-member room shows `@all`.
+        let solo = vec![crate::domain::RoomParticipant {
+            id: "m1".into(),
+            handle: "coder".into(),
+            display_name: "Coder".into(),
+            backend: crate::infra::service::AgentBackend::Native,
+            model_id: None,
+            reasoning_effort: None,
+            role_prompt: None,
+            read_only: false,
+            is_lead: true,
+        }];
+        let (_, solo_items) = build_room_member_mention_items(&solo, "", Locale::EnUs);
+        assert!(solo_items.iter().all(|i| i.id != "rm-all"));
+        assert!(solo_items.iter().any(|i| i.id == "rm-m1"));
+
+        let mut pair = solo;
+        pair.push(crate::domain::RoomParticipant {
+            id: "m2".into(),
+            handle: "reviewer".into(),
+            display_name: "Reviewer".into(),
+            backend: crate::infra::service::AgentBackend::Native,
+            model_id: None,
+            reasoning_effort: None,
+            role_prompt: None,
+            read_only: true,
+            is_lead: false,
+        });
+        let (_, pair_items) = build_room_member_mention_items(&pair, "", Locale::EnUs);
+        assert!(pair_items.iter().any(|i| i.id == "rm-all"));
     }
 }

@@ -504,6 +504,8 @@ pub fn render_messages_timeline(
         active_room_config,
         project_root,
         awaiting_action,
+        pending_action_members,
+        has_unattributed_pending_action,
         scan,
         highlighter,
         focused_id,
@@ -540,6 +542,41 @@ pub fn render_messages_timeline(
             .or_else(|| store.active_project().map(|p| p.root_path.clone()));
         let all_items = store.active_timeline();
         let awaiting_action = timeline_has_turn_action(all_items);
+        let mut pending_action_members = std::collections::HashSet::new();
+        let mut has_unattributed_pending_action = false;
+        for item in all_items {
+            match item {
+                TimelineItem::ApprovalCard {
+                    resolution: None,
+                    participant,
+                    ..
+                } => {
+                    if let Some(tag) = participant {
+                        pending_action_members.insert(tag.member_id.clone());
+                    } else {
+                        has_unattributed_pending_action = true;
+                    }
+                }
+                TimelineItem::AskUserCard {
+                    submitted: false,
+                    participant,
+                    ..
+                } => {
+                    if let Some(tag) = participant {
+                        pending_action_members.insert(tag.member_id.clone());
+                    } else {
+                        has_unattributed_pending_action = true;
+                    }
+                }
+                TimelineItem::ProposedPlanCard {
+                    status: PlanStatus::Pending,
+                    ..
+                } => {
+                    has_unattributed_pending_action = true;
+                }
+                _ => {}
+            }
+        }
         let highlighter = store.highlighter.clone();
         let focused_id = store.focused_timeline_item_id.clone();
         let gutters = compute_chat_column_gutters(store, window);
@@ -614,6 +651,8 @@ pub fn render_messages_timeline(
             active_room_config,
             project_root,
             awaiting_action,
+            pending_action_members,
+            has_unattributed_pending_action,
             scan,
             highlighter,
             focused_id,
@@ -982,11 +1021,22 @@ pub fn render_messages_timeline(
                         if let Some(item) = mounted_items.remove(&idx) {
                             let divider = date_dividers.remove(&idx);
                             let active_card_match = search_ctx.is_active_card_match(item.id());
+                            let item_awaiting_action = if active_room_config.is_some()
+                                && let TimelineItem::AssistantTurn {
+                                    participant: Some(tag),
+                                    ..
+                                } = &item
+                            {
+                                has_unattributed_pending_action
+                                    || pending_action_members.contains(&tag.member_id)
+                            } else {
+                                awaiting_action
+                            };
                             let rendered_item = render_timeline_item(
                                 app_state,
                                 composer_input,
                                 item,
-                                awaiting_action,
+                                item_awaiting_action,
                                 active_thread_id.as_deref(),
                                 active_room_config.as_ref(),
                                 project_root.as_deref(),

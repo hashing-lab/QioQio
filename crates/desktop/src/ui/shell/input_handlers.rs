@@ -10,8 +10,8 @@ use gpui_kit::{
 use crate::state::{AppState, ComposerPopupKind, DesktopStore, PrimaryMode};
 use crate::theme::{UiFontRole, build_font_picker_sections, cached_font_inventory};
 use crate::ui::composer::popup_items::{
-    build_popup_items, commit_composer_popup_item, detect_composer_popup_trigger,
-    handle_composer_popup_keystroke, is_enter_exec_slash_item,
+    build_popup_items, commit_composer_popup_item, detect_composer_popup_trigger_at,
+    handle_composer_popup_keystroke, is_enter_exec_slash_item, position_to_byte_offset,
     select_research_slash, select_typed_skill_slash,
 };
 
@@ -270,8 +270,12 @@ pub(super) fn subscribe_composer(
         window,
         move |_, input, event: &InputEvent, window, cx| match event {
             InputEvent::Change => {
-                let val = input.read(cx).value().to_string();
-                let detected = detect_composer_popup_trigger(&val);
+                let (val, cursor_pos) = {
+                    let inp = input.read(cx);
+                    (inp.value().to_string(), inp.cursor_position())
+                };
+                let cursor_byte = position_to_byte_offset(&val, cursor_pos);
+                let detected = detect_composer_popup_trigger_at(&val, cursor_byte);
                 let (popup, query, token_range) = match detected {
                     Some(t) => (Some(t.kind), t.query, Some(t.token_range)),
                     None => (None, String::new(), None),

@@ -283,7 +283,7 @@ pub fn render_composer(
     let draft = composer_input.read(cx).value();
     let room_ctx = store.active_thread().and_then(|t| {
         let cfg = t.room_config.as_ref()?;
-        (cfg.participants.len() > 1).then(|| (t.id.clone(), cfg.clone()))
+        (!cfg.participants.is_empty()).then(|| (t.id.clone(), cfg.clone()))
     });
     let is_room_thread = room_ctx.is_some();
     let room_next_isolation = store.room_next_isolation;
@@ -426,9 +426,16 @@ pub fn render_composer(
         picker_trigger_max_w,
         *palette,
     ));
+    let mode_has_native = if let Some((_, ref cfg)) = room_ctx {
+        cfg.participants
+            .iter()
+            .any(|p| p.backend == AgentBackend::Native)
+    } else {
+        active_backend == AgentBackend::Native
+    };
     let mode_popover = build_mode_popover(
         app_state,
-        active_backend,
+        mode_has_native,
         work_mode,
         mode_text,
         Some(layout.label_width),
@@ -467,18 +474,20 @@ pub fn render_composer(
         }
     };
     let (acp_cw_options, acp_cw_selected) = store.active_acp_context_window_options();
-    let mut ctx_ring_popover = Some(build_context_ring_popover(
-        app_state,
-        composer_input,
-        ctx_popover_open,
-        ctx_usage,
-        compaction_cap,
-        context_breakdown,
-        acp_cw_options,
-        acp_cw_selected,
-        locale,
-        *palette,
-    ));
+    let mut ctx_ring_popover = (!is_room_thread).then(|| {
+        build_context_ring_popover(
+            app_state,
+            composer_input,
+            ctx_popover_open,
+            ctx_usage,
+            compaction_cap,
+            context_breakdown,
+            acp_cw_options,
+            acp_cw_selected,
+            locale,
+            *palette,
+        )
+    });
     if compact_toolbar {
         if let Some(backend) = backend_popover.take() {
             more.push("cmp-more-backend", tr(locale, "Agent runtime", "运行后端"),

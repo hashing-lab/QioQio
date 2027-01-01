@@ -413,6 +413,10 @@ pub(super) fn render_composer_popup(
     } else {
         store.composer_popup_selected.min(item_count - 1)
     };
+    let selected_is_room_member = catalog
+        .items
+        .get(selected)
+        .is_some_and(|item| item.is_room_member);
 
     let (header_icon, header_title, trigger_sym) =
         popup_header_meta(kind, is_room, has_real_files, has_assets, has_commits, locale);
@@ -622,7 +626,11 @@ pub(super) fn render_composer_popup(
                 ))
                 .child(render_keycap_hint(
                     "↵",
-                    tr(locale, "Attach selected", "添加选中项"),
+                    if selected_is_room_member {
+                        tr(locale, "Insert mention", "插入提及")
+                    } else {
+                        tr(locale, "Attach selected", "添加选中项")
+                    },
                     palette,
                 ))
                 .child(render_keycap_hint(

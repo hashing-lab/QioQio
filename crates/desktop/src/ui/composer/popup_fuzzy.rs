@@ -1,8 +1,10 @@
 use std::ops::Range;
 
+use gpui_kit::base::input::Position;
+
 use crate::state::ComposerPopupKind;
 
-/// Result of detecting an active autocomplete trigger token at the end of the composer input.
+/// Result of detecting an active autocomplete trigger token at the cursor in the composer input.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DetectedPopupTrigger {
     pub kind: ComposerPopupKind,
@@ -17,23 +19,74 @@ pub(crate) struct FuzzyMatch {
     pub ranges: Vec<Range<usize>>,
 }
 
-/// Detects an active `@`, `/`, `$`, or `#` trigger at the end of `text`.
+/// Converts a `TextareaState` `(line, utf16_character)` cursor [`Position`] into a UTF-8 byte offset
+/// clamped cleanly to `text.len()`.
+pub(crate) fn position_to_byte_offset(text: &str, pos: Position) -> usize {
+    let mut line = 0u32;
+    let mut line_start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if line == pos.line {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if line < pos.line {
+        return text.len();
+    }
+    let slice = &text[line_start..];
+    let mut utf16_col = 0u32;
+    for (rel_idx, ch) in slice.char_indices() {
+        if ch == '\n' || utf16_col >= pos.character {
+            return line_start + rel_idx;
+        }
+        utf16_col = utf16_col.saturating_add(ch.len_utf16() as u32);
+    }
+    text.len()
+}
+
+/// Converts a UTF-8 byte offset in `text` into a `TextareaState` `(line, utf16_character)` [`Position`].
+pub(crate) fn byte_offset_to_position(text: &str, byte_offset: usize) -> Position {
+    let mut clamped = byte_offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
+    let col = prefix
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.encode_utf16().count()) as u32;
+    Position::new(line, col)
+}
+
+/// Detects an active `@`, `/`, `$`, or `#` trigger immediately preceding `cursor_byte` in `text`.
 ///
-/// Trailing whitespace immediately dismisses the popup so pressing Space exits autocomplete,
+/// Whitespace immediately before the cursor dismisses the popup so pressing Space exits autocomplete,
 /// and `/` only triggers when starting at byte 0 so paths like `/etc/hosts` mid-sentence never popup.
-pub(crate) fn detect_composer_popup_trigger(text: &str) -> Option<DetectedPopupTrigger> {
-    if text.is_empty() || text.chars().last().is_some_and(char::is_whitespace) {
+pub(crate) fn detect_composer_popup_trigger_at(
+    text: &str,
+    cursor_byte: usize,
+) -> Option<DetectedPopupTrigger> {
+    let mut clamped = cursor_byte.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    let prefix = &text[..clamped];
+    if prefix.is_empty() || prefix.chars().last().is_some_and(char::is_whitespace) {
         return None;
     }
 
-    let start = text
+    let start = prefix
         .char_indices()
         .rev()
         .find(|(_, ch)| ch.is_whitespace())
         .map(|(idx, ch)| idx + ch.len_utf8())
         .unwrap_or(0);
-    let token = &text[start..];
-    let token_range = start..text.len();
+    let token = &prefix[start..];
+    let token_range = start..clamped;
 
     if start == 0
         && let Some(query) = token.strip_prefix('/')
@@ -66,6 +119,12 @@ pub(crate) fn detect_composer_popup_trigger(text: &str) -> Option<DetectedPopupT
         });
     }
     None
+}
+
+/// Detects an active `@`, `/`, `$`, or `#` trigger at the end of `text`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn detect_composer_popup_trigger(text: &str) -> Option<DetectedPopupTrigger> {
+    detect_composer_popup_trigger_at(text, text.len())
 }
 
 /// Codex-inspired DP subsequence fuzzy matcher (case-insensitive, UTF-8 / CJK safe).

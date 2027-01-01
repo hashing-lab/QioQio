@@ -162,7 +162,7 @@ pub(super) fn disambiguate_sibling_titles(
             let has_leading_icon = !indented && th.project_id == crate::domain::NO_PROJECT_ID;
             let has_status_dot =
                 !matches!(th.status, SessionStatus::Idle | SessionStatus::Completed);
-            let is_room = th.is_multi_agent_room() && th.room_participants().len() > 1;
+            let is_room = th.is_multi_agent_room();
             let budget = estimate_title_em_budget(
                 list_width,
                 indented,

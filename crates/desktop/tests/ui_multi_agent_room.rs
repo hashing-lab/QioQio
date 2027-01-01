@@ -1085,3 +1085,98 @@ fn feedback_channel_entry_points_slash_command_ten_screenshots_and_mock_submit(
         "pasting a clipboard image inside Feedback modal must attach it"
     );
 }
+
+#[gpui_kit::test]
+fn one_member_room_modal_effort_backend_clear_and_inspector_escape(cx: &mut TestAppContext) {
+    use qioqio_desktop::domain::ReasoningEffort;
+
+    let driver = UiDriver::launch_empty_thread(cx);
+    let tid = driver
+        .store_read(cx, |s| s.active_thread_id.clone())
+        .expect("active thread");
+
+    // Promote to 2-member Room, then remove 1 member -> 1-member Room stays a Room!
+    driver.store_update(cx, |s| {
+        s.apply_team_preset(&tid, "dual-review")
+            .expect("apply dual-review");
+        let second_id = s
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .room_participants()[1]
+            .id
+            .clone();
+        s.remove_room_member(&tid, &second_id)
+            .expect("remove second member");
+    });
+
+    // 1-member Room keeps Member Strip & Room Target selector, hides header '+' and `@all`.
+    driver.assert_visible(cx, "room-member-strip");
+    driver.assert_absent(cx, "hdr-add-collaborator");
+    driver.assert_visible(cx, "cmp-room-target-btn");
+    driver.click(cx, "cmp-room-target-btn");
+    driver.assert_absent(cx, "pop-room-target-all");
+    driver.press(cx, "escape");
+
+    // Edit member: seed a model_id, verify switching backend clears stale model_id, pick Max effort.
+    let first_id = driver.store_read(cx, |s| {
+        s.threads
+            .iter()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .room_participants()[0]
+            .id
+            .clone()
+    });
+    driver.store_update(cx, |s| {
+        if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid)
+            && let Some(cfg) = th.room_config.as_mut()
+        {
+            cfg.participants[0].model_id = Some("claude-sonnet-4-5".into());
+        }
+    });
+    driver.click(
+        cx,
+        ElementId::Name(format!("room-member-edit-{first_id}").into()),
+    );
+    driver.assert_visible(cx, "room-member-modal");
+    driver.assert_visible(cx, "room-modal-effort-max");
+    driver.click(cx, "room-modal-backend-AcpCodex");
+    assert_eq!(
+        driver.store_read(cx, |s| {
+            s.room_member_modal
+                .as_ref()
+                .and_then(|m| m.model_id.clone())
+        }),
+        None,
+        "switching backend in member modal must clear stale model_id"
+    );
+    driver.click(cx, "room-modal-backend-Native");
+    driver.click(cx, "room-modal-effort-max");
+    driver.click(cx, "room-modal-save");
+    driver.assert_absent(cx, "room-member-modal");
+
+    let saved_effort = driver.store_read(cx, |s| {
+        s.threads
+            .iter()
+            .find(|t| t.id == tid)
+            .expect("thread")
+            .room_participants()[0]
+            .reasoning_effort
+    });
+    assert_eq!(saved_effort, Some(ReasoningEffort::Max));
+
+    // Expanding Member Inspector via dock toggle hides the main chat strip, and pressing Escape
+    // exits fullscreen cleanly while keeping the inspector open in the Right Dock.
+    driver.click(
+        cx,
+        ElementId::Name(format!("room-member-pill-{first_id}").into()),
+    );
+    driver.assert_visible(cx, "room-member-inspector");
+    driver.click(cx, "dock-child-view-toggle");
+    driver.assert_absent(cx, "room-member-strip");
+    driver.press(cx, "escape");
+    driver.assert_visible(cx, "room-member-strip");
+    driver.assert_visible(cx, "room-member-inspector");
+}

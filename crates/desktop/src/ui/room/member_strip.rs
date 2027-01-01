@@ -1,10 +1,11 @@
-//! Compact `36px` horizontal Member Strip rendered directly below `ChatHeader` ONLY when the
-//! active thread is a multi-agent Room (`participants.len() > 1`).
+//! Compact `36px` horizontal Member Strip rendered directly below `ChatHeader` whenever the
+//! active thread is a multi-agent Room (`!participants.is_empty()`).
 
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::dialog::DialogEntrance;
 use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{Icon, h_flex};
+use gpui_kit::component::{Icon, WindowExt as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, ElementId, Entity, FontWeight, InteractiveElement as _, IntoElement,
@@ -12,13 +13,13 @@ use gpui_kit::{
     Window, div, px,
 };
 
-use crate::domain::{RoomMemberState, RoomParticipant, participant_accent_slot};
+use crate::domain::{RoomMemberState, RoomParticipant, ToastLevel, participant_accent_slot};
 use crate::i18n::{Locale, tr};
 use crate::state::AppState;
 use crate::theme::DesktopPalette;
 use crate::ui::brand_icons::render_agent_runtime_icon;
 use crate::ui::context_menu::{ContextMenuBuilder, ContextMenuTone, open_context_menu};
-use crate::ui::controls::{ControlSize, icon_button, inline_label};
+use crate::ui::controls::{ControlSize, ControlTone, action_button, icon_button, inline_label};
 
 use super::accents::{
     member_state_dot_color, member_state_label, member_state_short_label, room_accent_colors,
@@ -28,8 +29,10 @@ fn build_member_context_menu(
     app_state: &Entity<AppState>,
     thread_id: &str,
     member: &RoomParticipant,
+    member_count: usize,
     is_default_target: bool,
     locale: Locale,
+    palette: DesktopPalette,
 ) -> ContextMenuBuilder {
     let tid_inspect = thread_id.to_owned();
     let mid_inspect = member.id.clone();
@@ -54,6 +57,12 @@ fn build_member_context_menu(
 
     let tid_remove = thread_id.to_owned();
     let mid_remove = member.id.clone();
+    let member_label_for_remove = if !member.display_name.trim().is_empty() {
+        format!("@{} ({})", member.handle.trim(), member.display_name.trim())
+    } else {
+        format!("@{}", member.handle.trim())
+    };
+    let is_last_member = member_count <= 1;
     let st_remove = app_state.clone();
 
     ContextMenuBuilder::new(format!("room-member-ctx-{}", member.id))
@@ -131,17 +140,100 @@ fn build_member_context_menu(
             ContextMenuTone::Danger,
             false,
             false,
-            move |_, cx| {
-                st_remove.update(cx, |s, cx| {
-                    let _ = s.store.remove_room_member(&tid_remove, &mid_remove);
-                    cx.notify();
+            move |window, cx| {
+                if window.has_active_dialog(cx) {
+                    return;
+                }
+                let st_confirm = st_remove.clone();
+                let tid_confirm = tid_remove.clone();
+                let mid_confirm = mid_remove.clone();
+                let member_lbl = member_label_for_remove.clone();
+                window.open_alert_dialog(cx, move |dialog, _, cx| {
+                    let loc = st_confirm.read(cx).store.active_locale();
+                    let st_do = st_confirm.clone();
+                    let tid_do = tid_confirm.clone();
+                    let mid_do = mid_confirm.clone();
+                    let title = match loc {
+                        Locale::EnUs => format!("Remove {member_lbl}?"),
+                        Locale::ZhCn => format!("移除成员 {member_lbl}？"),
+                    };
+                    let detail = if is_last_member {
+                        tr(
+                            loc,
+                            "Removing the last member will dissolve this multi-agent Room and return to a single-agent conversation.",
+                            "移除最后一位成员将解散当前多智能体协作房间，并退回单 Agent 对话。",
+                        )
+                    } else {
+                        tr(
+                            loc,
+                            "This member will be removed from the Room roster and their private session context will no longer be routed.",
+                            "该成员将从协作房间花名册中移除，后续消息不再路由给该成员。",
+                        )
+                    };
+                    dialog
+                        .title(title)
+                        .entrance(DialogEntrance::None)
+                        .centered()
+                        .on_ok(|_, _, _| false)
+                        .child(
+                            div()
+                                .text_size(palette.fonts.sm)
+                                .text_color(palette.text_secondary)
+                                .child(detail),
+                        )
+                        .footer(
+                            h_flex()
+                                .w_full()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    action_button(
+                                        "room-strip-remove-cancel",
+                                        tr(loc, "Cancel", "取消"),
+                                        ControlTone::Ghost,
+                                        ControlSize::Default,
+                                        &palette,
+                                    )
+                                    .on_click(|_, window, cx| {
+                                        window.close_dialog(cx);
+                                    }),
+                                )
+                                .child(
+                                    action_button(
+                                        "room-strip-remove-confirm",
+                                        tr(loc, "Remove member", "移除成员"),
+                                        ControlTone::Danger,
+                                        ControlSize::Default,
+                                        &palette,
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        st_do.update(cx, |s, cx| {
+                                            if let Err(err) =
+                                                s.store.remove_room_member(&tid_do, &mid_do)
+                                            {
+                                                s.store.push_toast(
+                                                    ToastLevel::Warning,
+                                                    tr(
+                                                        loc,
+                                                        "Could not remove member",
+                                                        "无法移除成员",
+                                                    ),
+                                                    Some(err),
+                                                );
+                                            }
+                                            cx.notify();
+                                        });
+                                        window.close_dialog(cx);
+                                    }),
+                                ),
+                        )
                 });
             },
         )
 }
 
 /// Renders the compact `36px` horizontal Room Member Strip below `ChatHeader`.
-/// Returns `None` for single-agent threads (`participants.len() <= 1`) for zero visual noise.
+/// Returns `None` for single-agent threads (`participants.is_empty()`) for zero visual noise.
 pub fn render_member_strip(
     app_state: &Entity<AppState>,
     palette: &DesktopPalette,
@@ -152,7 +244,7 @@ pub fn render_member_strip(
         let store = &app_state.read(cx).store;
         let thread = store.active_thread()?;
         let cfg = thread.room_config.as_ref()?;
-        if cfg.participants.len() <= 1 {
+        if cfg.participants.is_empty() {
             return None;
         }
         let tid = thread.id.clone();
@@ -194,7 +286,9 @@ pub fn render_member_strip(
     let tid_add = thread_id.clone();
     let add_tip = tr(locale, "Add collaborator", "添加协作成员");
 
-    let roster_label = format!("{} {}", tr(locale, "Members", "成员"), participants.len());
+    let member_count = participants.len();
+    let roster_label = format!("{} {member_count}", tr(locale, "Members", "成员"));
+    let pal_ctx = *palette;
 
     let pills = participants
         .into_iter()
@@ -310,8 +404,10 @@ pub fn render_member_strip(
                         &st_ctx,
                         &tid_ctx,
                         &member_ctx,
+                        member_count,
                         is_default,
                         locale,
+                        pal_ctx,
                     );
                     open_context_menu(&st_ctx, ev.position, menu, window, cx);
                 })

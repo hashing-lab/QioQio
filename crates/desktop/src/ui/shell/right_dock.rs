@@ -91,11 +91,18 @@ impl DesktopShell {
                     "宽屏展开事实云（看板/图谱）",
                 ),
             )),
-            RightDockTab::ChildConversation => Some((
-                "dock-child-view-toggle",
-                child_review_expanded,
-                tr(locale, "Expand child conversation", "展开子会话"),
-            )),
+            RightDockTab::ChildConversation => {
+                let inspecting_room = self.app_state.read(cx).store.active_room_inspector().is_some();
+                Some((
+                    "dock-child-view-toggle",
+                    child_review_expanded,
+                    if inspecting_room {
+                        tr(locale, "Expand member inspector", "展开成员检视器")
+                    } else {
+                        tr(locale, "Expand child conversation", "展开子会话")
+                    },
+                ))
+            }
             RightDockTab::Research => Some((
                 "dock-research-expand-toggle",
                 research_expanded,

@@ -1215,7 +1215,7 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
         let is_auth = error_kind == ErrorKind::AuthExpired;
         let badge = error_kind.badge_for(locale);
         let display_title = localize_error_banner_title(&title, locale);
-        let headline = match error_kind {
+        let base_headline = match error_kind {
             ErrorKind::RateLimit429 => {
                 tr(locale, "Model rate limited; retry shortly", "模型暂时限流，稍后重试")
             }
@@ -1223,6 +1223,13 @@ impl gpui_kit::RenderOnce for ErrorBannerCard {
             ErrorKind::SandboxTimeout => tr(locale, "Execution timed out", "执行超时"),
             ErrorKind::AuthExpired => tr(locale, "Model credentials need attention", "模型凭证需要重新配置"),
             ErrorKind::ExecutionFailed => tr(locale, "Turn did not finish", "本轮未能完成"),
+        };
+        let headline = if title.starts_with('@')
+            && let Some((member_prefix, _)) = title.split_once(" · ")
+        {
+            format!("{member_prefix} · {base_headline}")
+        } else {
+            base_headline.to_owned()
         };
 
         let id_dismiss = id.clone();

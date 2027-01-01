@@ -62,17 +62,25 @@ fn dispatch_member_message_or_steer(
         .read(cx)
         .store
         .room_member_view(thread_id, member_id)
-        .is_some_and(crate::domain::MemberRuntimeView::is_active_work);
+        .is_some_and(|v| {
+            v.is_active_work()
+                || matches!(
+                    v.state,
+                    RoomMemberState::PendingApproval | RoomMemberState::WaitingUserInput
+                )
+        });
     if !is_busy {
-        app_state.update(cx, |s, cx| {
+        let sent = app_state.update(cx, |s, cx| {
             s.submit_room_private_message(
                 thread_id.to_owned(),
                 member_id.to_owned(),
                 raw.clone(),
                 cx,
-            );
+            )
         });
-        input.update(cx, |inp, cx| inp.set_value("", window, cx));
+        if sent {
+            input.update(cx, |inp, cx| inp.set_value("", window, cx));
+        }
         return;
     }
     let sent = app_state.update(cx, |s, cx| {
@@ -288,7 +296,11 @@ pub fn render_room_member_inspector(
 
     let is_active_work = matches!(
         state,
-        RoomMemberState::Thinking | RoomMemberState::Streaming | RoomMemberState::RunningTools
+        RoomMemberState::Thinking
+            | RoomMemberState::Streaming
+            | RoomMemberState::RunningTools
+            | RoomMemberState::PendingApproval
+            | RoomMemberState::WaitingUserInput
     );
     let target_key = (thread_id.clone(), member.id.clone());
     let total_items = public_turns.len() + private_turns.len();

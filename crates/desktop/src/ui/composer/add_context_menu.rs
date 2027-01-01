@@ -59,42 +59,38 @@ fn insert_trigger_and_open_popup(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let current = composer_input.read(cx).value().to_string();
-    let mut next = current;
-    if trigger == '/' && !next.trim().is_empty() {
-        // Slash commands only activate at the start of the composer input.
-        next = format!("/{next}");
-    } else if next.is_empty() || next.ends_with(char::is_whitespace) {
-        next.push(trigger);
-    } else {
-        next.push(' ');
-        next.push(trigger);
-    }
-    let token_start = if trigger == '/' {
-        0
-    } else {
-        next.len().saturating_sub(trigger.len_utf8())
+    let (current, cursor_pos) = {
+        let inp = composer_input.read(cx);
+        (inp.value().to_string(), inp.cursor_position())
     };
-    let token_end = if trigger == '/' { 1 } else { next.len() };
+    let (next, token_start, token_end) = if trigger == '/' {
+        let next = if current.trim().is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{current}")
+        };
+        (next, 0, 1)
+    } else {
+        let cursor_byte = popup_items::position_to_byte_offset(&current, cursor_pos);
+        let before = &current[..cursor_byte];
+        let after = &current[cursor_byte..];
+        let needs_leading_space =
+            !before.is_empty() && !before.chars().last().is_some_and(char::is_whitespace);
+        let mut next = String::with_capacity(current.len() + trigger.len_utf8() + 1);
+        next.push_str(before);
+        if needs_leading_space {
+            next.push(' ');
+        }
+        let token_start = next.len();
+        next.push(trigger);
+        let token_end = next.len();
+        next.push_str(after);
+        (next, token_start, token_end)
+    };
 
     composer_input.update(cx, |inp, cx| {
         inp.set_value(next.clone(), window, cx);
-        let cursor = if trigger == '/' {
-            Position {
-                line: 0,
-                character: 1,
-            }
-        } else {
-            let end_line = next.split('\n').count().saturating_sub(1);
-            let end_col = next
-                .rsplit('\n')
-                .next()
-                .map_or(0, |last| last.encode_utf16().count());
-            Position {
-                line: end_line as u32,
-                character: end_col as u32,
-            }
-        };
+        let cursor = popup_items::byte_offset_to_position(&next, token_end);
         inp.set_cursor_position(cursor, window, cx);
         inp.focus(window, cx);
     });

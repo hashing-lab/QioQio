@@ -31,7 +31,19 @@ fn active_timeline_scroll_sig(
     let mut tail_work = 0usize;
     let mut any_streaming = false;
 
-    for item in items.iter().rev().take(2) {
+    let tail_start = count.saturating_sub(2);
+    for (idx, item) in items.iter().enumerate() {
+        if idx < tail_start
+            && !matches!(
+                item,
+                TimelineItem::AssistantTurn {
+                    is_streaming: true,
+                    ..
+                }
+            )
+        {
+            continue;
+        }
         match item {
             TimelineItem::AssistantTurn {
                 markdown,

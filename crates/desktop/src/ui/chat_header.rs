@@ -226,7 +226,7 @@ pub fn render_chat_header(
         .active_thread()
         .map_or(0, |t| t.room_participants().len());
     let show_header_add_collaborator =
-        primary_mode == PrimaryMode::Workspace && active_room_member_count <= 1;
+        primary_mode == PrimaryMode::Workspace && active_room_member_count == 0;
     let remote_hub_badge = store.desktop_remote_hub.as_ref().map(|hub| {
         let pending_pairings = hub
             .pending_pairings()
