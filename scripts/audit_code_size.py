@@ -116,7 +116,7 @@ def scan_repo(root: Path) -> dict:
 
     for path in sorted(root.rglob("*.rs")):
         rel = path.relative_to(root)
-        if any(part in ("target", ".git") for part in rel.parts):
+        if any(part in ("target", ".git", ".qioqio-worktrees") for part in rel.parts):
             continue
         text = path.read_text(encoding="utf-8", errors="replace")
         lines = text.splitlines()
