@@ -933,12 +933,21 @@ pub(super) fn render_orca_thread_row(
                             palette,
                         )
                         .child(title);
-                        if is_room_thread || is_scheduled_prefix {
+                        let folder_pin = is_pinned && !is_archived && !show_project_subtitle;
+                        if is_room_thread || is_scheduled_prefix || folder_pin {
                             h_flex()
                                 .w_full()
                                 .min_w_0()
                                 .items_center()
                                 .gap_1()
+                                .when(folder_pin, |row| {
+                                    row.child(
+                                        Icon::new(LucideIcon::Pin)
+                                            .size(palette.icon(11.5))
+                                            .text_color(palette.text_muted)
+                                            .flex_shrink_0(),
+                                    )
+                                })
                                 .when(is_scheduled_prefix, |row| {
                                     row.child(
                                         Icon::new(LucideIcon::CalendarClock)

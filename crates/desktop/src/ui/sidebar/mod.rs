@@ -37,7 +37,7 @@ mod title_elide;
 mod visible_rows;
 use visible_rows::SidebarRows;
 pub(crate) use thread_row::format_sidebar_age;
-use project_groups::{render_project_grouped_threads, render_project_section_bar};
+use project_groups::{render_project_grouped_threads, render_sidebar_toolbar};
 use settings_sidebar::render_settings_sidebar;
 use thread_row::*;
 use title_elide::disambiguate_sibling_titles;
@@ -82,9 +82,18 @@ pub(crate) fn sidebar_width(store: &crate::state::DesktopStore) -> f32 {
     }
 }
 
-pub fn render_sidebar(
+/// Owned by the shell so unmounting either list never discards its scroll offset.
+#[derive(Default)]
+pub(crate) struct SidebarScroll {
+    home: gpui_kit::ScrollHandle,
+    projects: gpui_kit::ScrollHandle,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_sidebar(
     app_state: &Entity<AppState>,
     settings_search_input: &Entity<InputState>,
+    scroll: &SidebarScroll,
     open_settings: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
     timeline_scroll_y: f32,
     palette: &DesktopPalette,
@@ -167,12 +176,11 @@ pub fn render_sidebar(
     let mut standalone_threads = Vec::new();
     let mut project_threads = Vec::new();
     let mut archived_threads = Vec::new();
-    // Keep each thread in exactly one group. A scoped project list stays in
-    // the chosen sort order and the folder view never loses running children.
+    // Pins get their own section on Home, and stay in their folder in Projects.
     for thread in matching_threads {
         if thread.archived {
             archived_threads.push(thread);
-        } else if thread.pinned {
+        } else if home && thread.pinned {
             pinned_threads.push(thread);
         } else if !home && find_project(&projects, &thread.project_id).is_none() {
             standalone_threads.push(thread);
@@ -189,7 +197,7 @@ pub fn render_sidebar(
     });
 
     let sort_key = |th: &Thread| std::cmp::Reverse(project_groups::thread_sort_timestamp(th, sort_order));
-    standalone_threads.sort_by_key(sort_key);
+    standalone_threads.sort_by_key(|th| (project_groups::pin_order(th), sort_key(th)));
     inbox.sort_by_key(sort_key);
     archived_threads.sort_by(|a, b| {
         b.archived_at_ms
@@ -237,7 +245,7 @@ pub fn render_sidebar(
                 active_thread_id.as_deref() == Some(thread.id.as_str()),
                 subtitle,
                 false,
-                prefix,
+                if thread.pinned && !thread.archived { "pinned" } else { prefix },
                 timeline_scroll_y,
                 density,
                 locale,
@@ -269,43 +277,37 @@ pub fn render_sidebar(
                 },
             ))
             .when(archived_open, |grp| {
-                grp.child(flat_rows(&archived_threads, active_project_filter.is_none(), "archived"))
+                grp.child(flat_rows(&archived_threads, home, "archived"))
             })
             .test_support()
     };
     let live_sessions = || render_live_sessions(app_state, &store.discovered_sessions, attached_sid.as_deref(), locale, palette);
-    let toolbar = || render_project_section_bar(
+    let toolbar = render_sidebar_toolbar(
         app_state,
         &projects,
         &thread_counts_by_proj,
         total_project_thread_count,
         &active_project_filter,
-        organize_mode,
         sort_order,
         timeline_scroll_y,
         locale,
         palette,
     );
-    let list = v_flex()
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .bg(palette.bg_sidebar)
-        .child(header::render_header(app_state, palette, cx))
-        // Home filters all three groups, so keep its controls above the scroll area.
-        .when(home, |list| list.child(div().px_2().pb_1().child(toolbar())))
+    let list_scroll = if home { &scroll.home } else { &scroll.projects };
+    let scroll_area = v_flex()
+        .id("sidebar-scroll-list")
+        .size_full()
+        .overflow_y_scroll()
+        .track_scroll(list_scroll)
         .child(
             v_flex()
-                .flex_1()
-                .min_h_0()
                 .w_full()
+                .flex_shrink_0()
                 .px_2()
                 .py_2()
                 .gap(px(if home { 24.0 } else { 8.0 }))
-                .overflow_y_scrollbar()
-                .id("sidebar-scroll-list")
                 .when(!home && has_live_sessions, |list| list.child(live_sessions()))
-                .when(home || !pinned_threads.is_empty(), |this| {
+                .when(home, |this| {
                     this.child(
                         v_flex()
                             .id("sb-group-pinned")
@@ -327,7 +329,7 @@ pub fn render_sidebar(
                                 if pinned_threads.is_empty() {
                                     grp.child(empty_group(tr(locale, "No pinned chats", "暂无置顶对话"), palette))
                                 } else {
-                                    grp.child(flat_rows(&pinned_threads, home && active_project_filter.is_none(), "pinned"))
+                                    grp.child(flat_rows(&pinned_threads, true, "pinned"))
                                 }
                             })
                             .test_support(),
@@ -357,7 +359,7 @@ pub fn render_sidebar(
                                         grp.child(empty_group(tr(locale, "All caught up", "暂无待处理对话"), palette))
                                     })
                                     .when(!inbox.is_empty(), |grp| {
-                                        grp.child(flat_rows(&inbox, active_project_filter.is_none(), "recent"))
+                                        grp.child(flat_rows(&inbox, true, "recent"))
                                     })
                             })
                             .test_support(),
@@ -488,7 +490,6 @@ pub fn render_sidebar(
                     v_flex()
                         .id("sb-thread-section")
                         .gap(px(2.0))
-                        .when(!home, |grp| grp.child(toolbar()))
                         .when(home, |grp| {
                             grp.child(render_collapsible_group_header(
                                 "sb-resolved-toggle",
@@ -530,7 +531,25 @@ pub fn render_sidebar(
                 )
                 .when(!home && !archived_threads.is_empty(), |list| list.child(archive())),
         )
-        .into_any_element();
+        .test_support();
+
+    let list = v_flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .bg(palette.bg_sidebar)
+        .child(header::render_header(app_state, palette, cx))
+        .child(div().flex_shrink_0().px_2().pb_1().child(toolbar))
+        .child(
+            v_flex()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .child(scroll_area)
+                .vertical_scrollbar(list_scroll),
+        );
 
     h_flex()
         .size_full()

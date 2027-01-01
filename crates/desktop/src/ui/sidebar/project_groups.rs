@@ -22,17 +22,19 @@ pub(super) fn thread_sort_timestamp(thread: &Thread, order: SidebarSortOrder) ->
     }
 }
 
-/// Section header row above the project-grouped / chronological thread list (Figure 2 layout):
-/// Left: `项目 ⌄` (or active single-project filter)
-/// Right: `[整理与排序]` (`SlidersHorizontal`) + `[+]` (Add project)
+/// Pinned threads stay in their own folder, newest pin first.
+pub(super) fn pin_order(thread: &Thread) -> (bool, std::cmp::Reverse<i64>) {
+    (!thread.pinned, std::cmp::Reverse(if thread.pinned { thread.pinned_at_ms } else { 0 }))
+}
+
+/// Project filter, sorting and add actions share one fixed row in both views.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn render_project_section_bar(
+pub(super) fn render_sidebar_toolbar(
     app_state: &Entity<AppState>,
     projects: &[Project],
     thread_counts_by_proj: &HashMap<String, usize>,
     total_thread_count: usize,
     active_project_filter: &Option<ProjectId>,
-    organize_mode: SidebarOrganizeMode,
     sort_order: SidebarSortOrder,
     timeline_scroll_y: f32,
     locale: Locale,
@@ -218,7 +220,7 @@ pub(super) fn render_project_section_bar(
 
     let st_org = app_state.clone();
     let pal_org = *palette;
-    let organize_popover = FloatingPopover::new("sb-organize-popover")
+    let sort_popover = FloatingPopover::new("sb-organize-popover")
         .placement(Placement::Bottom)
         .align(Align::End)
         .offset(px(6.0))
@@ -230,16 +232,12 @@ pub(super) fn render_project_section_bar(
                 palette,
             )
             .text_color(palette.text_muted)
-            .accessibility_label(tr(locale, "Organize & sort", "整理与排序"))
-            .tooltip(tr(locale, "Organize & sort", "整理与排序")),
+            .accessibility_label(tr(locale, "Sort chats", "对话排序"))
+            .tooltip(tr(locale, "Sort chats", "对话排序")),
         )
         .content(move |_, _, cx| {
-            let pop_by_proj = cx.entity();
-            let pop_chrono = cx.entity();
             let pop_updated = cx.entity();
             let pop_created = cx.entity();
-            let st_by_proj = st_org.clone();
-            let st_chrono = st_org.clone();
             let st_updated = st_org.clone();
             let st_created = st_org.clone();
 
@@ -247,63 +245,9 @@ pub(super) fn render_project_section_bar(
                 style_floating_bubble(
                     v_flex()
                         .id("sb-organize-menu")
-                        .w(px(214.0))
+                        .w(px(182.0))
                         .p(px(FLOATING_BUBBLE_PADDING))
                         .gap(px(2.0))
-                        .child(crate::ui::controls::bubble_section_heading(
-                            tr(locale, "Organize sidebar", "整理侧边栏"),
-                            &pal_org,
-                        ))
-                        .child(select_menu_row(
-                            "sb-org-by-project",
-                            Some(
-                                Icon::new(LucideIcon::FolderOpen)
-                                    .size(pal_org.controls.icon_sm)
-                                    .text_color(pal_org.text_secondary)
-                                    .into_any_element(),
-                            ),
-                            tr(locale, "By project", "按项目分组"),
-                            None,
-                            organize_mode == SidebarOrganizeMode::ByProject,
-                            None,
-                            &pal_org,
-                            move |window, cx| {
-                                st_by_proj.update(cx, |s, cx| {
-                                    s.store
-                                        .set_sidebar_organize_mode(SidebarOrganizeMode::ByProject);
-                                    cx.notify();
-                                });
-                                pop_by_proj.update(cx, |p, cx| p.dismiss(window, cx));
-                            },
-                        ))
-                        .child(select_menu_row(
-                            "sb-org-chronological",
-                            Some(
-                                Icon::new(LucideIcon::Clock)
-                                    .size(pal_org.controls.icon_sm)
-                                    .text_color(pal_org.text_secondary)
-                                    .into_any_element(),
-                            ),
-                            tr(locale, "Chronological list", "时间线列表"),
-                            None,
-                            organize_mode == SidebarOrganizeMode::ChronologicalList,
-                            None,
-                            &pal_org,
-                            move |window, cx| {
-                                st_chrono.update(cx, |s, cx| {
-                                    s.store.set_sidebar_organize_mode(
-                                        SidebarOrganizeMode::ChronologicalList,
-                                    );
-                                    cx.notify();
-                                });
-                                pop_chrono.update(cx, |p, cx| p.dismiss(window, cx));
-                            },
-                        ))
-                        .child(bubble_divider(&pal_org))
-                        .child(crate::ui::controls::bubble_section_heading(
-                            tr(locale, "Sort chats by", "对话排序方式"),
-                            &pal_org,
-                        ))
                         .child(select_menu_row(
                             "sb-sort-updated",
                             None,
@@ -482,16 +426,16 @@ pub(super) fn render_project_section_bar(
         });
 
     h_flex()
-        .px_0()
+        .w_full()
         .pr_1p5()
         .items_center()
-        .justify_between()
-        .child(proj_popover)
+        .child(h_flex().flex_1().min_w_0().overflow_hidden().child(proj_popover))
         .child(
             h_flex()
                 .items_center()
                 .gap_0p5()
-                .child(organize_popover)
+                .flex_shrink_0()
+                .child(sort_popover)
                 .child(add_project_popover),
         )
 }
@@ -522,11 +466,7 @@ fn add_project_menu_row(
     )
 }
 
-/// Renders the main sidebar thread section:
-/// - In All Projects + `ByProject` mode (default): collapsible project folders with indented
-///   single-line threads and per-project `Show more` / `Show less` pagination (5 visible by default).
-/// - In All Projects + `ChronologicalList` mode: flat sorted list with project subtitle.
-/// - In single-project filter mode: flat sorted list for that project without redundant nesting.
+/// Home shows two-line rows. Projects keeps its folder hierarchy even when filtered.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render_project_grouped_threads(
     app_state: &Entity<AppState>,
@@ -551,22 +491,13 @@ pub(super) fn render_project_grouped_threads(
     let mut sorted_recent: Vec<&Thread> = recent_threads.iter().collect();
     sorted_recent.sort_by_key(|t| std::cmp::Reverse(thread_sort_timestamp(t, sort_order)));
 
-    let use_project_groups =
-        active_project_filter.is_none() && organize_mode == SidebarOrganizeMode::ByProject;
-
-    if !use_project_groups {
-        let show_subtitle = active_project_filter.is_none();
+    if organize_mode == SidebarOrganizeMode::ChronologicalList {
         let disambiguated = disambiguate_sibling_titles(&sorted_recent, list_width, false, locale, palette);
         return v_flex()
             .id("sb-group-recent")
             .gap(px(1.5))
             .when(sorted_recent.is_empty(), |g| {
-                let label = if organize_mode == SidebarOrganizeMode::ChronologicalList {
-                    tr(locale, "No resolved chats", "暂无已解决对话")
-                } else {
-                    t(locale, UiText::SidebarNoThreads)
-                };
-                g.child(empty_group(label, palette))
+                g.child(empty_group(tr(locale, "No resolved chats", "暂无已解决对话"), palette))
             })
             .children(sorted_recent.into_iter().map(|thread| {
                 render_orca_thread_row(
@@ -579,7 +510,7 @@ pub(super) fn render_project_grouped_threads(
                     store.thread_agent_backend(&thread.id),
                     find_project(projects, &thread.project_id),
                     active_thread_id == Some(thread.id.as_str()),
-                    show_subtitle,
+                    true,
                     false,
                     "recent",
                     timeline_scroll_y,
@@ -593,7 +524,7 @@ pub(super) fn render_project_grouped_threads(
             .into_any_element();
     }
 
-    // Group non-pinned project threads by project_id (standalone chats live in "Recent" above Projects)
+    // Standalone chats have their own section above the folders.
     let mut threads_by_proj: HashMap<&str, Vec<&Thread>> = HashMap::new();
     for th in sorted_recent {
         if find_project(projects, &th.project_id).is_some() {
@@ -608,6 +539,7 @@ pub(super) fn render_project_grouped_threads(
     let mut ordered_projects: Vec<(usize, &Project)> = projects
         .iter()
         .enumerate()
+        .filter(|(_, p)| active_project_filter.as_ref().is_none_or(|pid| pid == &p.id))
         .filter(|(_, p)| {
             search_query.is_empty()
                 || threads_by_proj.contains_key(p.id.as_str())
@@ -635,21 +567,26 @@ pub(super) fn render_project_grouped_threads(
         .id("sb-group-recent")
         .gap(px(4.0))
         .children(ordered_projects.into_iter().map(|(_, proj)| {
-            let proj_threads = threads_by_proj
+            let mut proj_threads = threads_by_proj
                 .remove(proj.id.as_str())
                 .unwrap_or_default();
+            // Preserve the selected time order within unpinned rows. Pins never
+            // consume any of the five visible slots or disappear behind Show more.
+            proj_threads.sort_by_key(|thread| pin_order(thread));
+            let visible_limit = DEFAULT_VISIBLE_THREADS_PER_PROJECT
+                + proj_threads.iter().take_while(|thread| thread.pinned).count();
             let total_in_proj = proj_threads.len();
             let is_expanded_list =
                 expanded_project_lists.contains(&proj.id) || !search_query.is_empty();
 
             let visible_threads: Vec<&Thread> = if is_expanded_list
-                || total_in_proj <= DEFAULT_VISIBLE_THREADS_PER_PROJECT
+                || total_in_proj <= visible_limit
             {
                 proj_threads
             } else {
                 let mut slice: Vec<&Thread> = proj_threads
                     .iter()
-                    .take(DEFAULT_VISIBLE_THREADS_PER_PROJECT)
+                    .take(visible_limit)
                     .copied()
                     .collect();
                 // Never hide the currently active thread when paginated
@@ -663,7 +600,7 @@ pub(super) fn render_project_grouped_threads(
             };
             let hidden_count = total_in_proj.saturating_sub(visible_threads.len());
             let show_more_toggle =
-                total_in_proj > DEFAULT_VISIBLE_THREADS_PER_PROJECT && search_query.is_empty();
+                total_in_proj > visible_limit && search_query.is_empty();
 
             let pid_toggle = proj.id.clone();
             let pid_new = proj.id.clone();
@@ -886,7 +823,7 @@ pub(super) fn render_project_grouped_threads(
                             active_thread_id == Some(thread.id.as_str()),
                             false,
                             true,
-                            "recent",
+                            if thread.pinned { "pinned" } else { "recent" },
                             timeline_scroll_y,
                             density,
                             locale,

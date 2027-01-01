@@ -578,6 +578,16 @@ pub struct BackgroundJobOutputCache {
     pub loading: bool,
 }
 
+/// Only state shared by both sidebar layouts needs to be parked on a view switch.
+/// Folder expansion belongs to Projects, and the three Home sections stay independent.
+#[derive(Default)]
+struct InactiveSidebar {
+    project: Option<ProjectId>,
+    query: String,
+    search_open: bool,
+    archive_open: bool,
+}
+
 /// Pure, headless-testable desktop application store containing all workspace data,
 /// UI layout toggles, mock simulator controls, and infrastructure handles.
 pub struct DesktopStore {
@@ -656,6 +666,7 @@ pub struct DesktopStore {
     pub dev_mock_mode: bool,
     pub sidebar_view_mode: SidebarViewMode,
     pub sidebar_project_filter: Option<ProjectId>,
+    inactive_sidebar: InactiveSidebar,
     pub expanded_project_lists: std::collections::HashSet<ProjectId>,
     pub pinned_group_open: bool,
     pub recent_group_open: bool,

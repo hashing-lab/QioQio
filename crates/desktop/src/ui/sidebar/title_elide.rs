@@ -168,7 +168,7 @@ pub(super) fn disambiguate_sibling_titles(
                 indented,
                 has_leading_icon,
                 has_status_dot,
-                is_sched,
+                is_sched || (indented && th.pinned),
                 is_room,
                 palette,
             );

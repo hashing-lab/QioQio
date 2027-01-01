@@ -2479,10 +2479,7 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
         "20px single-line sidebar thread row must expand above 36px, got {:?}",
         row_20_grouped.size.height
     );
-    ui.store_update(cx, |s| {
-        s.set_sidebar_organize_mode(qioqio_desktop::domain::SidebarOrganizeMode::ChronologicalList);
-    });
-    ui.render(cx);
+    ui.click(cx, "rail-mode-Workspace");
     let row_20_chrono = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
     assert!(
         f32::from(row_20_chrono.size.height) > 48.0,
@@ -6591,8 +6588,65 @@ fn ui_quick_search_wheel_isolates_background_timeline(cx: &mut TestAppContext) {
         "conversation wheel scrolling must resume after dismissal");
 }
 
+#[gpui_kit::test]
+fn ui_sidebar_views_restore_scope_scroll_and_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let ui = UiDriver::launch_with_size(cx, size(px(1120.), px(540.)));
+    ui.store_update(cx, |s| {
+        s.apply_preset(PresetId::IdleWorkspace);
+        for n in 0..14 {
+            s.create_thread(Some("proj-qioqio".into()), Some(format!("Long project {n}")));
+        }
+        s.select_thread("th-desktop-ui");
+        s.clear_toasts();
+    });
+    ui.set_composer_text(cx, "未发送的草稿");
+    let active = ui.store_read(cx, |s| s.active_thread_id.clone());
+    let filter = |cx: &mut TestAppContext| ui.store_read(cx, |s| s.sidebar_project_filter.clone());
+    let toolbar = ui.bounds(cx, "sb-organize-btn");
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-proj-qioqio");
+    ui.click(cx, "sb-inbox-toggle");
+    let before = ui.bounds(cx, "sb-resolved-toggle").top();
+    ui.scroll_at(cx, 184., 330., -110.);
+    let home_y = ui.bounds(cx, "sb-resolved-toggle").top();
+    assert!(home_y < before);
+    assert_eq!(ui.bounds(cx, "sb-organize-btn"), toolbar);
+
+    ui.click(cx, "sb-projects");
+    assert_eq!(filter(cx), None);
+    assert_eq!(ui.bounds(cx, "sb-organize-btn"), toolbar);
+    ui.click(cx, "sb-proj-hdr-proj-control");
+    ui.click(cx, "sb-proj-more-proj-qioqio");
+    let before = ui.bounds(cx, "sb-proj-hdr-proj-qioqio").top();
+    ui.scroll_at(cx, 184., 330., -58.);
+    let projects_y = ui.bounds(cx, "sb-proj-hdr-proj-qioqio").top();
+    assert!(projects_y < before);
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(filter(cx).as_deref(), Some("proj-qioqio"));
+    assert_eq!(ui.bounds(cx, "sb-resolved-toggle").top(), home_y);
+    ui.assert_absent(cx, "wb-card-recent-th-daemon-ws");
+    ui.click(cx, "sb-projects");
+    assert_eq!(ui.bounds(cx, "sb-proj-hdr-proj-qioqio").top(), projects_y);
+    ui.assert_absent(cx, "wb-card-recent-th-ctrl-diff");
+    // The oldest row of the expanded folder is below this short viewport.
+    ui.scroll_at(cx, 184., 330., -980.);
+    ui.assert_visible(cx, "wb-card-recent-th-hitl-guard");
+    assert_eq!(ui.bounds(cx, "sb-organize-btn"), toolbar);
+    ui.click(cx, "sb-project-filter");
+    ui.click(cx, "sb-proj-opt-proj-acme");
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(filter(cx).as_deref(), Some("proj-qioqio"));
+    ui.click(cx, "sb-projects");
+    assert_eq!(filter(cx).as_deref(), Some("proj-acme"));
+    ui.assert_visible(cx, "sb-proj-hdr-proj-acme");
+    ui.assert_absent(cx, "sb-proj-hdr-proj-qioqio");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), active);
+    assert_eq!(ui.composer_text(cx), "未发送的草稿");
+}
+
 /// Verifies All Projects sidebar grouping, collapsible project folders, per-project `Show more`
-/// pagination (> 5 threads), quick `+` new thread in project, and Organize / Sort popover menus.
+/// pagination (> 5 threads), quick `+` new thread in project, and the shared sort menu.
 #[gpui_kit::test]
 fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     use qioqio_desktop::domain::{SidebarOrganizeMode, SidebarSortOrder};
@@ -6623,6 +6677,10 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "sb-proj-hdr-proj-control");
     ui.assert_visible(cx, "sb-proj-hdr-proj-acme");
     let hdr_bounds = ui.bounds(cx, "sb-proj-hdr-proj-qioqio");
+    ui.assert_absent(cx, "sb-pinned-toggle");
+    let pin = ui.bounds(cx, "wb-card-pinned-th-desktop-ui");
+    assert!(pin.top() >= hdr_bounds.bottom() - px(1.0));
+    assert!(pin.bottom() <= ui.bounds(cx, "wb-card-recent-th-daemon-ws").top());
     let thread_bounds = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
     assert!(
         f32::from(thread_bounds.top()) >= f32::from(hdr_bounds.bottom()) - 1.0,
@@ -6661,31 +6719,30 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     ui.click(cx, "sb-proj-more-proj-qioqio");
     ui.assert_absent(cx, "wb-card-recent-th-hitl-guard");
 
-    // 4. Organize & Sort popover opens below its trigger and switches modes + sort order
-    let org_trigger = ui.bounds(cx, "sb-organize-btn");
+    // 4. Navigation lives exclusively in the rail. The fixed toolbar sorts either list.
+    let toolbar = |cx: &mut TestAppContext| {
+        ["sb-project-filter", "sb-organize-btn", "sb-add-project-btn"]
+            .map(|id| ui.bounds(cx, id).origin)
+    };
+    let positions = toolbar(cx);
+    let sort = ui.bounds(cx, "sb-organize-btn");
     ui.click(cx, "sb-organize-btn");
     ui.assert_visible(cx, "sb-organize-menu");
-    let org_menu = ui.bounds(cx, "sb-organize-menu");
-    assert!(
-        f32::from(org_menu.top()) >= f32::from(org_trigger.bottom()) - 1.0,
-        "sb-organize-menu must open below sb-organize-btn"
-    );
-    ui.click(cx, "sb-org-chronological");
+    assert!(ui.bounds(cx, "sb-organize-menu").top() >= sort.bottom() - px(1.0));
+    ui.assert_absent(cx, "sb-org-by-project");
+    ui.assert_absent(cx, "sb-org-chronological");
+    ui.click(cx, "sb-sort-updated");
     ui.assert_absent(cx, "sb-organize-menu");
-    assert_eq!(
-        ui.store_read(cx, |s| s.config.sidebar_organize_mode),
-        SidebarOrganizeMode::ChronologicalList
-    );
+    ui.click(cx, "rail-mode-Workspace");
+    assert_eq!(toolbar(cx), positions);
+    assert_eq!(ui.store_read(cx, |s| s.config.sidebar_organize_mode), SidebarOrganizeMode::ChronologicalList);
     ui.assert_absent(cx, "sb-proj-hdr-proj-qioqio");
 
     ui.click(cx, "sb-organize-btn");
     ui.click(cx, "sb-sort-created");
-    assert_eq!(
-        ui.store_read(cx, |s| s.config.sidebar_sort_order),
-        SidebarSortOrder::Created
-    );
-    ui.click(cx, "sb-organize-btn");
-    ui.click(cx, "sb-org-by-project");
+    assert_eq!(ui.store_read(cx, |s| s.config.sidebar_sort_order), SidebarSortOrder::Created);
+    ui.click(cx, "sb-projects");
+    assert_eq!(toolbar(cx), positions);
     ui.assert_visible(cx, "sb-proj-hdr-proj-qioqio");
 
     // 5. Add Project (`+`) popover opens cleanly below its trigger
@@ -6707,7 +6764,8 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     ui.assert_visible(cx, "sb-no-project-grp");
     ui.assert_visible(cx, "sb-no-project-hdr");
     let recent_hdr_bounds = ui.bounds(cx, "sb-no-project-hdr");
-    let projects_hdr_bounds = ui.bounds(cx, "sb-project-filter");
+    let projects_hdr_bounds = ui.bounds(cx, "sb-group-recent");
+    assert!(ui.bounds(cx, "sb-project-filter").bottom() <= recent_hdr_bounds.top());
     assert!(
         f32::from(recent_hdr_bounds.bottom()) <= f32::from(projects_hdr_bounds.top()) + 1.0,
         "Recent section (standalone chats) must render above Projects section: recent={recent_hdr_bounds:?}, projects={projects_hdr_bounds:?}"
@@ -6733,7 +6791,7 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     );
     ui.assert_absent(cx, "wb-unbound-icon-pinned-th-desktop-ui");
     ui.assert_absent(cx, "wb-unbound-icon-recent-th-daemon-ws");
-    // Pinning an unbound thread preserves its unbound icon inside the Pinned group.
+    // Pinning an unbound thread preserves its icon at the top of the standalone list.
     ui.store_update(cx, |s| s.toggle_pin_thread(&standalone_tid));
     ui.assert_visible(
         cx,

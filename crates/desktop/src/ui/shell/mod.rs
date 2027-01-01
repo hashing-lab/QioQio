@@ -97,6 +97,7 @@ pub struct DesktopShell {
     font_stepper_focus: FocusHandle,
     code_font_stepper_focus: FocusHandle,
     timeline_scroll: ScrollHandle,
+    sidebar_scroll: crate::ui::sidebar::SidebarScroll,
     right_tabs_scroll: ScrollHandle,
     page_motion: motion::PageMotion,
     last_dock_selection: Option<crate::state::app_state::right_tabs::DockItem>,
@@ -1171,6 +1172,7 @@ impl Render for DesktopShell {
                             render_sidebar(
                                 &self.app_state,
                                 &self.settings_search_input,
+                                &self.sidebar_scroll,
                                 cx.listener(|this, _, window, cx| bindings::open_settings(this, window, cx)),
                                 timeline_scroll_y,
                                 &palette,

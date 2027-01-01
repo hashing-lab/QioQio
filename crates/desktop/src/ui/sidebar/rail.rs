@@ -74,10 +74,7 @@ impl Destination {
                         }
                     }
                 }
-                store.sidebar_project_filter = None;
-                if store.config.sidebar_organize_mode != mode {
-                    store.set_sidebar_organize_mode(mode);
-                }
+                store.set_sidebar_organize_mode(mode);
             }
             Self::Assets if state.store.primary_mode != PrimaryMode::Assets => {
                 state.store.open_assets_explorer(scroll);

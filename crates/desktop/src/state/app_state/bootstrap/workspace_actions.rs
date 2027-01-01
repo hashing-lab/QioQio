@@ -857,6 +857,15 @@ impl DesktopStore {
 
     /// Switches sidebar project grouping mode (`ByProject` / `ChronologicalList`) and persists immediately.
     pub fn set_sidebar_organize_mode(&mut self, mode: crate::domain::SidebarOrganizeMode) {
+        if self.config.sidebar_organize_mode == mode {
+            return;
+        }
+        let other = &mut self.inactive_sidebar;
+        std::mem::swap(&mut self.sidebar_project_filter, &mut other.project);
+        std::mem::swap(&mut self.sidebar_search, &mut other.query);
+        std::mem::swap(&mut self.sidebar_search_open, &mut other.search_open);
+        std::mem::swap(&mut self.archived_group_open, &mut other.archive_open);
+        self.sidebar_selection = Default::default();
         self.config.sidebar_organize_mode = mode;
         let _ = self.config.save(&self.config_path);
     }

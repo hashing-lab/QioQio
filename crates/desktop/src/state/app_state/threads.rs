@@ -908,6 +908,9 @@ impl DesktopStore {
         if self.sidebar_project_filter.as_deref() == Some(project_id) {
             self.sidebar_project_filter = None;
         }
+        if self.inactive_sidebar.project.as_deref() == Some(project_id) {
+            self.inactive_sidebar.project = None;
+        }
         if self.modules_selected_project_id.as_deref() == Some(project_id) {
             self.modules_selected_project_id = None;
         }

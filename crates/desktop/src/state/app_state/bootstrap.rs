@@ -392,6 +392,7 @@ impl DesktopStore {
             dev_mock_mode: DesktopConfig::dev_mock_enabled(),
             sidebar_view_mode: SidebarViewMode::Workbench,
             sidebar_project_filter: None,
+            inactive_sidebar: Default::default(),
             expanded_project_lists: std::collections::HashSet::new(),
             pinned_group_open: true,
             recent_group_open: true,

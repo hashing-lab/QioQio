@@ -1015,6 +1015,12 @@ fn capture_headless_showcase_screenshots() {
             s.set_language(LanguagePreference::ZhCn);
         });
         h.capture_png(&out_dir.join("sidebar_home.png"));
+        h.click("sb-projects");
+        h.capture_png(&out_dir.join("sidebar_projects_dark.png"));
+        h.click("sb-organize-btn");
+        h.capture_png(&out_dir.join("sidebar_sort_dark.png"));
+        h.click("sb-sort-updated");
+        h.click("rail-mode-Workspace");
         h.click("sb-inbox-toggle");
         h.capture_png(&out_dir.join("sidebar_home_folded.png"));
         h.update_store(|s| {
@@ -3046,6 +3052,7 @@ fn capture_headless_showcase_screenshots() {
 
     if should_run(&filter, "sidebar_grouping_and_search") {
         let seed_grouped = |s: &mut DesktopStore| {
+            s.set_sidebar_organize_mode(qioqio_desktop::domain::SidebarOrganizeMode::ByProject);
             s.clear_toasts();
             s.set_language(qioqio_desktop::i18n::LanguagePreference::ZhCn);
             for title in [
@@ -3059,7 +3066,7 @@ fn capture_headless_showcase_screenshots() {
             s.select_thread("th-desktop-ui");
         };
 
-        // 1. Cream: Project-grouped sidebar with `展开显示` + Organize/Sort popover open
+        // 1. Cream: Project-grouped sidebar with `展开显示` + sort popover open
         let mut h_cream = HeadlessHarness::launch(
             std_size,
             ThemePreference::QioQioCream,
@@ -3068,7 +3075,7 @@ fn capture_headless_showcase_screenshots() {
         h_cream.update_store(seed_grouped);
         h_cream.click("sb-organize-btn");
         h_cream.capture_png(&out_dir.join("sidebar_project_grouped_cream.png"));
-        h_cream.click("sb-org-by-project");
+        h_cream.click("sb-sort-updated");
 
         // 2. Cream: Centered ChatGPT/Codex-style Quick Search modal
         h_cream.click("sb-search-toggle");

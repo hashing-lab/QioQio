@@ -1037,6 +1037,7 @@ impl DesktopShell {
             font_stepper_focus,
             code_font_stepper_focus,
             timeline_scroll: ScrollHandle::new(),
+            sidebar_scroll: Default::default(),
             right_tabs_scroll: ScrollHandle::new(),
             page_motion: Default::default(),
             last_dock_selection: None,
