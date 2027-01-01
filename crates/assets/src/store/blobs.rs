@@ -97,7 +97,9 @@ fn write_blob_from_reader<R: Read>(
             writer.write_all(&buf[..n])?;
         }
         writer.flush()?;
-        drop(writer);
+        if let Ok(inner) = writer.into_inner() {
+            let _ = inner.sync_all();
+        }
 
         let digest = hasher.finalize();
         let hex = format!("{digest:x}");

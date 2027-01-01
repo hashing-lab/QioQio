@@ -57,7 +57,7 @@ pub(crate) fn record_fact(
         input.untested_gap.as_deref(),
     );
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "INSERT INTO facts(
             id, vault, visibility, kind, title, claim, excerpt,
@@ -267,7 +267,7 @@ pub(crate) fn insert_curation_row(
 
 pub(crate) fn add_edge(conn: &mut Connection, input: NewEdgeInput) -> FactResult<RelationEdge> {
     let now = Utc::now().to_rfc3339();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let edge = insert_edge_tx(&tx, input, &now)?;
     bump_ledger_version(&tx)?;
     tx.commit()?;
@@ -348,7 +348,7 @@ pub(crate) fn upsert_alias(conn: &mut Connection, input: NewAliasInput) -> FactR
         ));
     }
     let now = Utc::now().to_rfc3339();
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let lv = bump_ledger_version(&tx)?;
     let existing_id: Option<String> = tx
         .query_row(
@@ -441,7 +441,7 @@ pub(crate) fn record_feedback(
         ),
     };
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute(
         "UPDATE facts SET reuse_count = reuse_count + 1,
          positive_yield_cnt = positive_yield_cnt + ?1,

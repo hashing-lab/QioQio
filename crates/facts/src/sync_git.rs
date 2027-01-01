@@ -59,8 +59,22 @@ fn sanitize_namespace(ns: Option<&str>) -> FactResult<PathBuf> {
     Ok(out)
 }
 
+struct ScratchCheckoutGuard {
+    path: PathBuf,
+    cleanup: bool,
+}
+
+impl Drop for ScratchCheckoutGuard {
+    fn drop(&mut self) {
+        if self.cleanup {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 fn run_git(repo_dir: &Path, args: &[&str]) -> FactResult<String> {
     let out = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
         .arg("-C")
         .arg(repo_dir)
         .args(args)
@@ -89,7 +103,8 @@ fn ensure_checkout(endpoint: &str, scratch_parent: &Path) -> FactResult<(PathBuf
     }
     std::fs::create_dir_all(scratch_parent)?;
     let out = Command::new("git")
-        .args(["clone", "--depth", "1", endpoint])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["clone", "--depth", "1", "--", endpoint])
         .arg(&clone_dir)
         .output()
         .map_err(|e| FactError::Storage(format!("failed to invoke git clone: {e}")))?;
@@ -122,6 +137,10 @@ impl RemoteSync for GitRemoteSync {
             uuid::Uuid::new_v4()
         ));
         let (repo_dir, is_temp_clone) = ensure_checkout(&target.endpoint, &tmp_root)?;
+        let _checkout_guard = ScratchCheckoutGuard {
+            path: tmp_root,
+            cleanup: is_temp_clone,
+        };
         let ns_rel = sanitize_namespace(target.namespace.as_deref())?;
         let dest_dir = repo_dir.join("packs").join(&ns_rel);
         std::fs::create_dir_all(&dest_dir)?;
@@ -177,10 +196,6 @@ impl RemoteSync for GitRemoteSync {
             run_git(&repo_dir, &push_args)?;
         }
 
-        if is_temp_clone {
-            let _ = std::fs::remove_dir_all(&tmp_root);
-        }
-
         Ok(PushReceipt {
             remote: target.name.clone(),
             bundle_id: manifest.bundle_id,
@@ -201,6 +216,10 @@ impl RemoteSync for GitRemoteSync {
             uuid::Uuid::new_v4()
         ));
         let (repo_dir, is_temp_clone) = ensure_checkout(&target.endpoint, &tmp_root)?;
+        let _checkout_guard = ScratchCheckoutGuard {
+            path: tmp_root,
+            cleanup: is_temp_clone,
+        };
         if !is_temp_clone && self.push_to_remote {
             // Pull latest if working with an existing non-bare checkout that has a remote.
             let _ = run_git(&repo_dir, &["pull", "--ff-only"]);
@@ -209,9 +228,6 @@ impl RemoteSync for GitRemoteSync {
         let ns_rel = sanitize_namespace(target.namespace.as_deref())?;
         let src_dir = repo_dir.join("packs").join(&ns_rel);
         if !src_dir.join(FILE_MANIFEST).is_file() {
-            if is_temp_clone {
-                let _ = std::fs::remove_dir_all(&tmp_root);
-            }
             return Err(FactError::NotFound(format!(
                 "no OpenFact Pack found at '{}'",
                 src_dir.display()
@@ -228,10 +244,6 @@ impl RemoteSync for GitRemoteSync {
         let manifest_bytes = std::fs::read(out_dir.join(FILE_MANIFEST))?;
         let manifest: PackManifest = serde_json::from_slice(&manifest_bytes)
             .map_err(|e| FactError::PackIntegrity(format!("invalid pulled manifest.json: {e}")))?;
-
-        if is_temp_clone {
-            let _ = std::fs::remove_dir_all(&tmp_root);
-        }
 
         Ok(PullReceipt {
             remote: target.name.clone(),

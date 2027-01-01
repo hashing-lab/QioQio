@@ -147,12 +147,19 @@ impl CloudWorkerStore {
             |r| r.get(0),
         )?;
         let existing_u64 = u64::try_from(existing_total).unwrap_or(0);
-        if existing_u64.saturating_add(size_bytes) > self.max_task_artifact_bytes {
+        let remaining_quota = self.max_task_artifact_bytes.saturating_sub(existing_u64);
+        let reserve_bytes = if size_bytes == 0 {
+            self.max_artifact_bytes.min(remaining_quota)
+        } else {
+            size_bytes
+        };
+        if reserve_bytes == 0 || existing_u64.saturating_add(reserve_bytes) > self.max_task_artifact_bytes {
             return Err(CloudWorkerError::PayloadTooLarge(format!(
                 "task '{task_id}' total artifact bytes would exceed max_task_artifact_bytes ({})",
                 self.max_task_artifact_bytes
             )));
         }
+        let max_bytes = max_bytes.min(remaining_quota);
 
         tx.execute(
             "UPDATE tasks SET status = 'running', updated_at_ms = ?2 WHERE task_id = ?1 AND status = 'claimed'",

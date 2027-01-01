@@ -68,7 +68,18 @@ pub fn import_pack(
 
     check_pack_version(&manifest.pack_schema_version)?;
 
-    // Fail-closed SHA-256 verification of EVERY declared payload file before touching SQLite.
+    // Fail-closed SHA-256 verification: every present payload file (except manifest itself)
+    // must be declared in manifest.sha256_checksums and match its digest.
+    for filename in files.keys() {
+        if filename == FILE_MANIFEST {
+            continue;
+        }
+        if !manifest.sha256_checksums.contains_key(filename) {
+            return Err(FactError::PackIntegrity(format!(
+                "archive payload file '{filename}' is missing from manifest sha256_checksums"
+            )));
+        }
+    }
     for (filename, expected_sha) in &manifest.sha256_checksums {
         let actual_bytes = files.get(filename).ok_or_else(|| {
             FactError::PackIntegrity(format!("manifest references missing file '{filename}'"))
@@ -105,9 +116,13 @@ pub fn import_pack(
 
     let now = Utc::now().to_rfc3339();
     let mut conn = store.lock_conn()?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut id_remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut deferred_merged_into: Vec<(String, String)> = Vec::new();
 
     for mut fact in facts {
+        let orig_id = fact.id.clone();
+        let orig_merged = fact.merged_into.take();
         if let Some(tv) = opts.target_vault.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             fact.vault = tv.to_owned();
         }
@@ -132,6 +147,10 @@ pub fn import_pack(
                 rival.id = cloned_id.clone();
                 rival.dispute_state = DisputeState::Contested;
                 insert_imported_fact(&tx, &rival)?;
+                id_remap.insert(orig_id, cloned_id.clone());
+                if let Some(m) = orig_merged {
+                    deferred_merged_into.push((cloned_id, m));
+                }
                 mark_pair_contested(
                     &tx,
                     &existing,
@@ -146,6 +165,9 @@ pub fn import_pack(
             }
             // Safe newer revision update for an existing imported/non-conflicting fact.
             update_imported_fact(&tx, &existing, &fact)?;
+            if let Some(m) = orig_merged {
+                deferred_merged_into.push((fact.id.clone(), m));
+            }
             report.facts_updated += 1;
         } else {
             // Check for overlapping opposing claim on same (surface, dimension, subject, component).
@@ -154,6 +176,9 @@ pub fn import_pack(
                 fact.dispute_state = DisputeState::Contested;
             }
             insert_imported_fact(&tx, &fact)?;
+            if let Some(m) = orig_merged {
+                deferred_merged_into.push((fact.id.clone(), m));
+            }
             report.facts_inserted += 1;
 
             for local in &conflicts {
@@ -183,7 +208,23 @@ pub fn import_pack(
         }
     }
 
-    for ev in evidence {
+    for (fact_id, merged_target) in deferred_merged_into {
+        let resolved_target = id_remap
+            .get(&merged_target)
+            .map(String::as_str)
+            .unwrap_or(merged_target.as_str());
+        if load_fact_by_id(&tx, resolved_target)?.is_some() {
+            tx.execute(
+                "UPDATE facts SET merged_into = ?1 WHERE id = ?2",
+                params![resolved_target, fact_id],
+            )?;
+        }
+    }
+
+    for mut ev in evidence {
+        if let Some(mapped) = id_remap.get(&ev.fact_id) {
+            ev.fact_id = mapped.clone();
+        }
         if load_fact_by_id(&tx, &ev.fact_id)?.is_none() {
             continue;
         }
@@ -212,6 +253,12 @@ pub fn import_pack(
     }
 
     for mut edge in edges {
+        if let Some(mapped) = id_remap.get(&edge.from_id) {
+            edge.from_id = mapped.clone();
+        }
+        if let Some(mapped) = id_remap.get(&edge.to_id) {
+            edge.to_id = mapped.clone();
+        }
         if let Some(tv) = opts.target_vault.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             edge.vault = tv.to_owned();
         }

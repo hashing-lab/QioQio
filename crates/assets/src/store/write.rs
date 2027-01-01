@@ -52,7 +52,9 @@ pub(crate) fn put_asset(
             let (sha256, size) = if let Some(bytes) = input.source_bytes.as_deref() {
                 write_blob_from_bytes(root, bytes, config.max_blob_bytes)?
             } else if let Some(path) = input.source_path.as_deref() {
-                write_blob_from_path(root, path, config.max_blob_bytes)?
+                let canon =
+                    validate_external_path(path, config.allowed_external_roots.as_deref())?;
+                write_blob_from_path(root, &canon, config.max_blob_bytes)?
             } else {
                 return Err(AssetError::Validation(
                     "managed_blob requires source_bytes or source_path".to_owned(),
@@ -317,9 +319,11 @@ pub(crate) fn upsert_asset(
         ));
     }
 
-    if let Some(existing) =
-        find_upsert_target(conn, input.kind, &trimmed_title, &input.attrs_json, policy)?
-    {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing_opt =
+        find_upsert_target(&tx, input.kind, &trimmed_title, &input.attrs_json, policy)?;
+    drop(tx);
+    if let Some(existing) = existing_opt {
         let mut merged_attrs = existing.attrs_json.clone();
         for (k, v) in input.attrs_json {
             let skip_empty = match &v {
@@ -411,7 +415,9 @@ pub(crate) fn delete_asset(
         0
     };
     if let (Some(root), Some(sha)) = (store_root, existing.blob_sha256.as_deref()) {
+        tx.commit()?;
         delete_blob_if_unreferenced(root, sha, remaining_blob_refs)?;
+        return Ok(());
     }
     tx.commit()?;
 

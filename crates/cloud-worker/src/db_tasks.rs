@@ -251,6 +251,7 @@ impl CloudWorkerStore {
         }
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease = validate_active_lease_tx(&tx, task_id, worker_id, claim_token, now_ms)?;
         let task = fetch_task_tx(&tx, task_id)?;
         if task.status == TaskStatus::Cancelled {
             tx.commit()?;
@@ -260,7 +261,6 @@ impl CloudWorkerStore {
                 cancelled: true,
             });
         }
-        let lease = validate_active_lease_tx(&tx, task_id, worker_id, claim_token, now_ms)?;
         let new_expires_ms = match extend_lease_secs {
             Some(secs) => now_ms.saturating_add(secs.clamp(MIN_LEASE_SECS, MAX_LEASE_SECS) * 1000),
             None => lease

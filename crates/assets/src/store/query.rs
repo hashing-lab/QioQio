@@ -622,8 +622,19 @@ fn load_filtered_assets(
         values.push(k.as_str().to_owned());
     }
     if let Some(st) = query.status.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("status = ?".to_owned());
+        clauses.push("lower(status) = lower(?)".to_owned());
         values.push(st.to_owned());
+    }
+    let excluded: Vec<String> = query
+        .exclude_status
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !excluded.is_empty() {
+        let placeholders = vec!["lower(?)"; excluded.len()].join(", ");
+        clauses.push(format!("lower(status) NOT IN ({placeholders})"));
+        values.extend(excluded);
     }
     if let Some(sens) = query.sensitivity {
         clauses.push("sensitivity = ?".to_owned());

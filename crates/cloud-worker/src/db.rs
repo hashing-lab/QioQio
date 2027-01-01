@@ -13,10 +13,9 @@ use crate::types::{
 };
 
 const SCHEMA_SQL: &str = r#"
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
-PRAGMA user_version = 1;
 
 CREATE TABLE IF NOT EXISTS workers (
     worker_id TEXT PRIMARY KEY,
@@ -136,6 +135,15 @@ impl CloudWorkerStore {
         let db_path = dir.join("cloud-worker.db");
         let conn = Connection::open(&db_path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        let uv: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if uv > 1 {
+            return Err(CloudWorkerError::InvalidInput(format!(
+                "cloud-worker DB schema version {uv} is newer than supported version 1"
+            )));
+        }
+        if uv < 1 {
+            conn.execute_batch("PRAGMA user_version = 1;")?;
+        }
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),

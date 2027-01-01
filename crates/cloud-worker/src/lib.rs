@@ -206,8 +206,13 @@ pub async fn bind_and_serve(
                     break;
                 }
                 accept_res = listener.accept() => {
-                    let Ok((stream, _peer)) = accept_res else {
-                        break;
+                    let (stream, _peer) = match accept_res {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "cloud-worker transient accept error");
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            continue;
+                        }
                     };
                     let svc_router = router.clone();
                     tokio::spawn(async move {

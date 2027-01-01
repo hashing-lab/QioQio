@@ -77,22 +77,43 @@ pub async fn write_input_artifact_bytes(
     bytes: &[u8],
 ) -> CloudWorkerResult<ArtifactRecord> {
     let sha_hex = hex_encode(&Sha256::digest(bytes));
-    let artifact = store.register_input_artifact(
+    let safe_name = crate::sanitize_artifact_filename(filename)?;
+    let rel_dir = store.artifacts_root().join(task_id).join("input");
+    tokio::fs::create_dir_all(&rel_dir).await?;
+    let tmp_path = store
+        .tmp_root()
+        .join(format!("in_{}_{safe_name}.tmp", Uuid::new_v4().simple()));
+    tokio::fs::write(&tmp_path, bytes).await?;
+    let artifact = match store.register_input_artifact(
         task_id,
         filename,
         content_type,
         &sha_hex,
         u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-    )?;
-    let dest = resolve_artifact_disk_path(store, &artifact)?;
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+    ) {
+        Ok(a) => a,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
+    };
+    let dest = match resolve_artifact_disk_path(store, &artifact) {
+        Ok(d) => d,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
+    };
+    if let Some(parent) = dest.parent()
+        && let Err(err) = tokio::fs::create_dir_all(parent).await
+    {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
     }
-    let tmp_path = store
-        .tmp_root()
-        .join(format!("in_{}.tmp", Uuid::new_v4().simple()));
-    tokio::fs::write(&tmp_path, bytes).await?;
-    tokio::fs::rename(&tmp_path, &dest).await?;
+    if let Err(err) = tokio::fs::rename(&tmp_path, &dest).await {
+        let _ = tokio::fs::remove_file(&tmp_path).await;
+        return Err(err.into());
+    }
     Ok(artifact)
 }
 

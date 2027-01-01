@@ -81,7 +81,7 @@ pub(crate) fn revise_fact(
     let mut notes = Vec::new();
     let mut created_edge_id = None;
 
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (curation_kind, diff_val) = match req.action {
         ReviseAction::UpdateClaim {
             new_claim,
@@ -328,14 +328,15 @@ pub(crate) fn revise_fact(
         ReviseAction::Supersede {
             replacement_fact_id,
         } => {
-            if load_fact_by_id(&tx, &replacement_fact_id)?.is_none() {
+            let Some(replacement) = load_fact_by_id(&tx, &replacement_fact_id)? else {
                 return Err(FactError::NotFound(replacement_fact_id));
-            }
+            };
+            let canonical_repl_id = replacement.id;
             tx.execute(
                 "UPDATE facts SET verification_status=?1, merged_into=?2, revision=?3, updated_at=?4 WHERE id=?5",
                 params![
                     VerificationStatus::Superseded.as_str(),
-                    replacement_fact_id,
+                    canonical_repl_id,
                     new_rev as i64,
                     now,
                     existing.id
@@ -346,7 +347,7 @@ pub(crate) fn revise_fact(
                 NewEdgeInput {
                     vault: existing.vault.clone(),
                     from_kind: NodeKind::Fact,
-                    from_id: replacement_fact_id.clone(),
+                    from_id: canonical_repl_id.clone(),
                     to_kind: NodeKind::Fact,
                     to_id: existing.id.clone(),
                     relation_kind: RelationKind::Supersedes,
@@ -364,7 +365,7 @@ pub(crate) fn revise_fact(
             created_edge_id = Some(edge.id);
             (
                 CurationKind::Supersede,
-                json!({"replacement_fact_id": replacement_fact_id}),
+                json!({"replacement_fact_id": canonical_repl_id}),
             )
         }
         ReviseAction::Promote {
@@ -378,16 +379,32 @@ pub(crate) fn revise_fact(
                 ));
             }
             let next_vis = visibility.unwrap_or(existing.visibility);
+            let next_hash = crate::epistemic::compute_content_sha256(
+                tv,
+                &existing.kind,
+                &existing.title,
+                &existing.claim,
+                existing.excerpt.as_deref(),
+                &existing.surface,
+                &existing.scope,
+                existing.tested_scope.as_deref(),
+                existing.untested_gap.as_deref(),
+            );
             tx.execute(
-                "UPDATE facts SET vault=?1, visibility=?2, lifecycle=?3, revision=?4, updated_at=?5 WHERE id=?6",
+                "UPDATE facts SET vault=?1, visibility=?2, lifecycle=?3, revision=?4, content_sha256=?5, updated_at=?6 WHERE id=?7",
                 params![
                     tv,
                     next_vis.as_str(),
                     LifecycleState::Active.as_str(),
                     new_rev as i64,
+                    next_hash,
                     now,
                     existing.id
                 ],
+            )?;
+            tx.execute(
+                "UPDATE relation_edges SET vault=?1, updated_at=?2 WHERE (from_id=?3 OR to_id=?3) AND vault=?4",
+                params![tv, now, existing.id, existing.vault],
             )?;
             (
                 CurationKind::Promote,
@@ -525,7 +542,7 @@ fn stage_cross_vault_challenge(
         ext: Default::default(),
     };
     let (counter_fact, mut notes) = record_fact(conn, counter_input)?;
-    let tx = conn.transaction()?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let edge = insert_edge_tx(
         &tx,
         NewEdgeInput {

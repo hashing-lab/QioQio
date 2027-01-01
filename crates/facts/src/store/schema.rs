@@ -178,10 +178,10 @@ CREATE TABLE IF NOT EXISTS contributor_stats (
 
 pub(crate) fn init_and_migrate(conn: &Connection, db_path: Option<&Path>) -> FactResult<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+         PRAGMA foreign_keys = ON;",
     )?;
 
     let has_meta: bool = conn.query_row(

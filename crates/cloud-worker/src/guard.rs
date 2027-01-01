@@ -223,15 +223,22 @@ fn parse_ip_host(host: &str) -> Option<IpAddr> {
 }
 
 fn is_hard_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+    let is_this_network = octets[0] == 0;
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || is_cgnat
+        || is_this_network
         || ip == Ipv4Addr::new(100, 100, 100, 200)
 }
 
 fn is_hard_blocked_ipv6(ip: Ipv6Addr) -> bool {
-    if ip.is_loopback() || ip.is_unspecified() {
+    if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         return true;
     }
     let first = ip.segments()[0];

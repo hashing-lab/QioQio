@@ -226,17 +226,31 @@ impl CloudWorkerClient {
         let mut hasher = Sha256::new();
         let mut written: u64 = 0;
 
-        let mut body = resp.into_body();
-        while let Some(frame_res) = body.frame().await {
-            let frame = frame_res.map_err(|e| CloudWorkerError::Transport(e.to_string()))?;
-            if let Some(chunk) = frame.data_ref() {
-                hasher.update(chunk);
-                file.write_all(chunk).await?;
-                written = written.saturating_add(chunk.len() as u64);
+        let dl_res: CloudWorkerResult<()> = async {
+            let mut body = resp.into_body();
+            while let Some(frame_res) = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                body.frame(),
+            )
+            .await
+            .map_err(|_| CloudWorkerError::Transport(format!("download '{artifact_id}' timed out")))?
+            {
+                let frame = frame_res.map_err(|e| CloudWorkerError::Transport(e.to_string()))?;
+                if let Some(chunk) = frame.data_ref() {
+                    hasher.update(chunk);
+                    file.write_all(chunk).await?;
+                    written = written.saturating_add(chunk.len() as u64);
+                }
             }
+            file.flush().await?;
+            Ok(())
         }
-        file.flush().await?;
+        .await;
         drop(file);
+        if let Err(err) = dl_res {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err);
+        }
 
         let actual_sha = hex_encode(&hasher.finalize());
         if let Some(expected) = expected_sha256
@@ -248,7 +262,10 @@ impl CloudWorkerClient {
             )));
         }
 
-        tokio::fs::rename(&tmp_path, dest_path).await?;
+        if let Err(err) = tokio::fs::rename(&tmp_path, dest_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(err.into());
+        }
         Ok((written, actual_sha))
     }
 
@@ -296,12 +313,15 @@ impl CloudWorkerClient {
             .send_request(method, path_and_query, body, with_admin_auth)
             .await?;
         let status = resp.status();
-        let bytes = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| CloudWorkerError::Transport(e.to_string()))?
-            .to_bytes();
+        const MAX_JSON_RESP_BYTES: usize = 32 * 1024 * 1024;
+        let bytes = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            http_body_util::Limited::new(resp.into_body(), MAX_JSON_RESP_BYTES).collect(),
+        )
+        .await
+        .map_err(|_| CloudWorkerError::Transport("response body read timed out".to_owned()))?
+        .map_err(|e| CloudWorkerError::Transport(e.to_string()))?
+        .to_bytes();
         Ok((status, bytes))
     }
 
@@ -350,8 +370,10 @@ impl CloudWorkerClient {
             .body(Full::new(body.unwrap_or_default()))
             .map_err(|e| CloudWorkerError::Transport(e.to_string()))?;
 
-        let tcp = TcpStream::connect(&addr)
+        let req_timeout = std::time::Duration::from_secs(30);
+        let tcp = tokio::time::timeout(req_timeout, TcpStream::connect(&addr))
             .await
+            .map_err(|_| CloudWorkerError::Transport(format!("connect {addr} timed out")))?
             .map_err(|e| CloudWorkerError::Transport(format!("connect {addr}: {e}")))?;
 
         if self.base_url.scheme() == "https" {
@@ -359,30 +381,38 @@ impl CloudWorkerClient {
             let connector = TlsConnector::from(tls_cfg);
             let server_name = ServerName::try_from(host.clone())
                 .map_err(|e| CloudWorkerError::InvalidInput(format!("invalid TLS host '{host}': {e}")))?;
-            let tls = connector
-                .connect(server_name, tcp)
+            let tls = tokio::time::timeout(req_timeout, connector.connect(server_name, tcp))
                 .await
+                .map_err(|_| CloudWorkerError::Transport(format!("TLS handshake {addr} timed out")))?
                 .map_err(|e| CloudWorkerError::Transport(format!("TLS handshake {addr}: {e}")))?;
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
-                .await
-                .map_err(|e| CloudWorkerError::Transport(format!("HTTP handshake: {e}")))?;
+            let (mut sender, conn) = tokio::time::timeout(
+                req_timeout,
+                hyper::client::conn::http1::handshake(TokioIo::new(tls)),
+            )
+            .await
+            .map_err(|_| CloudWorkerError::Transport("HTTP handshake timed out".to_owned()))?
+            .map_err(|e| CloudWorkerError::Transport(format!("HTTP handshake: {e}")))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            sender
-                .send_request(req)
+            tokio::time::timeout(req_timeout, sender.send_request(req))
                 .await
+                .map_err(|_| CloudWorkerError::Transport("send_request timed out".to_owned()))?
                 .map_err(|e| CloudWorkerError::Transport(format!("send_request: {e}")))
         } else {
-            let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tcp))
-                .await
-                .map_err(|e| CloudWorkerError::Transport(format!("HTTP handshake: {e}")))?;
+            let (mut sender, conn) = tokio::time::timeout(
+                req_timeout,
+                hyper::client::conn::http1::handshake(TokioIo::new(tcp)),
+            )
+            .await
+            .map_err(|_| CloudWorkerError::Transport("HTTP handshake timed out".to_owned()))?
+            .map_err(|e| CloudWorkerError::Transport(format!("HTTP handshake: {e}")))?;
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            sender
-                .send_request(req)
+            tokio::time::timeout(req_timeout, sender.send_request(req))
                 .await
+                .map_err(|_| CloudWorkerError::Transport("send_request timed out".to_owned()))?
                 .map_err(|e| CloudWorkerError::Transport(format!("send_request: {e}")))
         }
     }

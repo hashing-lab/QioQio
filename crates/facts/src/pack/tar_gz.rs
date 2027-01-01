@@ -26,37 +26,54 @@ pub(crate) fn write_deterministic_tar_gz(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = dest.with_extension("ofpack.tmp");
-    let file = std::fs::File::create(&tmp)?;
-    let mut gz = GzEncoder::new(file, Compression::default());
+    let tmp = dest.with_extension(format!(
+        "ofpack.tmp.{}.{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_res = (|| -> FactResult<()> {
+        let file = std::fs::File::create(&tmp)?;
+        let mut gz = GzEncoder::new(file, Compression::default());
 
-    for (name, data) in entries {
-        validate_entry_name(name)?;
-        let header = build_ustar_header(name, data.len() as u64)?;
-        gz.write_all(&header)?;
-        gz.write_all(data)?;
-        let rem = data.len() % BLOCK_SIZE;
-        if rem != 0 {
-            let pad = [0u8; BLOCK_SIZE];
-            gz.write_all(&pad[..BLOCK_SIZE - rem])?;
+        for (name, data) in entries {
+            validate_entry_name(name)?;
+            let header = build_ustar_header(name, data.len() as u64)?;
+            gz.write_all(&header)?;
+            gz.write_all(data)?;
+            let rem = data.len() % BLOCK_SIZE;
+            if rem != 0 {
+                let pad = [0u8; BLOCK_SIZE];
+                gz.write_all(&pad[..BLOCK_SIZE - rem])?;
+            }
         }
-    }
 
-    // Two 512-byte zero blocks terminate a valid POSIX tar archive.
-    gz.write_all(&[0u8; BLOCK_SIZE * 2])?;
-    let file = gz.finish()?;
-    file.sync_all()?;
-    drop(file);
-    std::fs::rename(&tmp, dest)?;
+        // Two 512-byte zero blocks terminate a valid POSIX tar archive.
+        gz.write_all(&[0u8; BLOCK_SIZE * 2])?;
+        let file = gz.finish()?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, dest)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    write_res?;
     Ok(std::fs::metadata(dest)?.len())
 }
 
 /// Reads and validates a `.tar.gz` archive into a `(relative_path -> bytes)` map.
 pub(crate) fn read_tar_gz(src: &Path) -> FactResult<BTreeMap<String, Vec<u8>>> {
     let file = std::fs::File::open(src)?;
-    let mut gz = GzDecoder::new(file);
+    let max_uncompressed = (MAX_ARCHIVE_ENTRY_BYTES as u64).saturating_mul(2);
+    let mut gz = GzDecoder::new(file).take(max_uncompressed.saturating_add(1));
     let mut raw = Vec::new();
     gz.read_to_end(&mut raw)?;
+    if raw.len() as u64 > max_uncompressed {
+        return Err(FactError::PackIntegrity(format!(
+            "archive exceeds maximum uncompressed size ({max_uncompressed} bytes)"
+        )));
+    }
 
     let mut out = BTreeMap::new();
     let mut offset = 0usize;

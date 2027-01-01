@@ -7,6 +7,7 @@ use std::path::Path;
 use chrono::Utc;
 use rusqlite::{Connection, params_from_iter};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use uuid::Uuid;
 
 use crate::epistemic::sha256_hex;
@@ -156,15 +157,25 @@ pub fn export_pack(
     for e in &mut evidence {
         e.locator = redactor.redact_text(&e.locator, &mut redaction_report);
         e.summary = redactor.redact_text(&e.summary, &mut redaction_report);
+        for v in e.ext.values_mut() {
+            redact_json_value(v, redactor, &mut redaction_report);
+        }
     }
     for edge in &mut edges {
         edge.note = redactor.redact_text(&edge.note, &mut redaction_report);
+        for v in edge.properties.values_mut() {
+            redact_json_value(v, redactor, &mut redaction_report);
+        }
     }
     for al in &mut aliases {
         al.reason = redactor.redact_text(&al.reason, &mut redaction_report);
+        for v in al.fingerprint.values_mut() {
+            redact_json_value(v, redactor, &mut redaction_report);
+        }
     }
     for cur in &mut curations {
         cur.reason = redactor.redact_text(&cur.reason, &mut redaction_report);
+        redact_json_value(&mut cur.diff, redactor, &mut redaction_report);
     }
 
     // Deterministic ordering guarantees zero-noise Git diffs.
@@ -385,6 +396,25 @@ fn collect_export_records(conn: &Connection, opts: &ExportOptions) -> FactResult
     Ok((facts, evidence, edges, aliases, curations))
 }
 
+fn redact_json_value(val: &mut Value, redactor: &dyn PackRedactor, report: &mut RedactionReport) {
+    match val {
+        Value::String(s) => {
+            *s = redactor.redact_text(s, report);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, redactor, report);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_value(v, redactor, report);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn redact_fact(fact: &mut FactRecord, redactor: &dyn PackRedactor, report: &mut RedactionReport) {
     fact.title = redactor.redact_text(&fact.title, report);
     fact.claim = redactor.redact_text(&fact.claim, report);
@@ -392,6 +422,19 @@ fn redact_fact(fact: &mut FactRecord, redactor: &dyn PackRedactor, report: &mut 
         fact.excerpt = Some(redactor.redact_text(ex, report));
     }
     fact.surface = redactor.redact_text(&fact.surface, report);
+    for sa in &mut fact.sub_anchors {
+        *sa = redactor.redact_text(sa, report);
+    }
+    for t in &mut fact.tags {
+        *t = redactor.redact_text(t, report);
+    }
+    fact.scope.subject = redactor.redact_text(&fact.scope.subject, report);
+    fact.scope.component = redactor.redact_text(&fact.scope.component, report);
+    fact.scope.version_range = redactor.redact_text(&fact.scope.version_range, report);
+    fact.scope.environment = redactor.redact_text(&fact.scope.environment, report);
+    for v in fact.ext.values_mut() {
+        redact_json_value(v, redactor, report);
+    }
     if let Some(ts) = &fact.tested_scope {
         fact.tested_scope = Some(redactor.redact_text(ts, report));
     }
