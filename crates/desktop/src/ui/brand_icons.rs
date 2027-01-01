@@ -361,7 +361,7 @@ pub fn render_agent_runtime_icon_with_activity(
         } else {
             mark.with_animation(
                 ElementId::Name(format!("{status_id}-error-nudge").into()),
-                Animation::new(Duration::from_millis(2100)).repeat().with_max_fps(24.0),
+                Animation::new(Duration::from_millis(2100)).with_max_fps(24.0),
                 |this, phase| {
                     let nudge = (phase / 0.32).min(1.0);
                     this.top(px(-1.8 * (std::f32::consts::PI * nudge).sin().max(0.0)))
@@ -392,13 +392,21 @@ pub fn render_agent_runtime_icon_with_activity(
                 .test_support()
                 .with_animation(
                     ElementId::Name(format!("{status_id}-waiting-motion").into()),
-                    Animation::new(Duration::from_millis(1700)).repeat().with_max_fps(24.0),
+                    Animation::new(Duration::from_millis(5100)).with_max_fps(20.0),
                     move |this, phase| {
-                        let spread = px(2.5 * phase);
+                        if phase >= 1.0 {
+                            return this
+                                .size(badge_size)
+                                .right(px(0.0))
+                                .bottom(px(0.0))
+                                .border_color(waiting.opacity(0.0));
+                        }
+                        let cycle = (phase * 3.0).fract();
+                        let spread = px(2.5 * cycle);
                         this.size(badge_size + spread * 2.0)
                             .right(-spread)
                             .bottom(-spread)
-                            .border_color(waiting.opacity(0.38 * (1.0 - phase)))
+                            .border_color(waiting.opacity(0.38 * (1.0 - cycle)))
                     },
                 )
         };
@@ -508,9 +516,7 @@ pub fn render_sidebar_session_status_dot(
         } else {
             mark.with_animation(
                 ElementId::Name(format!("{status_id}-error-nudge").into()),
-                Animation::new(Duration::from_millis(2100))
-                    .repeat()
-                    .with_max_fps(24.0),
+                Animation::new(Duration::from_millis(2100)).with_max_fps(24.0),
                 |this, phase| {
                     let nudge = (phase / 0.32).min(1.0);
                     this.top(px(-1.8 * (std::f32::consts::PI * nudge).sin().max(0.0)))
@@ -541,13 +547,15 @@ pub fn render_sidebar_session_status_dot(
                 .test_support()
                 .with_animation(
                     ElementId::Name(format!("{status_id}-waiting-motion").into()),
-                    Animation::new(Duration::from_millis(1700))
-                        .repeat()
-                        .with_max_fps(24.0),
+                    Animation::new(Duration::from_millis(5100)).with_max_fps(20.0),
                     move |this, phase| {
-                        let spread = px(2.5 * phase);
+                        if phase >= 1.0 {
+                            return this.size(badge_size).border_color(waiting.opacity(0.0));
+                        }
+                        let cycle = (phase * 3.0).fract();
+                        let spread = px(2.5 * cycle);
                         this.size(badge_size + spread * 2.0)
-                            .border_color(waiting.opacity(0.38 * (1.0 - phase)))
+                            .border_color(waiting.opacity(0.38 * (1.0 - cycle)))
                     },
                 )
         };

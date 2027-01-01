@@ -11,6 +11,8 @@ use gpui_kit::{
 
 const DOT_COUNT: usize = 128;
 const FADE_DURATION: Duration = Duration::from_millis(240);
+/// Caps ambient empty-state drift so idle or RDP-hosted windows settle to 0% CPU.
+const AMBIENT_SETTLE_DURATION: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy)]
 struct Star {
@@ -91,8 +93,25 @@ struct Frame {
 
 struct Motion {
     previous: Cell<Option<Instant>>,
+    started_at: Cell<Option<Instant>>,
+    last_drafting: Cell<Option<bool>>,
     frame: Cell<Option<Frame>>,
     pending: Cell<bool>,
+}
+
+fn should_continue_ambient_motion(
+    window_active: bool,
+    started_at: Option<Instant>,
+    now: Instant,
+    opacity: f32,
+    target_opacity: f32,
+) -> bool {
+    if !window_active {
+        return false;
+    }
+    let within_window =
+        started_at.is_some_and(|start| now.saturating_duration_since(start) < AMBIENT_SETTLE_DURATION);
+    within_window || (opacity - target_opacity).abs() >= 0.01
 }
 
 #[derive(Clone)]
@@ -102,6 +121,8 @@ impl Default for RingArtwork {
     fn default() -> Self {
         Self(Rc::new(Motion {
             previous: Cell::new(None),
+            started_at: Cell::new(None),
+            last_drafting: Cell::new(None),
             frame: Cell::new(None),
             pending: Cell::new(false),
         }))
@@ -122,44 +143,63 @@ impl RingArtwork {
             move |bounds, (), window, cx| {
                 if !visible {
                     motion.previous.set(None);
+                    motion.started_at.set(None);
+                    motion.last_drafting.set(None);
                     motion.frame.set(None);
                     return;
                 }
 
                 let now = Instant::now();
-                let animate = window.is_window_active() && !cx.reduce_motion();
+                let window_active = window.is_window_active() && !cx.reduce_motion();
+                if !window_active {
+                    motion.started_at.set(None);
+                } else if motion.started_at.get().is_none()
+                    || motion.last_drafting.get() != Some(drafting)
+                {
+                    motion.started_at.set(Some(now));
+                }
+                motion.last_drafting.set(Some(drafting));
+
+                let target = if drafting { 0.48 } else { 1.0 };
                 let (time, opacity) = if let Some(frame) = motion.frame.get() {
                     let elapsed = motion
                         .previous
                         .get()
                         .map_or(0.0, |last| (now - last).as_secs_f32().min(0.12));
                     let speed = if drafting { 0.2 } else { 1.0 };
-                    let target = if drafting { 0.48 } else { 1.0 };
-                    if animate {
+                    if window_active {
                         let blend = 1.0 - (-elapsed * 17.0).exp();
                         (
                             frame.time + elapsed * speed,
                             frame.opacity + (target - frame.opacity) * blend,
                         )
                     } else {
-                        (1.15, target)
+                        (frame.time, target)
                     }
                 } else {
-                    (1.15, if drafting { 0.48 } else { 1.0 })
+                    (1.15, target)
                 };
-                motion.previous.set(animate.then_some(now));
+                let keep_animating = should_continue_ambient_motion(
+                    window_active,
+                    motion.started_at.get(),
+                    now,
+                    opacity,
+                    target,
+                );
+                let final_opacity = if keep_animating { opacity } else { target };
+                motion.previous.set(keep_animating.then_some(now));
                 motion.frame.set(Some(Frame {
                     bounds,
                     time,
-                    opacity,
+                    opacity: final_opacity,
                 }));
-                paint_rings(bounds, time, opacity, ink, window);
+                paint_rings(bounds, time, final_opacity, ink, window);
 
-                if animate && !motion.pending.replace(true) {
-                    // Pace redraws and release the view when its canvas leaves the screen.
+                if keep_animating && !motion.pending.replace(true) {
+                    // Pace redraws and settle automatically so idle shells consume 0% CPU.
                     let weak = Rc::downgrade(&motion);
                     let view = window.current_view();
-                    let interval = Duration::from_millis(if drafting { 84 } else { 42 });
+                    let interval = Duration::from_millis(if drafting { 100 } else { 66 });
                     let timer = cx.background_executor().timer(interval);
                     cx.spawn(async move |cx| {
                         timer.await;
@@ -308,5 +348,38 @@ mod tests {
         record_visible_frame(&rings);
         rings.update(Some("draft"), false, true, false);
         assert!(rings.fade.is_none());
+    }
+
+    #[test]
+    fn ambient_motion_settles_after_window_and_pauses_when_inactive() {
+        let start = Instant::now();
+        assert!(should_continue_ambient_motion(
+            true,
+            Some(start),
+            start + Duration::from_secs(2),
+            1.0,
+            1.0
+        ));
+        assert!(!should_continue_ambient_motion(
+            true,
+            Some(start),
+            start + AMBIENT_SETTLE_DURATION,
+            1.0,
+            1.0
+        ));
+        assert!(should_continue_ambient_motion(
+            true,
+            Some(start),
+            start + AMBIENT_SETTLE_DURATION,
+            0.8,
+            0.48
+        ));
+        assert!(!should_continue_ambient_motion(
+            false,
+            Some(start),
+            start + Duration::from_secs(1),
+            0.8,
+            0.48
+        ));
     }
 }
