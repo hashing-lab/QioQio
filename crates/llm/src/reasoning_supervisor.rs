@@ -450,7 +450,10 @@ pub async fn evaluate_reasoning_snapshot(
     snapshot: &SupervisorSnapshot,
 ) -> SupervisorOutcome {
     let req = build_supervisor_request(model, cfg, snapshot);
-    let call = scope_suppress_reasoning_salvage(true, provider.complete(req));
+    let call = crate::refusal::scope_suppress_refusal_check(
+        true,
+        scope_suppress_reasoning_salvage(true, provider.complete(req)),
+    );
     let response = if cfg.timeout_secs > 0 {
         match tokio::time::timeout(Duration::from_secs(cfg.timeout_secs), call).await {
             Ok(Ok(resp)) => resp,

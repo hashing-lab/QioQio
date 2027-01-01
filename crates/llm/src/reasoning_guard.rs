@@ -1590,9 +1590,17 @@ impl LlmProvider for ReasoningPhaseGuardProvider {
                                         .first()
                                         .map(|spec| {
                                             vec![qioqio_core::ToolCallSpec {
-                                                call_id: qioqio_core::ToolCallId::from(
-                                                    "salvage-capped-0",
-                                                ),
+                                                call_id: {
+                                                    static SALVAGE_SEQ: std::sync::atomic::AtomicU64 =
+                                                        std::sync::atomic::AtomicU64::new(1);
+                                                    let seq = SALVAGE_SEQ.fetch_add(
+                                                        1,
+                                                        std::sync::atomic::Ordering::Relaxed,
+                                                    );
+                                                    qioqio_core::ToolCallId::from(
+                                                        format!("salvage-capped-{seq}").as_str(),
+                                                    )
+                                                },
                                                 name: spec.name.clone(),
                                                 arguments: serde_json::json!({
                                                     "__qioqio_salvage_capped": true

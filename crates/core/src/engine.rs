@@ -123,33 +123,42 @@ fn is_prompt_too_long_error(err: &CoreError) -> bool {
 /// Argument sentinel written by `qioqio-llm`'s output-ceiling handler when a tool call was
 /// truncated mid-JSON so the engine never executes partial arguments.
 pub const TRUNCATED_TOOL_ARG_KEY: &str = "__qioqio_output_truncated";
+pub const MALFORMED_TOOL_ARG_KEY: &str = "__qioqio_malformed_tool_arguments";
+pub const SALVAGE_CAPPED_ARG_KEY: &str = "__qioqio_salvage_capped";
 /// Synthetic prefix prepended by `qioqio-llm`'s output-ceiling handler on truncated tool turns.
 pub const OUTPUT_CEILING_TRUNCATED_PREFIX: &str = "[output_ceiling:truncated]";
+pub const MALFORMED_TOOL_ARGS_PREFIX: &str = "[malformed_tool_arguments]";
+pub const SALVAGE_CAPPED_PREFIX: &str = "[reasoning_guard_salvage_capped]";
 /// Maximum consecutive truncated or placeholder-imitated tool steps before aborting the loop.
 const MAX_CONSECUTIVE_TRUNCATED_TOOL_STEPS: usize = 3;
 
-/// Returns `true` when any tool call carries the synthetic truncation placeholder key.
+/// Returns `true` when any tool call carries a synthetic harness placeholder key.
 pub fn has_truncated_sentinel_call(calls: &[ToolCallSpec]) -> bool {
-    calls
-        .iter()
-        .any(|c| c.arguments.get(TRUNCATED_TOOL_ARG_KEY).is_some())
+    calls.iter().any(|c| {
+        c.arguments.get(TRUNCATED_TOOL_ARG_KEY).is_some()
+            || c.arguments.get(MALFORMED_TOOL_ARG_KEY).is_some()
+            || c.arguments.get(SALVAGE_CAPPED_ARG_KEY).is_some()
+    })
 }
 
-/// Scrubs synthetic `[output_ceiling:truncated]` harness hints and `__qioqio_output_truncated`
-/// placeholder arguments from an assistant message before it enters LLM conversation history,
-/// preventing models from learning to imitate truncation responses via few-shot contamination.
+/// Scrubs synthetic harness hints and placeholder arguments from an assistant message before it
+/// enters LLM conversation history, preventing models from learning to imitate them.
 pub fn sanitize_assistant_truncation_contamination(
     content: &mut String,
     tool_calls: &mut [ToolCallSpec],
 ) {
-    if content
-        .trim_start()
-        .starts_with(OUTPUT_CEILING_TRUNCATED_PREFIX)
+    let trimmed = content.trim_start();
+    if trimmed.starts_with(OUTPUT_CEILING_TRUNCATED_PREFIX)
+        || trimmed.starts_with(MALFORMED_TOOL_ARGS_PREFIX)
+        || trimmed.starts_with(SALVAGE_CAPPED_PREFIX)
     {
         content.clear();
     }
     for call in tool_calls.iter_mut() {
-        if call.arguments.get(TRUNCATED_TOOL_ARG_KEY).is_some() {
+        if call.arguments.get(TRUNCATED_TOOL_ARG_KEY).is_some()
+            || call.arguments.get(MALFORMED_TOOL_ARG_KEY).is_some()
+            || call.arguments.get(SALVAGE_CAPPED_ARG_KEY).is_some()
+        {
             call.arguments = serde_json::json!({});
         }
     }
@@ -397,21 +406,23 @@ impl HarnessEngine {
                 ..
             } = &existing.payload
             {
-                let pinned = session.pinned_constraints().await;
-                let mut rebuilt = Vec::with_capacity(
-                    usize::from(!pinned.is_empty()) + 1 + kept_messages.len(),
-                );
-                if !pinned.is_empty() {
-                    rebuilt.push(ChatMessage::system(format!(
-                        "Pinned constraints:\n{}",
-                        pinned.join("\n")
+                if existing.id == head_id {
+                    let pinned = session.pinned_constraints().await;
+                    let mut rebuilt = Vec::with_capacity(
+                        usize::from(!pinned.is_empty()) + 1 + kept_messages.len(),
+                    );
+                    if !pinned.is_empty() {
+                        rebuilt.push(ChatMessage::system(format!(
+                            "Pinned constraints:\n{}",
+                            pinned.join("\n")
+                        )));
+                    }
+                    rebuilt.push(ChatMessage::system(format_compaction_summary_message(
+                        summary,
                     )));
+                    rebuilt.extend(kept_messages.iter().cloned());
+                    *messages = rebuilt;
                 }
-                rebuilt.push(ChatMessage::system(format_compaction_summary_message(
-                    summary,
-                )));
-                rebuilt.extend(kept_messages.iter().cloned());
-                *messages = rebuilt;
                 return Ok((Some(existing.id.clone()), true));
             }
         }
@@ -1281,14 +1292,16 @@ impl HarnessEngine {
                     && !truncated_tool_turn
                     && has_truncated_sentinel_call(&resp.tool_calls);
                 let truncation_tool_feedback = if truncated_tool_turn {
-                    let msg = if resp
-                        .content
-                        .trim_start()
-                        .starts_with(OUTPUT_CEILING_TRUNCATED_PREFIX)
-                    {
-                        resp.content.trim().to_owned()
-                    } else {
-                        "Model output limit reached before tool arguments completed. Do not resend the same payload; split the work into smaller tool calls and retry.".to_owned()
+                    let msg = {
+                        let t = resp.content.trim_start();
+                        if t.starts_with(OUTPUT_CEILING_TRUNCATED_PREFIX)
+                            || t.starts_with(MALFORMED_TOOL_ARGS_PREFIX)
+                            || t.starts_with(SALVAGE_CAPPED_PREFIX)
+                        {
+                            resp.content.trim().to_owned()
+                        } else {
+                            "Model output limit reached before tool arguments completed. Do not resend the same payload; split the work into smaller tool calls and retry.".to_owned()
+                        }
                     };
                     sanitize_assistant_truncation_contamination(
                         &mut resp.content,

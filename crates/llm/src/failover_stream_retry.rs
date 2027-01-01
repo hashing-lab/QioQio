@@ -194,6 +194,7 @@ async fn open_candidate_first_chunk(
 pub(crate) async fn forward_stream_with_mid_stream_retry(
     ctx: MidStreamRetryContext,
     request: LlmRequest,
+    mut active_idx: usize,
     mut inner_rx: LlmStream,
     first_chunk: LlmStreamChunk,
     mut retries_used: u32,
@@ -238,6 +239,9 @@ pub(crate) async fn forward_stream_with_mid_stream_retry(
                     let _ = tx.send(Err(err)).await;
                     return;
                 }
+                // Penalize the tier whose open stream just dropped before re-selecting candidates.
+                ctx.temp_pool()
+                    .record_failure(active_idx, is_hard_auth_or_quota_tier_error(&err));
 
                 // Recover mid-stream transient drop by resetting partial preview and re-opening.
                 let mut current_err = err;
@@ -313,6 +317,7 @@ pub(crate) async fn forward_stream_with_mid_stream_retry(
                                 }
                                 pool.record_success(idx);
                                 ctx.rate_limit_tracker.observe_success();
+                                active_idx = idx;
                                 reopened = Some((new_rx, new_first));
                                 break;
                             }

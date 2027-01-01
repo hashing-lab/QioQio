@@ -92,7 +92,10 @@ pub(super) fn sanitize_malformed_tool_calls(response: &mut LlmResponse) {
             call.arguments = serde_json::json!({ MALFORMED_TOOL_ARG_KEY: true });
         }
         if call.call_id.as_str().is_empty() {
-            call.call_id = ToolCallId::from(format!("malformed-{index}").as_str());
+            static MALFORMED_SEQ: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+            let seq = MALFORMED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            call.call_id = ToolCallId::from(format!("malformed-{seq}-{index}").as_str());
         }
     }
     response.finish_reason = FinishReason::Length;

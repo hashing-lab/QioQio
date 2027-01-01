@@ -1357,6 +1357,7 @@ impl LlmProvider for FailoverProviderPool {
                                     crate::failover_stream_retry::forward_stream_with_mid_stream_retry(
                                         retry_ctx,
                                         request,
+                                        idx,
                                         inner_rx,
                                         first_chunk,
                                         retry_attempt,

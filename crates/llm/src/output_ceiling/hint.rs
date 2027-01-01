@@ -34,7 +34,10 @@ pub fn truncated_hint(sent: Option<u32>, tools: &[String], raised_to: Option<u32
 
 fn placeholder_call(index: usize, call: &TruncatedCall) -> ToolCallSpec {
     let call_id = if call.call_id.is_empty() {
-        format!("truncated-{index}")
+        static TRUNCATED_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+        let seq = TRUNCATED_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("truncated-{seq}-{index}")
     } else {
         call.call_id.clone()
     };
