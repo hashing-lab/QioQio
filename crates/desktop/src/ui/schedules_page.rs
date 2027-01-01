@@ -52,11 +52,7 @@ pub fn render_schedules_page(
     let plan_count = schedules.len();
     let enabled_count = schedules.iter().filter(|plan| plan.enabled).count();
     let wide = f32::from(viewport_width)
-        - if store.sidebar_open {
-            store.config.sidebar_width
-        } else {
-            0.0
-        }
+        - crate::ui::sidebar::sidebar_width(store)
         >= 825.0;
     let next_width = px(124.0);
     let status_width = px(105.0);
@@ -1490,7 +1486,6 @@ pub fn render_schedules_page(
         .min_w_0()
         .min_h_0()
         .items_center()
-        .bg(palette.bg_canvas)
         .child(page_view)
         .test_support()
 }

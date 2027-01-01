@@ -176,7 +176,7 @@ pub(crate) fn compute_chat_column_gutters(
     let viewport_w = f32::from(window.viewport_size().width)
         - f32::from(win_insets.left)
         - f32::from(win_insets.right);
-    let left_chrome_w = if store.sidebar_open { 264.0 } else { 0.0 };
+    let left_chrome_w = crate::ui::sidebar::sidebar_width(store);
     let right_chrome_w = if store.right_dock_open { 410.0 } else { 0.0 };
     let available_chat_w = (viewport_w - left_chrome_w - right_chrome_w).max(320.0);
     let dock_open = store.right_dock_open;

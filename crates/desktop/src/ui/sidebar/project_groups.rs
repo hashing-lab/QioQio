@@ -9,7 +9,7 @@ use crate::ui::command_palette::prompt_open_local_folder;
 /// Default maximum non-pinned threads visible per project before displaying a `Show more` toggle.
 pub(super) const DEFAULT_VISIBLE_THREADS_PER_PROJECT: usize = 5;
 
-fn thread_sort_timestamp(thread: &Thread, order: SidebarSortOrder) -> i64 {
+pub(super) fn thread_sort_timestamp(thread: &Thread, order: SidebarSortOrder) -> i64 {
     match order {
         SidebarSortOrder::RecentlyUpdated => thread.last_activity_ms,
         SidebarSortOrder::Created => {
@@ -49,7 +49,7 @@ pub(super) fn render_project_section_bar(
         .and_then(|pid| find_project(projects, pid));
     let trigger_label = active_project
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| tr(locale, "Projects", "项目").to_owned());
+        .unwrap_or_else(|| tr(locale, "All projects", "所有项目").to_owned());
 
     let proj_popover = FloatingPopover::new("sb-project-filter-popover")
         .placement(Placement::Bottom)
@@ -67,7 +67,7 @@ pub(super) fn render_project_section_bar(
                 } else {
                     palette.text_muted
                 },
-                Some(px(164.0)),
+                Some(px(132.0)),
                 palette,
             )
             .px_2p5(),
@@ -547,6 +547,7 @@ pub(super) fn render_project_grouped_threads(
 ) -> impl IntoElement {
     let store = &app_state.read(cx).store;
 
+    let list_width = super::sidebar_width(store) - super::RAIL_WIDTH;
     let mut sorted_recent: Vec<&Thread> = recent_threads.iter().collect();
     sorted_recent.sort_by_key(|t| std::cmp::Reverse(thread_sort_timestamp(t, sort_order)));
 
@@ -555,19 +556,17 @@ pub(super) fn render_project_grouped_threads(
 
     if !use_project_groups {
         let show_subtitle = active_project_filter.is_none();
-        let disambiguated = disambiguate_sibling_titles(&sorted_recent, false, locale, palette);
+        let disambiguated = disambiguate_sibling_titles(&sorted_recent, list_width, false, locale, palette);
         return v_flex()
             .id("sb-group-recent")
             .gap(px(1.5))
             .when(sorted_recent.is_empty(), |g| {
-                g.child(
-                    div()
-                        .px_2p5()
-                        .py_2()
-                        .text_size(palette.fonts.micro)
-                        .text_color(palette.text_muted)
-                        .child(t(locale, UiText::SidebarNoThreads)),
-                )
+                let label = if organize_mode == SidebarOrganizeMode::ChronologicalList {
+                    tr(locale, "No resolved chats", "暂无已解决对话")
+                } else {
+                    t(locale, UiText::SidebarNoThreads)
+                };
+                g.child(empty_group(label, palette))
             })
             .children(sorted_recent.into_iter().map(|thread| {
                 render_orca_thread_row(
@@ -873,7 +872,7 @@ pub(super) fn render_project_grouped_threads(
                 // Indented Threads Under Expanded Project
                 .when(!proj.collapsed, |grp| {
                     let disambiguated =
-                        disambiguate_sibling_titles(&visible_threads, true, locale, palette);
+                        disambiguate_sibling_titles(&visible_threads, list_width, true, locale, palette);
                     grp.children(visible_threads.into_iter().map(|thread| {
                         render_orca_thread_row(
                             app_state,

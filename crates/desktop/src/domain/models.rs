@@ -1415,10 +1415,10 @@ pub enum SidebarViewMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SidebarOrganizeMode {
-    /// Group non-pinned threads under collapsible project folders (default).
-    #[default]
+    /// Group non-pinned threads under collapsible project folders.
     ByProject,
-    /// Flat chronological list across all projects.
+    /// Home combines project and standalone threads in chronological order.
+    #[default]
     ChronologicalList,
 }
 

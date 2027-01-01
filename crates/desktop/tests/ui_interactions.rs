@@ -2002,6 +2002,40 @@ fn ui_session_list_agent_icons_shared_tail_truncation_themes_and_reduced_motion(
     ui.click(cx, "sb-pinned-toggle");
     ui.assert_visible(cx, "wb-card-pinned-th-desktop-ui");
 
+    // Home separates work and errors from settled chats. Keep both gaps when collapsed.
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
+    for (id, label) in [
+        ("sb-pinned-toggle", "Pinned"),
+        ("sb-inbox-toggle", "Inbox"),
+        ("sb-resolved-toggle", "Resolved"),
+    ] {
+        assert_eq!(ui.find(cx, id).label(), Some(label));
+    }
+    let gaps = |cx: &mut TestAppContext| {
+        let pinned = ui.bounds(cx, "sb-group-pinned");
+        let inbox = ui.bounds(cx, "sb-group-inbox");
+        let resolved = ui.bounds(cx, "sb-resolved-toggle");
+        assert!(inbox.top() - pinned.bottom() >= px(23.0));
+        assert!(resolved.top() - inbox.bottom() >= px(23.0));
+    };
+    gaps(cx);
+    ui.click(cx, "sb-inbox-toggle");
+    ui.assert_absent(cx, "wb-card-recent-th-daemon-ws");
+    ui.assert_absent(cx, "wb-card-recent-th-hitl-guard");
+    ui.assert_absent(cx, "wb-card-recent-th-acme-stripe");
+    ui.assert_visible(cx, "wb-card-recent-th-ctrl-diff");
+    gaps(cx);
+    ui.click(cx, "sb-resolved-toggle");
+    ui.assert_absent(cx, "wb-card-recent-th-ctrl-diff");
+    ui.click(cx, "sb-resolved-toggle");
+    ui.click(cx, "sb-inbox-toggle");
+    ui.store_update(cx, |s| s.set_language(LanguagePreference::ZhCn));
+    assert_eq!(ui.find(cx, "sb-inbox-toggle").label(), Some("待处理"));
+    assert_eq!(ui.find(cx, "sb-resolved-toggle").label(), Some("已解决"));
+    ui.assert_visible(cx, "wb-card-recent-th-daemon-ws");
+    ui.click(cx, "sb-projects");
+    ui.assert_absent(cx, "sb-inbox-toggle");
+
     // 4. Verify single-line row height, right-side status dot placement & age alignment
     let run_row = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
     let run_status = ui.bounds(cx, "wb-status-recent-th-daemon-ws");
@@ -2438,6 +2472,7 @@ fn ui_settings_steppers_reset_and_20px_sidebar_scaling(cx: &mut TestAppContext) 
     // At 20px UI font size, both single-line grouped rows and 2-line chronological rows scale cleanly
     ui.store_update(cx, |s| s.set_ui_font_size(20.0));
     ui.navigate_rail(cx, PrimaryMode::Workspace);
+    ui.click(cx, "sb-projects");
     let row_20_grouped = ui.bounds(cx, "wb-card-recent-th-daemon-ws");
     assert!(
         f32::from(row_20_grouped.size.height) > 36.0,
@@ -2975,6 +3010,8 @@ fn ui_client_decorated_titlebar_close_button_visible_and_high_contrast(cx: &mut 
                 let titlebar_left_inset = bar_left - sb_left;
                 let expected_inset = if qioqio_desktop::ui::window_drag::use_unified_top_titlebar() {
                     0.0
+                } else if mode == PrimaryMode::Workspace {
+                    308.0
                 } else {
                     264.0
                 };
@@ -4069,8 +4106,9 @@ fn ui_settings_about_tab_displays_version_and_sidebar_omits_it(cx: &mut TestAppC
     let ui = UiDriver::launch(cx);
     ui.store_update(cx, |s| s.set_language(LanguagePreference::EnUs));
     assert!(
-        f32::from(ui.bounds(cx, "rail-mode-Settings").size.width) >= 200.0,
-        "Settings footer button should span full sidebar inner width"
+        ui.bounds(cx, "rail-mode-Settings").size.width >= px(40.0)
+            && ui.bounds(cx, "rail-mode-Settings").right() <= ui.bounds(cx, "sb-rail").right(),
+        "Settings should have a comfortable hit area within the navigation rail"
     );
     ui.click(cx, "rail-mode-Settings");
     ui.assert_visible(cx, "settings-nav-search");
@@ -6569,7 +6607,18 @@ fn ui_sidebar_project_grouping_organize_and_show_more(cx: &mut TestAppContext) {
     });
     ui.render(cx);
 
-    // 1. Default All Projects view groups threads under collapsible project folder headers
+    // Home and Projects share the existing persisted organization preference.
+    ui.assert_visible(cx, "sb-rail");
+    let active = ui.store_read(cx, |s| s.active_thread_id.clone());
+    ui.click(cx, "rail-mode-Workspace");
+    ui.assert_absent(cx, "sb-proj-hdr-proj-qioqio");
+    let home_height = ui.bounds(cx, "wb-card-recent-th-daemon-ws").size.height;
+    ui.click(cx, "sb-projects");
+    assert_eq!(ui.store_read(cx, |s| s.active_thread_id.clone()), active);
+    assert_eq!(ui.store_read(cx, |s| s.config.sidebar_organize_mode), SidebarOrganizeMode::ByProject);
+    assert!(home_height > ui.bounds(cx, "wb-card-recent-th-daemon-ws").size.height);
+
+    // 1. Projects groups threads under collapsible project folder headers
     ui.assert_visible(cx, "sb-proj-hdr-proj-qioqio");
     ui.assert_visible(cx, "sb-proj-hdr-proj-control");
     ui.assert_visible(cx, "sb-proj-hdr-proj-acme");

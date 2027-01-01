@@ -594,6 +594,7 @@ impl Render for DesktopShell {
         let primary_mode = store.primary_mode;
         self.page_motion.update(store);
         let sidebar_open = store.sidebar_open;
+        let sidebar_width = crate::ui::sidebar::sidebar_width(store);
         let terminal_open = store.terminal_open;
         let right_dock_open = store.right_dock_open;
         let show_dev_tools = store.is_dev_mode();
@@ -1144,16 +1145,33 @@ impl Render for DesktopShell {
             );
 
         let main_body: gpui_kit::AnyElement = if sidebar_open {
-            h_resizable("ws-sidebar-main-split")
+            use crate::ui::sidebar::{WORKSPACE_MAX, WORKSPACE_MIN, settings_navigation};
+            let settings = settings_navigation(primary_mode);
+            let state = self.app_state.clone();
+            h_resizable(if settings { "settings-sidebar-split" } else { "ws-sidebar-main-split" })
+                .when(!settings, |split| split.on_resize(move |sizes, _, cx| {
+                    if let Some(width) = sizes.read(cx).sizes().first().copied() {
+                        state.update(cx, |s, cx| {
+                            let width = f32::from(width).clamp(WORKSPACE_MIN, WORKSPACE_MAX);
+                            if s.store.config.sidebar_width == width {
+                                return;
+                            }
+                            s.store.config.sidebar_width = width;
+                            let _ = s.store.config.save(&s.store.config_path);
+                            cx.notify();
+                        });
+                    }
+                }))
                 .child(
                     resizable_panel()
-                        .size(px(264.0))
-                        .size_range(px(210.0)..px(380.0))
+                        .size(px(sidebar_width))
+                        .size_range(if settings { px(210.0)..px(380.0) } else { px(WORKSPACE_MIN)..px(WORKSPACE_MAX) })
                         .fixed()
                         .child(v_flex().size_full().min_h_0().overflow_hidden().opacity(sidebar_alpha).child(
                             render_sidebar(
                                 &self.app_state,
                                 &self.settings_search_input,
+                                cx.listener(|this, _, window, cx| bindings::open_settings(this, window, cx)),
                                 timeline_scroll_y,
                                 &palette,
                                 window,
@@ -1180,7 +1198,7 @@ impl Render for DesktopShell {
             .w_full()
             .items_stretch()
             .overflow_hidden()
-            // Unified Orca Shell: single 252px sidebar + workspace/mode body (48px Rail retired)
+            // Settings replaces both workspace navigation columns.
             .child(
                 v_flex()
                     .flex_1()
@@ -1268,7 +1286,7 @@ impl Render for DesktopShell {
             let content_w = f32::from(window.viewport_size().width)
                 - f32::from(win_insets.left)
                 - f32::from(win_insets.right);
-            let left_chrome_w = if sidebar_open { 264.0 } else { 0.0 };
+            let left_chrome_w = sidebar_width;
             let right_chrome_w = if primary_mode == PrimaryMode::Workspace
                 && right_dock_open
                 && !dock_review_expanded

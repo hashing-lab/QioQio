@@ -13,6 +13,7 @@ use crate::i18n::LanguagePreference;
 use crate::infra::http_client::GatewayEndpointConfig;
 use crate::theme::{CodeThemePreference, UiTypographySettings};
 
+pub const SIDEBAR_WIDTH_DEFAULT: f32 = 308.0;
 pub const UI_FONT_SIZE_MIN: f32 = 14.0;
 pub const UI_FONT_SIZE_MAX: f32 = 20.0;
 pub const UI_FONT_SIZE_DEFAULT: f32 = 16.0;
@@ -533,14 +534,14 @@ impl Default for DesktopConfig {
             code_theme: CodeThemePreference::Auto,
             accent_hex: "#326DA0".to_string(),
             density: UiDensity::Comfortable,
-            sidebar_organize_mode: SidebarOrganizeMode::ByProject,
+            sidebar_organize_mode: SidebarOrganizeMode::default(),
             sidebar_sort_order: SidebarSortOrder::RecentlyUpdated,
             font_size_ui: UI_FONT_SIZE_DEFAULT,
             ui_typography: UiTypographySettings::default(),
             font_size_code: CODE_FONT_SIZE_DEFAULT,
             code_font_family: None,
             favorite_model_ids: Vec::new(),
-            sidebar_width: 264.0,
+            sidebar_width: SIDEBAR_WIDTH_DEFAULT,
             right_dock_width: 460.0,
             terminal_height: 220.0,
             diff_view_mode: DiffViewMode::Unified,

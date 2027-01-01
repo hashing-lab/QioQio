@@ -188,10 +188,8 @@ pub fn render_chat_header(
     let content_w = viewport_w - f32::from(win_insets.left) - f32::from(win_insets.right);
     let left_chrome_w = if unified_top {
         0.0
-    } else if sidebar_open {
-        264.0
     } else {
-        0.0
+        crate::ui::sidebar::sidebar_width(store)
     };
     let window_controls_reserve = if cfg!(target_os = "macos") {
         if window.is_fullscreen() { 24.0 } else { 88.0 }

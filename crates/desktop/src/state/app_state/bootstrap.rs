@@ -395,6 +395,8 @@ impl DesktopStore {
             expanded_project_lists: std::collections::HashSet::new(),
             pinned_group_open: true,
             recent_group_open: true,
+            inbox_group_open: true,
+            resolved_group_open: true,
             archived_group_open: false,
             sidebar_search: String::new(),
             sidebar_selection: Default::default(),

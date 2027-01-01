@@ -1179,11 +1179,7 @@ pub(super) fn render_assets_collection(
     let view_mode = assets_state.view_mode;
     let total_matching = assets_state.total_matching;
     let win_w = f32::from(window.viewport_size().width);
-    let sidebar_w = if store.sidebar_open {
-        store.config.sidebar_width
-    } else {
-        0.0
-    };
+    let sidebar_w = crate::ui::sidebar::sidebar_width(store);
     let rail_w = if assets_state.left_rail_open {
         212.0
     } else {

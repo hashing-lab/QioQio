@@ -8,7 +8,7 @@ Normative desktop conventions synthesized from `gpui-kit-design-guides` and mapp
 ## 1. Desktop Before Web Convention
 
 - Prioritize native desktop ergonomics over Web SaaS patterns:
-  - Stable window chrome, persistent `264px` sidebar, resizable dockable right panels, keyboard navigation, deep context menus, and scannable dense views.
+  - Stable window chrome, `60px` rail + `248px` workspace list or `264px` settings sidebar, resizable dockable right panels, keyboard navigation, deep context menus, and scannable dense views.
   - Avoid hero marketing stacks, oversized vertical padding, floating card walls, and breakpoint-driven mobile reflow tricks.
 - **Button vs. Link**:
   - Use a `Button` (`action_button` / `control_button` / `icon_button`, using `ControlTone::Ghost` when it must read quietly) for **every** in-app command.

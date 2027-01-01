@@ -217,6 +217,24 @@ fn dismiss_thread_search_and_restore_focus(
     }
 }
 
+pub(super) fn open_settings(
+    this: &mut DesktopShell,
+    window: &mut Window,
+    cx: &mut Context<DesktopShell>,
+) {
+    // The settings sidebar replaces the rail, including its focused button.
+    this.focus_handle.focus(window, cx);
+    let scroll_y = f32::from(this.timeline_scroll.offset().y);
+    this.app_state.update(cx, |s, cx| {
+        s.store
+            .navigate_to_mode(PrimaryMode::Settings, scroll_y, false);
+        if s.store.http_client.gateway_config().is_some() {
+            s.refresh_gateway_control(cx);
+        }
+        cx.notify();
+    });
+}
+
 pub(super) fn with_shell_actions(
     shell: Div,
     dock_review_expanded: bool,
@@ -289,13 +307,8 @@ pub(super) fn with_shell_actions(
             let locale = this.app_state.read(cx).store.active_locale();
             prompt_open_local_folder(&this.app_state, locale, cx);
         }))
-        .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
-            let scroll_y = f32::from(this.timeline_scroll.offset().y);
-            this.app_state.update(cx, |s, cx| {
-                s.store
-                    .navigate_to_mode(PrimaryMode::Settings, scroll_y, false);
-                cx.notify();
-            });
+        .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+            open_settings(this, window, cx);
         }))
         .on_action(cx.listener(|this, _: &NavigatePageBack, window, cx| {
             let store = &this.app_state.read(cx).store;

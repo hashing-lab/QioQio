@@ -49,6 +49,7 @@ fn common_prefix_em(a: &str, b: &str) -> f32 {
 /// Estimates how many Latin-em units fit in a single sidebar thread title cell before GPUI
 /// clips it, accounting for indentation, unbound chat icon, status dot, schedule icon, and room count.
 pub(super) fn estimate_title_em_budget(
+    list_width: f32,
     indented: bool,
     has_leading_icon: bool,
     has_status_dot: bool,
@@ -56,7 +57,7 @@ pub(super) fn estimate_title_em_budget(
     is_room: bool,
     palette: &DesktopPalette,
 ) -> f32 {
-    const SIDEBAR_INNER_ROW_W: f32 = 248.0;
+    let inner_row_width = list_width - 16.0;
     let left_pad = if indented { 31.0 } else { 10.0 };
     let leading_icon = if has_leading_icon {
         (14.0 * palette.ui_scale) + 8.0
@@ -76,7 +77,7 @@ pub(super) fn estimate_title_em_budget(
         0.0
     };
     let room_slot = if is_room { 24.0 } else { 0.0 };
-    let avail_px = (SIDEBAR_INNER_ROW_W
+    let avail_px = (inner_row_width
         - left_pad
         - leading_icon
         - right_pad
@@ -104,7 +105,6 @@ pub(super) fn middle_elide_to_budget(title: &str, budget_em: f32) -> String {
 
     let avail = (budget_em - 1.1).max(6.0);
     let head_budget = avail * 0.50;
-    let tail_budget = avail * 0.50;
 
     let mut head_count = 0usize;
     let mut head_w = 0.0f32;
@@ -116,6 +116,9 @@ pub(super) fn middle_elide_to_budget(title: &str, budget_em: f32) -> String {
         head_count += 1;
     }
 
+    // Whole glyphs rarely consume exactly half the budget. Reuse the spare
+    // width for the suffix that distinguishes otherwise identical titles.
+    let tail_budget = avail - head_w;
     let mut tail_count = 0usize;
     let mut tail_w = 0.0f32;
     let max_tail = chars.len().saturating_sub(head_count + 1);
@@ -142,6 +145,7 @@ pub(super) fn middle_elide_to_budget(title: &str, budget_em: f32) -> String {
 /// group that share a long common prefix and would otherwise look identical under tail truncation.
 pub(super) fn disambiguate_sibling_titles(
     threads: &[&Thread],
+    list_width: f32,
     indented: bool,
     locale: Locale,
     palette: &DesktopPalette,
@@ -156,9 +160,11 @@ pub(super) fn disambiguate_sibling_titles(
             let normalized = normalize_single_line_title(th.display_title(locale), 96);
             let (is_sched, stripped) = split_schedule_prefix(&normalized);
             let has_leading_icon = !indented && th.project_id == crate::domain::NO_PROJECT_ID;
-            let has_status_dot = !matches!(th.status, SessionStatus::Idle | SessionStatus::Completed);
+            let has_status_dot =
+                !matches!(th.status, SessionStatus::Idle | SessionStatus::Completed);
             let is_room = th.is_multi_agent_room() && th.room_participants().len() > 1;
             let budget = estimate_title_em_budget(
+                list_width,
                 indented,
                 has_leading_icon,
                 has_status_dot,
@@ -182,7 +188,10 @@ pub(super) fn disambiguate_sibling_titles(
             i != j && title_i != title_j && common_prefix_em(title_i, title_j) >= min_prefix
         });
         if collides {
-            overrides.insert((*id_i).to_owned(), middle_elide_to_budget(title_i, *budget_i));
+            overrides.insert(
+                (*id_i).to_owned(),
+                middle_elide_to_budget(title_i, *budget_i),
+            );
         }
     }
     overrides
@@ -206,15 +215,36 @@ mod tests {
     #[test]
     fn unique_titles_remain_untouched_while_colliding_siblings_middle_elide() {
         let palette = DesktopPalette::classic_light();
-        let t1 = sample_thread("t1", "Swerve.fi swUSD 稳定币协议审计 - 复盘", SessionStatus::Error);
-        let t2 = sample_thread("t2", "Swerve.fi swUSD 稳定币协议审计 - PoC", SessionStatus::Idle);
-        let t3 = sample_thread("t3", "Build GPUI desktop workspace with native controls", SessionStatus::Idle);
+        let t1 = sample_thread(
+            "t1",
+            "Swerve.fi swUSD 稳定币协议审计 - 复盘",
+            SessionStatus::Error,
+        );
+        let t2 = sample_thread(
+            "t2",
+            "Swerve.fi swUSD 稳定币协议审计 - PoC",
+            SessionStatus::Idle,
+        );
+        let t3 = sample_thread(
+            "t3",
+            "Build GPUI desktop workspace with native controls",
+            SessionStatus::Idle,
+        );
         let refs = [&t1, &t2, &t3];
 
-        let map = disambiguate_sibling_titles(&refs, false, Locale::ZhCn, &palette);
+        let map = disambiguate_sibling_titles(
+            &refs,
+            crate::infra::config::SIDEBAR_WIDTH_DEFAULT - super::super::RAIL_WIDTH,
+            false,
+            Locale::ZhCn,
+            &palette,
+        );
         assert!(map.contains_key("t1"));
         assert!(map.contains_key("t2"));
-        assert!(!map.contains_key("t3"), "unique sibling must keep native tail truncation");
+        assert!(
+            !map.contains_key("t3"),
+            "unique sibling must keep native tail truncation"
+        );
         assert!(map["t1"].contains('…') && map["t1"].ends_with("复盘"));
         assert!(map["t2"].contains('…') && map["t2"].ends_with("PoC"));
         assert_ne!(map["t1"], map["t2"]);
@@ -223,11 +253,25 @@ mod tests {
     #[test]
     fn scheduled_prefix_stripped_before_collision_check() {
         let palette = DesktopPalette::classic_light();
-        let t1 = sample_thread("s1", "[Schedule] pala03_glm5_audit_nightly", SessionStatus::Error);
-        let t2 = sample_thread("s2", "[Schedule] pala03_glm5_audit_replay", SessionStatus::Idle);
+        let t1 = sample_thread(
+            "s1",
+            "[Schedule] pala03_glm5_audit_nightly",
+            SessionStatus::Error,
+        );
+        let t2 = sample_thread(
+            "s2",
+            "[Schedule] pala03_glm5_audit_replay",
+            SessionStatus::Idle,
+        );
         let refs = [&t1, &t2];
 
-        let map = disambiguate_sibling_titles(&refs, true, Locale::ZhCn, &palette);
+        let map = disambiguate_sibling_titles(
+            &refs,
+            crate::infra::config::SIDEBAR_WIDTH_DEFAULT - super::super::RAIL_WIDTH,
+            true,
+            Locale::ZhCn,
+            &palette,
+        );
         assert!(map.contains_key("s1"));
         assert!(map["s1"].starts_with("pala03") && map["s1"].ends_with("nightly"));
         if let Some(s2) = map.get("s2") {

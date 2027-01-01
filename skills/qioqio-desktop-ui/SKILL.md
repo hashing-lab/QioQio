@@ -61,9 +61,9 @@ Never remove, rename, or replace the QioQio brand themes with generic zinc/purpl
 
 ## 3. Locked Layout & Navigation Skeleton
 
-- **Single Persistent `264px` Left Sidebar**:
-  - Workspace mode: `New Thread` (`新对话`) + `Threads` / `Projects` + full-width bottom `Settings`, using concise single-concept Scheme A labels (avoid `A 与 B` / `A & B` compounds).
-  - **Settings Navigation (Option 1 — Reused Left Sidebar, `crates/desktop/src/ui/sidebar/settings_sidebar.rs`)**: Entering `Settings` swaps the `264px` left sidebar into `← Back` + live search (`settings-nav-search`) + 5 grouped vertical sections (`Preferences`, `Capabilities` [`Models` / `Skill` / `MCP` / `Extensions` / `Modules`], `Runtime`, `Workspace`, `System`), keeping Workspace distraction-free while preserving pinned right-hand Inspectors inside `Models`.
+- **Workspace Rail and Sidebar**:
+  - Workspace mode: `60px` rail for New Thread, Home, Projects, Assets, Schedules, More and bottom Settings + resizable `248px` list for chronological or project-grouped threads, using concise single-concept Scheme A labels (avoid `A 与 B` / `A & B` compounds).
+  - **Settings Navigation (Option 1 — Reused Left Sidebar, `crates/desktop/src/ui/sidebar/settings_sidebar.rs`)**: Entering `Settings` replaces both workspace columns with a `264px` sidebar containing `← Back` + live search (`settings-nav-search`) + 5 grouped vertical sections (`Preferences`, `Capabilities` [`Models` / `Skill` / `MCP` / `Extensions` / `Modules`], `Runtime`, `Workspace`, `System`), keeping Workspace distraction-free while preserving pinned right-hand Inspectors inside `Models`.
 - **Empty New-Thread Welcome**: Centered Composer with **capsule-free** quick actions underneath (icon + plain label, zero rounded pill borders/fills).
 - **Silent Auto-Save & Restrained Feedback**: Theme, variant, density, and language persist immediately without repetitive `"Saved"` toast popups.
 - **Safety & Compliance**: Reserve `ControlTone::Danger` strictly for irreversible/destructive confirms (`Delete`, `Confirm High-Risk Allow`), never for `Cancel` / `Deny` / non-destructive `Reset`. Keep Antigravity reverse-proxy strictly `disabled` with hover tooltip `"QioQio 不支持滥用"` and zero enable controls.

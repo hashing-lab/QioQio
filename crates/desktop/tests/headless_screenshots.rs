@@ -1008,6 +1008,39 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("midnight_handoff.png"));
     }
 
+    if should_run(&filter, "sidebar_home") {
+        let mut h = HeadlessHarness::launch(std_size, ThemePreference::Dark, PresetId::IdleWorkspace);
+        h.update_store(|s| {
+            s.clear_toasts();
+            s.set_language(LanguagePreference::ZhCn);
+        });
+        h.capture_png(&out_dir.join("sidebar_home.png"));
+        h.click("sb-inbox-toggle");
+        h.capture_png(&out_dir.join("sidebar_home_folded.png"));
+        h.update_store(|s| {
+            s.set_language(LanguagePreference::EnUs);
+            s.inbox_group_open = true;
+            s.sidebar_project_filter = Some("proj-qioqio".into());
+            for thread in &mut s.threads {
+                thread.status = SessionStatus::Completed;
+            }
+        });
+        h.capture_png(&out_dir.join("sidebar_home_empty_inbox.png"));
+    }
+
+    if should_run(&filter, "sidebar_projects") {
+        let mut h = HeadlessHarness::launch(
+            std_size,
+            ThemePreference::QioQioCream,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|store| {
+            store.clear_toasts();
+            store.config.sidebar_organize_mode = qioqio_desktop::domain::SidebarOrganizeMode::ByProject;
+        });
+        h.capture_png(&out_dir.join("sidebar_projects.png"));
+    }
+
     if should_run(&filter, "light_chat") {
         let mut h = HeadlessHarness::launch(std_size, ThemePreference::Light, PresetId::IdleWorkspace);
         h.capture_png(&out_dir.join("light_chat.png"));

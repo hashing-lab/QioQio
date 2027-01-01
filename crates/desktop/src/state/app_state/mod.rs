@@ -659,6 +659,8 @@ pub struct DesktopStore {
     pub expanded_project_lists: std::collections::HashSet<ProjectId>,
     pub pinned_group_open: bool,
     pub recent_group_open: bool,
+    pub inbox_group_open: bool,
+    pub resolved_group_open: bool,
     pub archived_group_open: bool,
     pub sidebar_search: String,
     pub(crate) sidebar_selection: crate::state::sidebar_selection::SidebarSelection,

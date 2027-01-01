@@ -91,6 +91,13 @@ pub(super) fn format_tooltip_age(last_activity_ms: i64, raw: &str, locale: Local
     trimmed.to_owned()
 }
 
+pub(super) fn sidebar_status(store: &crate::state::DesktopStore, thread: &Thread) -> crate::domain::SessionStatus {
+    if thread.status == crate::domain::SessionStatus::Error {
+        return thread.status;
+    }
+    store.pending_interaction_status(&thread.id).unwrap_or(thread.status)
+}
+
 /// Borderless thread row without heavy borders:
 /// `[optional unbound chat icon] [title (+ optional muted project subtitle)] [optional status dot + age / hover ···]`
 #[allow(clippy::too_many_arguments)]
@@ -134,7 +141,7 @@ pub(super) fn render_orca_thread_row(
         has_completed_turns,
         can_move_project,
         schedule_hint,
-        pending_wait_status,
+        effective_status,
     ) = {
         let store = &app_state.read(cx).store;
         let renaming = store.thread_rename.as_ref().and_then(|r| {
@@ -180,12 +187,8 @@ pub(super) fn render_orca_thread_row(
                 Locale::EnUs => format!("\nSchedules: {} ({active_n} enabled)", bound.len()),
             }
         };
-        let pending_wait = (thread.status != crate::domain::SessionStatus::Error)
-            .then(|| store.pending_interaction_status(&thread.id))
-            .flatten();
-        (renaming, has_turns, can_move, sched_hint, pending_wait)
+        (renaming, has_turns, can_move, sched_hint, sidebar_status(store, thread))
     };
-    let effective_status = pending_wait_status.unwrap_or(thread.status);
     let session_mod_overrides = thread.module_overrides.len();
     let title_copy = thread.display_title(locale).to_owned();
     let is_pinned = thread.pinned;
@@ -240,8 +243,8 @@ pub(super) fn render_orca_thread_row(
     let prefix_for_ctx = prefix_owned.clone();
 
     let base_row_h = match (density, show_project_subtitle) {
-        (UiDensity::Comfortable, true) => 44.0,
-        (UiDensity::Compact, true) => 38.0,
+        (UiDensity::Comfortable, true) => 58.0,
+        (UiDensity::Compact, true) => 48.0,
         (UiDensity::Comfortable, false) => 32.0,
         (UiDensity::Compact, false) => 28.0,
     };
@@ -795,7 +798,11 @@ pub(super) fn render_orca_thread_row(
         .py(px(4.0))
         .gap_1p5()
         .items_center()
-        .rounded(palette.controls.radius_md)
+        .rounded(if show_project_subtitle {
+            px(crate::ui::controls::FLOATING_BUBBLE_RADIUS)
+        } else {
+            palette.controls.radius_md
+        })
         .bg(if is_active || is_multi_selected {
             palette.bg_row_active
         } else {
@@ -973,14 +980,18 @@ pub(super) fn render_orca_thread_row(
                 })
                 .when(show_project_subtitle, |col| {
                     col.child(
-                        div()
+                        h_flex()
                             .w_full()
-                            .text_size(palette.fonts.micro)
-                            .line_height(gpui_kit::relative(1.22))
-                            .text_color(palette.text_muted.opacity(0.8))
-                            .whitespace_nowrap()
-                            .truncate()
-                            .child(proj_name),
+                            .min_w_0()
+                            .gap_1p5()
+                            .mt(px(2.0))
+                            .items_center()
+                            .when_some(project, |row, p| row.child(project_folder_icon(false, p.is_remote(), palette)))
+                            .child(inline_label(proj_name, palette.fonts.xs, palette)
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(palette.text_muted)),
                     )
                 }),
         )

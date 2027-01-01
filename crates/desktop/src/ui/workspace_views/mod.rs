@@ -318,7 +318,7 @@ pub(crate) fn responsive_master_detail_metrics(
     sidebar_open: bool,
 ) -> (gpui_kit::Pixels, gpui_kit::Pixels, bool) {
     let vp_w = f32::from(window.viewport_size().width);
-    let sidebar_w = if sidebar_open { 264.0 } else { 0.0 };
+    let sidebar_w = if sidebar_open { crate::ui::sidebar::SETTINGS_WIDTH } else { 0.0 };
     let content_w = (vp_w - sidebar_w).max(400.0);
     let pad_x = if vp_w < 1050.0 { px(16.0) } else { px(28.0) };
     let inspector_w = px((content_w * 0.38).clamp(280.0, 368.0));

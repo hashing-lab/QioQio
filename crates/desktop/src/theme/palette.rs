@@ -786,6 +786,15 @@ impl DesktopPalette {
         self.text_primary.opacity(if self.is_dark { 0.11 } else { 0.14 })
     }
 
+    /// Keep the rail distinct from the list without changing the brand theme.
+    pub fn navigation_rail(&self) -> Hsla {
+        if self.is_dark {
+            self.bg_canvas
+        } else {
+            self.bg_sidebar.blend(self.text_primary.opacity(0.045))
+        }
+    }
+
     pub fn status_color(&self, status: SessionStatus) -> Hsla {
         match status {
             SessionStatus::Idle => self.text_muted,
