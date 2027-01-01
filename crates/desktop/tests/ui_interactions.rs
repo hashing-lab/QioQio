@@ -8242,6 +8242,8 @@ mod delegations;
 #[cfg(unix)]
 #[path = "ui_harness/child_interactions.rs"]
 mod child_interactions;
+#[path = "ui_harness/schedule_interactions.rs"]
+mod schedule_interactions;
 
 #[gpui_kit::test]
 fn ui_remove_dropped_attachment_preserves_other_file_and_draft(cx: &mut TestAppContext) {

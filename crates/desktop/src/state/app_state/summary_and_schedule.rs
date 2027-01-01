@@ -655,7 +655,6 @@ impl DesktopStore {
         self.enter_schedules_page();
         self.schedule_page = SchedulePage::List;
         self.schedule_editor_return_to_workspace = false;
-        self.schedule_delete_target = None;
     }
 
     pub(crate) fn open_schedule_history(&mut self, scope: Option<ScheduleHistoryScope>) {
@@ -669,7 +668,6 @@ impl DesktopStore {
         }
         history.focus_run_id = None;
         self.schedule_page = SchedulePage::History;
-        self.schedule_delete_target = None;
     }
 
     /// Navigate only; the recorded run identity is never used to launch a task.
@@ -726,7 +724,6 @@ impl DesktopStore {
         self.schedule_page = SchedulePage::Editor;
         self.schedule_editor_return_to_workspace = entered_from_workspace;
         self.schedule_advanced_open = false;
-        self.schedule_delete_target = None;
         let next_gen = self.schedule_draft.nl_generation.wrapping_add(1);
         let fallback_target = self
             .active_thread()
@@ -852,7 +849,6 @@ impl DesktopStore {
         }
         self.schedule_capture_workspace_scroll = false;
         self.schedule_editor_return_to_workspace = false;
-        self.schedule_delete_target = None;
         self.schedule_draft.error = None;
         if self.navigate_page_back().is_none() {
             self.primary_mode = PrimaryMode::Workspace;
@@ -1844,7 +1840,8 @@ impl AppState {
             return;
         }
         let locale = self.store.active_locale();
-        let prev_active = self.store.active_thread_id.clone();
+        let task_mode = schedule_to_work_mode(task.work_mode);
+        let task_backend = task.executor.as_deref().and_then(AgentBackend::from_alias);
         let target_tid = if reuse_mode {
             task.thread_id
                 .as_deref()
@@ -1860,17 +1857,16 @@ impl AppState {
         }
         .or_else(|| {
             if !task.project_id.is_empty() || !reuse_mode {
-                let target_proj = (!task.project_id.is_empty()).then(|| task.project_id.clone());
-                let created_id = self.store.create_thread(
+                let target_proj = (!task.project_id.is_empty()).then_some(task.project_id.as_str());
+                Some(self.store.create_dedicated_schedule_thread(
+                    None,
                     target_proj,
-                    Some(format!("[Schedule] {}", task.title)),
-                );
-                if let Some(prev) = prev_active.as_deref()
-                    && self.store.threads.iter().any(|t| t.id == prev)
-                {
-                    self.store.active_thread_id = Some(prev.to_owned());
-                }
-                Some(created_id)
+                    &format!("[Schedule] {}", task.title),
+                    task.model.as_deref(),
+                    task.profile.as_deref(),
+                    task_backend,
+                    task_mode,
+                ))
             } else {
                 self.store
                     .active_thread_id
@@ -1882,16 +1878,15 @@ impl AppState {
                             .any(|t| t.id == *tid && !t.archived && !t.is_multi_agent_room())
                     })
                     .or_else(|| {
-                        let created_id = self.store.create_thread(
+                        Some(self.store.create_dedicated_schedule_thread(
                             None,
-                            Some(format!("[Schedule] {}", task.title)),
-                        );
-                        if let Some(prev) = prev_active.as_deref()
-                            && self.store.threads.iter().any(|t| t.id == prev)
-                        {
-                            self.store.active_thread_id = Some(prev.to_owned());
-                        }
-                        Some(created_id)
+                            None,
+                            &format!("[Schedule] {}", task.title),
+                            task.model.as_deref(),
+                            task.profile.as_deref(),
+                            task_backend,
+                            task_mode,
+                        ))
                     })
             }
         });
@@ -1926,7 +1921,6 @@ impl AppState {
             Utc::now().timestamp_millis(),
             task.tz_offset_secs,
         );
-        let task_mode = schedule_to_work_mode(task.work_mode);
         if is_busy {
             let queue = self.store.queued_messages.entry(tid).or_default();
             if let Some(existing) = queue

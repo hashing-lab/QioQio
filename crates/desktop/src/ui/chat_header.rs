@@ -549,13 +549,13 @@ pub fn render_chat_header(
                                     });
                                 }),
                             )
-                            .child(
+                            .when(primary_mode != PrimaryMode::Schedules, |row| row.child(
                                 div()
                                     .flex_shrink_0()
                                     .w(px(1.0))
                                     .h(px(14.0))
                                     .bg(palette.border_subtle),
-                            )
+                            ))
                         })
                         .when(primary_mode == PrimaryMode::Workspace, |this| {
                             this.child(

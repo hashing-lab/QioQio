@@ -321,8 +321,8 @@ impl DesktopShell {
         let schedule_nl_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
                 initial_locale,
-                "Describe in plain language, e.g. Every weekday at 9am check build status...",
-                "一句话描述定时任务，例如：每个工作日早 9 点只读巡检构建状态…",
+                "Check the build every weekday at 9 am",
+                "例如，每个工作日早上 9 点检查构建状态",
             ))
         });
         let schedule_title_input = cx.new(|cx| {
@@ -340,10 +340,10 @@ impl DesktopShell {
             ))
         });
         let schedule_prompt_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(tr(
+            TextareaState::new(window, cx).auto_grow(3, 7).placeholder(tr(
                 initial_locale,
-                "Prompt to run when schedule triggers...",
-                "定时触发时发送给 Agent 的指令…",
+                "What should the agent do each time?",
+                "每次运行时，Agent 需要做什么？",
             ))
         });
         let schedule_max_runs_input = cx.new(|cx| {
@@ -847,15 +847,17 @@ impl DesktopShell {
             },
         ));
 
-        subs.push(cx.subscribe_in(
-            &schedule_trigger_input,
-            window,
-            move |_, _, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    cx.notify();
-                }
-            },
-        ));
+        for field in [&schedule_trigger_input, &schedule_max_runs_input] {
+            subs.push(cx.subscribe_in(
+                field,
+                window,
+                move |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
 
         let enable_schedule_ticker = !app_state.read(cx).store.config.use_in_memory_db;
         if enable_schedule_ticker {

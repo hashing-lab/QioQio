@@ -1459,8 +1459,8 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "Describe in plain language, e.g. Every weekday at 9am check build status...",
-                    "一句话描述定时任务，例如：每个工作日早 9 点只读巡检构建状态…",
+                    "Check the build every weekday at 9 am",
+                    "例如，每个工作日早上 9 点检查构建状态",
                 ),
                 window,
                 cx,
@@ -1488,8 +1488,8 @@ impl DesktopShell {
             i.set_placeholder(
                 tr(
                     locale,
-                    "Prompt to run when schedule triggers...",
-                    "定时触发时发送给 Agent 的指令…",
+                    "What should the agent do each time?",
+                    "每次运行时，Agent 需要做什么？",
                 ),
                 window,
                 cx,

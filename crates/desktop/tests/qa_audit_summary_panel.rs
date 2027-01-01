@@ -1004,11 +1004,9 @@ fn ui_schedule_edit_once_max_runs_history_background_dispatch_and_recovery(
     ui.render(cx);
 
     // 1. Open schedules page, create a same-year Once schedule with max_runs = 3
-    ui.app_state.update(cx, |s, cx| {
-        s.store.open_schedule_editor(None);
-        cx.notify();
-    });
-    ui.render(cx);
+    // Opening directly from the workspace would return to the chat after saving.
+    ui.click(cx, "sb-schedules");
+    ui.click(cx, "sched-new-manual");
     ui.assert_visible(cx, "schedules-page");
 
     // Switch trigger kind to Once, fill +30m, title, prompt, max_runs=3

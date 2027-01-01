@@ -1291,6 +1291,61 @@ fn capture_headless_showcase_screenshots() {
         h.capture_png(&out_dir.join("summary_cream_pill.png"));
     }
 
+    if should_run(&filter, "schedule_interactions") {
+        let mut h = HeadlessHarness::launch(
+            size(px(1392.0), px(810.0)),
+            ThemePreference::Light,
+            PresetId::IdleWorkspace,
+        );
+        h.update_store(|s| {
+            s.set_language(LanguagePreference::ZhCn);
+            seed_summary_demo(s);
+            let task = &mut s.scheduled_tasks[1];
+            task.enabled = false;
+            task.last_status = ScheduleRunStatus::Failed;
+            task.last_error = Some("项目目录已移动。请检查工作区路径后再运行。".into());
+            task.last_run_at_ms = Some(chrono::Utc::now().timestamp_millis() - 3_600_000);
+            // The headless clock advances past the scheduler's database refresh.
+            for task in std::mem::take(&mut s.scheduled_tasks) {
+                s.upsert_local_schedule(task);
+            }
+            s.open_schedules_page();
+        });
+        for (name, steps) in [
+            ("plans", &[][..]),
+            ("notices", &["sched-notices-menu"]),
+            ("run", &["sched-notices-menu", "sched-row-run-demo-sched-1"]),
+            ("error", &["sched-run-cancel", "sched-error-demo-sched-2"]),
+            (
+                "menu",
+                &["sched-error-close", "sched-row-menu-demo-sched-3"],
+            ),
+            ("delete", &["ctx-item-schedule-delete"]),
+            ("edit", &["sched-delete-cancel", "sched-title-demo-sched-1"]),
+            ("advanced", &["sched-advanced", "sched-kind-cron"]),
+        ] {
+            for step in steps {
+                h.click(*step);
+            }
+            h.capture_png(&out_dir.join(format!("schedules_{name}.png")));
+        }
+
+        let mut small = HeadlessHarness::launch(
+            size(px(920.), px(680.)),
+            ThemePreference::QioQioMidnight,
+            PresetId::IdleWorkspace,
+        );
+        small.update_store(|s| {
+            seed_summary_demo(s);
+            s.set_language(LanguagePreference::EnUs);
+            s.set_ui_font_size(20.);
+            s.open_schedules_page();
+        });
+        small.capture_png(&out_dir.join("schedules_compact.png"));
+        small.click("sched-new-manual");
+        small.capture_png(&out_dir.join("schedules_compact_editor.png"));
+    }
+
     if should_run(&filter, "schedule_redesign_plans") {
         let mut h = HeadlessHarness::launch(
             std_size,

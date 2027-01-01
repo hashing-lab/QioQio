@@ -1,7 +1,8 @@
 use chrono::{Local, TimeZone as _, Utc};
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{Selectable as _, h_flex, v_flex};
+use gpui_kit::component::{Icon, Selectable as _, h_flex, v_flex};
+use super::LucideIcon;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ElementId, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -105,7 +106,7 @@ pub(super) fn render_schedule_history(
 ) -> impl IntoElement {
     let status_width = px(98.0);
     let time_width = px(162.0);
-    let actions_width = px(104.0);
+    let actions_width = px(148.0);
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let scope = store.schedule_history.scope.as_ref();
@@ -136,6 +137,10 @@ pub(super) fn render_schedule_history(
     });
     let has_history = !records.is_empty();
     let filter = store.schedule_history.filter;
+    let filters = filter_options(locale).map(|(option, id, label)| {
+        let n = records.iter().filter(|(record, _)| option.includes(record.status)).count();
+        (option, id, format!("{label}  {n}"))
+    });
     records.retain(|(record, _)| filter.includes(record.status));
     let limit = store
         .schedule_history
@@ -215,7 +220,7 @@ pub(super) fn render_schedule_history(
         .when(has_history, |col| {
             col.child(
                 h_flex().items_center().flex_wrap().gap_1().children(
-                    filter_options(locale)
+                    filters
                         .into_iter()
                         .map(|(option, id, label)| {
                             let state = app_state.clone();
@@ -255,7 +260,6 @@ pub(super) fn render_schedule_history(
                 .w_full()
                 .when(count > 0, gpui_kit::Styled::flex_1)
                 .min_h_0()
-                .map(|surface| crate::ui::controls::style_surface_card(surface, palette))
                 .test_support()
                 .child(
                     v_flex()
@@ -270,7 +274,6 @@ pub(super) fn render_schedule_history(
                             .px_4()
                             .py_2()
                             .gap_3()
-                            .bg(palette.bg_row_hover)
                             .border_b_1()
                             .border_color(palette.border_subtle)
                             .text_size(palette.fonts.xs)
@@ -279,7 +282,7 @@ pub(super) fn render_schedule_history(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(tr(locale, "Run", "运行记录")),
+                                    .child(tr(locale, "Task", "任务")),
                             )
                             .child(
                                 div()
@@ -447,7 +450,7 @@ pub(super) fn render_schedule_history(
                                             action_button(
                                                 format!("sched-run-details-{}", record.id),
                                                 if expanded {
-                                                    tr(locale, "Hide details", "收起详情")
+                                                    tr(locale, "Collapse", "收起")
                                                 } else {
                                                     tr(locale, "Details", "详情")
                                                 },
@@ -455,7 +458,8 @@ pub(super) fn render_schedule_history(
                                                 ControlSize::Compact,
                                                 palette,
                                             )
-                                            .selected(expanded)
+                                            .icon(Icon::new(if expanded { LucideIcon::ChevronUp } else { LucideIcon::ChevronDown }))
+                                            .aria_selected(expanded)
                                             .on_click(
                                                 move |_, _, cx| {
                                                     state.update(cx, |state, cx| {
@@ -631,7 +635,7 @@ fn render_run_details(
         .py_3()
         .gap_3()
         .rounded_md()
-        .bg(palette.bg_surface)
+        .bg(palette.bg_sidebar)
         .child(
             h_flex()
                 .flex_wrap()
@@ -663,10 +667,12 @@ fn render_run_details(
                         .id("sched-run-error")
                         .gap_1()
                         .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.danger)
-                                .child(tr(locale, "Error", "错误原因")),
+                            h_flex().w_full().items_center().justify_between()
+                                .child(div().text_size(palette.fonts.xs).text_color(palette.danger)
+                                    .child(tr(locale, "Error", "错误原因")))
+                                .child(crate::ui::controls::QuietCopyIcon::new(
+                                    format!("sched-copy-error-{}", record.id), error.to_owned(),
+                                    tr(locale, "Copy error", "复制错误"), palette)),
                         )
                         .child(
                             div()
@@ -689,10 +695,12 @@ fn render_run_details(
                         .id("sched-run-summary")
                         .gap_1()
                         .child(
-                            div()
-                                .text_size(palette.fonts.xs)
-                                .text_color(palette.text_secondary)
-                                .child(tr(locale, "Run summary", "运行摘要")),
+                            h_flex().w_full().items_center().justify_between()
+                                .child(div().text_size(palette.fonts.xs).text_color(palette.text_secondary)
+                                    .child(tr(locale, "Run summary", "运行摘要")))
+                                .child(crate::ui::controls::QuietCopyIcon::new(
+                                    format!("sched-copy-summary-{}", record.id), summary.to_owned(),
+                                    tr(locale, "Copy summary", "复制摘要"), palette)),
                         )
                         .child(
                             div()

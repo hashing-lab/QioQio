@@ -438,7 +438,6 @@ impl DesktopStore {
         let tid = self.create_thread(None, None);
         self.primary_mode = PrimaryMode::Workspace;
         self.schedule_guided_threads.insert(tid.clone());
-        self.schedule_delete_target = None;
         tid
     }
 

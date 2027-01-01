@@ -638,7 +638,6 @@ pub struct DesktopStore {
     /// so Back / Cancel returns straight to the active conversation instead of the Schedules list.
     pub(crate) schedule_editor_return_to_workspace: bool,
     pub(crate) schedule_advanced_open: bool,
-    pub(crate) schedule_delete_target: Option<String>,
     pub schedule_draft: ScheduleDraftState,
     pub desktop_client_id: String,
     pub composer_chips: Vec<ContextChip>,

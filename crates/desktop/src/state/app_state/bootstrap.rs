@@ -371,7 +371,6 @@ impl DesktopStore {
             schedule_page: SchedulePage::List,
             schedule_editor_return_to_workspace: false,
             schedule_advanced_open: false,
-            schedule_delete_target: None,
             schedule_draft: ScheduleDraftState::default(),
             desktop_client_id,
             composer_chips: Vec::new(),

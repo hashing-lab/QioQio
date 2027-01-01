@@ -404,17 +404,6 @@ pub(super) fn with_shell_actions(
                     }
                 }
             }
-            let schedule_delete_visible = {
-                let store = &this.app_state.read(cx).store;
-                store.primary_mode == PrimaryMode::Schedules && store.schedule_delete_target.is_some()
-            };
-            if schedule_delete_visible {
-                this.app_state.update(cx, |s, cx| {
-                    s.store.schedule_delete_target = None;
-                    cx.notify();
-                });
-                return;
-            }
             {
                 let (sk_modal, mcp_modal) = {
                     let s = &this.app_state.read(cx).store;
