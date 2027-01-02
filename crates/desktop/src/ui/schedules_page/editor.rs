@@ -129,16 +129,42 @@ pub(super) fn render(
                             tr(l, "New schedule", "新建定时任务")
                         }),
                 )
-                .when(!draft.enabled, |row| {
-                    row.child(
-                        div()
-                            .text_size(p.fonts.xs)
-                            .text_color(p.text_muted)
-                            .child(tr(l, "Paused", "已暂停")),
-                    )
+                .child({
+                    let st_en = app.clone();
+                    let enabled = draft.enabled;
+                    let en_label = if enabled {
+                        tr(l, "Enabled", "已启用")
+                    } else {
+                        tr(l, "Paused", "已暂停")
+                    };
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            Switch::new("sched-editor-enabled-switch")
+                                .checked(enabled)
+                                .accessibility_label(en_label)
+                                .on_change(move |checked, _, cx| {
+                                    st_en.update(cx, |s, cx| {
+                                        s.store.schedule_draft.enabled = *checked;
+                                        s.store.schedule_draft.error = None;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(p.fonts.xs)
+                                .text_color(if enabled {
+                                    p.text_secondary
+                                } else {
+                                    p.text_muted
+                                })
+                                .child(en_label),
+                        )
                 })
                 .child(div().flex_1())
-                .child(owner(store, p)),
+                .child(owner(app, store, p)),
         )
         .child(
             div()
@@ -223,11 +249,26 @@ fn conversation(app: &Entity<AppState>, p: &DesktopPalette, cx: &App) -> AnyElem
     let scope = app.clone();
     let picker = app.clone();
     let selected = d.target_thread_id.clone();
-    let options: Vec<_> = store
-        .eligible_schedule_target_threads(store.active_project().map(|p| p.id.as_str()))
+    let scope_project_id = d
+        .editing_id
+        .as_deref()
+        .and_then(|eid| store.scheduled_tasks.iter().find(|t| t.id == eid))
+        .and_then(|t| (!t.project_id.is_empty()).then_some(t.project_id.as_str()))
+        .or_else(|| store.active_project().map(|p| p.id.as_str()));
+    let mut options: Vec<_> = store
+        .eligible_schedule_target_threads(scope_project_id)
         .into_iter()
         .map(|t| (t.id.clone(), t.display_title(l).to_string()))
         .collect();
+    if let Some(ref sel_id) = selected
+        && !options.iter().any(|(id, _)| id == sel_id)
+        && let Some(bound) = store
+            .threads
+            .iter()
+            .find(|t| t.id == *sel_id && !t.archived && !t.is_multi_agent_room())
+    {
+        options.insert(0, (bound.id.clone(), bound.display_title(l).to_string()));
+    }
     let empty = options.is_empty();
     let first = options.first().map(|(id, _)| id.clone());
     let (index, help) = match d.scope {
@@ -356,18 +397,39 @@ fn timing(app: &Entity<AppState>, fields: &Fields<'_>, p: &DesktopPalette, cx: &
         .as_ref()
         .and_then(|id| store.scheduled_tasks.iter().find(|t| t.id == *id))
         .map_or(0, |t| t.run_count);
-    let remaining = fields
-        .limit
-        .read(cx)
-        .value()
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map_or(3, |limit| limit.saturating_sub(completed).min(3) as usize);
+    let raw_limit = fields.limit.read(cx).value().trim().to_owned();
+    let parsed_limit: Result<Option<u64>, &'static str> = if raw_limit.is_empty() {
+        Ok(None)
+    } else {
+        match raw_limit.parse::<u64>() {
+            Ok(0) => Err(tr(
+                l,
+                "Run limit must be at least 1.",
+                "运行次数上限至少为 1。",
+            )),
+            Ok(n) => Ok(Some(n)),
+            Err(_) => Err(tr(
+                l,
+                "Run limit must be a positive integer.",
+                "运行次数上限须为正整数。",
+            )),
+        }
+    };
+    let limit_reached = matches!(parsed_limit, Ok(Some(limit)) if limit <= completed);
+    let remaining = match parsed_limit {
+        Ok(Some(limit)) => limit.saturating_sub(completed).min(3) as usize,
+        _ => 3,
+    };
     let now = Utc::now().timestamp_millis();
     let tz = local_tz_offset_secs();
-    let preview = DesktopStore::parse_draft_trigger(d.trigger_kind, &expr, now, tz)
-        .map(|t| preview_next_runs(&t, now, tz, remaining));
+    let preview = DesktopStore::parse_draft_trigger_with_enabled(
+        d.trigger_kind,
+        &expr,
+        now,
+        tz,
+        d.enabled,
+    )
+    .map(|t| preview_next_runs(&t, now, tz, remaining));
     let (index, hint, presets): (usize, _, &[(&'static str, &'static str)]) = match d.trigger_kind {
         ScheduleTriggerKind::Once => (
             0,
@@ -440,7 +502,7 @@ fn timing(app: &Entity<AppState>, fields: &Fields<'_>, p: &DesktopPalette, cx: &
             move |i, window, cx| {
                 let (next, value) = match i {
                     0 => (ScheduleTriggerKind::Once, "15m"),
-                    2 => (ScheduleTriggerKind::Cron, "0 9 * * 1-5"),
+                    2 => (ScheduleTriggerKind::Cron, "0 9 * * MON-FRI"),
                     _ => (ScheduleTriggerKind::Interval, "30m"),
                 };
                 if kind.read(cx).store.schedule_draft.trigger_kind == next {
@@ -521,6 +583,11 @@ fn timing(app: &Entity<AppState>, fields: &Fields<'_>, p: &DesktopPalette, cx: &
                                         .child(format_countdown_label(now, *ms, l)),
                                 )
                         }))
+                        .into_any_element(),
+                    Ok(_) if limit_reached => div()
+                        .text_size(p.fonts.xs)
+                        .text_color(p.warning)
+                        .child(tr(l, "Run limit reached", "已达运行次数上限"))
                         .into_any_element(),
                     Ok(_) => div()
                         .text_size(p.fonts.xs)
@@ -644,7 +711,7 @@ fn advanced(
                                 action_button(
                                     "sched-nl-parse-btn",
                                     if d.nl_in_flight {
-                                        tr(l, "Filling…", "填写中…")
+                                        tr(l, "Cancel", "取消")
                                     } else {
                                         tr(l, "AI fill", "AI 填写")
                                     },
@@ -652,13 +719,27 @@ fn advanced(
                                     ControlSize::Default,
                                     p,
                                 )
-                                .icon(Icon::new(LucideIcon::Sparkles))
-                                .disabled(d.nl_in_flight)
+                                .icon(Icon::new(if d.nl_in_flight {
+                                    LucideIcon::X
+                                } else {
+                                    LucideIcon::Sparkles
+                                }))
                                 .on_click(move |_, _, cx| {
-                                    let text = input.read(cx).value().to_string();
-                                    parse.update(cx, |s, cx| {
-                                        s.parse_schedule_nl_draft_live(text, cx)
-                                    });
+                                    let is_in_flight =
+                                        parse.read(cx).store.schedule_draft.nl_in_flight;
+                                    if is_in_flight {
+                                        parse.update(cx, |s, cx| {
+                                            s.store.schedule_draft.nl_generation =
+                                                s.store.schedule_draft.nl_generation.wrapping_add(1);
+                                            s.store.schedule_draft.nl_in_flight = false;
+                                            cx.notify();
+                                        });
+                                    } else {
+                                        let text = input.read(cx).value().to_string();
+                                        parse.update(cx, |s, cx| {
+                                            s.parse_schedule_nl_draft_live(text, cx)
+                                        });
+                                    }
                                 }),
                             ),
                     )
@@ -699,13 +780,45 @@ fn advanced(
                             })
                         },
                     ))
-                    .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(label(tr(l, "Run limit", "次数上限"), p))
-                            .child(div().w(px(148.)).child(Input::new(fields.limit))),
-                    )
+                    .child({
+                        let raw_lim = fields.limit.read(cx).value().trim().to_owned();
+                        let lim_err = if raw_lim.is_empty() {
+                            None
+                        } else {
+                            match raw_lim.parse::<u64>() {
+                                Ok(0) => Some(tr(
+                                    l,
+                                    "Run limit must be at least 1",
+                                    "运行次数上限至少为 1",
+                                )),
+                                Ok(_) => None,
+                                Err(_) => Some(tr(
+                                    l,
+                                    "Enter a positive integer",
+                                    "请输入正整数",
+                                )),
+                            }
+                        };
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(label(tr(l, "Run limit", "次数上限"), p))
+                                    .child(div().w(px(148.)).child(Input::new(fields.limit))),
+                            )
+                            .when_some(lim_err, |col, msg| {
+                                col.child(
+                                    div()
+                                        .id("sched-limit-error")
+                                        .text_size(p.fonts.xs)
+                                        .text_color(p.danger)
+                                        .child(msg)
+                                        .test_support(),
+                                )
+                            })
+                    })
                     .child(
                         div()
                             .text_size(p.fonts.xs)

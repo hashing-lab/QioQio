@@ -340,3 +340,78 @@ fn ui_mission_cloud_only_snapshot_and_max_visible_toasts_alerts(cx: &mut TestApp
     ui.assert_visible(cx, "toast-stack");
     ui.assert_visible(cx, "toast-overflow-badge");
 }
+
+#[gpui_kit::test]
+fn trusted_cloud_task_and_terminal_unit_controls_and_budget_unit_button(cx: &mut TestAppContext) {
+    let ui = UiDriver::launch(cx);
+    ui.store_update(cx, |s| {
+        s.config.summary_panel_mode = qioqio_desktop::domain::SummaryPanelMode::Expanded;
+        s.config.summary_sections.mission_queue = true;
+        s.summary_expand.mission_queue_collapsed = false;
+        s.summary_expand.mission_queue_expanded = true;
+        s.clear_toasts();
+        let mut snap = sample_mission_snapshot(MissionStatus::Running, 10_000, 100_000);
+        snap.units[0].status = UnitStatus::BudgetExhausted;
+        snap.units[1].status = UnitStatus::Succeeded;
+        snap.cloud_tasks = vec![CloudWorkerTaskSummary {
+            task_id: "cw-trusted-1".into(),
+            kind: "remote_build".into(),
+            status: "completed".into(),
+            worker_id: Some("worker-trusted".into()),
+            provenance: Some("trusted".into()),
+            artifact_count: 1,
+            enqueued_mission_id: Some("mis-0day-1".into()),
+        }];
+        for d in translate_server_frame(
+            ServerFrame::MissionSummarySnapshot(snap),
+            "thr-1",
+            "turn-1",
+        ) {
+            s.apply_harness_delta(d);
+        }
+    });
+    ui.render(cx);
+
+    // Trusted cloud task must NOT emit an untrusted alert toast.
+    assert!(ui.store_read(cx, |s| {
+        !s.toasts
+            .iter()
+            .any(|t| t.title.to_ascii_lowercase().contains("untrusted"))
+    }));
+
+    // Terminal unit hides Steer & Cancel buttons; BudgetExhausted unit exposes unit-level +Budget & Cancel.
+    ui.assert_absent(cx, "mission-unit-steer-u-rpc");
+    ui.assert_absent(cx, "mission-unit-cancel-u-rpc");
+    ui.assert_visible(cx, "mission-unit-budget-u-auth");
+    ui.assert_visible(cx, "mission-unit-cancel-u-auth");
+
+    // Clicking unit-level +Budget targets unit_id = Some("u-auth").
+    ui.click(cx, "mission-unit-budget-u-auth");
+    assert_eq!(
+        ui.store_read(cx, |s| s.last_mission_control_frame.clone()),
+        Some(ClientFrame::MissionControl {
+            mission_id: "mis-0day-1".to_owned(),
+            unit_id: Some("u-auth".to_owned()),
+            action: "extend_budget".to_owned(),
+            release_lock: false,
+            message: None,
+            additional_tokens: Some(50_000),
+            additional_wall_secs: Some(600),
+        })
+    );
+
+    // Clicking Cancel on u-auth emits cancel frame with unit_id = Some("u-auth").
+    ui.click(cx, "mission-unit-cancel-u-auth");
+    assert_eq!(
+        ui.store_read(cx, |s| s.last_mission_control_frame.clone()),
+        Some(ClientFrame::MissionControl {
+            mission_id: "mis-0day-1".to_owned(),
+            unit_id: Some("u-auth".to_owned()),
+            action: "cancel".to_owned(),
+            release_lock: true,
+            message: None,
+            additional_tokens: None,
+            additional_wall_secs: None,
+        })
+    );
+}

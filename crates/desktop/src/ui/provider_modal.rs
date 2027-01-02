@@ -2213,8 +2213,11 @@ pub fn render_delete_confirm_modal(
                                                     s.delete_subscription_account(id, cx);
                                                 }
                                                 DeleteConfirmTarget::Project { id, .. } => {
-                                                    match s.store.remove_project(&id) {
-                                                        Ok(()) => {
+                                                    match s.store.remove_project_returning_threads(&id) {
+                                                        Ok(removed_ids) => {
+                                                            if !removed_ids.is_empty() {
+                                                                s.pause_and_unbind_schedules_for_deleted_threads(&removed_ids, cx);
+                                                            }
                                                             s.refresh_live_git_diff(cx);
                                                         }
                                                         Err(err) => {

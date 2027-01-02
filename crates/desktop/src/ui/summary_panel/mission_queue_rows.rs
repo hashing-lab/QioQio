@@ -41,6 +41,19 @@ fn unit_status_color(status: UnitStatus, palette: &DesktopPalette) -> gpui_kit::
     }
 }
 
+fn unit_status_label(status: UnitStatus, locale: Locale) -> &'static str {
+    match status {
+        UnitStatus::Running => tr(locale, "Running", "运行中"),
+        UnitStatus::Queued => tr(locale, "Queued", "排队"),
+        UnitStatus::Paused => tr(locale, "Paused", "已暂停"),
+        UnitStatus::Suspended => tr(locale, "Suspended", "已挂起"),
+        UnitStatus::BudgetExhausted => tr(locale, "Budget", "预算耗尽"),
+        UnitStatus::Failed => tr(locale, "Failed", "失败"),
+        UnitStatus::Succeeded => tr(locale, "Done", "已完成"),
+        UnitStatus::Cancelled => tr(locale, "Cancelled", "已取消"),
+    }
+}
+
 pub(super) fn render_budget_meter(
     app_state: &Entity<AppState>,
     mission: &MissionSnapshotSummary,
@@ -183,17 +196,29 @@ pub(super) fn render_unit_row(
     mission_id: Option<&str>,
     unit: &MissionUnitUiRow,
     steering_here: bool,
-    steer_input: &Entity<InputState>,
+    steer_input: Option<&Entity<InputState>>,
     locale: Locale,
     palette: &DesktopPalette,
 ) -> AnyElement {
     let uid = unit.unit_id.clone();
     let mid_opt = mission_id.map(str::to_owned);
     let can_pause = unit.status == UnitStatus::Running;
+    let can_cold_pause = matches!(unit.status, UnitStatus::Running | UnitStatus::Paused)
+        && unit
+            .resource_lock
+            .as_deref()
+            .is_some_and(|l| !l.trim().is_empty());
     let can_resume = matches!(
         unit.status,
         UnitStatus::Paused | UnitStatus::Suspended | UnitStatus::BudgetExhausted
     );
+    let is_terminal = matches!(
+        unit.status,
+        UnitStatus::Succeeded | UnitStatus::Failed | UnitStatus::Cancelled
+    );
+    let is_budget_exhausted = unit.status == UnitStatus::BudgetExhausted;
+    let status_fg = unit_status_color(unit.status, palette);
+    let status_text = unit_status_label(unit.status, locale);
 
     let findings_text = match locale {
         Locale::EnUs => format!(
@@ -220,6 +245,7 @@ pub(super) fn render_unit_row(
                     ControlSize::Compact,
                     palette,
                 )
+                .accessibility_label(tip)
                 .tooltip(tip)
                 .on_click(move |_, _, cx| {
                     st.update(cx, |s, cx| {
@@ -239,6 +265,7 @@ pub(super) fn render_unit_row(
                     ControlSize::Compact,
                     palette,
                 )
+                .accessibility_label(tip)
                 .tooltip(tip)
                 .on_click(move |_, _, cx| {
                     st.update(cx, |s, cx| {
@@ -248,43 +275,116 @@ pub(super) fn render_unit_row(
             );
         }
 
-        let st_steer = app_state.clone();
-        let uid_steer = uid.clone();
-        let steer_tip = tr(locale, "Steer unit", "纠偏引导");
-        actions = actions.child(
-            icon_button(
-                ElementId::Name(format!("mission-unit-steer-{uid}").into()),
-                LucideIcon::MessageSquare,
-                ControlSize::Compact,
-                palette,
-            )
-            .tooltip(steer_tip)
-            .on_click(move |_, window, cx| {
-                let focus_target = st_steer.update(cx, |s, cx| {
-                    if s.store.summary_expand.mission_steer_unit_id.as_deref()
-                        == Some(uid_steer.as_str())
-                    {
-                        s.store.summary_expand.mission_steer_unit_id = None;
-                        None
-                    } else {
-                        s.store.summary_expand.mission_steer_unit_id = Some(uid_steer.clone());
-                        let inp = super::mission_queue::ensure_mission_steer_input(
-                            &mut s.store,
-                            &st_steer,
-                            locale,
-                            window,
+        if can_cold_pause {
+            let st = app_state.clone();
+            let mid_c = mid.clone();
+            let uid_c = uid.clone();
+            let tip = tr(locale, "Suspend & release lock", "挂起并释放锁");
+            actions = actions.child(
+                icon_button(
+                    ElementId::Name(format!("mission-unit-cold-pause-{uid}").into()),
+                    LucideIcon::LockOpen,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .accessibility_label(tip)
+                .tooltip(tip)
+                .on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| {
+                        s.pause_mission_unit(mid_c.clone(), uid_c.clone(), true, cx);
+                    });
+                }),
+            );
+        }
+
+        if is_budget_exhausted {
+            let st = app_state.clone();
+            let mid_c = mid.clone();
+            let uid_c = uid.clone();
+            let tip = tr(locale, "Extend unit budget", "追加单元预算");
+            actions = actions.child(
+                action_button(
+                    ElementId::Name(format!("mission-unit-budget-{uid}").into()),
+                    tr(locale, "+Budget", "+预算"),
+                    ControlTone::Secondary,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .tooltip(tip)
+                .on_click(move |_, _, cx| {
+                    st.update(cx, |s, cx| {
+                        s.extend_mission_budget(
+                            mid_c.clone(),
+                            Some(uid_c.clone()),
+                            Some(50_000),
+                            Some(600),
                             cx,
                         );
-                        Some(inp)
+                    });
+                }),
+            );
+        }
+
+        if !is_terminal {
+            let st_steer = app_state.clone();
+            let uid_steer = uid.clone();
+            let steer_tip = tr(locale, "Steer unit", "纠偏引导");
+            actions = actions.child(
+                icon_button(
+                    ElementId::Name(format!("mission-unit-steer-{uid}").into()),
+                    LucideIcon::MessageSquare,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .accessibility_label(steer_tip)
+                .tooltip(steer_tip)
+                .on_click(move |_, window, cx| {
+                    let focus_target = st_steer.update(cx, |s, cx| {
+                        if s.store.summary_expand.mission_steer_unit_id.as_deref()
+                            == Some(uid_steer.as_str())
+                        {
+                            s.store.summary_expand.mission_steer_unit_id = None;
+                            None
+                        } else {
+                            s.store.summary_expand.mission_steer_unit_id = Some(uid_steer.clone());
+                            let inp = super::mission_queue::ensure_mission_steer_input(
+                                &mut s.store,
+                                &st_steer,
+                                locale,
+                                window,
+                                cx,
+                            );
+                            Some(inp)
+                        }
+                    });
+                    if let Some(inp) = focus_target {
+                        inp.update(cx, |i, cx| i.set_value("", window, cx));
+                        inp.read(cx).focus_handle(cx).focus(window, cx);
                     }
-                });
-                if let Some(inp) = focus_target {
-                    inp.update(cx, |i, cx| i.set_value("", window, cx));
-                    inp.read(cx).focus_handle(cx).focus(window, cx);
-                }
-                st_steer.update(cx, |_, cx| cx.notify());
-            }),
-        );
+                    st_steer.update(cx, |_, cx| cx.notify());
+                }),
+            );
+
+            let st_cancel = app_state.clone();
+            let mid_cancel = mid.clone();
+            let uid_cancel = uid.clone();
+            let cancel_tip = tr(locale, "Cancel unit", "取消单元");
+            actions = actions.child(
+                icon_button(
+                    ElementId::Name(format!("mission-unit-cancel-{uid}").into()),
+                    LucideIcon::X,
+                    ControlSize::Compact,
+                    palette,
+                )
+                .accessibility_label(cancel_tip)
+                .tooltip(cancel_tip)
+                .on_click(move |_, _, cx| {
+                    st_cancel.update(cx, |s, cx| {
+                        s.cancel_mission_unit(mid_cancel.clone(), Some(uid_cancel.clone()), cx);
+                    });
+                }),
+            );
+        }
     }
 
     let st_inspect = app_state.clone();
@@ -297,6 +397,7 @@ pub(super) fn render_unit_row(
             ControlSize::Compact,
             palette,
         )
+        .accessibility_label(inspect_tip)
         .tooltip(inspect_tip)
         .on_click(move |_, _, cx| {
             st_inspect.update(cx, |s, cx| {
@@ -360,6 +461,13 @@ pub(super) fn render_unit_row(
                 .flex_wrap()
                 .items_center()
                 .gap_1p5()
+                .child(render_meta_tag(
+                    ElementId::Name(format!("mission-unit-status-{uid}").into()),
+                    None,
+                    status_text.to_owned(),
+                    status_fg,
+                    palette,
+                ))
                 .when_some(
                     unit.resource_lock
                         .as_deref()
@@ -396,7 +504,10 @@ pub(super) fn render_unit_row(
                 ),
         );
 
-    if steering_here && let Some(mid) = mid_opt {
+    if steering_here
+        && !is_terminal
+        && let (Some(mid), Some(steer_input)) = (mid_opt, steer_input)
+    {
         let st_send = app_state.clone();
         let inp_send = steer_input.clone();
         let uid_send = uid.clone();
@@ -496,75 +607,78 @@ pub(super) fn render_cloud_tasks_subblock(
         };
 
         block = block.child(
-            h_flex()
+            v_flex()
                 .id(ElementId::Name(format!("mission-cloud-task-{tid}").into()))
                 .w_full()
                 .min_w_0()
                 .px_1p5()
                 .py_1()
-                .gap_1p5()
-                .items_center()
-                .justify_between()
+                .gap_1()
                 .rounded(palette.controls.radius_md)
                 .child(
-                    v_flex()
-                        .flex_1()
+                    h_flex()
+                        .w_full()
                         .min_w_0()
-                        .gap_0p5()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
                         .child(
-                            h_flex()
-                                .w_full()
+                            div()
+                                .flex_1()
                                 .min_w_0()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family(palette.mono_font_family)
-                                        .text_size(palette.fonts.micro)
-                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
-                                        .text_color(palette.text_primary)
-                                        .child(format!("{} · {}", task.task_id, task.status)),
-                                )
-                                .when(task.is_untrusted(), |row| {
-                                    row.child(
-                                        h_flex()
-                                            .id(ElementId::Name(
-                                                format!("mission-cloud-untrusted-{tid}").into(),
-                                            ))
-                                            .flex_shrink_0()
-                                            .items_center()
-                                            .child(status_label(
-                                                tr(locale, "Untrusted", "未受信任"),
-                                                palette.warning,
-                                                palette.warning,
-                                                palette,
-                                            ))
-                                            .test_support(),
-                                    )
-                                }),
+                                .truncate()
+                                .font_family(palette.mono_font_family)
+                                .text_size(palette.fonts.micro)
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .text_color(palette.text_primary)
+                                .child(format!("{} · {}", task.task_id, task.status)),
                         )
                         .child(
                             inline_label(task.kind.clone(), palette.fonts.micro, palette)
+                                .flex_shrink_0()
                                 .text_color(status_color),
                         ),
                 )
                 .child(
-                    action_button(
-                        ElementId::Name(format!("mission-cloud-artifacts-{tid}").into()),
-                        artifact_label,
-                        ControlTone::Ghost,
-                        ControlSize::Compact,
-                        palette,
-                    )
-                    .icon(Icon::new(LucideIcon::Archive))
-                    .on_click(move |_, _, cx| {
-                        st_art.update(cx, |s, cx| {
-                            s.inspect_cloud_task_artifacts(tid_click.clone(), cx);
-                        });
-                    }),
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_1()
+                        .when(task.is_untrusted(), |row| {
+                            row.child(
+                                h_flex()
+                                    .id(ElementId::Name(
+                                        format!("mission-cloud-untrusted-{tid}").into(),
+                                    ))
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .child(status_label(
+                                        tr(locale, "Untrusted", "未受信任"),
+                                        palette.warning,
+                                        palette.warning,
+                                        palette,
+                                    ))
+                                    .test_support(),
+                            )
+                        })
+                        .child(
+                            action_button(
+                                ElementId::Name(format!("mission-cloud-artifacts-{tid}").into()),
+                                artifact_label,
+                                ControlTone::Ghost,
+                                ControlSize::Compact,
+                                palette,
+                            )
+                            .icon(Icon::new(LucideIcon::Archive))
+                            .on_click(move |_, _, cx| {
+                                st_art.update(cx, |s, cx| {
+                                    s.inspect_cloud_task_artifacts(tid_click.clone(), cx);
+                                });
+                            }),
+                        ),
                 )
                 .test_support(),
         );

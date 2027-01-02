@@ -7,6 +7,7 @@ use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::{Icon, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ElementId, Entity, InteractiveElement as _, IntoElement,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, div, px,
@@ -66,7 +67,6 @@ pub(super) fn ensure_mission_steer_input(
 
 pub(super) fn render_mission_queue_section(
     app_state: &Entity<AppState>,
-    quick_add_input: &Entity<InputState>,
     budget: SummaryRowBudget,
     locale: Locale,
     palette: &DesktopPalette,
@@ -88,8 +88,7 @@ pub(super) fn render_mission_queue_section(
     let steer_input = store
         .mission_steer_input
         .as_ref()
-        .map(|(inp, _)| inp.clone())
-        .unwrap_or_else(|| quick_add_input.clone());
+        .map(|(inp, _)| inp.clone());
 
     let slots_badge = mission_opt
         .as_ref()
@@ -120,32 +119,33 @@ pub(super) fn render_mission_queue_section(
         if let Some(ref mission) = mission_opt {
             body = body.child(render_budget_meter(app_state, mission, locale, palette));
 
-            let counts_label = match locale {
-                Locale::EnUs => format!(
-                    "{} running · {} queued · {} stalled · {} completed",
-                    mission.active_slots,
-                    mission.queued_count,
-                    mission.stalled_count,
-                    mission.completed_count
-                ),
-                Locale::ZhCn => format!(
-                    "{} 运行中 · {} 排队 · {} 挂起 · {} 完成",
-                    mission.active_slots,
-                    mission.queued_count,
-                    mission.stalled_count,
-                    mission.completed_count
-                ),
+            let counts_parts: [String; 4] = match locale {
+                Locale::EnUs => [
+                    format!("{} running", mission.active_slots),
+                    format!("{} queued", mission.queued_count),
+                    format!("{} stalled", mission.stalled_count),
+                    format!("{} done", mission.completed_count),
+                ],
+                Locale::ZhCn => [
+                    format!("{} 运行中", mission.active_slots),
+                    format!("{} 排队", mission.queued_count),
+                    format!("{} 挂起", mission.stalled_count),
+                    format!("{} 完成", mission.completed_count),
+                ],
             };
             body = body.child(
-                div()
+                h_flex()
                     .id("mission-status-counts")
                     .w_full()
                     .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x_2()
+                    .gap_y_0p5()
                     .px_2()
-                    .truncate()
                     .text_size(palette.fonts.micro)
                     .text_color(palette.text_secondary)
-                    .child(counts_label)
+                    .children(counts_parts.into_iter().map(|part| div().child(part)))
                     .test_support(),
             );
 
@@ -162,7 +162,7 @@ pub(super) fn render_mission_queue_section(
                     mission.mission_id.as_deref(),
                     unit,
                     steering_here,
-                    &steer_input,
+                    steer_input.as_ref(),
                     locale,
                     palette,
                 ));
@@ -171,33 +171,55 @@ pub(super) fn render_mission_queue_section(
             if total_units > budget.preview_limit {
                 let st_more = app_state.clone();
                 let hidden = total_units.saturating_sub(budget.preview_limit);
+                let still_capped = expanded && total_units > limit;
+                let overflow_count = total_units.saturating_sub(limit);
                 body = body.child(
-                    h_flex().w_full().pl(px(26.0)).pr_2().py_0p5().child(
-                        div()
-                            .id("sum-mission-expand-toggle")
-                            .cursor_pointer()
-                            .rounded_sm()
-                            .text_size(palette.fonts.micro)
-                            .text_color(palette.text_muted)
-                            .hover(|s| s.text_color(palette.text_primary))
-                            .on_click(move |_, _, cx| {
-                                st_more.update(cx, |s, cx| {
-                                    s.store
-                                        .summary_expand
-                                        .toggle_section_expanded(SummarySectionKind::MissionQueue);
-                                    cx.notify();
-                                });
-                            })
-                            .child(if expanded {
-                                tr(locale, "Collapse", "收起").to_owned()
-                            } else {
-                                match locale {
-                                    Locale::EnUs => format!("Expand {hidden} more"),
-                                    Locale::ZhCn => format!("展开其余 {hidden} 项"),
-                                }
-                            })
-                            .test_support(),
-                    ),
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .pl(px(26.0))
+                        .pr_2()
+                        .py_0p5()
+                        .child(
+                            div()
+                                .id("sum-mission-expand-toggle")
+                                .cursor_pointer()
+                                .rounded_sm()
+                                .text_size(palette.fonts.micro)
+                                .text_color(palette.text_muted)
+                                .hover(|s| s.text_color(palette.text_primary))
+                                .on_click(move |_, _, cx| {
+                                    st_more.update(cx, |s, cx| {
+                                        s.store
+                                            .summary_expand
+                                            .toggle_section_expanded(SummarySectionKind::MissionQueue);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(if expanded {
+                                    tr(locale, "Collapse", "收起").to_owned()
+                                } else {
+                                    match locale {
+                                        Locale::EnUs => format!("Expand {hidden} more"),
+                                        Locale::ZhCn => format!("展开其余 {hidden} 项"),
+                                    }
+                                })
+                                .test_support(),
+                        )
+                        .when(still_capped, |row| {
+                            row.child(
+                                div()
+                                    .id("sum-mission-overflow-count")
+                                    .text_size(palette.fonts.micro)
+                                    .text_color(palette.text_muted)
+                                    .child(match locale {
+                                        Locale::EnUs => format!("+{overflow_count} more"),
+                                        Locale::ZhCn => format!("另有 {overflow_count} 项"),
+                                    })
+                                    .test_support(),
+                            )
+                        }),
                 );
             }
         }

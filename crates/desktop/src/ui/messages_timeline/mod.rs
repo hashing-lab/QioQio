@@ -1965,19 +1965,30 @@ fn render_timeline_item(
             error,
             tweaks_expanded,
             revised,
-        } => render_schedule_proposal_card(
-            app_state,
-            &id,
-            &draft,
-            status,
-            created_schedule_id.as_deref(),
-            error.as_deref(),
-            tweaks_expanded,
-            revised,
-            palette,
-            locale,
-        )
-        .into_any_element(),
+        } => {
+            let store = &app_state.read(cx).store;
+            let created_schedule_runnable = created_schedule_id
+                .as_deref()
+                .and_then(|sid| store.scheduled_tasks.iter().find(|t| t.id == sid))
+                .map(|t| {
+                    !crate::ui::schedules_page::actions::busy(t)
+                        && !store.schedule_mutations_in_flight.contains(&t.id)
+                });
+            render_schedule_proposal_card(
+                app_state,
+                &id,
+                &draft,
+                status,
+                created_schedule_id.as_deref(),
+                created_schedule_runnable,
+                error.as_deref(),
+                tweaks_expanded,
+                revised,
+                palette,
+                locale,
+            )
+            .into_any_element()
+        }
         TimelineItem::ContextCompaction {
             id,
             checkpoint_event_id,

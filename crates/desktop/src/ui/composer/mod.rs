@@ -692,15 +692,18 @@ pub fn render_composer(
                             let lock_tip = tr(
                                 locale,
                                 "Guided schedule creation mode: describe when and what to run to generate a review card",
-                                "定时任务引导模式：输入自然语言描述后将生成定时计划审核卡片，确认后自动启用",
+                                "定时任务引导模式：输入自然语言描述后将生成定时任务审核卡片，确认后自动启用",
                             );
+                            let dismiss_tip = tr(locale, "Exit schedule mode", "退出定时任务引导模式");
+                            let st_dismiss = app_state.clone();
                             this.child(
                                 h_flex()
                                     .id("cmp-schedule-mode-tag")
                                     .self_start()
                                     .items_center()
                                     .gap_1p5()
-                                    .px_2p5()
+                                    .pl_2p5()
+                                    .pr_1p5()
                                     .py_1()
                                     .rounded(palette.controls.radius_md)
                                     .bg(palette.accent_soft)
@@ -725,6 +728,33 @@ pub fn render_composer(
                                                 "Create scheduled task",
                                                 "创建定时任务",
                                             )),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .id("cmp-schedule-mode-dismiss")
+                                            .cursor_pointer()
+                                            .size(px(16.0))
+                                            .rounded_sm()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|s| s.bg(palette.accent.opacity(0.18)))
+                                            .tooltip(move |window, cx| {
+                                                Tooltip::new(dismiss_tip).build(window, cx)
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                st_dismiss.update(cx, |s, cx| {
+                                                    if let Some(tid) = s.store.active_thread_id.clone() {
+                                                        s.store.schedule_guided_threads.remove(&tid);
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            })
+                                            .child(
+                                                Icon::new(LucideIcon::X)
+                                                    .size(palette.icon(11.0))
+                                                    .text_color(palette.accent),
+                                            )
+                                            .test_support(),
                                     )
                                     .test_support(),
                             )

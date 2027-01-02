@@ -7,7 +7,7 @@ use std::collections::HashSet;
 
 use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
-use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::{Disableable as _, TestSupportExt as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
@@ -370,13 +370,18 @@ pub(super) fn render_schedule_section(
             } else {
                 tr(locale, "Resume schedule", "恢复定时任务")
             };
-            let run_tip = tr(locale, "Run now", "立即执行");
-            let full_prompt = store
-                .scheduled_tasks
-                .iter()
-                .find(|t| t.id == sched.id)
+            let task_opt = store.scheduled_tasks.iter().find(|t| t.id == sched.id);
+            let is_busy = task_opt.is_some_and(crate::ui::schedules_page::actions::busy);
+            let is_mutating = store.schedule_mutations_in_flight.contains(&sched.id);
+            let run_tip = if is_busy {
+                tr(locale, "Already running or queued", "已在运行或排队")
+            } else {
+                tr(locale, "Run now", "立即执行")
+            };
+            let full_prompt = task_opt
                 .map(|t| t.prompt.trim().to_owned())
                 .unwrap_or_default();
+            let pal_run = *palette;
 
             let mut item_box = v_flex()
                 .id(ElementId::Name(format!("sum-sched-{}", sched.id).into()))
@@ -456,59 +461,48 @@ pub(super) fn render_schedule_section(
                                 .items_center()
                                 .gap_0p5()
                                 .child(
-                                    h_flex()
-                                        .id(ElementId::Name(
+                                    crate::ui::controls::icon_button(
+                                        ElementId::Name(
                                             format!("sum-sched-toggle-{}", sched.id).into(),
-                                        ))
-                                        .cursor_pointer()
-                                        .size(palette.controls.compact_h)
-                                        .rounded_sm()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| s.bg(palette.bg_row_active))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(toggle_tip).build(window, cx)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            st_toggle.update(cx, |s, cx| {
-                                                s.toggle_schedule_enabled_live(
-                                                    sid_toggle.clone(),
-                                                    cx,
-                                                );
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(toggle_icon)
-                                                .size(palette.icon(11.0))
-                                                .text_color(palette.text_secondary),
-                                        )
-                                        .test_support(),
+                                        ),
+                                        toggle_icon,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(toggle_tip)
+                                    .tooltip(toggle_tip)
+                                    .disabled(is_mutating)
+                                    .on_click(move |_, _, cx| {
+                                        st_toggle.update(cx, |s, cx| {
+                                            s.toggle_schedule_enabled_live(
+                                                sid_toggle.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
                                 )
                                 .child(
-                                    h_flex()
-                                        .id(ElementId::Name(
+                                    crate::ui::controls::icon_button(
+                                        ElementId::Name(
                                             format!("sum-sched-run-{}", sched.id).into(),
-                                        ))
-                                        .cursor_pointer()
-                                        .size(palette.controls.compact_h)
-                                        .rounded_sm()
-                                        .items_center()
-                                        .justify_center()
-                                        .hover(|s| s.bg(palette.bg_row_active))
-                                        .tooltip(move |window, cx| {
-                                            Tooltip::new(run_tip).build(window, cx)
-                                        })
-                                        .on_click(move |_, _, cx| {
-                                            st_run.update(cx, |s, cx| {
-                                                s.run_schedule_now_live(sid_run.clone(), cx);
-                                            });
-                                        })
-                                        .child(
-                                            Icon::new(LucideIcon::RefreshCw)
-                                                .size(palette.icon(11.0))
-                                                .text_color(palette.text_muted),
-                                        )
-                                        .test_support(),
+                                        ),
+                                        LucideIcon::Play,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(run_tip)
+                                    .tooltip(run_tip)
+                                    .disabled(is_busy || is_mutating)
+                                    .on_click(move |_, window, cx| {
+                                        crate::ui::schedules_page::actions::show_dialog(
+                                            &st_run,
+                                            &sid_run,
+                                            crate::ui::schedules_page::actions::Intent::Run,
+                                            pal_run,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
                                 ),
                         ),
                 )
@@ -563,6 +557,7 @@ pub(super) fn render_schedule_section(
                                     .on_click(move |_, _, cx| {
                                         st_history.update(cx, |s, cx| {
                                             s.store.open_observed_schedule_run(&sid_history, None);
+                                            s.refresh_schedules_from_daemon(cx);
                                             cx.notify();
                                         });
                                     }),
@@ -643,11 +638,12 @@ pub(super) fn render_schedule_section(
                                 .on_click(move |_, _, cx| {
                                     st_modal.update(cx, |s, cx| {
                                         s.store.open_schedules_page();
+                                        s.refresh_schedules_from_daemon(cx);
                                         cx.notify();
                                     });
                                 })
                                 .child(match locale {
-                                    Locale::EnUs => format!("+{extra} in modal →"),
+                                    Locale::EnUs => format!("+{extra} in Schedules →"),
                                     Locale::ZhCn => format!("其余 {extra} 项管理 →"),
                                 }),
                         )

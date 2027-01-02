@@ -78,6 +78,7 @@ impl AppState {
         let resolved = self.store.config.resolve_gateway_endpoint();
         self.store.http_client.configure_gateway(resolved);
         self.store.save_config();
+        self.on_gateway_endpoint_changed(cx);
         cx.notify();
     }
 

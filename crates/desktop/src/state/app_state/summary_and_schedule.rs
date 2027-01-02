@@ -274,7 +274,9 @@ impl DesktopStore {
     pub fn active_thread_summary(&self) -> Option<ThreadSummarySnapshot> {
         let thread = self.active_thread()?;
         let timeline = self.active_timeline();
-        if timeline.is_empty() {
+        let has_mission_activity =
+            self.active_mission_snapshot.is_some() || !self.cloud_worker_tasks.is_empty();
+        if timeline.is_empty() && !has_mission_activity {
             return None;
         }
         let project = self.active_project();
@@ -835,6 +837,8 @@ impl DesktopStore {
     }
 
     pub fn close_schedule_editor(&mut self) {
+        self.schedule_draft.nl_generation = self.schedule_draft.nl_generation.wrapping_add(1);
+        self.schedule_draft.nl_in_flight = false;
         if self.schedule_editor_return_to_workspace {
             self.schedule_editor_return_to_workspace = false;
             self.leave_schedules_page();
@@ -849,9 +853,47 @@ impl DesktopStore {
         }
         self.schedule_capture_workspace_scroll = false;
         self.schedule_editor_return_to_workspace = false;
+        self.schedule_draft.nl_generation = self.schedule_draft.nl_generation.wrapping_add(1);
+        self.schedule_draft.nl_in_flight = false;
         self.schedule_draft.error = None;
         if self.navigate_page_back().is_none() {
             self.primary_mode = PrimaryMode::Workspace;
+        }
+    }
+
+    /// Reloads endpoint-scoped schedules and receipt counters after switching or discovering a Gateway endpoint.
+    pub fn reload_schedules_for_current_endpoint(&mut self) {
+        let endpoint = self
+            .http_client
+            .gateway_config()
+            .map(|cfg| cfg.base_url.trim_end_matches('/').to_owned());
+        self.schedule_daemon_confirmed = false;
+        self.schedule_claim_in_flight = false;
+        self.schedule_receipts_in_flight = false;
+        self.schedule_offline_sync_in_flight = false;
+        self.schedule_mutations_in_flight.clear();
+        self.schedule_history_endpoint = None;
+        self.schedule_recent_runs.clear();
+        self.offline_dirty_schedule_ids.clear();
+        if let Some(ref ep) = endpoint {
+            self.scheduled_tasks = self
+                .db
+                .load_owned_schedules(Some(ep), false)
+                .unwrap_or_default();
+            if let Ok(pending) = self.db.load_owned_schedules(Some(ep), true) {
+                self.offline_dirty_schedule_ids
+                    .extend(pending.into_iter().map(|t| t.id));
+            }
+            self.schedule_receipts_waiting = self
+                .db
+                .load_schedule_receipts(ep)
+                .map_or(0, |r| r.len());
+        } else {
+            self.scheduled_tasks = self
+                .db
+                .load_owned_schedules(None, false)
+                .unwrap_or_default();
+            self.schedule_receipts_waiting = 0;
         }
     }
 
@@ -987,7 +1029,11 @@ impl DesktopStore {
                 }
             }
             if task.enabled
-                && task.last_status != ScheduleRunStatus::Running
+                && task.active_run_id.is_none()
+                && !matches!(
+                    task.last_status,
+                    ScheduleRunStatus::Running | ScheduleRunStatus::Queued
+                )
                 && let Some(next_ms) = task.next_run_at_ms
                 && now_ms.saturating_sub(next_ms) > qioqio_contract::MISSED_RUN_GRACE_MS
             {
@@ -1084,7 +1130,12 @@ impl DesktopStore {
         task.last_status = ScheduleRunStatus::Running;
         task.last_error = None;
         task.last_run_at_ms = Some(now_ms);
+        task.run_count = task.run_count.saturating_add(1);
         task.updated_at_ms = now_ms;
+        if task.max_runs.is_some_and(|c| task.run_count >= c) {
+            task.enabled = false;
+            task.next_run_at_ms = None;
+        }
         let claimed = task.clone();
         self.persist_local_schedule_changes(before, Some(qioqio_contract::ScheduleRunOrigin::Manual)).then_some(claimed)
     }
@@ -1097,12 +1148,23 @@ impl DesktopStore {
         now_ms: i64,
         tz_offset_secs: i32,
     ) -> Result<ScheduleTrigger, String> {
+        Self::parse_draft_trigger_with_enabled(kind, raw_expr, now_ms, tz_offset_secs, true)
+    }
+
+    /// 构造 `ScheduleTrigger`，按 `enabled` 决定是否允许已过去时间的 `Once` 规则（编辑已暂停/已完成任务时放行）。
+    pub fn parse_draft_trigger_with_enabled(
+        kind: ScheduleTriggerKind,
+        raw_expr: &str,
+        now_ms: i64,
+        tz_offset_secs: i32,
+        enabled: bool,
+    ) -> Result<ScheduleTrigger, String> {
         let trimmed = raw_expr.trim();
         match kind {
             ScheduleTriggerKind::Once => {
                 let run_at_ms = parse_datetime_or_delay_ms(trimmed, now_ms, tz_offset_secs)?;
                 let trig = ScheduleTrigger::Once { run_at_ms };
-                trig.validate_for_schedule(now_ms, true)?;
+                trig.validate_for_schedule(now_ms, enabled)?;
                 Ok(trig)
             }
             ScheduleTriggerKind::Interval => {
@@ -1166,8 +1228,19 @@ impl DesktopStore {
         };
         let now_ms = Utc::now().timestamp_millis();
         let tz = local_tz_offset_secs();
-        let trigger =
-            Self::parse_draft_trigger(self.schedule_draft.trigger_kind, raw_trigger, now_ms, tz)?;
+        let trigger = Self::parse_draft_trigger_with_enabled(
+            self.schedule_draft.trigger_kind,
+            raw_trigger,
+            now_ms,
+            tz,
+            self.schedule_draft.enabled,
+        )?;
+
+        let existing_task = self
+            .schedule_draft
+            .editing_id
+            .as_deref()
+            .and_then(|eid| self.scheduled_tasks.iter().find(|t| t.id == eid));
 
         let (session_mode, thread_id) = match self.schedule_draft.scope {
             ScheduleScope::DedicatedThread => (ScheduleSessionMode::ReuseThread, None),
@@ -1196,30 +1269,53 @@ impl DesktopStore {
         };
         let target_thread = thread_id
             .as_deref()
-            .and_then(|tid| self.threads.iter().find(|t| t.id == tid))
-            .or_else(|| self.active_thread());
-        let project_id = target_thread
-            .map(|t| t.project_id.clone())
-            .or_else(|| self.active_project().map(|p| p.id.clone()))
-            .unwrap_or_default();
-        let project_root = thread_id
-            .as_deref()
-            .and_then(|tid| self.workdir_for_thread(tid))
-            .or_else(|| self.active_workdir())
-            .map(|p| p.display().to_string());
+            .and_then(|tid| self.threads.iter().find(|t| t.id == tid));
+        let preserve_existing_binding = existing_task.is_some() && target_thread.is_none();
+        let fallback_thread = target_thread.or_else(|| self.active_thread());
+        let project_id = if preserve_existing_binding {
+            existing_task
+                .map(|t| t.project_id.clone())
+                .unwrap_or_default()
+        } else {
+            fallback_thread
+                .map(|t| t.project_id.clone())
+                .or_else(|| self.active_project().map(|p| p.id.clone()))
+                .unwrap_or_default()
+        };
+        let project_root = if preserve_existing_binding {
+            existing_task.and_then(|t| t.project_root.clone())
+        } else {
+            thread_id
+                .as_deref()
+                .and_then(|tid| self.workdir_for_thread(tid))
+                .or_else(|| self.active_workdir())
+                .map(|p| p.display().to_string())
+        };
         let session_dir = thread_id
             .as_deref()
             .map(|tid| self.thread_session_dir(tid).display().to_string());
-        let model = target_thread
-            .map(|t| t.model_id.clone())
-            .filter(|m| !m.trim().is_empty());
-        let profile = target_thread.and_then(|t| t.scenario_id.clone());
-        let executor = thread_id
-            .as_deref()
-            .map(|tid| self.thread_agent_backend(tid))
-            .unwrap_or(self.active_agent_backend)
-            .executor_flag()
-            .map(str::to_owned);
+        let model = if preserve_existing_binding {
+            existing_task.and_then(|t| t.model.clone())
+        } else {
+            fallback_thread
+                .map(|t| t.model_id.clone())
+                .filter(|m| !m.trim().is_empty())
+        };
+        let profile = if preserve_existing_binding {
+            existing_task.and_then(|t| t.profile.clone())
+        } else {
+            fallback_thread.and_then(|t| t.scenario_id.clone())
+        };
+        let executor = if preserve_existing_binding {
+            existing_task.and_then(|t| t.executor.clone())
+        } else {
+            thread_id
+                .as_deref()
+                .map(|tid| self.thread_agent_backend(tid))
+                .unwrap_or(self.active_agent_backend)
+                .executor_flag()
+                .map(str::to_owned)
+        };
         Ok(CreateScheduleRequest {
             id: None,
             project_id,
@@ -1292,60 +1388,120 @@ impl AppState {
         .detach();
     }
 
+    /// 切换 Gateway 端点后重置端点的缓存视图并拉取新端点的定时任务快照。
+    pub fn on_gateway_endpoint_changed(&mut self, cx: &mut Context<Self>) {
+        self.store.reload_schedules_for_current_endpoint();
+        self.refresh_schedules_from_daemon(cx);
+    }
+
     /// 将离线期间在本地创建的定时任务增量补推至已重连的 `qioqiod`。
     fn sync_offline_schedules_to_daemon(
-        &self,
+        &mut self,
         pending: Vec<ScheduledTask>,
         cx: &mut Context<Self>,
     ) {
-        if pending.is_empty() || self.store.http_client.gateway_config().is_none() {
+        if pending.is_empty() || self.store.schedule_offline_sync_in_flight {
             return;
         }
-        let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        let Some(gateway) = self.store.http_client.gateway_config() else {
+            return;
+        };
+        let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
+        let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else {
+            return;
+        };
+        self.store.schedule_offline_sync_in_flight = true;
+        let rt = self.store.runtime.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         rt.spawn(async move {
-            let mut synced_ids = Vec::new();
+            let mut synced: Vec<ScheduledTask> = Vec::new();
+            let mut rejected: Vec<(ScheduledTask, String)> = Vec::new();
             for task in pending {
                 let req = CreateScheduleRequest {
                     id: Some(task.id.clone()),
-                    project_id: task.project_id,
-                    project_root: task.project_root,
-                    thread_id: task.thread_id,
-                    session_dir: task.session_dir,
+                    project_id: task.project_id.clone(),
+                    project_root: task.project_root.clone(),
+                    thread_id: task.thread_id.clone(),
+                    session_dir: task.session_dir.clone(),
                     session_mode: task.session_mode,
-                    title: task.title,
-                    prompt: task.prompt,
-                    trigger: task.trigger,
+                    title: task.title.clone(),
+                    prompt: task.prompt.clone(),
+                    trigger: task.trigger.clone(),
                     work_mode: task.work_mode,
                     enabled: task.enabled,
                     tz_offset_secs: task.tz_offset_secs,
                     max_runs: task.max_runs,
-                    model: task.model,
-                    provider: task.provider,
-                    profile: task.profile,
-                    executor: task.executor,
+                    model: task.model.clone(),
+                    provider: task.provider.clone(),
+                    profile: task.profile.clone(),
+                    executor: task.executor.clone(),
                     max_retries: task.max_retries,
                     retry_backoff_secs: task.retry_backoff_secs,
-                    webhook_url: task.webhook_url,
+                    webhook_url: task.webhook_url.clone(),
                 };
-                if client.create_schedule(&req).await.is_ok() {
-                    synced_ids.push(task.id);
+                match client.create_schedule(&req).await {
+                    Ok(created) => synced.push(created),
+                    Err(err) => {
+                        let msg = err.to_string();
+                        if msg.contains("HTTP 4") || msg.contains(" 400") || msg.contains(" 422") {
+                            rejected.push((task, msg));
+                        }
+                    }
                 }
             }
-            let _ = tx.send(synced_ids);
+            let _ = tx.send((synced, rejected));
         });
         let weak = cx.entity().downgrade();
         cx.spawn(async move |_, cx| {
-            if let Ok(synced_ids) = rx.await
-                && !synced_ids.is_empty()
-            {
-                let _ = weak.update(cx, |this, cx| {
-                    for id in synced_ids {
-                        this.store.offline_dirty_schedule_ids.remove(&id);
+            let result = rx.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.store.schedule_offline_sync_in_flight = false;
+                let Ok((synced, rejected)) = result else {
+                    return;
+                };
+                let same_endpoint = this
+                    .store
+                    .http_client
+                    .gateway_config()
+                    .is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint);
+                for created in synced {
+                    let _ = this
+                        .store
+                        .db
+                        .save_daemon_schedule_cache(&endpoint, &created, false);
+                    this.store.offline_dirty_schedule_ids.remove(&created.id);
+                    if same_endpoint {
+                        this.store.scheduled_tasks.retain(|item| item.id != created.id);
+                        this.store.scheduled_tasks.push(created);
                     }
-                    cx.notify();
-                });
-            }
+                }
+                for (mut bad, err_msg) in rejected {
+                    bad.enabled = false;
+                    bad.next_run_at_ms = None;
+                    bad.last_status = ScheduleRunStatus::Failed;
+                    bad.last_error = Some(err_msg.clone());
+                    let _ = this
+                        .store
+                        .db
+                        .save_daemon_schedule_cache(&endpoint, &bad, false);
+                    this.store.offline_dirty_schedule_ids.remove(&bad.id);
+                    if same_endpoint {
+                        this.store.scheduled_tasks.retain(|item| item.id != bad.id);
+                        this.store.scheduled_tasks.push(bad.clone());
+                        let loc = this.store.active_locale();
+                        this.store.push_toast(
+                            ToastLevel::Warning,
+                            tr(
+                                loc,
+                                "Offline schedule could not sync",
+                                "离线创建的定时任务无法同步",
+                            ),
+                            Some(format!("{}: {err_msg}", bad.title)),
+                        );
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1429,11 +1585,20 @@ impl AppState {
     /// 创建定时任务（优先同步 `qioqiod`，离线自动落本地 SQLite）。
     pub fn create_schedule_live(&mut self, mut req: CreateScheduleRequest, cx: &mut Context<Self>) {
         // A timeout may hide a successful daemon write. Retrying must use the same ID.
-        req.id.get_or_insert_with(|| format!("sched-{}", Uuid::new_v4()));
-        let locale = self.store.active_locale();
+        let id = req
+            .id
+            .get_or_insert_with(|| format!("sched-{}", Uuid::new_v4()))
+            .clone();
         let now_ms = Utc::now().timestamp_millis();
-        if self.store.http_client.gateway_config().is_some() {
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
+            let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else {
+                self.create_schedule_local_fallback_for_endpoint(req, now_ms, Some(&endpoint));
+                cx.notify();
+                return;
+            };
+            self.store.schedule_mutations_in_flight.insert(id.clone());
+            let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let req_clone = req.clone();
             rt.spawn(async move {
@@ -1443,15 +1608,34 @@ impl AppState {
             cx.spawn(async move |_, cx| {
                 if let Ok(res) = rx.await {
                     let _ = weak.update(cx, |this, cx| {
+                        this.store.schedule_mutations_in_flight.remove(&id);
+                        let same_endpoint = this
+                            .store
+                            .http_client
+                            .gateway_config()
+                            .is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint);
                         match res {
                             Ok(created) => {
-                                let _ = locale;
-                                this.store.cache_authoritative_schedule(created);
+                                let _ = this.store.db.save_daemon_schedule_cache(
+                                    &endpoint, &created, false,
+                                );
+                                if same_endpoint {
+                                    this.store
+                                        .scheduled_tasks
+                                        .retain(|item| item.id != created.id);
+                                    this.store.scheduled_tasks.push(created);
+                                }
                             }
                             Err(_) => {
-                                this.store.schedule_daemon_confirmed = false;
-                                // Daemon 无法确认时只暂存计划，不接管执行。
-                                this.create_schedule_local_fallback(req, now_ms);
+                                if same_endpoint {
+                                    this.store.schedule_daemon_confirmed = false;
+                                }
+                                // Daemon 无法确认时只暂存计划到对应端点，不接管执行。
+                                this.create_schedule_local_fallback_for_endpoint(
+                                    req,
+                                    now_ms,
+                                    Some(&endpoint),
+                                );
                             }
                         }
                         cx.notify();
@@ -1459,14 +1643,20 @@ impl AppState {
                 }
             })
             .detach();
+            cx.notify();
             return;
         }
 
-        self.create_schedule_local_fallback(req, now_ms);
+        self.create_schedule_local_fallback_for_endpoint(req, now_ms, None);
         cx.notify();
     }
 
-    fn create_schedule_local_fallback(&mut self, req: CreateScheduleRequest, now_ms: i64) {
+    fn create_schedule_local_fallback_for_endpoint(
+        &mut self,
+        req: CreateScheduleRequest,
+        now_ms: i64,
+        pinned_endpoint: Option<&str>,
+    ) {
         let locale = self.store.active_locale();
         let next_run_at_ms = if req.enabled {
             compute_next_run_ms(&req.trigger, now_ms, req.tz_offset_secs)
@@ -1506,19 +1696,30 @@ impl AppState {
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
         };
-        if let Some(gateway) = self.store.http_client.gateway_config() {
-            let endpoint = gateway.base_url.trim_end_matches('/');
+        let active_endpoint = self
+            .store
+            .http_client
+            .gateway_config()
+            .map(|cfg| cfg.base_url.trim_end_matches('/').to_owned());
+        let target_endpoint = pinned_endpoint.or(active_endpoint.as_deref());
+        if let Some(endpoint) = target_endpoint {
             if let Err(err) = self.store.db.save_daemon_schedule_cache(endpoint, &task, true) {
                 self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "定时任务未保存"), Some(err.to_string()));
                 return;
             }
-            self.store.offline_dirty_schedule_ids.insert(task.id.clone());
-        } else if let Err(err) = self.store.db.upsert_scheduled_task(&task) {
-            self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "定时任务未保存"), Some(err.to_string()));
-            return;
+            if active_endpoint.as_deref() == Some(endpoint) {
+                self.store.offline_dirty_schedule_ids.insert(task.id.clone());
+                self.store.scheduled_tasks.retain(|item| item.id != task.id);
+                self.store.scheduled_tasks.push(task);
+            }
+        } else {
+            if let Err(err) = self.store.db.upsert_scheduled_task(&task) {
+                self.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule was not saved", "定时任务未保存"), Some(err.to_string()));
+                return;
+            }
+            self.store.scheduled_tasks.retain(|item| item.id != task.id);
+            self.store.scheduled_tasks.push(task);
         }
-        self.store.scheduled_tasks.retain(|item| item.id != task.id);
-        self.store.scheduled_tasks.push(task);
     }
 
     /// 更新定时任务（含暂停/恢复）。
@@ -1528,26 +1729,63 @@ impl AppState {
         req: UpdateScheduleRequest,
         cx: &mut Context<Self>,
     ) {
-        if self.store.http_client.gateway_config().is_some() {
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
+            let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else {
+                return;
+            };
+            self.store.schedule_mutations_in_flight.insert(id.clone());
+            let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
+            let target_id = id.clone();
             rt.spawn(async move {
-                let _ = tx.send(client.update_schedule(&id, &req).await);
+                let _ = tx.send(client.update_schedule(&target_id, &req).await);
             });
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 let response = rx.await;
                 let _ = weak.update(cx, |this, cx| {
-                    if let Ok(Ok(updated)) = response {
-                        this.store.cache_authoritative_schedule(updated);
-                    } else {
-                        let locale = this.store.active_locale();
-                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule change not confirmed", "定时任务修改未确认"), None);
+                    this.store.schedule_mutations_in_flight.remove(&id);
+                    let same_endpoint = this
+                        .store
+                        .http_client
+                        .gateway_config()
+                        .is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint);
+                    match response {
+                        Ok(Ok(updated)) => {
+                            let _ = this.store.db.save_daemon_schedule_cache(
+                                &endpoint, &updated, false,
+                            );
+                            this.store.offline_dirty_schedule_ids.remove(&updated.id);
+                            if same_endpoint {
+                                this.store
+                                    .scheduled_tasks
+                                    .retain(|item| item.id != updated.id);
+                                this.store.scheduled_tasks.push(updated);
+                            }
+                        }
+                        Ok(Err(err)) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Warning,
+                                tr(locale, "Schedule change not confirmed", "定时任务修改未确认"),
+                                Some(err.to_string()),
+                            );
+                        }
+                        Err(_) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Warning,
+                                tr(locale, "Schedule change not confirmed", "定时任务修改未确认"),
+                                None,
+                            );
+                        }
                     }
                     cx.notify();
                 });
             })
             .detach();
+            cx.notify();
             return;
         }
         let now_ms = Utc::now().timestamp_millis();
@@ -1562,12 +1800,16 @@ impl AppState {
             }
             if let Some(ref tr_val) = req.trigger {
                 next.trigger = tr_val.clone();
+                next.retry_count = 0;
             }
             if let Some(wm) = req.work_mode {
                 next.work_mode = wm;
             }
             if let Some(en) = req.enabled {
                 next.enabled = en;
+                if en {
+                    next.retry_count = 0;
+                }
             }
             if let Some(tz) = req.tz_offset_secs {
                 next.tz_offset_secs = tz;
@@ -1599,6 +1841,9 @@ impl AppState {
             }
             if let Some(ref e) = req.executor {
                 next.executor = e.clone();
+            }
+            if next.max_runs.is_some_and(|m| next.run_count >= m) {
+                next.enabled = false;
             }
             next.next_run_at_ms = if next.enabled {
                 compute_next_run_ms(&next.trigger, now_ms, next.tz_offset_secs)
@@ -1635,24 +1880,58 @@ impl AppState {
     }
 
     pub fn delete_schedule_live(&mut self, id: String, cx: &mut Context<Self>) {
-        if self.store.http_client.gateway_config().is_some() {
-            let (rt, client) = (self.store.runtime.clone(), self.store.http_client.clone());
+        if self.store.offline_dirty_schedule_ids.contains(&id) {
+            self.store.remove_local_schedule(&id);
+            cx.notify();
+            return;
+        }
+        if let Some(gateway) = self.store.http_client.gateway_config() {
+            let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
+            let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else {
+                return;
+            };
+            self.store.schedule_mutations_in_flight.insert(id.clone());
+            let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let target = id.clone();
-            rt.spawn(async move { let _ = tx.send(client.delete_schedule(&target).await); });
+            rt.spawn(async move {
+                let _ = tx.send(client.delete_schedule(&target).await);
+            });
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 let result = rx.await;
                 let _ = weak.update(cx, |this, cx| {
-                    if matches!(result, Ok(Ok(()))) {
-                        this.store.remove_local_schedule(&id);
-                    } else {
-                        let locale = this.store.active_locale();
-                        this.store.push_toast(ToastLevel::Warning, tr(locale, "Schedule deletion not confirmed", "定时任务删除未确认"), None);
+                    this.store.schedule_mutations_in_flight.remove(&id);
+                    match result {
+                        Ok(Ok(())) => {
+                            this.store.remove_local_schedule(&id);
+                        }
+                        Ok(Err(err)) if err.to_string().contains("404") => {
+                            // Already removed on daemon; clean up local cache row.
+                            this.store.remove_local_schedule(&id);
+                        }
+                        Ok(Err(err)) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Warning,
+                                tr(locale, "Schedule deletion not confirmed", "定时任务删除未确认"),
+                                Some(err.to_string()),
+                            );
+                        }
+                        Err(_) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Warning,
+                                tr(locale, "Schedule deletion not confirmed", "定时任务删除未确认"),
+                                None,
+                            );
+                        }
                     }
                     cx.notify();
                 });
-            }).detach();
+            })
+            .detach();
+            cx.notify();
         } else {
             self.store.remove_local_schedule(&id);
             cx.notify();
@@ -1664,6 +1943,7 @@ impl AppState {
         if let Some(gateway) = self.store.http_client.gateway_config() {
             let endpoint = gateway.base_url.trim_end_matches('/').to_owned();
             let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else { return; };
+            self.store.schedule_mutations_in_flight.insert(id.clone());
             let rt = self.store.runtime.clone();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let id_clone = id.clone();
@@ -1672,37 +1952,48 @@ impl AppState {
             });
             let weak = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
-                if let Ok(Ok((triggered, dispatched_by))) = rx.await {
-                    let _ = weak.update(cx, |this, cx| {
-                        if !this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) {
-                            return;
+                let result = rx.await;
+                let _ = weak.update(cx, |this, cx| {
+                    this.store.schedule_mutations_in_flight.remove(&id);
+                    match result {
+                        Ok(Ok((triggered, dispatched_by))) => {
+                            if !this.store.http_client.gateway_config().is_some_and(|cfg| cfg.base_url.trim_end_matches('/') == endpoint) {
+                                return;
+                            }
+                            this.store.cache_authoritative_schedule(triggered.clone());
+                            if dispatched_by == "desktop" {
+                                this.dispatch_claimed_schedule(triggered, cx);
+                            } else {
+                                let loc = this.store.active_locale();
+                                this.store.push_toast(
+                                    ToastLevel::Info,
+                                    tr(loc, "Triggered in qioqiod", "已由 qioqiod 后台触发"),
+                                    Some(triggered.title),
+                                );
+                            }
                         }
-                        this.store.cache_authoritative_schedule(triggered.clone());
-                        if dispatched_by == "desktop" {
-                            this.dispatch_claimed_schedule(triggered, cx);
-                        } else {
-                            let loc = this.store.active_locale();
+                        Ok(Err(err)) => {
+                            let locale = this.store.active_locale();
                             this.store.push_toast(
-                                ToastLevel::Info,
-                                tr(loc, "Triggered in qioqiod", "已由 qioqiod 后台触发"),
-                                Some(triggered.title),
+                                ToastLevel::Warning,
+                                tr(locale, "Schedule start not confirmed", "定时任务启动未确认"),
+                                Some(err.to_string()),
                             );
                         }
-                        cx.notify();
-                    });
-                } else {
-                    let _ = weak.update(cx, |this, cx| {
-                        let locale = this.store.active_locale();
-                        this.store.push_toast(
-                            ToastLevel::Warning,
-                            tr(locale, "Schedule start not confirmed", "定时任务启动未确认"),
-                            Some(tr(locale, "Check the daemon run history before trying again.", "请先核对后台运行记录再试，避免重复执行。").into()),
-                        );
-                        cx.notify();
-                    });
-                }
+                        Err(_) => {
+                            let locale = this.store.active_locale();
+                            this.store.push_toast(
+                                ToastLevel::Warning,
+                                tr(locale, "Schedule start not confirmed", "定时任务启动未确认"),
+                                Some(tr(locale, "Check the daemon run history before trying again.", "请先核对后台运行记录再试，避免重复执行。").into()),
+                            );
+                        }
+                    }
+                    cx.notify();
+                });
             })
             .detach();
+            cx.notify();
             return;
         }
         if let Some(task) = self.store.claim_local_schedule_now(&id, Utc::now().timestamp_millis()) {
@@ -1741,11 +2032,19 @@ impl AppState {
                 .collect();
             let project_ids: Vec<String> =
                 self.store.projects.iter().map(|p| p.id.clone()).collect();
+            let active_run_ids: Vec<String> = self
+                .store
+                .active_schedule_turns
+                .values()
+                .filter_map(|(_, rid)| rid.clone())
+                .filter(|rid| !rid.starts_with("local-run-"))
+                .collect();
             let lease_req = ClientLeaseRequest {
                 client_id: self.store.desktop_client_id.clone(),
                 thread_ids,
                 project_ids,
                 ttl_ms: 15_000,
+                active_run_ids,
             };
             let Some(client) = self.store.http_client.for_schedule_endpoint(&endpoint) else { return; };
             self.store.schedule_claim_in_flight = true;
@@ -1974,25 +2273,30 @@ impl AppState {
     }
 
     /// 从忙队列中出队执行一条排队的定时任务，并衔接真实完成态追踪。
+    /// Returns `true` if a turn was dispatched or a failure receipt was reported, `false` if skipped as stale.
     pub(in crate::state::app_state) fn dispatch_queued_scheduled_item(
         &mut self,
         thread_id: &str,
         item: QueuedMessage,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(sched_id) = item.schedule_id else {
-            return;
+            return false;
         };
-        let Some(run) = item.schedule_run_id.as_deref() else { return; };
+        let Some(run) = item.schedule_run_id.as_deref() else {
+            return false;
+        };
         if !self.store.scheduled_tasks.iter().any(|task| task.id == sched_id && task.active_run_id.as_deref() == Some(run)) {
-            return;
+            return false;
         }
         if run.starts_with("local-run-") {
-            if self.store.http_client.gateway_config().is_some() { return; }
+            if self.store.http_client.gateway_config().is_some() {
+                return false;
+            }
         } else if !self.store.http_client.gateway_config().is_some_and(|cfg| {
             self.store.schedule_run_endpoints.get(run).is_some_and(|endpoint| endpoint == cfg.base_url.trim_end_matches('/'))
         }) {
-            return;
+            return false;
         }
         if let Some(job) = self
             .store
@@ -2021,6 +2325,7 @@ impl AppState {
             );
         }
         cx.notify();
+        true
     }
 
     /// 当定时任务驱动的对话回合真实结束/失败/取消时，回写最终执行结果并记录本地运行审计。
@@ -2034,7 +2339,7 @@ impl AppState {
         let Some((schedule_id, run_id)) = self.store.active_schedule_turns.remove(turn_id) else {
             return;
         };
-        if let Some(id) = run_id.as_deref().filter(|id| id.starts_with("local-run-")) {
+        if let Some(id) = run_id.as_deref() {
             self.store.save_observed_schedule_review(&schedule_id, id, thread_id, turn_id);
         }
         match outcome {
@@ -2080,7 +2385,7 @@ impl AppState {
         }
     }
 
-    fn report_schedule_status_live(
+    pub(in crate::state::app_state) fn report_schedule_status_live(
         &mut self,
         id: &str,
         run_id: Option<&str>,
@@ -2147,14 +2452,21 @@ impl AppState {
         let mut send = Vec::new();
         let mut waiting = receipts.len();
         for (id, run, receipt) in receipts {
-            if self.store.schedule_recent_runs.iter().any(|rec| rec.schedule_id == id && rec.id == run
-                && rec.finished_at_ms.is_some() && rec.status == receipt.status)
-            {
+            if self.store.schedule_recent_runs.iter().any(|rec| {
+                rec.schedule_id == id && rec.id == run && rec.finished_at_ms.is_some()
+            }) {
                 if self.store.db.remove_schedule_receipt(endpoint, &id, &run).is_ok() {
-                    waiting -= 1;
+                    waiting = waiting.saturating_sub(1);
                 }
-            } else if self.store.scheduled_tasks.iter().any(|task| task.id == id && task.active_run_id.as_deref() == Some(run.as_str())) {
+            } else if self.store.scheduled_tasks.iter().any(|task| {
+                task.id == id && task.active_run_id.as_deref() == Some(run.as_str())
+            }) {
                 send.push((id, run, receipt));
+            } else if self.store.schedule_daemon_confirmed {
+                // Schedule was deleted or daemon already moved past this run; prune stale receipt.
+                if self.store.db.remove_schedule_receipt(endpoint, &id, &run).is_ok() {
+                    waiting = waiting.saturating_sub(1);
+                }
             }
         }
         self.store.schedule_receipts_waiting = waiting;

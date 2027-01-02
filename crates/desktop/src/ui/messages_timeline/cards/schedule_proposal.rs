@@ -5,6 +5,7 @@
 
 use chrono::Utc;
 use gpui_kit::assets::IconName as LucideIcon;
+use gpui_kit::base::Disableable as _;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, h_flex, v_flex};
 use gpui_kit::{ElementId, Entity, IntoElement, div, px};
@@ -31,6 +32,7 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
     draft: &ScheduleProposalDraft,
     status: ScheduleProposalStatus,
     created_schedule_id: Option<&str>,
+    created_schedule_runnable: Option<bool>,
     error: Option<&str>,
     tweaks_expanded: bool,
     revised: bool,
@@ -46,27 +48,33 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
         Ok(trig) => format_schedule_trigger_label(trig, now_ms, tz, locale),
         Err(_) => draft.trigger_expr.clone(),
     };
+    let preview_count = draft.max_runs.map_or(3, |m| (m as usize).min(3));
     let next_runs: Vec<String> = match &parsed_trig {
-        Ok(trig) => preview_next_runs(trig, now_ms, tz, 3)
+        Ok(trig) => preview_next_runs(trig, now_ms, tz, preview_count)
             .into_iter()
             .map(|ms| format_local_timestamp(ms, now_ms, tz))
             .collect(),
         Err(_) => Vec::new(),
     };
     let next_first = next_runs.first().cloned();
+    let kind_lower = draft.trigger_kind.trim().to_ascii_lowercase();
+    let kind_label = match kind_lower.as_str() {
+        "once" => tr(locale, "Once", "单次"),
+        "interval" => tr(locale, "Interval", "间隔"),
+        "cron" => "Cron",
+        other => other,
+    };
     let trigger_tooltip = if next_runs.is_empty() {
-        format!("{}: {}", draft.trigger_kind, draft.trigger_expr)
+        format!("{kind_label}: {}", draft.trigger_expr)
     } else {
         match locale {
             Locale::ZhCn => format!(
-                "{}: {}\n后续触发：{}",
-                draft.trigger_kind,
+                "{kind_label}: {}\n后续触发：{}",
                 draft.trigger_expr,
                 next_runs.join(" · ")
             ),
             Locale::EnUs => format!(
-                "{}: {}\nUpcoming: {}",
-                draft.trigger_kind,
+                "{kind_label}: {}\nUpcoming: {}",
                 draft.trigger_expr,
                 next_runs.join(" · ")
             ),
@@ -278,7 +286,20 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                 .child(
                     inline_label(mode_label, palette.fonts.xs, palette)
                         .text_color(palette.text_muted),
-                ),
+                )
+                .when_some(draft.max_runs, |row, max| {
+                    row.child(sep_dot()).child(
+                        inline_label(
+                            match locale {
+                                Locale::ZhCn => format!("最多 {max} 次"),
+                                Locale::EnUs => format!("Max {max}"),
+                            },
+                            palette.fonts.xs,
+                            palette,
+                        )
+                        .text_color(palette.text_muted),
+                    )
+                }),
         )
         // 4. Optional lightweight inline tweaks (flat divider section, no heavy nested box)
         .when(is_pending && tweaks_expanded, |card| {
@@ -560,24 +581,28 @@ pub(in crate::ui::messages_timeline) fn render_schedule_proposal_card(
                     .pt_2p5()
                     .border_t_1()
                     .border_color(palette.border_subtle)
-                    .when_some(created_id_for_run, |row, sid| {
-                        row.child(
-                            action_button(
-                                ElementId::Name(format!("sched-prop-run-{id}").into()),
-                                tr(locale, "Run now", "试跑"),
-                                ControlTone::Secondary,
-                                ControlSize::Compact,
-                                palette,
+                    .when_some(
+                        created_id_for_run.zip(created_schedule_runnable),
+                        |row, (sid, runnable)| {
+                            row.child(
+                                action_button(
+                                    ElementId::Name(format!("sched-prop-run-{id}").into()),
+                                    tr(locale, "Run now", "试跑"),
+                                    ControlTone::Secondary,
+                                    ControlSize::Compact,
+                                    palette,
+                                )
+                                .icon(Icon::new(LucideIcon::Play))
+                                .disabled(!runnable)
+                                .on_click(move |_, _, cx| {
+                                    let target = sid.clone();
+                                    st_run.update(cx, |s, cx| {
+                                        s.run_schedule_now_live(target, cx);
+                                    });
+                                }),
                             )
-                            .icon(Icon::new(LucideIcon::Play))
-                            .on_click(move |_, _, cx| {
-                                let target = sid.clone();
-                                st_run.update(cx, |s, cx| {
-                                    s.run_schedule_now_live(target, cx);
-                                });
-                            }),
-                        )
-                    })
+                        },
+                    )
                     .child(
                         action_button(
                             ElementId::Name(format!("sched-prop-view-{id}").into()),

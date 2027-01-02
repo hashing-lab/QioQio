@@ -621,6 +621,9 @@ pub struct DesktopStore {
     pub schedule_receipts_waiting: usize,
     schedule_claim_in_flight: bool,
     schedule_receipts_in_flight: bool,
+    schedule_offline_sync_in_flight: bool,
+    pub(crate) schedule_mutations_in_flight: std::collections::HashSet<String>,
+    conv_schedule_nl_gen: HashMap<ThreadId, u64>,
     schedule_run_endpoints: HashMap<String, String>,
     /// Tracks `turn_id -> schedule_id` for truthful completion reporting when scheduled turns finish.
     pub active_schedule_turns: HashMap<String, (String, Option<String>)>,

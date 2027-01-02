@@ -908,6 +908,15 @@ impl DesktopStore {
 
     /// Removes a project and its sessions cleanly (refusing if any session in the project is active).
     pub fn remove_project(&mut self, project_id: &str) -> Result<(), String> {
+        self.remove_project_returning_threads(project_id).map(|_| ())
+    }
+
+    /// Removes a project and its sessions cleanly, returning the deleted thread IDs so callers
+    /// can pause/unbind any linked schedules.
+    pub fn remove_project_returning_threads(
+        &mut self,
+        project_id: &str,
+    ) -> Result<Vec<ThreadId>, String> {
         if project_id == NO_PROJECT_ID {
             return Err("System scratch workspace cannot be removed".to_owned());
         }
@@ -924,8 +933,8 @@ impl DesktopStore {
             .filter(|t| t.project_id == project_id)
             .map(|t| t.id.clone())
             .collect();
-        for tid in removed_ids {
-            self.delete_thread(&tid);
+        for tid in &removed_ids {
+            self.delete_thread(tid);
         }
         self.projects.retain(|p| p.id != project_id);
         if self.sidebar_project_filter.as_deref() == Some(project_id) {
@@ -937,9 +946,21 @@ impl DesktopStore {
         if self.modules_selected_project_id.as_deref() == Some(project_id) {
             self.modules_selected_project_id = None;
         }
+        let had_readme_notice = self
+            .config
+            .readme_notice_projects
+            .iter()
+            .any(|id| id == project_id);
+        if had_readme_notice {
+            self.config
+                .readme_notice_projects
+                .retain(|id| id != project_id);
+            self.save_config();
+        }
+        self.schedule_notices.remove_project_baseline(project_id);
         let _ = self.db.delete_project(project_id);
         self.refresh_db_stats();
-        Ok(())
+        Ok(removed_ids)
     }
 
     pub(super) fn update_active_thread(&mut self, f: impl FnOnce(&mut Thread)) {

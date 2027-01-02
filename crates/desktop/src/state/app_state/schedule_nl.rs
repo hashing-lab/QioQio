@@ -313,7 +313,12 @@ impl DesktopStore {
                             self.active_project().map(|p| p.id.as_str()),
                         )
                         .first()
-                        .map(|t| t.id.clone());
+                        .map(|t| t.id.clone())
+                        .or_else(|| {
+                            self.eligible_schedule_target_threads(None)
+                                .first()
+                                .map(|t| t.id.clone())
+                        });
                 }
             }
         }

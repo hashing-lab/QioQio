@@ -86,6 +86,7 @@ impl DesktopStore {
     pub(crate) fn open_schedule_review(&mut self, schedule_id: &str, run_id: &str, artifact: Option<&str>) {
         let Some(link) = self.schedule_review(schedule_id, run_id).cloned() else { return };
         self.select_thread(&link.thread_id);
+        self.focused_timeline_item_id = Some(link.turn_id.clone());
         if let Some(path) = artifact {
             if link.artifacts.iter().any(|entry| entry == path)
                 && let Some(root) = self.active_workdir().and_then(|root| root.canonicalize().ok())

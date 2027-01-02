@@ -1017,6 +1017,11 @@ impl AppState {
         {
             self.store.stop_thread_quietly(&tid);
         }
+        if qm.schedule_id.is_some() {
+            let _ = self.dispatch_queued_scheduled_item(&tid, qm, cx);
+            cx.notify();
+            return;
+        }
         let existing_chips = std::mem::take(&mut self.store.composer_chips);
         self.store.composer_chips = qm.chips;
         self.submit_prompt_and_stream(qm.text, cx);
@@ -1024,6 +1029,25 @@ impl AppState {
             self.store.restore_queued_chips(existing_chips);
             cx.notify();
         }
+    }
+
+    /// Cancels a queued scheduled run from the composer queue tray and reports failure so the
+    /// schedule does not stay stuck in `Queued` until `STALE_RUNNING_TIMEOUT_MS`.
+    pub fn cancel_queued_scheduled_message(&mut self, msg_id: String, cx: &mut Context<Self>) {
+        let Some(qm) = self.store.take_queued_message(&msg_id) else {
+            return;
+        };
+        if let Some(sched_id) = qm.schedule_id {
+            self.report_schedule_status_live(
+                &sched_id,
+                qm.schedule_run_id.as_deref(),
+                qioqio_contract::ScheduleRunStatus::Failed,
+                None,
+                Some("Cancelled by user".to_owned()),
+                cx,
+            );
+        }
+        cx.notify();
     }
 
     /// Non-destructively injects a queued follow-up message as mid-turn steering into the
@@ -1049,6 +1073,9 @@ impl AppState {
         }
         let Some((orig_idx, qm)) = self.store.queued_messages.get_mut(&tid).and_then(|list| {
             let pos = list.iter().position(|m| m.id == msg_id)?;
+            if list[pos].schedule_id.is_some() {
+                return None;
+            }
             Some((pos, list.remove(pos)))
         }) else {
             return false;
@@ -1090,8 +1117,11 @@ impl AppState {
     ) {
         let (thread_id, turn_id, prompt) = job;
         {
-            // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC (only for active thread)
-            if self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
+            // Priority 1: Attached live `qioqiod` HarnessSessionBridge IPC (only for active thread
+            // when no explicit `work_mode_override` is required — scheduled runs carry per-task
+            // `work_mode_override` that the follow-up IPC frame does not transport yet).
+            if work_mode_override.is_none()
+                && self.store.active_thread_id.as_deref() == Some(thread_id.as_str())
                 && let Some(bridge) = self.store.active_harness_bridge.clone()
             {
                 bridge.set_active_turn_id(turn_id.clone());
@@ -1504,6 +1534,7 @@ impl AppState {
                                 if schedule_updated {
                                     this.refresh_schedules_from_daemon(cx);
                                 }
+                                let had_turn_error = turn_error.is_some();
                                 if is_complete {
                                     this.finish_tracked_schedule_turn(
                                         &completed_tid,
@@ -1526,18 +1557,20 @@ impl AppState {
                                         cx,
                                     );
                                 }
-                                if is_complete || is_cancelled {
-                                    this.refresh_live_git_diff(cx);
-                                    if this
-                                        .store
-                                        .remote_ssh_target_for_thread(&completed_tid)
-                                        .is_some()
-                                    {
-                                        this.sync_remote_thread_artifacts(
-                                            completed_tid.clone(),
-                                            cx,
-                                        );
-                                        this.refresh_fact_cloud_live(cx);
+                                if is_complete || is_cancelled || had_turn_error {
+                                    if is_complete || is_cancelled {
+                                        this.refresh_live_git_diff(cx);
+                                        if this
+                                            .store
+                                            .remote_ssh_target_for_thread(&completed_tid)
+                                            .is_some()
+                                        {
+                                            this.sync_remote_thread_artifacts(
+                                                completed_tid.clone(),
+                                                cx,
+                                            );
+                                            this.refresh_fact_cloud_live(cx);
+                                        }
                                     }
                                     if this.drain_next_queued_for_thread(&completed_tid, cx) {
                                         return;
@@ -1623,18 +1656,24 @@ impl AppState {
         thread_id: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        let next_is_schedule = self
-            .store
-            .queued_messages
-            .get(thread_id)
-            .and_then(|q| q.first())
-            .is_some_and(|m| m.schedule_id.is_some());
-        if next_is_schedule {
-            if let Some(item) = self.store.pop_next_queued_item(thread_id) {
-                self.dispatch_queued_scheduled_item(thread_id, item, cx);
-                return true;
+        loop {
+            let next_is_schedule = self
+                .store
+                .queued_messages
+                .get(thread_id)
+                .and_then(|q| q.first())
+                .is_some_and(|m| m.schedule_id.is_some());
+            if next_is_schedule {
+                let Some(item) = self.store.pop_next_queued_item(thread_id) else {
+                    return false;
+                };
+                if self.dispatch_queued_scheduled_item(thread_id, item, cx) {
+                    return true;
+                }
+                // Stale/skipped scheduled run — keep draining subsequent queued items.
+                continue;
             }
-            return false;
+            break;
         }
         if self.store.active_thread_id.as_deref() == Some(thread_id)
             && let Some(next_prompt) = self.store.pop_next_queued_message(thread_id)

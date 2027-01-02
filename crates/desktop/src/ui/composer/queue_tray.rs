@@ -185,17 +185,28 @@ pub(super) fn render_queue_tray(
                     let st_restore = app_state.clone();
                     let inp_restore = composer_input.clone();
                     let chip_count = qm.chips.len();
-                    let full_text = qm.text.clone();
+                    let is_scheduled = qm.schedule_id.is_some();
+                    let parsed_schedule = is_scheduled
+                        .then(|| crate::domain::parse_scheduled_trigger_prompt(&qm.text))
+                        .flatten();
+                    let full_text = parsed_schedule
+                        .as_ref()
+                        .map(|p| format!("{} — {}", p.title, p.body))
+                        .unwrap_or_else(|| qm.text.clone());
                     let can_steer_item = generating
                         && !compacting
+                        && !is_scheduled
                         && supports_mid_run_steer
                         && !full_text.trim().is_empty();
-                    let show_full_tooltip = full_text.chars().count() > 64;
-                    let display_text = if full_text.trim().is_empty() && chip_count > 0 {
+                    let show_full_tooltip = full_text.chars().count() > 28;
+                    let display_text = if let Some(ref sched) = parsed_schedule {
+                        sched.title.clone()
+                    } else if full_text.trim().is_empty() && chip_count > 0 {
                         tr(locale, "(Attachments only)", "（仅附件）").to_owned()
                     } else {
                         full_text.lines().collect::<Vec<_>>().join(" ")
                     };
+                    let cancel_sched_label = tr(locale, "Cancel queued run", "取消排队运行");
 
                     h_flex()
                         .id(ElementId::Name(format!("q-row-{}", qm.id).into()))
@@ -215,7 +226,16 @@ pub(super) fn render_queue_tray(
                                 .min_w_0()
                                 .items_center()
                                 .gap_2()
-                                .child(if total > 1 {
+                                .child(if is_scheduled {
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(
+                                            Icon::new(LucideIcon::Clock)
+                                                .size(palette.icon(11.5))
+                                                .text_color(palette.accent),
+                                        )
+                                        .into_any_element()
+                                } else if total > 1 {
                                     div()
                                         .w(px(17.0))
                                         .h(px(17.0))
@@ -327,7 +347,25 @@ pub(super) fn render_queue_tray(
                                         })
                                     }),
                                 )
-                                .child(
+                                .child(if is_scheduled {
+                                    icon_button(
+                                        ElementId::Name(format!("q-rm-{}", qm.id).into()),
+                                        LucideIcon::X,
+                                        ControlSize::Compact,
+                                        palette,
+                                    )
+                                    .accessibility_label(cancel_sched_label)
+                                    .tooltip(cancel_sched_label)
+                                    .on_click(move |_, _, cx| {
+                                        st_restore.update(cx, |s, cx| {
+                                            s.cancel_queued_scheduled_message(
+                                                qid_restore.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    })
+                                    .into_any_element()
+                                } else {
                                     icon_button(
                                         ElementId::Name(format!("q-rm-{}", qm.id).into()),
                                         LucideIcon::Undo2,
@@ -357,8 +395,9 @@ pub(super) fn render_queue_tray(
                                                 inp.focus_handle(cx).focus(window, cx);
                                             });
                                         }
-                                    }),
-                                ),
+                                    })
+                                    .into_any_element()
+                                }),
                         )
                         .test_support()
                 })),

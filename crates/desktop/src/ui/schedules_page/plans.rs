@@ -93,6 +93,8 @@ pub(super) fn render(
                         now,
                         wide,
                         has_history: history.contains(task.id.as_str()),
+                        mutating: store.schedule_mutations_in_flight.contains(&task.id),
+                        pending_sync: store.offline_dirty_schedule_ids.contains(&task.id),
                         thread: store
                             .bound_thread_title_for_schedule(task)
                             .zip(task.thread_id.clone())
@@ -115,6 +117,8 @@ struct PlanRow<'a> {
     now: i64,
     wide: bool,
     has_history: bool,
+    mutating: bool,
+    pending_sync: bool,
     thread: Option<(String, String)>,
 }
 impl PlanRow<'_> {
@@ -167,6 +171,7 @@ impl PlanRow<'_> {
                 div().w(px(50.)).flex_shrink_0().child(
                     Switch::new(format!("sched-toggle-{id}"))
                         .checked(task.enabled)
+                        .disabled(self.mutating)
                         .accessibility_label(format!("{tip} {title}"))
                         .tooltip(tip)
                         .on_change(move |checked, _, cx| {
@@ -208,12 +213,29 @@ impl PlanRow<'_> {
                             .test_support(),
                     )
                     .child(
-                        div()
+                        h_flex()
                             .w_full()
-                            .truncate()
-                            .text_size(p.fonts.xs)
-                            .text_color(p.text_secondary)
-                            .child(format!("{expr}  ·  {target}")),
+                            .min_w_0()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(p.fonts.xs)
+                                    .text_color(p.text_secondary)
+                                    .child(format!("{expr}  ·  {target}")),
+                            )
+                            .when(self.pending_sync, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(p.fonts.micro)
+                                        .text_color(p.warning)
+                                        .child(tr(l, "Pending sync", "待同步")),
+                                )
+                            }),
                     )
                     .when(!wide, |col| {
                         col.child(
@@ -393,12 +415,12 @@ impl PlanRow<'_> {
                 } else {
                     label
                 })
-                .disabled(busy)
+                .disabled(busy || self.mutating)
                 .on_click(move |_, w, cx| {
                     actions::show_dialog(&run, &id, actions::Intent::Run, palette, w, cx)
                 }),
             )
-            .child(actions::menu(app, task, p, l))
+            .child(actions::menu(app, task, p, l, self.mutating))
             .into_any_element()
     }
 }

@@ -218,7 +218,12 @@ pub fn render_chat_header(
     let summary_has_badge = store
         .active_thread()
         .is_some_and(|t| t.status.is_active_work())
-        || store.scheduled_tasks.iter().any(|s| s.enabled);
+        || store.scheduled_tasks.iter().any(|s| s.enabled)
+        || store
+            .active_mission_snapshot
+            .as_ref()
+            .is_some_and(|m| m.active_slots > 0 || m.is_budget_exhausted())
+        || !store.cloud_worker_tasks.is_empty();
     let summary_tip = tr(locale, "Summary Panel · right-click for modes", "摘要面板 · 右键切换模式");
     let offscreen_approvals = store.offscreen_pending_approvals_count();
     let active_thread_id = store.active_thread_id.clone();

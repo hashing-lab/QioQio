@@ -847,13 +847,36 @@ impl DesktopShell {
             },
         ));
 
-        for field in [&schedule_trigger_input, &schedule_max_runs_input] {
+        let st_sched_err = app_state.clone();
+        for field in [&schedule_title_input, &schedule_trigger_input, &schedule_max_runs_input] {
+            let st = st_sched_err.clone();
             subs.push(cx.subscribe_in(
                 field,
                 window,
                 move |_, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
+                        st.update(cx, |s, cx| {
+                            if s.store.schedule_draft.error.take().is_some() {
+                                cx.notify();
+                            }
+                        });
                         cx.notify();
+                    }
+                },
+            ));
+        }
+        {
+            let st = st_sched_err.clone();
+            subs.push(cx.subscribe_in(
+                &schedule_prompt_input,
+                window,
+                move |_, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        st.update(cx, |s, cx| {
+                            if s.store.schedule_draft.error.take().is_some() {
+                                cx.notify();
+                            }
+                        });
                     }
                 },
             ));
@@ -869,6 +892,7 @@ impl DesktopShell {
                         .await;
                     let ok = weak_sched.update(cx, |s, cx| {
                         s.tick_schedules_live(cx);
+                        s.refresh_mission_snapshot_from_ipc(cx);
                     });
                     if ok.is_err() {
                         break;
@@ -882,6 +906,7 @@ impl DesktopShell {
             s.refresh_live_git_diff(cx);
             s.refresh_env_self_check(cx);
             s.refresh_schedules_from_daemon(cx);
+            s.refresh_mission_snapshot_from_ipc(cx);
             if s.store.terminal_open {
                 s.ensure_active_terminal_pty(cx);
             }

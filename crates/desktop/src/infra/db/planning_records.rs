@@ -284,8 +284,14 @@ impl DesktopDb {
     }
 
     pub fn delete_scheduled_task(&self, id: &str) -> Result<()> {
-        let conn = self.lock_conn()?;
-        conn.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+        let mut conn = self.lock_conn()?;
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM scheduled_tasks WHERE id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM desktop_schedule_owners WHERE schedule_id = ?1",
+            params![id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
     pub(crate) fn save_daemon_schedule_cache(

@@ -1,5 +1,5 @@
 //! Native schedule library, editor and run history.
-mod actions;
+pub(crate) mod actions;
 mod editor;
 mod plans;
 mod schedule_history;
@@ -220,15 +220,17 @@ fn header(app: &Entity<AppState>, pal: &DesktopPalette, cx: &App) -> impl IntoEl
                         )
                 }))
                 .child(div().flex_1())
-                .child(owner(store, pal))
+                .child(owner(app, store, pal))
                 .test_support(),
         )
 }
 
-fn owner(store: &DesktopStore, pal: &DesktopPalette) -> impl IntoElement {
+fn owner(app: &Entity<AppState>, store: &DesktopStore, pal: &DesktopPalette) -> impl IntoElement {
     let locale = store.active_locale();
     let configured = store.http_client.gateway_config().is_some();
     let waiting = store.schedule_receipts_waiting;
+    let show_retry = configured && !store.schedule_daemon_confirmed;
+    let st_retry = app.clone();
     let (label, dot) = if !configured {
         (tr(locale, "On this desktop", "本机调度"), pal.text_muted)
     } else if store.schedule_daemon_confirmed {
@@ -243,7 +245,7 @@ fn owner(store: &DesktopStore, pal: &DesktopPalette) -> impl IntoElement {
         )
     };
     h_flex()
-        .gap_3()
+        .gap_2()
         .flex_wrap()
         .items_center()
         .when(waiting > 0, |row| {
@@ -262,12 +264,32 @@ fn owner(store: &DesktopStore, pal: &DesktopPalette) -> impl IntoElement {
         .child(
             h_flex()
                 .id("schedule-execution-owner")
+                .items_center()
+                .gap_1()
                 .child(crate::ui::controls::status_label(
                     label,
                     pal.text_secondary,
                     dot,
                     pal,
                 ))
+                .when(show_retry, |row| {
+                    let retry_tip = tr(locale, "Retry connection", "重新连接调度器");
+                    row.child(
+                        icon_button(
+                            "sched-owner-retry",
+                            LucideIcon::RefreshCw,
+                            ControlSize::Compact,
+                            pal,
+                        )
+                        .accessibility_label(retry_tip)
+                        .tooltip(retry_tip)
+                        .on_click(move |_, _, cx| {
+                            st_retry.update(cx, |s, cx| {
+                                s.refresh_schedules_from_daemon(cx);
+                            });
+                        }),
+                    )
+                })
                 .test_support(),
         )
 }

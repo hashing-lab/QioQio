@@ -369,11 +369,12 @@ pub fn run_desktop_app() {
 
     let config_path = DesktopConfig::default_config_path();
     let db_path = DesktopConfig::default_db_path();
-    let store = DesktopStore::bootstrap(runtime, config_path, db_path, false, logs);
+    let mut store = DesktopStore::bootstrap(runtime, config_path, db_path, false, logs);
     if store.http_client.gateway_config().is_none()
         && let Some(discovered) = service::discover_local_gateway_endpoint()
     {
         store.http_client.configure_gateway(Some(discovered));
+        store.reload_schedules_for_current_endpoint();
     }
     let initial_theme = store.config.theme_mode;
     let initial_locale = store.active_locale();

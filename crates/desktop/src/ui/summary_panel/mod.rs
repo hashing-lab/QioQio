@@ -485,6 +485,7 @@ enum TurnActionKind {
     Approval,
     Question,
     Plan,
+    ScheduleProposal,
     Error,
 }
 
@@ -505,12 +506,14 @@ fn current_turn_action(timeline: &[TimelineItem]) -> Option<TurnAction<'_>> {
             | TimelineItem::AssistantTurn { is_streaming: true, .. } => break,
             TimelineItem::ApprovalCard { id, resolution: None, .. } => (id, TurnActionKind::Approval),
             TimelineItem::AskUserCard { id, submitted: false, .. } => (id, TurnActionKind::Question),
-            TimelineItem::ProposedPlanCard { id, status: PlanStatus::Pending, .. }
-            | TimelineItem::ScheduleProposalCard {
+            TimelineItem::ProposedPlanCard { id, status: PlanStatus::Pending, .. } => {
+                (id, TurnActionKind::Plan)
+            }
+            TimelineItem::ScheduleProposalCard {
                 id,
                 status: crate::domain::ScheduleProposalStatus::Pending,
                 ..
-            } => (id, TurnActionKind::Plan),
+            } => (id, TurnActionKind::ScheduleProposal),
             TimelineItem::ErrorBanner { id, dismissed: false, .. } => (id, TurnActionKind::Error),
             _ => continue,
         };
@@ -526,6 +529,10 @@ impl TurnActionKind {
             Self::Approval => (tr(locale, "Review approval", "查看待审批"), LucideIcon::ShieldAlert),
             Self::Question => (tr(locale, "Answer question", "回答追问"), LucideIcon::MessageCircle),
             Self::Plan => (tr(locale, "Review plan", "查看待审方案"), LucideIcon::ListTodo),
+            Self::ScheduleProposal => (
+                tr(locale, "Review schedule", "确认定时任务"),
+                LucideIcon::CalendarClock,
+            ),
             Self::Error => (tr(locale, "View recovery options", "查看恢复操作"), LucideIcon::CircleAlert),
         }
     }
@@ -610,6 +617,8 @@ pub fn render_thread_summary_overlay(
         SummaryPanelMode::Pill => Some(render_summary_pill(
             app_state,
             &snapshot,
+            store.active_mission_snapshot.as_ref(),
+            store.cloud_worker_tasks.len(),
             action,
             scroll,
             configured_mode,
@@ -644,6 +653,8 @@ pub fn render_thread_summary_overlay(
 fn render_summary_pill(
     app_state: &Entity<AppState>,
     snap: &ThreadSummarySnapshot,
+    mission: Option<&crate::domain::MissionSnapshotSummary>,
+    cloud_task_count: usize,
     action: Option<TurnAction<'_>>,
     scroll: &ScrollHandle,
     configured_mode: SummaryPanelMode,
@@ -709,6 +720,21 @@ fn render_summary_pill(
         (None, false)
     };
     let show_diff = sections.diff && overview::has_review(snap);
+    let mission_chip: Option<(String, bool)> = if sections.mission_queue {
+        if let Some(m) = mission {
+            if m.is_budget_exhausted() {
+                Some((tr(locale, "Budget!", "预算耗尽").to_owned(), true))
+            } else {
+                Some((format!("M {}/{}", m.active_slots, m.max_slots), false))
+            }
+        } else if cloud_task_count > 0 {
+            Some((format!("CW {cloud_task_count}"), false))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let next_sched_chip = snap
         .next_schedule_ms
         .map(|ms| format_countdown_label(now_ms, ms, locale));
@@ -852,6 +878,23 @@ fn render_summary_pill(
                         palette.text_secondary
                     })
                     .child(label),
+            )
+    })
+    .when_some(mission_chip, |row, (label, is_danger)| {
+        row.child(div().w(px(1.0)).h(px(10.0)).bg(palette.border_subtle))
+            .child(
+                div()
+                    .id("summary-pill-mission")
+                    .font_family(palette.mono_font_family)
+                    .text_size(palette.fonts.micro)
+                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                    .text_color(if is_danger {
+                        palette.danger
+                    } else {
+                        palette.accent
+                    })
+                    .child(label)
+                    .test_support(),
             )
     })
     .when_some(show_inline_sched, |row, countdown| {
@@ -1219,7 +1262,6 @@ fn render_summary_card(
 
     if let Some(mission_el) = mission_queue::render_mission_queue_section(
         app_state,
-        quick_add_input,
         budget,
         locale,
         palette,

@@ -104,9 +104,9 @@ pub(super) fn render_schedule_history(
     cx: &App,
     wide: bool,
 ) -> impl IntoElement {
-    let status_width = px(98.0);
-    let time_width = px(162.0);
-    let actions_width = px(148.0);
+    let status_width = px((98.0 * palette.ui_scale).round());
+    let time_width = px((162.0 * palette.ui_scale).round());
+    let actions_width = px((148.0 * palette.ui_scale).round());
     let store = &app_state.read(cx).store;
     let locale = store.active_locale();
     let scope = store.schedule_history.scope.as_ref();
@@ -358,9 +358,7 @@ pub(super) fn render_schedule_history(
                         == Some(record_key.as_str())
                         || (store.schedule_history.selected.is_none() && is_current);
                     let state = app_state.clone();
-                    let review = matches!(origin, Origin::Local)
-                        .then(|| store.schedule_review(&record.schedule_id, &record.id))
-                        .flatten();
+                    let review = store.schedule_review(&record.schedule_id, &record.id);
                     let fallback_bound_tid = if review.is_none() {
                         bound_threads.get(record.schedule_id.as_str()).cloned()
                     } else {
@@ -512,6 +510,12 @@ pub(super) fn render_schedule_history(
                                                             &run_id,
                                                             None,
                                                         );
+                                                        if s.store.right_dock_open
+                                                            && s.store.right_dock_tab
+                                                                == crate::domain::RightDockTab::Diff
+                                                        {
+                                                            s.refresh_live_git_diff(cx);
+                                                        }
                                                         cx.notify();
                                                     })
                                                 }),

@@ -1498,6 +1498,20 @@ impl DesktopShell {
         self.schedule_max_runs_input.update(cx, |i, cx| {
             i.set_placeholder(tr(locale, "Unlimited", "不限次数"), window, cx);
         });
+        if let Some((ref inp, _)) = self.app_state.read(cx).store.mission_steer_input {
+            let inp = inp.clone();
+            inp.update(cx, |i, cx| {
+                i.set_placeholder(
+                    tr(
+                        locale,
+                        "Steer directive and press Enter...",
+                        "输入纠偏指令并回车…",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+        }
     }
 
     pub(super) fn drain_web_viewer_events(&mut self, cx: &mut Context<Self>) -> usize {

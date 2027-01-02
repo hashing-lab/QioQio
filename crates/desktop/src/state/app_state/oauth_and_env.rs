@@ -1207,14 +1207,22 @@ impl AppState {
                     }
                     _ => false,
                 };
-                let live_turn_done_tid = match &delta {
+                let live_turn_done_info = match &delta {
                     HarnessUiDelta::TurnComplete {
                         thread_id,
+                        turn_id,
                         is_historical: false,
                         ..
-                    } => Some(thread_id.clone()),
+                    } => Some((thread_id.clone(), turn_id.clone())),
                     _ => None,
                 };
+                let bridge_error_msg = match &delta {
+                    HarnessUiDelta::Notice { kind, message, .. } if kind.starts_with("error:") => {
+                        Some(message.clone())
+                    }
+                    _ => None,
+                };
+                let live_turn_done_tid = live_turn_done_info.as_ref().map(|(tid, _)| tid.clone());
                 let live_turn_done = live_turn_done_tid.is_some();
                 let mut stale = false;
                 let ok = weak.update(cx, |this, cx| {
@@ -1226,8 +1234,39 @@ impl AppState {
                     if schedule_updated {
                         this.refresh_schedules_from_daemon(cx);
                     }
+                    if let Some((ref done_tid, ref done_turn_id)) = live_turn_done_info {
+                        this.finish_tracked_schedule_turn(done_tid, done_turn_id, Ok(()), cx);
+                    } else if let Some(ref err_msg) = bridge_error_msg
+                        && let Some(active_tid) = this.store.active_thread_id.clone()
+                    {
+                        let tracked: Vec<String> =
+                            this.store.active_schedule_turns.keys().cloned().collect();
+                        for turn_id in tracked {
+                            this.finish_tracked_schedule_turn(
+                                &active_tid,
+                                &turn_id,
+                                Err(err_msg.clone()),
+                                cx,
+                            );
+                        }
+                    }
                     if disconnected {
                         this.store.active_harness_bridge = None;
+                        this.store.active_mission_snapshot = None;
+                        this.store.cloud_worker_tasks.clear();
+                        this.store.summary_expand.mission_steer_unit_id = None;
+                        if let Some(active_tid) = this.store.active_thread_id.clone() {
+                            let tracked: Vec<String> =
+                                this.store.active_schedule_turns.keys().cloned().collect();
+                            for turn_id in tracked {
+                                this.finish_tracked_schedule_turn(
+                                    &active_tid,
+                                    &turn_id,
+                                    Err("Harness session disconnected".to_owned()),
+                                    cx,
+                                );
+                            }
+                        }
                     } else if (compact_settled || live_turn_done)
                         && let Some(target_tid) = live_turn_done_tid
                             .clone()
@@ -1646,6 +1685,21 @@ impl AppState {
     pub fn disconnect_harness_session(&mut self, cx: &mut Context<Self>) {
         if let Some(bridge) = self.store.active_harness_bridge.take() {
             let _ = bridge.detach();
+            self.store.active_mission_snapshot = None;
+            self.store.cloud_worker_tasks.clear();
+            self.store.summary_expand.mission_steer_unit_id = None;
+            if let Some(active_tid) = self.store.active_thread_id.clone() {
+                let tracked: Vec<String> =
+                    self.store.active_schedule_turns.keys().cloned().collect();
+                for turn_id in tracked {
+                    self.finish_tracked_schedule_turn(
+                        &active_tid,
+                        &turn_id,
+                        Err("Harness session detached".to_owned()),
+                        cx,
+                    );
+                }
+            }
             cx.notify();
         }
     }

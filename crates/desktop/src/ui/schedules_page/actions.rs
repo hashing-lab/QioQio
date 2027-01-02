@@ -3,13 +3,13 @@ use super::*;
 use gpui_kit::component::{WindowExt as _, dialog::DialogEntrance};
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Intent {
+pub(crate) enum Intent {
     Run,
     Delete,
     Error,
 }
 
-pub(super) fn busy(task: &ScheduledTask) -> bool {
+pub(crate) fn busy(task: &ScheduledTask) -> bool {
     task.active_run_id.is_some()
         || matches!(
             task.last_status,
@@ -22,6 +22,7 @@ pub(super) fn menu(
     task: &ScheduledTask,
     p: &DesktopPalette,
     l: Locale,
+    disabled: bool,
 ) -> AnyElement {
     let state = app.clone();
     let id = task.id.clone();
@@ -33,6 +34,7 @@ pub(super) fn menu(
         ControlSize::Default,
         p,
     )
+    .disabled(disabled)
     .accessibility_label(label)
     .tooltip(label)
     .on_click(move |event, window, cx| {
@@ -118,7 +120,7 @@ fn can_confirm(current: Option<&ScheduledTask>, stamp: i64, intent: Intent) -> b
         .is_some_and(|task| task.updated_at_ms == stamp && (intent != Intent::Run || !busy(task)))
 }
 
-pub(super) fn show_dialog(
+pub(crate) fn show_dialog(
     app: &Entity<AppState>,
     id: &str,
     intent: Intent,

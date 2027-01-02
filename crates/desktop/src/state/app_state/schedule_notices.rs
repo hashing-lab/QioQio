@@ -16,15 +16,21 @@ pub(crate) struct ScheduleNoticeState {
     doc_baselines: HashMap<String, (String, u64)>,
 }
 
+impl ScheduleNoticeState {
+    pub(crate) fn remove_project_baseline(&mut self, project_id: &str) {
+        self.doc_baselines.remove(project_id);
+    }
+}
+
 impl DesktopStore {
     pub(crate) fn push_schedule_failure_notice(&mut self, count: usize) {
         if !self.config.schedule_failure_notices || count == 0 { return }
         let locale = self.active_locale();
         self.push_toast(
             ToastLevel::Warning,
-            tr(locale, "Schedule execution failed", "定时计划执行失败"),
+            tr(locale, "Schedule execution failed", "定时任务执行失败"),
             Some(match locale {
-                Locale::ZhCn => format!("{count} 条失败记录。可在「定时计划 → 运行记录」查看。"),
+                Locale::ZhCn => format!("{count} 条失败记录。可在「定时任务 → 运行记录」查看。"),
                 Locale::EnUs => format!("{count} failed. See Schedules → Run history."),
             }),
         );

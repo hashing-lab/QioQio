@@ -606,6 +606,30 @@ pub(super) fn with_shell_actions(
                         return;
                     }
                 }
+                let cleared_transient = this.app_state.update(cx, |s, cx| {
+                    if s.store.summary_expand.mission_steer_unit_id.take().is_some() {
+                        cx.notify();
+                        return true;
+                    }
+                    if s.store.primary_mode == PrimaryMode::Schedules
+                        && s.store.schedule_page == crate::state::app_state::SchedulePage::Editor
+                    {
+                        s.store.close_schedule_editor();
+                        cx.notify();
+                        return true;
+                    }
+                    if s.store.primary_mode == PrimaryMode::Workspace
+                        && let Some(tid) = s.store.active_thread_id.clone()
+                        && s.store.schedule_guided_threads.remove(&tid)
+                    {
+                        cx.notify();
+                        return true;
+                    }
+                    false
+                });
+                if cleared_transient {
+                    return;
+                }
                 cx.propagate();
                 return;
             }

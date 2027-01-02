@@ -698,6 +698,15 @@ impl AppState {
         };
 
         self.store.set_active_status(SessionStatus::Thinking);
+        let nl_gen = {
+            let entry = self
+                .store
+                .conv_schedule_nl_gen
+                .entry(tid.clone())
+                .or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
         cx.notify();
 
         let now_ms = Utc::now().timestamp_millis();
@@ -738,6 +747,28 @@ impl AppState {
         cx.spawn(async move |_, cx| {
             let raw_out = rx.await.ok().flatten();
             let _ = weak.update(cx, |this, cx| {
+                let current_gen = this
+                    .store
+                    .conv_schedule_nl_gen
+                    .get(&tid)
+                    .copied()
+                    .unwrap_or(0);
+                let still_guided = this.store.schedule_guided_threads.contains(&tid);
+                let is_streaming = this
+                    .store
+                    .threads
+                    .iter()
+                    .find(|t| t.id == tid)
+                    .is_some_and(|t| matches!(t.status, SessionStatus::Streaming));
+                if current_gen != nl_gen || !still_guided || is_streaming {
+                    if let Some(th) = this.store.threads.iter_mut().find(|t| t.id == tid)
+                        && th.status == SessionStatus::Thinking
+                    {
+                        th.status = SessionStatus::Idle;
+                        cx.notify();
+                    }
+                    return;
+                }
                 let loc = this.store.active_locale();
                 let parse_now_ms = Utc::now().timestamp_millis();
                 let draft = raw_out
@@ -844,12 +875,15 @@ impl AppState {
             .and_then(|t| t.agent_backend.executor_flag().map(str::to_owned));
 
         let sched_id = format!("sched-{}", &Uuid::new_v4().to_string()[..8]);
+        let session_dir = thread_id_for_sched
+            .as_deref()
+            .map(|t| self.store.thread_session_dir(t).display().to_string());
         let req = CreateScheduleRequest {
             id: Some(sched_id.clone()),
             project_id,
             project_root,
             thread_id: thread_id_for_sched,
-            session_dir: None,
+            session_dir,
             session_mode,
             title: draft.title.clone(),
             prompt: draft.prompt.clone(),

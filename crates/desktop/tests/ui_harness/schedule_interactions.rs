@@ -378,3 +378,148 @@ fn schedule_notices_readme_toggle_and_history_copy_buttons(cx: &mut TestAppConte
         Some("All checks green")
     );
 }
+
+#[gpui_kit::test]
+fn paused_once_edit_ai_fill_cancel_and_guided_mode_dismiss(cx: &mut TestAppContext) {
+    let ui = fixture(cx);
+    let past_ms = chrono::Utc::now().timestamp_millis() - 3_600_000;
+    let tid = ui.store_update(cx, |s| {
+        s.scheduled_tasks.push(ScheduledTask {
+            id: "paused-once".into(),
+            project_id: s.active_project().map(|p| p.id.clone()).unwrap_or_default(),
+            project_root: None,
+            thread_id: s.active_thread_id.clone(),
+            session_dir: None,
+            session_mode: Some(ScheduleSessionMode::ReuseThread),
+            title: "Completed One-Off".into(),
+            prompt: "Run once".into(),
+            trigger: qioqio_desktop::domain::ScheduleTrigger::Once { run_at_ms: past_ms },
+            work_mode: ScheduleWorkMode::Act,
+            enabled: false,
+            tz_offset_secs: 0,
+            next_run_at_ms: None,
+            last_run_at_ms: Some(past_ms),
+            active_run_id: None,
+            last_status: ScheduleRunStatus::Succeeded,
+            last_error: None,
+            run_count: 1,
+            max_runs: Some(1),
+            model: None,
+            provider: None,
+            profile: None,
+            executor: None,
+            max_retries: 0,
+            retry_count: 0,
+            retry_backoff_secs: None,
+            webhook_url: None,
+            created_at_ms: past_ms - 60_000,
+            updated_at_ms: past_ms,
+        });
+        s.active_thread_id.clone().expect("active thread")
+    });
+    ui.render(cx);
+
+    // 1. Open paused past Once schedule in editor, verify enabled switch is present and Save succeeds without failing past-time validation.
+    ui.click(cx, "sched-title-paused-once");
+    ui.assert_visible(cx, "schedule-editor");
+    ui.assert_visible(cx, "sched-editor-enabled-switch");
+
+    // 2. Simulate AI fill in-flight: clicking the same button cancels it immediately and re-enables Save.
+    ui.scroll(cx, "sched-fields-scroll", -600.);
+    ui.click(cx, "sched-advanced");
+    ui.scroll(cx, "sched-fields-scroll", -600.);
+    ui.store_update(cx, |s| {
+        s.schedule_draft.nl_in_flight = true;
+    });
+    ui.render(cx);
+    ui.click(cx, "sched-nl-parse-btn");
+    assert!(!ui.store_read(cx, |s| s.schedule_draft.nl_in_flight));
+
+    // Save the paused past Once schedule cleanly.
+    ui.click(cx, "sched-save-btn");
+    ui.assert_visible(cx, "schedule-plans");
+
+    // 3. Enter conversational guided mode and verify clicking the `×` dismisses the tag cleanly.
+    ui.store_update(cx, |s| {
+        s.primary_mode = PrimaryMode::Workspace;
+        s.schedule_guided_threads.insert(tid.clone());
+    });
+    ui.render(cx);
+    ui.assert_visible(cx, "cmp-schedule-mode-tag");
+    ui.click(cx, "cmp-schedule-mode-dismiss");
+    assert!(!ui.store_read(cx, |s| s.schedule_guided_threads.contains(&tid)));
+}
+
+#[gpui_kit::test]
+fn queue_tray_scheduled_item_hides_steer_and_cancel_reports_failed(cx: &mut TestAppContext) {
+    let ui = fixture(cx);
+    let now = chrono::Utc::now().timestamp_millis();
+    let tid = ui.store_update(cx, |s| {
+        let tid = s.active_thread_id.clone().expect("active thread");
+        s.primary_mode = PrimaryMode::Workspace;
+        s.upsert_local_schedule(ScheduledTask {
+            id: "sched-q".into(),
+            project_id: s.active_project().map(|p| p.id.clone()).unwrap_or_default(),
+            project_root: None,
+            thread_id: Some(tid.clone()),
+            session_dir: None,
+            session_mode: Some(ScheduleSessionMode::ReuseThread),
+            title: "Queued Check".into(),
+            prompt: "Verify build".into(),
+            trigger: qioqio_desktop::domain::ScheduleTrigger::Interval { every_secs: 600 },
+            work_mode: ScheduleWorkMode::Plan,
+            enabled: true,
+            tz_offset_secs: 0,
+            next_run_at_ms: Some(now + 600_000),
+            last_run_at_ms: Some(now),
+            active_run_id: Some("local-run-q1".into()),
+            last_status: ScheduleRunStatus::Queued,
+            last_error: None,
+            run_count: 1,
+            max_runs: None,
+            model: None,
+            provider: None,
+            profile: None,
+            executor: None,
+            max_retries: 0,
+            retry_count: 0,
+            retry_backoff_secs: None,
+            webhook_url: None,
+            created_at_ms: now - 10_000,
+            updated_at_ms: now,
+        });
+        s.queued_messages.entry(tid.clone()).or_default().push(
+            qioqio_desktop::domain::QueuedMessage {
+                id: "q-sched-1".into(),
+                text: "[Scheduled task: Queued Check]\nVerify build".into(),
+                created_at: "09:00".into(),
+                chips: Vec::new(),
+                schedule_id: Some("sched-q".into()),
+                schedule_run_id: Some("local-run-q1".into()),
+                work_mode_override: Some(qioqio_desktop::domain::WorkMode::Plan),
+            },
+        );
+        tid
+    });
+    ui.render(cx);
+
+    ui.assert_visible(cx, "q-row-q-sched-1");
+    ui.assert_absent(cx, "q-steer-q-sched-1");
+    ui.assert_visible(cx, "q-rm-q-sched-1");
+
+    // Cancelling the queued scheduled item removes it and marks the local schedule run Failed.
+    ui.click(cx, "q-rm-q-sched-1");
+    assert!(ui.store_read(cx, |s| {
+        s.queued_messages.get(&tid).is_none_or(Vec::is_empty)
+    }));
+    let task = ui
+        .store_read(cx, |s| {
+            s.scheduled_tasks
+                .iter()
+                .find(|t| t.id == "sched-q")
+                .cloned()
+        })
+        .expect("task");
+    assert_eq!(task.last_status, ScheduleRunStatus::Failed);
+    assert!(task.active_run_id.is_none());
+}
