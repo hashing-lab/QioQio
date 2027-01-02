@@ -25,8 +25,8 @@ use crate::events::{EventBus, now_unix_ms};
 
 pub use mcp_tool::ScheduleManageToolHandler;
 pub use runner::{
-    dispatch_schedule_webhook, run_schedule_loop, spawn_headless_schedule_execution,
-    tick_due_schedules_once,
+    dispatch_schedule_webhook, dispatch_schedule_webhook_with_port, run_schedule_loop,
+    spawn_headless_schedule_execution, tick_due_schedules_once,
 };
 pub use store::ScheduleStore;
 

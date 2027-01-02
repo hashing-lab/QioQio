@@ -400,6 +400,17 @@ pub(crate) fn detect_missing_workspace_grant(
             .and_then(Value::as_str)
             .or_else(|| args.get("repoPath").and_then(Value::as_str)),
         "qioqio.shell.exec" => args.get("cwd").and_then(Value::as_str),
+        "qioqio.schedule.manage" => {
+            let root = args
+                .get("projectRoot")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if root.is_none() {
+                return Ok(None);
+            }
+            root
+        }
         _ => return Ok(None),
     };
 

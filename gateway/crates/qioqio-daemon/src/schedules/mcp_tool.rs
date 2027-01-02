@@ -5,6 +5,7 @@ use std::sync::Arc;
 use qioqio_contract::{
     CreateScheduleRequest, ScheduleSessionMode, ScheduleTrigger, ScheduleWorkMode,
     UpdateScheduleRequest, parse_datetime_or_delay_ms, parse_relative_delay_secs,
+    validate_schedule_id,
 };
 use serde_json::{Value, json};
 
@@ -42,11 +43,22 @@ impl ToolHandler for ScheduleManageToolHandler {
             let tz_offset_secs = explicit_tz.unwrap_or_else(local_tz_offset_secs);
 
             match action {
-                "list" => {
+                "list" | "history" => {
                     let project_id = args.get("projectId").and_then(Value::as_str);
                     let thread_id = args.get("threadId").and_then(Value::as_str);
                     let snap = self.schedules.snapshot(project_id, thread_id);
-                    serde_json::to_value(snap).map_err(|e| e.to_string())
+                    if action == "history" {
+                        let id_filter = args.get("id").and_then(Value::as_str).map(str::trim);
+                        let runs: Vec<_> = snap
+                            .recent_runs
+                            .into_iter()
+                            .filter(|r| id_filter.is_none_or(|fid| fid.is_empty() || r.schedule_id == fid))
+                            .collect();
+                        serde_json::to_value(json!({ "recentRuns": runs }))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        serde_json::to_value(snap).map_err(|e| e.to_string())
+                    }
                 }
                 "create" => {
                     let title = args
@@ -89,10 +101,9 @@ impl ToolHandler for ScheduleManageToolHandler {
                             .get("threadId")
                             .and_then(Value::as_str)
                             .map(str::to_owned),
-                        session_dir: args
-                            .get("sessionDir")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        // Never accept arbitrary caller-supplied `sessionDir` over MCP; the runner
+                        // safely derives `<home>/desktop/sessions/<sanitized_thread_id>`.
+                        session_dir: None,
                         session_mode,
                         title,
                         prompt,
@@ -135,6 +146,7 @@ impl ToolHandler for ScheduleManageToolHandler {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| "missing required 'id'".to_owned())?;
+                    validate_schedule_id(id)?;
                     let enabled = match action {
                         "pause" => Some(false),
                         "resume" => Some(true),
@@ -194,6 +206,7 @@ impl ToolHandler for ScheduleManageToolHandler {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| "missing required 'id'".to_owned())?;
+                    validate_schedule_id(id)?;
                     let queued = self.schedules.enqueue_manual_run(id, now_ms)?;
                     publish_schedule_event(&self.bus, "schedule.triggered", &queued);
                     let target = if self.schedules.has_active_client_for(&queued, now_ms) {
@@ -213,11 +226,18 @@ impl ToolHandler for ScheduleManageToolHandler {
                         .and_then(Value::as_str)
                         .filter(|s| !s.trim().is_empty())
                         .ok_or_else(|| "missing required 'id'".to_owned())?;
+                    validate_schedule_id(id)?;
+                    let prior = self.schedules.get(id).map(|(task, _)| task);
                     let deleted = self.schedules.delete(id)?;
+                    if deleted
+                        && let Some(task) = prior
+                    {
+                        publish_schedule_event(&self.bus, "schedule.deleted", &task);
+                    }
                     Ok(json!({ "deleted": deleted, "id": id }))
                 }
                 other => Err(format!(
-                    "unsupported schedule action '{other}' (expected list|create|update|pause|resume|delete|run_now)"
+                    "unsupported schedule action '{other}' (expected list|history|create|update|pause|resume|delete|run_now)"
                 )),
             }
         })

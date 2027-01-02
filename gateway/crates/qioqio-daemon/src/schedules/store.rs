@@ -9,7 +9,7 @@ use qioqio_contract::{
     MAX_SCHEDULE_RETRIES, MAX_SCHEDULED_TASKS, MISSED_RUN_GRACE_MS, ReportScheduleRunRequest,
     STALE_RUNNING_TIMEOUT_MS, ScheduleRunOrigin, ScheduleRunRecord, ScheduleRunStatus,
     ScheduleSessionMode, ScheduleTrigger, ScheduledTask, SchedulesSnapshot, UpdateScheduleRequest,
-    compute_next_run_ms, compute_retry_backoff_ms, validate_webhook_url,
+    compute_next_run_ms, compute_retry_backoff_ms, validate_schedule_id, validate_webhook_url,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Notify, Semaphore};
@@ -45,10 +45,17 @@ struct ClientLease {
 
 impl ClientLease {
     fn covers(&self, task: &ScheduledTask) -> bool {
-        if let Some(ref tid) = task.thread_id
-            && self.thread_ids.iter().any(|t| t == tid)
+        if task.effective_session_mode() == ScheduleSessionMode::ReuseThread
+            && let Some(ref tid) = task.thread_id
         {
-            return true;
+            if self.thread_ids.iter().any(|t| t == tid) {
+                return true;
+            }
+            // Dedicated `th-sched-*` threads may be materialized lazily by Desktop when it owns
+            // the project; archived or CLI-only ReuseThread tasks must fall back to qioqiod.
+            return tid.starts_with("th-sched-")
+                && !task.project_id.is_empty()
+                && self.project_ids.iter().any(|p| p == &task.project_id);
         }
         !task.project_id.is_empty() && self.project_ids.iter().any(|p| p == &task.project_id)
     }
@@ -66,6 +73,7 @@ struct ScheduleStoreInner {
     schedules: Vec<ScheduledTask>,
     recent_runs: VecDeque<ScheduleRunRecord>,
     leases: HashMap<String, ClientLease>,
+    active_run_heartbeats: HashMap<String, i64>,
     pending_manual_runs: VecDeque<PendingManualRun>,
     harness_bin_override: Option<PathBuf>,
     mock_script_override: Option<PathBuf>,
@@ -345,6 +353,7 @@ impl ScheduleStore {
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("sched-{}", &Uuid::new_v4().to_string()[..8]));
+        validate_schedule_id(&id)?;
         if guard.schedules.iter().any(|t| t.id == id) {
             return Err(format!("schedule '{id}' already exists"));
         }
@@ -649,6 +658,23 @@ impl ScheduleStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = guard.clone();
+        // Refresh liveness heartbeats for runs actively tracked by this Desktop client before
+        // running stale-timeout recovery so legitimate >15m turns are not killed prematurely.
+        if !req.active_run_ids.is_empty() {
+            let active_set: HashSet<String> = guard
+                .schedules
+                .iter()
+                .filter_map(|t| t.active_run_id.clone())
+                .collect();
+            for run_id in &req.active_run_ids {
+                if active_set.contains(run_id) {
+                    guard.active_run_heartbeats.insert(run_id.clone(), now_ms);
+                }
+            }
+            guard
+                .active_run_heartbeats
+                .retain(|rid, _| active_set.contains(rid));
+        }
         let mut dirty = recover_stale_running_locked(&mut guard, now_ms) > 0;
         dirty |= calibrate_missed_runs_locked(&mut guard, now_ms) > 0;
 
@@ -747,6 +773,10 @@ impl ScheduleStore {
             .leases
             .retain(|_, existing| existing.expires_at_ms > now_ms);
 
+        // Never claim more daemon runs than currently available semaphore permits; claiming
+        // unbounded tasks beforehand causes queued tasks to hit STALE_RUNNING_TIMEOUT_MS before
+        // they even start running.
+        let max_claims = self.run_semaphore.available_permits();
         let mut claimed = Vec::new();
         let mut claimed_ids: HashSet<String> = HashSet::new();
 
@@ -762,7 +792,9 @@ impl ScheduleStore {
                     .leases
                     .values()
                     .any(|lease| lease.covers(&guard.schedules[idx]));
-                let can_claim = guard.schedules[idx].active_run_id.is_none() && !covered_by_ui;
+                let can_claim = claimed.len() < max_claims
+                    && guard.schedules[idx].active_run_id.is_none()
+                    && !covered_by_ui;
                 if can_claim {
                     let (task, rec) = claim_task_locked(&mut guard, idx, now_ms, "qioqiod", true);
                     claimed_ids.insert(task.id.clone());
@@ -775,20 +807,26 @@ impl ScheduleStore {
         }
         guard.pending_manual_runs = remaining_manual;
 
-        // 2. 认领常规到期任务
-        let due_indices: Vec<usize> = guard
-            .schedules
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| {
-                !claimed_ids.contains(&t.id)
-                    && t.enabled
-                    && t.active_run_id.is_none()
-                    && t.next_run_at_ms.is_some_and(|next| next <= now_ms)
-                    && !guard.leases.values().any(|lease| lease.covers(t))
-            })
-            .map(|(idx, _)| idx)
-            .collect();
+        // 2. 认领常规到期任务（受剩余并发信号量配额约束）
+        let remaining_slots = max_claims.saturating_sub(claimed.len());
+        let due_indices: Vec<usize> = if remaining_slots == 0 {
+            Vec::new()
+        } else {
+            guard
+                .schedules
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| {
+                    !claimed_ids.contains(&t.id)
+                        && t.enabled
+                        && t.active_run_id.is_none()
+                        && t.next_run_at_ms.is_some_and(|next| next <= now_ms)
+                        && !guard.leases.values().any(|lease| lease.covers(t))
+                })
+                .take(remaining_slots)
+                .map(|(idx, _)| idx)
+                .collect()
+        };
 
         for idx in due_indices {
             claimed.push(claim_task_locked(&mut guard, idx, now_ms, "qioqiod", false));
@@ -818,13 +856,19 @@ impl ScheduleStore {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let before = guard.clone();
-        let Some(task) = guard.schedules.iter_mut().find(|t| t.id == id) else {
-            return Err(format!("schedule '{id}' not found"));
-        };
         let run_id = req
             .run_id
             .as_deref()
             .ok_or("schedule receipt requires run_id")?;
+        let is_manual_run = guard
+            .recent_runs
+            .iter()
+            .find(|r| r.schedule_id == id && r.id == run_id && r.finished_at_ms.is_none())
+            .and_then(|r| r.trigger_origin)
+            == Some(ScheduleRunOrigin::Manual);
+        let Some(task) = guard.schedules.iter_mut().find(|t| t.id == id) else {
+            return Err(format!("schedule '{id}' not found"));
+        };
         if task.active_run_id.as_deref() != Some(run_id) {
             return Err("schedule receipt does not match active run".to_owned());
         }
@@ -852,8 +896,21 @@ impl ScheduleStore {
                 task.retry_count = 0;
             }
             ScheduleRunStatus::Failed => {
-                if task.max_retries > 0 && task.retry_count < task.max_retries {
+                // Only auto-retry if the task was not manually paused / manually run while paused,
+                // and do not burn a `max_runs` slot on a failed attempt that is being retried.
+                let was_once_timer_deactivated =
+                    !is_manual_run && matches!(task.trigger, ScheduleTrigger::Once { .. });
+                let hit_max_runs = task
+                    .max_runs
+                    .is_some_and(|cap| task.run_count >= cap && !was_once_timer_deactivated);
+                let eligible_for_retry = task.max_retries > 0
+                    && task.retry_count < task.max_retries
+                    && (task.enabled || was_once_timer_deactivated)
+                    && !(is_manual_run && !task.enabled)
+                    && !hit_max_runs;
+                if eligible_for_retry {
                     task.retry_count = task.retry_count.saturating_add(1);
+                    task.run_count = task.run_count.saturating_sub(1);
                     let backoff_ms =
                         compute_retry_backoff_ms(task.retry_count, task.retry_backoff_secs);
                     let retry_at = now_ms.saturating_add(backoff_ms);
@@ -870,6 +927,14 @@ impl ScheduleStore {
         }
 
         let updated = task.clone();
+        if matches!(
+            req.status,
+            ScheduleRunStatus::Succeeded | ScheduleRunStatus::Failed
+        ) {
+            guard.active_run_heartbeats.remove(run_id);
+        } else {
+            guard.active_run_heartbeats.insert(run_id.to_owned(), now_ms);
+        }
 
         let finished_ms = if matches!(
             req.status,
@@ -895,12 +960,39 @@ impl ScheduleStore {
             }
             rec.error = clean_opt(req.error);
         } else {
-            *guard = before;
-            return Err("schedule receipt has no matching open run".to_owned());
+            // If an open run record was evicted from the ring buffer, synthesize the completion
+            // record rather than reverting and permanently deadlocking `active_run_id`.
+            push_recent_run(
+                &mut guard.recent_runs,
+                ScheduleRunRecord {
+                    id: run_id.to_owned(),
+                    schedule_id: id.to_owned(),
+                    started_at_ms: updated.last_run_at_ms.unwrap_or(now_ms),
+                    finished_at_ms: finished_ms,
+                    status: req.status,
+                    executor: clean_opt(req.executor).unwrap_or_else(|| "qioqiod".to_owned()),
+                    trigger_origin: None,
+                    summary: clean_opt(req.summary),
+                    error: clean_opt(req.error),
+                },
+            );
         }
 
         self.persist_or_revert(&mut guard, before)?;
         Ok(updated)
+    }
+
+    /// 检查某任务的指定 `run_id` 是否仍为当前活跃运行（用于信号量等待后防并发重跑）。
+    #[must_use]
+    pub fn is_run_still_active(&self, schedule_id: &str, run_id: &str) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .schedules
+            .iter()
+            .any(|t| t.id == schedule_id && t.active_run_id.as_deref() == Some(run_id))
     }
 
     /// 检查当前是否存在覆盖某任务的活跃 UI 客户端租约（便于 Manual Run 决定路由）。
@@ -954,13 +1046,23 @@ fn recover_stale_running_locked(guard: &mut ScheduleStoreInner, now_ms: i64) -> 
             continue;
         }
         let started = task.last_run_at_ms.unwrap_or(task.updated_at_ms);
-        if now_ms.saturating_sub(started) > STALE_RUNNING_TIMEOUT_MS {
+        let last_alive = task
+            .active_run_id
+            .as_deref()
+            .and_then(|rid| guard.active_run_heartbeats.get(rid).copied())
+            .unwrap_or(started)
+            .max(started);
+        if now_ms.saturating_sub(last_alive) > STALE_RUNNING_TIMEOUT_MS {
             task.last_status = ScheduleRunStatus::Failed;
             task.last_error = Some("Run outcome unknown after timeout; schedule paused".to_owned());
             task.updated_at_ms = now_ms;
             task.enabled = false;
             task.next_run_at_ms = None;
-            recovered_ids.push((task.id.clone(), task.active_run_id.take()));
+            let cleared = task.active_run_id.take();
+            if let Some(ref rid) = cleared {
+                guard.active_run_heartbeats.remove(rid);
+            }
+            recovered_ids.push((task.id.clone(), cleared));
         }
     }
     for (sid, run_id) in &recovered_ids {
@@ -1070,7 +1172,12 @@ fn claim_task_locked(
 fn push_recent_run(queue: &mut VecDeque<ScheduleRunRecord>, record: ScheduleRunRecord) {
     queue.push_front(record);
     while queue.len() > MAX_RECENT_RUNS {
-        queue.pop_back();
+        // Never evict an open (in-flight) run record while finished records remain.
+        if let Some(pos) = queue.iter().rposition(|r| r.finished_at_ms.is_some()) {
+            queue.remove(pos);
+        } else {
+            break;
+        }
     }
 }
 

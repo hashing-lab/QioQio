@@ -3933,11 +3933,12 @@ fn build_tools_catalog(
             json!({
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["list", "create", "update", "pause", "resume", "delete", "run_now"] },
+                    "action": { "type": "string", "enum": ["list", "history", "create", "update", "pause", "resume", "delete", "run_now"] },
                     "id": { "type": "string" },
                     "projectId": { "type": "string" },
                     "projectRoot": { "type": "string" },
                     "threadId": { "type": "string" },
+                    "sessionMode": { "type": "string", "enum": ["reuse_thread", "new_thread_each_run"] },
                     "sessionDir": { "type": "string" },
                     "title": { "type": "string" },
                     "prompt": { "type": "string" },
@@ -3947,7 +3948,7 @@ fn build_tools_catalog(
                     "everySecs": { "type": "integer", "minimum": 60 },
                     "interval": { "type": "string" },
                     "cron": { "type": "string" },
-                    "workMode": { "type": "string", "enum": ["plan", "act", "auto"] },
+                    "workMode": { "type": "string", "enum": ["plan", "act", "auto", "full_access"] },
                     "enabled": { "type": "boolean" },
                     "tzOffsetSecs": { "type": "integer" },
                     "maxRuns": { "type": "integer", "minimum": 1 },

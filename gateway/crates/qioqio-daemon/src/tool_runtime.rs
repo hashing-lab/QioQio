@@ -1011,7 +1011,30 @@ impl ToolRuntime {
                 .is_some_and(|set| set.contains(&tool.id))
         });
 
-        if eval.decision == CapabilityDecision::Ask && !session_tool_approved {
+        let elevated_schedule_approval = tool.name == "qioqio.schedule.manage"
+            && matches!(
+                normalized_args.get("action").and_then(Value::as_str),
+                Some("create" | "update")
+            )
+            && (normalized_args
+                .get("workMode")
+                .and_then(Value::as_str)
+                .and_then(qioqio_contract::ScheduleWorkMode::parse_loose)
+                .is_some_and(|m| {
+                    matches!(
+                        m,
+                        qioqio_contract::ScheduleWorkMode::Auto
+                            | qioqio_contract::ScheduleWorkMode::FullAccess
+                    )
+                })
+                || normalized_args
+                    .get("webhookUrl")
+                    .and_then(Value::as_str)
+                    .is_some_and(|u| !u.trim().is_empty()));
+
+        if (eval.decision == CapabilityDecision::Ask && !session_tool_approved)
+            || elevated_schedule_approval
+        {
             let req = ApprovalRequest {
                 capability_kind: "tool".into(),
                 capability_id: tool.id.clone(),

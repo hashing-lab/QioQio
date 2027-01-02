@@ -1,5 +1,6 @@
 //! `qioqiod` 后台调度循环、并发受限无头 `qioqio-harness` 执行器与 Webhook 回调通知。
 
+use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -7,12 +8,13 @@ use std::time::Duration;
 
 use qioqio_contract::{
     ReportScheduleRunRequest, SCHEDULE_AUTO_COMPACT_FALLBACK_TOKENS, ScheduleRunStatus,
-    ScheduleSessionMode, ScheduledTask, format_scheduled_trigger_prompt,
+    ScheduleSessionMode, ScheduledTask, format_scheduled_trigger_prompt, is_forbidden_webhook_ip,
     sanitize_schedule_thread_dir_name, schedule_auto_compact_target_tokens,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::task::JoinSet;
 
 use crate::supervisor::DaemonRuntime;
 
@@ -36,7 +38,9 @@ pub async fn run_schedule_loop(rt: Arc<DaemonRuntime>) {
     let wake = rt.schedules.wake_notify();
     let mut ticker = tokio::time::interval(Duration::from_secs(SCHEDULE_POLL_INTERVAL_SECS));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut active_runs: JoinSet<()> = JoinSet::new();
     loop {
+        while active_runs.try_join_next().is_some() {}
         tokio::select! {
             changed = shutdown_rx.changed() => {
                 if changed.is_err() || *shutdown_rx.borrow() {
@@ -44,13 +48,18 @@ pub async fn run_schedule_loop(rt: Arc<DaemonRuntime>) {
                 }
             }
             _ = ticker.tick() => {
-                tick_due_schedules_once(&rt);
+                tick_due_schedules_into(&rt, &mut active_runs);
             }
             () = wake.notified() => {
-                tick_due_schedules_once(&rt);
+                tick_due_schedules_into(&rt, &mut active_runs);
             }
         }
     }
+    // Give in-flight headless runs a bounded grace window to receive SIGTERM & finalize reports.
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        while active_runs.join_next().await.is_some() {}
+    })
+    .await;
 }
 
 /// 执行单轮到期检查并异步派发所有非 UI 覆盖的到期/手动任务（供生产循环与集成测试共用）。
@@ -65,39 +74,162 @@ pub fn tick_due_schedules_once(rt: &Arc<DaemonRuntime>) -> usize {
     count
 }
 
+fn tick_due_schedules_into(rt: &Arc<DaemonRuntime>, active_runs: &mut JoinSet<()>) -> usize {
+    let now_ms = now_unix_i64();
+    let claimed = rt.schedules.claim_due_for_daemon(now_ms);
+    let count = claimed.len();
+    for (task, _record) in claimed {
+        publish_schedule_event(&rt.bus, "schedule.triggered", &task);
+        let rt_clone = Arc::clone(rt);
+        active_runs.spawn(async move {
+            execute_claimed_headless_schedule(rt_clone, task).await;
+        });
+    }
+    count
+}
+
 /// 异步派发单个定时任务在 `qioqiod` 后台受并发信号量保护无头运行 `qioqio-harness`。
 pub fn spawn_headless_schedule_execution(rt: Arc<DaemonRuntime>, task: ScheduledTask) {
     tokio::spawn(async move {
-        let Ok(_permit) = rt.schedules.run_semaphore().acquire_owned().await else {
-            return;
-        };
-        let result = run_schedule_via_harness(&rt, &task).await;
-        let finished_ms = now_unix_i64();
-        let (status, summary, error) = match result {
-            Ok(summary) => (ScheduleRunStatus::Succeeded, Some(summary), None),
-            Err(err) => (ScheduleRunStatus::Failed, None, Some(err)),
-        };
-        let report = ReportScheduleRunRequest {
-            status,
-            run_id: task.active_run_id.clone(),
-            executor: Some("qioqiod".to_owned()),
-            summary: summary.clone(),
-            error: error.clone(),
-            finished_at_ms: Some(finished_ms),
-        };
-        if let Ok(updated) = rt.schedules.report_run(&task.id, report, finished_ms) {
-            publish_schedule_event(&rt.bus, "schedule.completed", &updated);
-            dispatch_schedule_webhook(&updated, "qioqiod", summary.as_deref(), error.as_deref());
-        }
+        execute_claimed_headless_schedule(rt, task).await;
     });
 }
 
-/// 若任务配置了 `webhook_url`，非阻塞投递 JSON 完成/失败回调（5s 超时，最佳努力）。
+async fn execute_claimed_headless_schedule(rt: Arc<DaemonRuntime>, task: ScheduledTask) {
+    let Ok(_permit) = rt.schedules.run_semaphore().acquire_owned().await else {
+        return;
+    };
+    if let Some(ref rid) = task.active_run_id
+        && !rt.schedules.is_run_still_active(&task.id, rid)
+    {
+        return;
+    }
+    let result = run_schedule_via_harness(&rt, &task).await;
+    let finished_ms = now_unix_i64();
+    let token_opt = (!rt.token.trim().is_empty()).then_some(rt.token.as_str());
+    let (status, summary, error) = match result {
+        Ok(summary) => (
+            ScheduleRunStatus::Succeeded,
+            Some(redact_schedule_text(&summary, token_opt)),
+            None,
+        ),
+        Err(err) => (
+            ScheduleRunStatus::Failed,
+            None,
+            Some(redact_schedule_text(&err, token_opt)),
+        ),
+    };
+    let report = ReportScheduleRunRequest {
+        status,
+        run_id: task.active_run_id.clone(),
+        executor: Some("qioqiod".to_owned()),
+        summary: summary.clone(),
+        error: error.clone(),
+        finished_at_ms: Some(finished_ms),
+    };
+    if let Ok(updated) = rt.schedules.report_run(&task.id, report, finished_ms) {
+        publish_schedule_event(&rt.bus, "schedule.completed", &updated);
+        let control_port = rt.control_port.load(std::sync::atomic::Ordering::Relaxed);
+        dispatch_schedule_webhook_with_port(
+            &updated,
+            "qioqiod",
+            summary.as_deref(),
+            error.as_deref(),
+            (control_port > 0).then_some(control_port),
+        );
+    }
+}
+
+/// 脱敏定时任务落盘摘要/错误信息与 Webhook 负载中的网关令牌和常见凭据模式。
+pub(crate) fn redact_schedule_text(raw: &str, runtime_token: Option<&str>) -> String {
+    let mut out = raw.to_owned();
+    if let Some(tok) = runtime_token
+        && tok.len() >= 8
+    {
+        out = out.replace(tok, "[REDACTED]");
+    }
+    for prefix in [
+        "Bearer ",
+        "sk-ant-",
+        "sk-proj-",
+        "sk-",
+        "ghp_",
+        "gho_",
+        "glpat-",
+        "xoxb-",
+        "xoxp-",
+    ] {
+        let mut start = 0usize;
+        while let Some(rel) = out[start..].find(prefix) {
+            let abs = start + rel + prefix.len();
+            let end = out[abs..]
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | ']' | '}')
+                })
+                .map_or(out.len(), |i| abs + i);
+            if end.saturating_sub(abs) >= 8 {
+                out.replace_range(abs..end, "[REDACTED]");
+                start = abs + "[REDACTED]".len();
+            } else {
+                start = abs;
+            }
+        }
+    }
+    out
+}
+
+fn parse_webhook_host_port(url: &str) -> Result<(String, u16), String> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err("webhookUrl must start with http:// or https://".to_owned());
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if let Some(after) = host_port.strip_prefix('[') {
+        let Some((host, tail)) = after.split_once(']') else {
+            return Err("webhookUrl has malformed IPv6 host".to_owned());
+        };
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>()
+                .map_err(|_| "webhookUrl has invalid port".to_owned())?
+        } else {
+            default_port
+        };
+        Ok((host.to_owned(), port))
+    } else if let Some((host, p)) = host_port.rsplit_once(':') {
+        let port = p
+            .parse::<u16>()
+            .map_err(|_| "webhookUrl has invalid port".to_owned())?;
+        Ok((host.to_owned(), port))
+    } else {
+        Ok((host_port.to_owned(), default_port))
+    }
+}
+
+/// 若任务配置了 `webhook_url`，非阻塞投递 JSON 完成/失败回调（5s 超时，禁重定向与代理，DNS 校验）。
 pub fn dispatch_schedule_webhook(
     task: &ScheduledTask,
     executor: &str,
     summary: Option<&str>,
     error: Option<&str>,
+) {
+    dispatch_schedule_webhook_with_port(task, executor, summary, error, None);
+}
+
+/// 带 `qioqiod` 控制端口自调用阻断的 Webhook 投递入口。
+pub fn dispatch_schedule_webhook_with_port(
+    task: &ScheduledTask,
+    executor: &str,
+    summary: Option<&str>,
+    error: Option<&str>,
+    blocked_control_port: Option<u16>,
 ) {
     let Some(url) = task.webhook_url.clone().filter(|u| !u.trim().is_empty()) else {
         return;
@@ -109,6 +241,12 @@ pub fn dispatch_schedule_webhook(
         );
         return;
     }
+    let Ok((host, port)) = parse_webhook_host_port(&url) else {
+        return;
+    };
+    let safe_summary = summary.map(|s| redact_schedule_text(s, None));
+    let safe_error = error.map(|s| redact_schedule_text(s, None));
+    let task_id = task.id.clone();
     let payload = json!({
         "event": "schedule.completed",
         "scheduleId": task.id,
@@ -117,25 +255,51 @@ pub fn dispatch_schedule_webhook(
         "title": task.title,
         "status": task.last_status,
         "executor": executor,
-        "summary": summary,
-        "error": error,
+        "summary": safe_summary,
+        "error": safe_error,
         "runCount": task.run_count,
         "retryCount": task.retry_count,
         "nextRunAtMs": task.next_run_at_ms,
         "timestampMs": now_unix_i64(),
     });
     tokio::spawn(async move {
+        let resolved = match tokio::net::lookup_host((host.as_str(), port)).await {
+            Ok(addrs) => addrs.collect::<Vec<_>>(),
+            Err(err) => {
+                eprintln!("qioqiod schedule {task_id}: webhook DNS lookup failed: {err}");
+                return;
+            }
+        };
+        if resolved.is_empty() {
+            return;
+        }
+        for addr in &resolved {
+            let ip = addr.ip();
+            if is_forbidden_webhook_ip(ip) {
+                eprintln!("qioqiod schedule {task_id}: blocked webhook resolved IP {ip}");
+                return;
+            }
+            if ip.is_loopback() && blocked_control_port == Some(port) {
+                eprintln!(
+                    "qioqiod schedule {task_id}: blocked webhook targeting control port {port}"
+                );
+                return;
+            }
+        }
         if let Ok(client) = wreq::Client::builder()
             .timeout(Duration::from_secs(5))
+            .redirect(wreq::redirect::Policy::none())
+            .no_proxy()
             .build()
-        {
-            let _ = client
+            && let Err(err) = client
                 .post(&url)
                 .header("Content-Type", "application/json")
                 .header("User-Agent", "qioqiod-scheduler/1")
                 .body(payload.to_string())
                 .send()
-                .await;
+                .await
+        {
+            eprintln!("qioqiod schedule {task_id}: webhook delivery failed: {err}");
         }
     });
 }
@@ -211,6 +375,8 @@ async fn run_schedule_via_harness(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     if let Some(ref profile) = task.profile
         && !profile.trim().is_empty()
@@ -293,89 +459,115 @@ async fn run_schedule_via_harness(
         .spawn()
         .map_err(|e| format!("failed spawning qioqio-harness: {e}"))?;
 
+    let child_pid = child.id();
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let read_fut = async move {
-        // 并发消费 stdout 与 stderr，彻底消除大 stderr 输出导致的管道死锁。
-        let stdout_task = async move {
-            let mut final_text = String::new();
-            let mut streamed_text = String::new();
-            if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
-                        match val.get("type").and_then(Value::as_str) {
-                            Some("text_delta") => {
-                                if let Some(d) = val.get("delta").and_then(Value::as_str)
-                                    && streamed_text.len() < 2048
-                                {
-                                    streamed_text.push_str(d);
-                                }
+    let stdout_handle = tokio::spawn(async move {
+        let mut final_text = String::new();
+        let mut streamed_text = String::new();
+        if let Some(out) = stdout {
+            let mut lines = BufReader::new(out).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if let Ok(val) = serde_json::from_str::<Value>(line.trim()) {
+                    match val.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
+                            if let Some(d) = val.get("delta").and_then(Value::as_str)
+                                && streamed_text.len() < 2048
+                            {
+                                streamed_text.push_str(d);
                             }
-                            Some("final_result") => {
-                                if let Some(text) = val
-                                    .get("result")
-                                    .and_then(|r| {
-                                        r.get("final_output").or_else(|| r.get("final_response"))
-                                    })
-                                    .and_then(Value::as_str)
-                                {
-                                    final_text = text.to_owned();
-                                }
-                            }
-                            _ => {}
                         }
+                        Some("final_result") => {
+                            if let Some(text) = val
+                                .get("result")
+                                .and_then(|r| {
+                                    r.get("final_output").or_else(|| r.get("final_response"))
+                                })
+                                .and_then(Value::as_str)
+                            {
+                                final_text = text.to_owned();
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
-            (final_text, streamed_text)
-        };
-        let stderr_task = async move {
-            let mut err_buf = String::new();
-            if let Some(err) = stderr {
-                let mut lines = BufReader::new(err).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    if err_buf.len() < 1024 {
-                        if !err_buf.is_empty() {
-                            err_buf.push('\n');
-                        }
-                        err_buf.push_str(&line);
+        }
+        (final_text, streamed_text)
+    });
+    let stderr_handle = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(err) = stderr {
+            let mut lines = BufReader::new(err).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if err_buf.len() < 1024 {
+                    if !err_buf.is_empty() {
+                        err_buf.push('\n');
                     }
+                    err_buf.push_str(&line);
                 }
             }
-            err_buf
-        };
+        }
+        err_buf
+    });
 
-        let ((final_text, streamed_text), err_buf) = tokio::join!(stdout_task, stderr_task);
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| format!("failed waiting qioqio-harness: {e}"))?;
-        if status.success() {
-            let raw = if !final_text.trim().is_empty() {
-                final_text
+    let mut shutdown_rx = rt.shutdown_tx.subscribe();
+    let run_result = tokio::select! {
+        status_res = child.wait() => {
+            let (final_text, streamed_text) = stdout_handle.await.unwrap_or_default();
+            let err_buf = stderr_handle.await.unwrap_or_default();
+            let status = status_res.map_err(|e| format!("failed waiting qioqio-harness: {e}"))?;
+            if status.success() {
+                let raw = if !final_text.trim().is_empty() {
+                    final_text
+                } else {
+                    streamed_text
+                };
+                let summary: String = raw.trim().chars().take(280).collect();
+                Ok(if summary.is_empty() {
+                    "Completed".to_owned()
+                } else {
+                    summary
+                })
             } else {
-                streamed_text
-            };
-            let summary: String = raw.trim().chars().take(280).collect();
-            Ok(if summary.is_empty() {
-                "Completed".to_owned()
+                Err(if err_buf.trim().is_empty() {
+                    format!("qioqio-harness exited with status {:?}", status.code())
+                } else {
+                    err_buf.trim().to_owned()
+                })
+            }
+        }
+        () = tokio::time::sleep(Duration::from_secs(HEADLESS_RUN_TIMEOUT_SECS)) => {
+            terminate_schedule_process_group(&mut child, child_pid).await;
+            stdout_handle.abort();
+            stderr_handle.abort();
+            Err(format!("scheduled run timed out after {HEADLESS_RUN_TIMEOUT_SECS}s"))
+        }
+        changed = shutdown_rx.changed() => {
+            if changed.is_ok() && !*shutdown_rx.borrow() {
+                // Spurious wakeup without shutdown flag; fall back to waiting.
+                let status = child.wait().await.map_err(|e| format!("failed waiting qioqio-harness: {e}"))?;
+                let (final_text, streamed_text) = stdout_handle.await.unwrap_or_default();
+                let err_buf = stderr_handle.await.unwrap_or_default();
+                if status.success() {
+                    let raw = if !final_text.trim().is_empty() { final_text } else { streamed_text };
+                    let summary: String = raw.trim().chars().take(280).collect();
+                    Ok(if summary.is_empty() { "Completed".to_owned() } else { summary })
+                } else {
+                    Err(if err_buf.trim().is_empty() {
+                        format!("qioqio-harness exited with status {:?}", status.code())
+                    } else {
+                        err_buf.trim().to_owned()
+                    })
+                }
             } else {
-                summary
-            })
-        } else {
-            Err(if err_buf.trim().is_empty() {
-                format!("qioqio-harness exited with status {:?}", status.code())
-            } else {
-                err_buf.trim().to_owned()
-            })
+                terminate_schedule_process_group(&mut child, child_pid).await;
+                stdout_handle.abort();
+                stderr_handle.abort();
+                Err("scheduled run interrupted by daemon shutdown".to_owned())
+            }
         }
     };
-
-    let run_result =
-        tokio::time::timeout(Duration::from_secs(HEADLESS_RUN_TIMEOUT_SECS), read_fut)
-            .await
-            .map_err(|_| format!("scheduled run timed out after {HEADLESS_RUN_TIMEOUT_SECS}s"))?;
 
     if run_result.is_ok()
         && task.effective_session_mode() == ScheduleSessionMode::ReuseThread
@@ -387,17 +579,48 @@ async fn run_schedule_via_harness(
     run_result
 }
 
+async fn terminate_schedule_process_group(child: &mut tokio::process::Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        let pgid = format!("-{p}");
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", "--", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if tokio::time::timeout(Duration::from_secs(2), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", "--", &pgid])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
 /// Estimates active model-context tokens from `<session_dir>/events.jsonl` strictly read-only
-/// (using `EventPayload` internally-tagged `type` wire format since the latest `compaction_checkpoint`).
-pub(crate) fn estimate_active_context_tokens_from_jsonl(events_path: &std::path::Path) -> Option<u64> {
-    let raw = std::fs::read_to_string(events_path).ok()?;
+/// via streaming `BufReader` (without loading full files or re-serializing payloads).
+pub(crate) fn estimate_active_context_tokens_from_jsonl(
+    events_path: &std::path::Path,
+) -> Option<u64> {
+    let file = std::fs::File::open(events_path).ok()?;
+    let reader = std::io::BufReader::new(file);
     let mut active_chars: u64 = 0;
     let mut last_reported_tokens: u64 = 0;
-    for line in raw.lines() {
+    for line in reader.lines().map_while(Result::ok) {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
+        let line_len = trimmed.len() as u64;
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
@@ -406,20 +629,11 @@ pub(crate) fn estimate_active_context_tokens_from_jsonl(events_path: &std::path:
         };
         match payload.get("type").and_then(Value::as_str) {
             Some("compaction_checkpoint") => {
-                let summary_len = payload
-                    .get("summary")
-                    .and_then(Value::as_str)
-                    .map(|s| s.len() as u64)
-                    .unwrap_or(0);
-                let kept_len = payload
-                    .get("kept_messages")
-                    .map(|v| v.to_string().len() as u64)
-                    .unwrap_or(0);
-                active_chars = summary_len.saturating_add(kept_len);
+                active_chars = line_len;
                 last_reported_tokens = 0;
             }
             Some("model_response") => {
-                active_chars = active_chars.saturating_add(payload.to_string().len() as u64);
+                active_chars = active_chars.saturating_add(line_len);
                 if let Some(usage) = payload.get("usage") {
                     let inp = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
                     let out = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
@@ -429,7 +643,7 @@ pub(crate) fn estimate_active_context_tokens_from_jsonl(events_path: &std::path:
                 }
             }
             Some("user_input" | "steering_inject" | "tool_result" | "external_agent_output") => {
-                active_chars = active_chars.saturating_add(payload.to_string().len() as u64);
+                active_chars = active_chars.saturating_add(line_len);
             }
             _ => {}
         }
@@ -451,7 +665,12 @@ async fn maybe_auto_compact_headless_session(
     session_dir: &std::path::Path,
 ) {
     let events_path = session_dir.join("events.jsonl");
-    let Some(est_tokens) = estimate_active_context_tokens_from_jsonl(&events_path) else {
+    let Some(est_tokens) = tokio::task::spawn_blocking(move || {
+        estimate_active_context_tokens_from_jsonl(&events_path)
+    })
+    .await
+    .ok()
+    .flatten() else {
         return;
     };
     let threshold = std::env::var("QIOQIO_SCHEDULE_AUTO_COMPACT_THRESHOLD")

@@ -10424,11 +10424,13 @@ fn report_schedule_run_handler(
         Ok(updated) => {
             crate::schedules::publish_schedule_event(&rt.bus, "schedule.completed", &updated);
             if is_terminal {
-                crate::schedules::dispatch_schedule_webhook(
+                let port = rt.control_port.load(std::sync::atomic::Ordering::Relaxed);
+                crate::schedules::dispatch_schedule_webhook_with_port(
                     &updated,
                     &executor_label,
                     summary_copy.as_deref(),
                     error_copy.as_deref(),
+                    (port > 0).then_some(port),
                 );
             }
             json_response(StatusCode::OK, json!({ "schedule": updated }), cors)

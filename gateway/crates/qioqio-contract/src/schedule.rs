@@ -103,6 +103,54 @@ impl ScheduleTrigger {
     }
 }
 
+/// 校验定时任务 ID（仅允许 1..=128 字符的 ASCII 字母、数字、`-`、`_`，避免路径/HTTP 请求行注入）。
+///
+/// # Errors
+/// ID 为空、超长或包含非法字符时返回错误说明。
+pub fn validate_schedule_id(raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("schedule id must be 1..=128 characters".into());
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err("schedule id may only contain ASCII letters, digits, '-' and '_'".into());
+    }
+    Ok(())
+}
+
+/// 判断目标 IP 是否属于 Webhook 禁止访问的地址段（云元数据、链路本地、私网 RFC1918/ULA、多播、未指定）。
+///
+/// 允许 loopback（便于本地测试/本机接收器），`runner.rs` 会在投递时额外封禁 `qioqiod` 控制端口并禁用重定向。
+#[must_use]
+pub fn is_forbidden_webhook_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let is_aliyun_meta = v4.octets() == [100, 100, 100, 200];
+            v4.is_link_local()
+                || v4.is_private()
+                || is_aliyun_meta
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+        }
+        std::net::IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_link_local_v6 = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula_v6 = (seg0 & 0xfe00) == 0xfc00;
+            is_link_local_v6
+                || is_ula_v6
+                || v6.is_multicast()
+                || v6.is_unspecified()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_forbidden_webhook_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
 /// 校验可选 Webhook 回调地址（仅允许 `http://` 或 `https://` 且包含主机名）。
 ///
 /// # Errors
@@ -129,27 +177,12 @@ pub fn validate_webhook_url(raw: &str) -> Result<(), String> {
     if host.is_empty() {
         return Err("webhookUrl must include a valid host".into());
     }
-    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        let blocked = match ip {
-            std::net::IpAddr::V4(v4) => {
-                v4.is_link_local() || v4.is_multicast() || v4.is_broadcast() || v4.is_unspecified()
-            }
-            std::net::IpAddr::V6(v6) => {
-                let seg0 = v6.segments()[0];
-                let is_link_local_v6 = (seg0 & 0xffc0) == 0xfe80;
-                is_link_local_v6
-                    || v6.is_multicast()
-                    || v6.is_unspecified()
-                    || v6
-                        .to_ipv4_mapped()
-                        .is_some_and(|v4| v4.is_link_local() || v4.is_unspecified())
-            }
-        };
-        if blocked {
-            return Err(format!(
-                "webhookUrl target IP '{ip}' is forbidden (link-local/metadata/multicast/unspecified)"
-            ));
-        }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>()
+        && is_forbidden_webhook_ip(ip)
+    {
+        return Err(format!(
+            "webhookUrl target IP '{ip}' is forbidden (private/link-local/metadata/multicast/unspecified)"
+        ));
     }
     Ok(())
 }
@@ -468,6 +501,8 @@ pub struct ClientLeaseRequest {
     pub thread_ids: Vec<String>,
     #[serde(default)]
     pub project_ids: Vec<String>,
+    #[serde(default)]
+    pub active_run_ids: Vec<String>,
     #[serde(default = "default_lease_ttl_ms")]
     pub ttl_ms: u64,
 }

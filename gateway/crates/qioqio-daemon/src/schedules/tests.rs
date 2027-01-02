@@ -152,6 +152,7 @@ fn schedule_store_crud_lease_claim_and_persistence() {
             client_id: "desktop-1".into(),
             thread_ids: vec!["thr-1".into()],
             project_ids: vec!["proj-1".into()],
+            active_run_ids: Vec::new(),
             ttl_ms: 20_000,
         },
         due_t,
@@ -389,6 +390,7 @@ fn external_manual_run_routes_to_active_desktop_lease_or_falls_back_to_daemon() 
             client_id: "desktop-live".into(),
             thread_ids: vec!["thr-1".into()],
             project_ids: vec!["proj-1".into()],
+            active_run_ids: Vec::new(),
             ttl_ms: 20_000,
         },
         now,
@@ -404,6 +406,7 @@ fn external_manual_run_routes_to_active_desktop_lease_or_falls_back_to_daemon() 
             client_id: "desktop-live".into(),
             thread_ids: vec!["thr-1".into()],
             project_ids: vec!["proj-1".into()],
+            active_run_ids: Vec::new(),
             ttl_ms: 20_000,
         },
         now + 3000,
@@ -565,4 +568,184 @@ fn headless_jsonl_context_estimator_respects_latest_compaction_checkpoint() {
     // Must reflect only post-compaction payload (~<100 tokens), NOT the pre-compaction 1000+ tokens.
     assert!(est < 100, "expected post-compaction estimate < 100, got {est}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn client_lease_rejects_archived_reuse_thread_and_refreshes_active_run_heartbeat() {
+    use qioqio_contract::{ClientLeaseRequest, ScheduleSessionMode};
+
+    let store = ScheduleStore::in_memory();
+    let now = 1_800_000_000_000i64;
+
+    // 1. ReuseThread bound to "thr-archived" must NOT be claimed when client only advertises "thr-live" + same project_id.
+    let mut archived_req = sample_create_req(
+        Some("sched-archived-thr"),
+        ScheduleTrigger::Interval { every_secs: 60 },
+    );
+    archived_req.project_id = "proj-shared".into();
+    archived_req.thread_id = Some("thr-archived".into());
+    archived_req.session_mode = Some(ScheduleSessionMode::ReuseThread);
+    store.create(archived_req, now).unwrap();
+
+    // 2. ReuseThread bound to "thr-live" IS claimed and gets a run_id.
+    let mut live_req = sample_create_req(
+        Some("sched-live-thr"),
+        ScheduleTrigger::Interval { every_secs: 60 },
+    );
+    live_req.project_id = "proj-shared".into();
+    live_req.thread_id = Some("thr-live".into());
+    live_req.session_mode = Some(ScheduleSessionMode::ReuseThread);
+    store.create(live_req, now).unwrap();
+
+    let lease_resp = store.heartbeat_and_claim_for_client(
+        ClientLeaseRequest {
+            client_id: "desk-1".into(),
+            thread_ids: vec!["thr-live".into()],
+            project_ids: vec!["proj-shared".into()],
+            ttl_ms: 15_000,
+            active_run_ids: Vec::new(),
+        },
+        now + 61_000,
+    );
+    assert_eq!(lease_resp.claimed.len(), 1);
+    assert_eq!(lease_resp.claimed[0].id, "sched-live-thr");
+    let run_id = lease_resp.claimed[0]
+        .active_run_id
+        .clone()
+        .expect("active run id");
+
+    // 3. Refreshing active_run_ids past the 15-min stale timeout keeps the run alive instead of timing it out.
+    let hb_time = now + 61_000 + 10 * 60_000;
+    store.heartbeat_and_claim_for_client(
+        ClientLeaseRequest {
+            client_id: "desk-1".into(),
+            thread_ids: vec!["thr-live".into()],
+            project_ids: vec!["proj-shared".into()],
+            ttl_ms: 15_000,
+            active_run_ids: vec![run_id.clone()],
+        },
+        hb_time,
+    );
+    let after_16m = now + 61_000 + 16 * 60_000;
+    let check = store.heartbeat_and_claim_for_client(
+        ClientLeaseRequest {
+            client_id: "desk-1".into(),
+            thread_ids: vec!["thr-live".into()],
+            project_ids: vec!["proj-shared".into()],
+            ttl_ms: 15_000,
+            active_run_ids: vec![run_id.clone()],
+        },
+        after_16m,
+    );
+    let live_task = check
+        .schedules
+        .iter()
+        .find(|t| t.id == "sched-live-thr")
+        .unwrap();
+    assert_eq!(live_task.active_run_id.as_deref(), Some(run_id.as_str()));
+    assert_eq!(live_task.last_status, ScheduleRunStatus::Running);
+}
+
+#[test]
+fn claim_due_for_daemon_respects_permits_and_retry_never_burns_max_runs_or_reenables_paused() {
+    use qioqio_contract::{ReportScheduleRunRequest, UpdateScheduleRequest};
+
+    let store = ScheduleStore::in_memory();
+    let now = 1_800_000_000_000i64;
+
+    // Create 6 due schedules; daemon semaphore has MAX_CONCURRENT_RUNS (4) permits,
+    // so claim_due_for_daemon must claim at most 4 at once.
+    for i in 0..6 {
+        let mut req = sample_create_req(
+            Some(&format!("sched-cap-{i}")),
+            ScheduleTrigger::Interval { every_secs: 60 },
+        );
+        req.max_runs = Some(2);
+        req.max_retries = 2;
+        store.create(req, now).unwrap();
+    }
+    let claimed = store.claim_due_for_daemon(now + 61_000);
+    assert_eq!(
+        claimed.len(),
+        store.run_semaphore().available_permits(),
+        "must bound claims to available semaphore permits"
+    );
+
+    // Failed run with max_retries=2 & max_runs=2 schedules retry WITHOUT burning max_runs.
+    let (first, _) = &claimed[0];
+    let run_id = first.active_run_id.clone().unwrap();
+    let after_fail = store
+        .report_run(
+            &first.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Failed,
+                run_id: Some(run_id),
+                executor: Some("qioqiod".into()),
+                summary: None,
+                error: Some("transient error".into()),
+                finished_at_ms: Some(now + 65_000),
+            },
+            now + 65_000,
+        )
+        .unwrap();
+    assert!(after_fail.enabled, "retry should remain enabled");
+    assert_eq!(after_fail.retry_count, 1);
+    assert_eq!(
+        after_fail.run_count, 0,
+        "scheduled retry must decrement run_count so retries do not burn max_runs"
+    );
+
+    // Manually pausing a schedule while a run is in-flight must NOT be re-enabled by auto-retry on failure.
+    let (second, _) = &claimed[1];
+    let second_run = second.active_run_id.clone().unwrap();
+    store
+        .update(
+            &second.id,
+            UpdateScheduleRequest {
+                enabled: Some(false),
+                ..UpdateScheduleRequest::default()
+            },
+            now + 62_000,
+        )
+        .unwrap();
+    let after_paused_fail = store
+        .report_run(
+            &second.id,
+            ReportScheduleRunRequest {
+                status: ScheduleRunStatus::Failed,
+                run_id: Some(second_run),
+                executor: Some("qioqiod".into()),
+                summary: None,
+                error: Some("failed after pause".into()),
+                finished_at_ms: Some(now + 66_000),
+            },
+            now + 66_000,
+        )
+        .unwrap();
+    assert!(
+        !after_paused_fail.enabled,
+        "auto-retry must NEVER re-enable a manually paused schedule"
+    );
+}
+
+#[test]
+fn schedule_id_validation_ssrf_guard_and_secret_redaction() {
+    use qioqio_contract::{is_forbidden_webhook_ip, validate_schedule_id, validate_webhook_url};
+    use std::net::IpAddr;
+
+    assert!(validate_schedule_id("sched-ok_123").is_ok());
+    assert!(validate_schedule_id("../evil").is_err());
+    assert!(validate_schedule_id("sched id\r\n").is_err());
+
+    assert!(is_forbidden_webhook_ip("169.254.169.254".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("100.100.100.200".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("10.0.0.5".parse::<IpAddr>().unwrap()));
+    assert!(is_forbidden_webhook_ip("fc00::1".parse::<IpAddr>().unwrap()));
+    assert!(!is_forbidden_webhook_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+    assert!(validate_webhook_url("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_webhook_url("https://hooks.example.com/notify").is_ok());
+
+    let leaked = "Authorization: Bearer sk-1234567890abcdef1234567890abcdef";
+    let redacted = super::runner::redact_schedule_text(leaked, None);
+    assert!(!redacted.contains("sk-1234567890abcdef1234567890abcdef"));
 }
