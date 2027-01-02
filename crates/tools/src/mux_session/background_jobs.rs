@@ -517,7 +517,20 @@ impl MuxSessionManager {
                 {
                     continue;
                 }
+                let was_alive = sess.info.alive;
                 let alive = sess.check_alive();
+                if was_alive && !alive && !sess.reader_tasks.is_empty() {
+                    // Briefly yield/drain output readers so final lines are captured before DONE.
+                    let tasks = std::mem::take(&mut sess.reader_tasks);
+                    for mut task in tasks {
+                        if tokio::time::timeout(Duration::from_millis(40), &mut task)
+                            .await
+                            .is_err()
+                        {
+                            task.abort();
+                        }
+                    }
+                }
                 let cmd_preview = compact_cmd_preview(&sess.info.command, 56);
                 let tail = sess
                     .output
@@ -585,6 +598,9 @@ impl MuxSessionManager {
         &self,
         owner_session: Option<&str>,
     ) -> Vec<BackgroundJobSnapshot> {
+        let _ = self
+            .reap_expired_background_jobs_for_session(owner_session)
+            .await;
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         {

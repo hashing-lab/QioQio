@@ -1282,6 +1282,193 @@ async fn pre_spawn_checkpoint_enables_mid_run_crash_resume_continue() {
     assert_eq!(launches2[0].mode, "resume_continue");
 }
 
+#[tokio::test]
+async fn untrusted_provenance_forces_untrusted_repo_and_all_cancelled_sets_cancelled_status() {
+    struct UntrustedCaptureExecutor {
+        captured: Mutex<Vec<bool>>,
+    }
+    #[async_trait]
+    impl MissionUnitExecutor for UntrustedCaptureExecutor {
+        async fn run_unit(
+            &self,
+            ctx: UnitLaunchContext,
+            _pause_rx: watch::Receiver<PauseStateSignal>,
+        ) -> DaemonResult<UnitRunOutcome> {
+            self.captured.lock().unwrap().push(ctx.untrusted_repo);
+            Ok(UnitRunOutcome {
+                termination: UnitTerminationReason::Completed,
+                session_id: Some("sess-u".into()),
+                session_dir: None,
+                events_log_path: None,
+                head_event_id: None,
+                radix_state_path: None,
+                tokens_used: 10,
+                active_wall_secs: 1,
+                verified_findings: 0,
+                candidate_findings: 0,
+                compact_asset_index: None,
+            })
+        }
+        async fn steer_running_unit(&self, _u: &MissionUnitRecord, _m: &str) -> DaemonResult<()> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(
+        MissionQueueStore::open_with_config(
+            MissionQueueConfig::new(dir.path().join("missions.db"))
+                .with_sessions_root(dir.path().join("sessions")),
+        )
+        .unwrap(),
+    );
+    let exec = Arc::new(UntrustedCaptureExecutor {
+        captured: Mutex::new(Vec::new()),
+    });
+    let scheduler = MissionScheduler::new(
+        Arc::clone(&store),
+        Arc::clone(&exec) as Arc<_>,
+        MissionSchedulerConfig {
+            untrusted_repo: false,
+            release_lock_wait_timeout: None,
+        },
+    );
+
+    // 1. Enqueue mission with provenance = "untrusted" while scheduler config has untrusted_repo = false.
+    scheduler
+        .enqueue_and_start(EnqueueMissionRequest {
+            mission_id: Some("m-untrusted".to_owned()),
+            title: "Untrusted Mission".to_owned(),
+            scenario_profile: "zero-day-audit".to_owned(),
+            workdir: dir.path().display().to_string(),
+            provenance: Some("untrusted".to_owned()),
+            max_slots: 1,
+            units: vec![EnqueueUnitRequest {
+                unit_id: Some("u-untrusted".to_owned()),
+                title: "Untrusted Unit".to_owned(),
+                prompt: "scan".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store.get_mission("m-untrusted").unwrap().unwrap().status == MissionStatus::Completed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(*exec.captured.lock().unwrap(), vec![true]);
+
+    // 2. Cancelling the only unit in a mission reconciles MissionStatus::Cancelled (not Completed).
+    store
+        .enqueue_mission(EnqueueMissionRequest {
+            mission_id: Some("m-cancel-all".to_owned()),
+            title: "Cancel All".to_owned(),
+            scenario_profile: "zero-day-audit".to_owned(),
+            workdir: dir.path().display().to_string(),
+            max_slots: 1,
+            units: vec![EnqueueUnitRequest {
+                unit_id: Some("u-cancel-only".to_owned()),
+                title: "Only Unit".to_owned(),
+                prompt: "scan".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    scheduler
+        .cancel("m-cancel-all", Some("u-cancel-only"))
+        .await
+        .unwrap();
+    assert_eq!(
+        store.get_mission("m-cancel-all").unwrap().unwrap().status,
+        MissionStatus::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn single_unit_cancel_reticks_queued_and_budget_exhausted_unit_resumes_after_extend() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(
+        MissionQueueStore::open_with_config(
+            MissionQueueConfig::new(dir.path().join("missions.db"))
+                .with_sessions_root(dir.path().join("sessions")),
+        )
+        .unwrap(),
+    );
+    let exec = ScriptedExecutor::new();
+    exec.push_outcomes(
+        "u-b1",
+        vec![
+            UnitTerminationReason::UnitBudgetExhausted,
+            UnitTerminationReason::Completed,
+        ],
+    );
+    let scheduler = MissionScheduler::new(
+        Arc::clone(&store),
+        Arc::clone(&exec) as Arc<_>,
+        MissionSchedulerConfig::default(),
+    );
+
+    scheduler
+        .enqueue_and_start(EnqueueMissionRequest {
+            mission_id: Some("m-bud-resume".to_owned()),
+            title: "Budget Resume".to_owned(),
+            scenario_profile: "zero-day-audit".to_owned(),
+            workdir: dir.path().display().to_string(),
+            max_slots: 1,
+            units: vec![EnqueueUnitRequest {
+                unit_id: Some("u-b1".to_owned()),
+                title: "Budget Unit".to_owned(),
+                prompt: "audit".to_owned(),
+                unit_token_budget: 100,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store.get_unit("u-b1").unwrap().unwrap().status == UnitStatus::BudgetExhausted {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Extending budget on the BudgetExhausted unit requeues and completes it.
+    scheduler
+        .extend_budget_for_target("m-bud-resume", Some("u-b1"), 50_000, 600)
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store.get_mission("m-bud-resume").unwrap().unwrap().status
+                == MissionStatus::Completed
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(exec.recorded_launches().len(), 2);
+}
+
 struct MultiSessionManagerForTest {
     mgr: Arc<qioqio_daemon::MultiSessionManager>,
 }

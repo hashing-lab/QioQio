@@ -181,7 +181,11 @@ fn is_dir_writable(dir: &Path) -> bool {
     if !meta.is_dir() || meta.permissions().readonly() {
         return false;
     }
-    let probe = dir.join(format!(".qioqio-write-probe.{}", std::process::id()));
+    let probe = dir.join(format!(
+        ".qioqio-write-probe.{}.{}",
+        std::process::id(),
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
     match fs::OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -210,6 +214,43 @@ pub fn prepare_clean_epoch_handoff(
     new_session_dir: &Path,
     compact_asset_index: Option<&str>,
 ) -> DaemonResult<CleanEpochArtifacts> {
+    prepare_clean_epoch_handoff_for_slots(
+        unit,
+        prior_session_dir,
+        workdir,
+        untrusted_repo,
+        1,
+        new_session_dir,
+        compact_asset_index,
+    )
+}
+
+fn strip_prior_epoch_seed_wrapper(prompt: &str) -> &str {
+    let trimmed = prompt.trim();
+    if trimmed.starts_with("<mission_epoch_seed ")
+        && let Some(after_heading) = trimmed.split_once("## Original Task\n").map(|(_, rest)| rest)
+    {
+        let end = after_heading
+            .find("\n## ")
+            .or_else(|| after_heading.find("\n</mission_epoch_seed>"))
+            .unwrap_or(after_heading.len());
+        let extracted = after_heading[..end].trim();
+        if !extracted.is_empty() {
+            return extracted;
+        }
+    }
+    trimmed
+}
+
+pub fn prepare_clean_epoch_handoff_for_slots(
+    unit: &MissionUnitRecord,
+    prior_session_dir: Option<&Path>,
+    workdir: &Path,
+    untrusted_repo: bool,
+    max_slots: usize,
+    new_session_dir: &Path,
+    compact_asset_index: Option<&str>,
+) -> DaemonResult<CleanEpochArtifacts> {
     fs::create_dir_all(new_session_dir)?;
 
     let prev_epoch = unit.epoch;
@@ -234,14 +275,15 @@ pub fn prepare_clean_epoch_handoff(
         None
     };
 
-    // 2. Archive stray `HANDOFF*.md` from prior `session_dir` and (if writable & trusted) `workdir`.
+    // 2. Archive stray `HANDOFF*.md` from prior `session_dir` and (only when single-slot, writable
+    // & trusted) `workdir`. Always write archive BEFORE removing source files.
     let mut handoff_sources = Vec::new();
     if let Some(prev_dir) = prior_session_dir {
         for p in collect_handoff_files(prev_dir) {
             handoff_sources.push((p, true));
         }
     }
-    if !untrusted_repo && is_dir_writable(workdir) {
+    if max_slots <= 1 && !untrusted_repo && is_dir_writable(workdir) {
         for p in collect_handoff_files(workdir) {
             if !handoff_sources.iter().any(|(existing, _)| existing == &p) {
                 handoff_sources.push((p, true));
@@ -252,6 +294,7 @@ pub fn prepare_clean_epoch_handoff(
     let archived_handoff_path = if !handoff_sources.is_empty() {
         let archive_path = new_session_dir.join(format!("HANDOFF.epoch-{prev_epoch}.md"));
         let mut combined = String::new();
+        let mut to_remove = Vec::new();
         for (idx, (src_path, remove_original)) in handoff_sources.into_iter().enumerate() {
             if let Ok(content) = fs::read_to_string(&src_path) {
                 if idx > 0 {
@@ -265,7 +308,7 @@ pub fn prepare_clean_epoch_handoff(
                 combined.push_str(content.trim_end());
                 combined.push('\n');
                 if remove_original {
-                    let _ = fs::remove_file(&src_path);
+                    to_remove.push(src_path);
                 }
             }
         }
@@ -273,20 +316,24 @@ pub fn prepare_clean_epoch_handoff(
             None
         } else {
             fs::write(&archive_path, combined)?;
+            for src_path in to_remove {
+                let _ = fs::remove_file(&src_path);
+            }
             Some(archive_path)
         }
     } else {
         None
     };
 
-    // 3. Build structured `<mission_epoch_seed>` prompt.
+    // 3. Build structured `<mission_epoch_seed>` prompt without nesting prior wrappers.
+    let original_task = strip_prior_epoch_seed_wrapper(&unit.prompt);
     let mut seed = String::new();
     let _ = writeln!(
         seed,
         "<mission_epoch_seed mission_id=\"{}\" unit_id=\"{}\" epoch=\"{}\">",
         unit.mission_id, unit.unit_id, new_epoch
     );
-    let _ = writeln!(seed, "## Original Task\n{}", unit.prompt.trim());
+    let _ = writeln!(seed, "## Original Task\n{original_task}");
     if let Some(vantage) = unit.vantage.as_deref().filter(|s| !s.trim().is_empty()) {
         let _ = writeln!(seed, "\n## Vantage\n{vantage}");
     }

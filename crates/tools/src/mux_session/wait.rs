@@ -19,6 +19,7 @@ pub struct WaitForOutcome {
     pub matched: bool,
     pub effective_timeout_ms: u64,
     pub pane_text: String,
+    pub exit_code: Option<i32>,
 }
 
 fn compile_regex(pattern: &str) -> ToolsResult<regex::Regex> {
@@ -84,6 +85,13 @@ impl MuxSessionManager {
             .await?;
         if outcome.matched {
             Ok(outcome.pane_text)
+        } else if let Some(exit_code) = outcome.exit_code {
+            Err(ToolError::Conflict {
+                tool: "mux_session".to_owned(),
+                message: format!(
+                    "session '{id}' exited (exit={exit_code}) before matching pattern '{pattern}'"
+                ),
+            })
         } else {
             Err(ToolError::Timeout {
                 tool: "mux_session".to_owned(),
@@ -122,6 +130,7 @@ impl MuxSessionManager {
                 matched: true,
                 effective_timeout_ms,
                 pane_text: last_text,
+                exit_code: None,
             });
         }
 
@@ -136,6 +145,7 @@ impl MuxSessionManager {
                 matched: true,
                 effective_timeout_ms,
                 pane_text: text,
+                exit_code: None,
             });
         }
 
@@ -150,6 +160,15 @@ impl MuxSessionManager {
                         matched: true,
                         effective_timeout_ms,
                         pane_text: final_text,
+                        exit_code: Some(exit_code),
+                    });
+                }
+                if exit_code == 0 {
+                    return Ok(WaitForOutcome {
+                        matched: false,
+                        effective_timeout_ms,
+                        pane_text: final_text,
+                        exit_code: Some(0),
                     });
                 }
                 let tail: String = final_text
@@ -180,6 +199,7 @@ impl MuxSessionManager {
                     matched,
                     effective_timeout_ms,
                     pane_text: final_text,
+                    exit_code: None,
                 });
             }
             let remaining = deadline.saturating_duration_since(now);
@@ -193,6 +213,7 @@ impl MuxSessionManager {
                     matched: true,
                     effective_timeout_ms,
                     pane_text: text,
+                    exit_code: None,
                 });
             }
             last_text = text;

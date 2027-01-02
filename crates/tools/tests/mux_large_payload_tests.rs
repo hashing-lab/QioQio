@@ -218,6 +218,39 @@ async fn wait_for_substring_regex_and_timeout_on_builtin() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_for_clean_exit_returns_output_without_conflict_error() {
+    let ws = TempDir::new().unwrap();
+    let mgr = MuxSessionManager::new(builtin_config(), ws.path()).unwrap();
+
+    // Clean exit (exit=0) before pattern appears returns Ok(WaitForOutcome) with full output.
+    mgr.new_session("clean_exit", "sh -c 'echo CLEAN_DONE_BODY; exit 0'", ws.path(), &BTreeMap::new())
+        .await
+        .unwrap();
+    let outcome = mgr
+        .wait_for_session_outcome("clean_exit", "NEVER_MATCHES_XYZ", false, 5_000, None)
+        .await
+        .expect("clean exit=0 should return Ok(WaitForOutcome) instead of Conflict");
+    assert!(!outcome.matched);
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(
+        outcome.pane_text.contains("CLEAN_DONE_BODY"),
+        "expected buffered output preserved, got: {}",
+        outcome.pane_text
+    );
+
+    // Non-zero exit before pattern appears still returns Err(Conflict).
+    mgr.new_session("fail_exit", "sh -c 'echo BOOM_BODY; exit 7'", ws.path(), &BTreeMap::new())
+        .await
+        .unwrap();
+    let err = mgr
+        .wait_for_session_outcome("fail_exit", "NEVER_MATCHES_XYZ", false, 5_000, None)
+        .await
+        .expect_err("non-zero exit should remain a Conflict error");
+    let msg = err.to_string();
+    assert!(msg.contains("exit=7"), "unexpected error: {msg}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_for_substring_regex_and_timeout_on_auto_backend() {
     if !detect_tmux(Path::new("tmux")) && !detect_rmux(Path::new("rmux")) {
         return;

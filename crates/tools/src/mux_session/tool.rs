@@ -419,10 +419,35 @@ impl Tool for MuxSessionTool {
                     .wait_for_session_outcome(&id, pattern, is_regex, requested_timeout_ms, owner)
                     .await?;
                 if outcome.matched {
-                    Ok(ToolOutput::ok(outcome.pane_text)
+                    let mut out = ToolOutput::ok(outcome.pane_text)
                         .with_metadata("session_id", json!(id))
                         .with_metadata("backend", json!(self.manager.backend_kind()))
-                        .with_metadata("matched", json!(true)))
+                        .with_metadata("matched", json!(true));
+                    if let Some(exit_code) = outcome.exit_code {
+                        out = out
+                            .with_metadata("exited", json!(true))
+                            .with_metadata("exit_code", json!(exit_code));
+                    }
+                    Ok(out)
+                } else if let Some(exit_code) = outcome.exit_code {
+                    let max_lines = parsed.tail_lines.unwrap_or(60).clamp(1, MAX_PANE_LINES);
+                    let tail = tail_slice_lines(&outcome.pane_text, max_lines);
+                    let content = if tail.trim().is_empty() {
+                        format!(
+                            "session '{id}' exited cleanly (exit={exit_code}) before matching pattern '{pattern}' (pane output is empty)."
+                        )
+                    } else {
+                        format!(
+                            "session '{id}' exited cleanly (exit={exit_code}) before matching pattern '{pattern}'.\n--- final pane output ---\n{tail}"
+                        )
+                    };
+                    Ok(ToolOutput::ok(content)
+                        .with_metadata("session_id", json!(id))
+                        .with_metadata("backend", json!(self.manager.backend_kind()))
+                        .with_metadata("matched", json!(false))
+                        .with_metadata("exited", json!(true))
+                        .with_metadata("exit_code", json!(exit_code))
+                        .with_metadata("timed_out", json!(false)))
                 } else {
                     let max_lines = parsed.tail_lines.unwrap_or(60).clamp(1, MAX_PANE_LINES);
                     let tail = tail_slice_lines(&outcome.pane_text, max_lines);

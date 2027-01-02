@@ -19,7 +19,7 @@ use crate::webhook::{WebhookDispatcher, WebhookPayload};
 
 use super::lifecycle::{
     MissionAdvisorHook, MissionUnitExecutor, UnitLaunchContext, UnitLaunchMode, UnitRunOutcome,
-    UnitTerminationReason, prepare_clean_epoch_handoff,
+    UnitTerminationReason, prepare_clean_epoch_handoff_for_slots,
 };
 use super::store::{BudgetDebitOutcome, MissionQueueStore};
 use super::{
@@ -53,6 +53,7 @@ pub struct MissionScheduler {
     multi_session: Option<Arc<MultiSessionManager>>,
     webhook: Option<WebhookDispatcher>,
     cloud_tasks_provider: Option<CloudTasksProvider>,
+    control_host: Mutex<Option<Arc<crate::server::DaemonSessionHost>>>,
     notify_tx: broadcast::Sender<MissionNotification>,
     active_units: Mutex<HashMap<String, ActiveUnitHandle>>,
 }
@@ -81,9 +82,18 @@ impl MissionScheduler {
             multi_session: None,
             webhook: None,
             cloud_tasks_provider: None,
+            control_host: Mutex::new(None),
             notify_tx,
             active_units: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Registers the standalone `mission-control.sock` host so `publish_snapshot` pushes live
+    /// [`MissionSummarySnapshot`] updates to clients attached without an interactive chat session.
+    pub fn attach_control_host(&self, host: Arc<crate::server::DaemonSessionHost>) {
+        if let Ok(mut guard) = self.control_host.lock() {
+            *guard = Some(host);
+        }
     }
 
     pub fn with_advisor(mut self, advisor: Arc<dyn MissionAdvisorHook>) -> Self {
@@ -132,6 +142,10 @@ impl MissionScheduler {
             .flatten()?;
         if let Some(mgr) = &self.multi_session {
             mgr.publish_mission_summary_all(&snap).await;
+        }
+        let extra_host = self.control_host.lock().ok().and_then(|g| g.clone());
+        if let Some(host) = extra_host {
+            host.publish_mission_summary(snap.clone());
         }
         Some(snap)
     }
@@ -255,7 +269,19 @@ impl MissionScheduler {
             let Some(mission) = self.store.get_mission(mission_id)? else {
                 break;
             };
-            self.spawn_claimed_unit(mission, unit.clone()).await?;
+            if let Err(err) = self.spawn_claimed_unit(mission, unit.clone()).await {
+                // Roll back claimed unit out of `Running` so it never leaks slots/resource_lock.
+                let _ = self.store.transition_unit(
+                    &unit.unit_id,
+                    UnitStatus::Failed,
+                    true,
+                    "failed",
+                    json!({ "error": format!("pre-spawn failure: {err}") }),
+                );
+                let _ = self.store.reconcile_mission_completion(mission_id);
+                let _ = self.publish_snapshot(Some(mission_id)).await;
+                return Err(err);
+            }
             dispatched.push(unit);
         }
         Ok(dispatched)
@@ -339,13 +365,15 @@ impl MissionScheduler {
 
         let (pause_tx, pause_rx) = watch::channel(PauseStateSignal::default());
         let done_notify = Arc::new(Notify::new());
+        let untrusted_repo =
+            self.config.untrusted_repo || mission.provenance.eq_ignore_ascii_case("untrusted");
         let ctx = UnitLaunchContext {
             mission: mission.clone(),
             unit: unit.clone(),
             mode,
             effective_prompt,
             pending_steer,
-            untrusted_repo: self.config.untrusted_repo,
+            untrusted_repo,
         };
 
         let scheduler = Arc::clone(self);
@@ -509,7 +537,14 @@ impl MissionScheduler {
                 let mission_exceeded = debit.as_ref().is_some_and(|d| d.mission_exceeded);
 
                 if !mission_exceeded {
-                    if matches!(outcome.termination, UnitTerminationReason::Completed | UnitTerminationReason::PausedReleaseLock | UnitTerminationReason::UnitBudgetExhausted | UnitTerminationReason::Failed(_)) {
+                    if matches!(
+                        outcome.termination,
+                        UnitTerminationReason::Completed
+                            | UnitTerminationReason::PausedReleaseLock
+                            | UnitTerminationReason::UnitBudgetExhausted
+                            | UnitTerminationReason::Cancelled
+                            | UnitTerminationReason::Failed(_)
+                    ) {
                         if outcome.termination != UnitTerminationReason::PausedReleaseLock {
                             let _ = self.store.reconcile_mission_completion(mission_id);
                         }
@@ -649,11 +684,14 @@ impl MissionScheduler {
             .clone()
             .or_else(|| unit.session_dir.as_deref().map(PathBuf::from));
 
-        match prepare_clean_epoch_handoff(
+        let untrusted_repo =
+            self.config.untrusted_repo || mission.provenance.eq_ignore_ascii_case("untrusted");
+        match prepare_clean_epoch_handoff_for_slots(
             &unit,
             prior_dir_owned.as_deref(),
             std::path::Path::new(&mission.workdir),
-            self.config.untrusted_repo,
+            untrusted_repo,
+            mission.max_slots,
             &new_session_dir,
             outcome.compact_asset_index.as_deref(),
         ) {
@@ -872,22 +910,30 @@ impl MissionScheduler {
         self.executor.notify_pause(&unit, release_lock).await?;
 
         if release_lock {
+            let mut timed_out = false;
             if let Some(done) = maybe_done {
                 let wait = self
                     .config
                     .release_lock_wait_timeout
                     .unwrap_or_else(|| Duration::from_secs(15));
-                let _ = tokio::time::timeout(wait, done.notified()).await;
+                if tokio::time::timeout(wait, done.notified()).await.is_err() {
+                    timed_out = true;
+                }
+            }
+            if timed_out {
+                // Never release `resource_lock` while the first process is still alive: force-stop
+                // it before transitioning to `Suspended`.
+                let _ = self.executor.cancel_running_unit(&unit).await;
             }
             if let Some(latest) = self.store.get_unit(unit_id)?
-                && latest.status != UnitStatus::Suspended
+                && matches!(latest.status, UnitStatus::Running | UnitStatus::Paused)
             {
                 self.store.transition_unit(
                     unit_id,
                     UnitStatus::Suspended,
                     true,
                     "paused",
-                    json!({ "release_lock": true }),
+                    json!({ "release_lock": true, "timed_out": timed_out }),
                 )?;
                 let _ = self.tick_mission(mission_id).await?;
             }
@@ -945,11 +991,12 @@ impl MissionScheduler {
                     json!({ "mode": "hot" }),
                 )?;
             } else {
-                // Live process no longer exists; re-queue as suspended for exact-lineage resume.
+                // Live process no longer exists; re-queue as `Queued` (`release_lock_on_pause = false`)
+                // so `claim_next_ready_unit` can dispatch it immediately with exact lineage.
                 self.store.transition_unit(
                     unit_id,
-                    UnitStatus::Suspended,
-                    true,
+                    UnitStatus::Queued,
+                    false,
                     "resumed",
                     json!({ "mode": "cold_fallback" }),
                 )?;
@@ -966,7 +1013,11 @@ impl MissionScheduler {
                     json!({ "unit_id": unit_id }),
                 )?;
             }
-            if unit.status == UnitStatus::Suspended || unit.release_lock_on_pause {
+            if matches!(
+                unit.status,
+                UnitStatus::Suspended | UnitStatus::BudgetExhausted
+            ) || unit.release_lock_on_pause
+            {
                 self.store.prepare_unit_for_resume(unit_id)?;
             }
             // Dispatches immediately if max_slots and resource_lock allow; otherwise remains
@@ -1043,13 +1094,38 @@ impl MissionScheduler {
         Ok(snap)
     }
 
-    /// Extends Tier 2 Mission budget and resumes paused/queued work.
+    /// Extends Tier 2 Mission budget (or optional Tier 1 Unit budget) and resumes paused/queued work.
     pub async fn extend_budget(
         self: &Arc<Self>,
         mission_id: &str,
         additional_tokens: u64,
         additional_wall_secs: u64,
     ) -> DaemonResult<MissionSummarySnapshot> {
+        self.extend_budget_for_target(mission_id, None, additional_tokens, additional_wall_secs)
+            .await
+    }
+
+    pub async fn extend_budget_for_target(
+        self: &Arc<Self>,
+        mission_id: &str,
+        unit_id: Option<&str>,
+        additional_tokens: u64,
+        additional_wall_secs: u64,
+    ) -> DaemonResult<MissionSummarySnapshot> {
+        if let Some(uid) = unit_id {
+            let unit = self
+                .store
+                .get_unit(uid)?
+                .ok_or_else(|| DaemonError::InvalidTarget(format!("unit '{uid}' not found")))?;
+            if unit.mission_id != mission_id {
+                return Err(DaemonError::InvalidTarget(format!(
+                    "unit '{uid}' does not belong to mission '{mission_id}'"
+                )));
+            }
+            let _ = self
+                .store
+                .extend_unit_budget(uid, additional_tokens, additional_wall_secs)?;
+        }
         let mission = self
             .store
             .extend_budget(mission_id, additional_tokens, additional_wall_secs, true)?;
@@ -1057,6 +1133,8 @@ impl MissionScheduler {
         for unit in units {
             if unit.status == UnitStatus::Paused && !unit.release_lock_on_pause {
                 let _ = self.resume_unit(mission_id, &unit.unit_id).await?;
+            } else if unit_id.is_none() && unit.status == UnitStatus::BudgetExhausted {
+                let _ = self.store.prepare_unit_for_resume(&unit.unit_id)?;
             }
         }
         let _ = self.tick_mission(mission_id).await?;
@@ -1102,6 +1180,13 @@ impl MissionScheduler {
                 json!({ "cancelled": true }),
             )?;
             let _ = self.store.reconcile_mission_completion(mission_id);
+            if self
+                .store
+                .get_mission(mission_id)?
+                .is_some_and(|m| m.status == MissionStatus::Running)
+            {
+                let _ = self.tick_mission(mission_id).await;
+            }
         } else {
             let units = self.store.list_units(mission_id)?;
             for unit in units {
@@ -1144,6 +1229,7 @@ impl MissionScheduler {
             };
             guard.drain().map(|(_, h)| h).collect()
         };
+        let mut joins = Vec::with_capacity(handles.len());
         for handle in handles {
             let _ = handle.pause_tx.send(PauseStateSignal {
                 paused: true,
@@ -1152,11 +1238,13 @@ impl MissionScheduler {
                 reason: Some("daemon_shutdown".to_owned()),
                 updated_at_ms: Some(now_ms()),
             });
-            let mut join = handle.join;
-            if tokio::time::timeout(Duration::from_secs(3), &mut join)
-                .await
-                .is_err()
-            {
+            joins.push(handle.join);
+        }
+        // Wait concurrently with a grace window longer than executor's 8s cold-suspend timeout.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(9);
+        for mut join in joins {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, &mut join).await.is_err() {
                 join.abort();
                 let _ = join.await;
             }
@@ -1242,6 +1330,19 @@ impl MissionControlHandler for SchedulerControlAdapter {
                 }
             }
             MissionControlAction::Resume => {
+                let add_tok = req.additional_tokens.unwrap_or(0);
+                let add_wall = req.additional_wall_secs.unwrap_or(0);
+                if add_tok > 0 || add_wall > 0 {
+                    return self
+                        .scheduler
+                        .extend_budget_for_target(
+                            &req.mission_id,
+                            req.unit_id.as_deref(),
+                            add_tok,
+                            add_wall,
+                        )
+                        .await;
+                }
                 if let Some(uid) = req.unit_id.as_deref() {
                     self.scheduler.resume_unit(&req.mission_id, uid).await
                 } else {
@@ -1253,7 +1354,10 @@ impl MissionControlHandler for SchedulerControlAdapter {
                     )?;
                     let units = self.scheduler.store().list_units(&req.mission_id)?;
                     for unit in units {
-                        if matches!(unit.status, UnitStatus::Paused | UnitStatus::Suspended) {
+                        if matches!(
+                            unit.status,
+                            UnitStatus::Paused | UnitStatus::Suspended | UnitStatus::BudgetExhausted
+                        ) {
                             let _ = self
                                 .scheduler
                                 .resume_unit(&req.mission_id, &unit.unit_id)
@@ -1277,8 +1381,9 @@ impl MissionControlHandler for SchedulerControlAdapter {
             }
             MissionControlAction::ExtendBudget => {
                 self.scheduler
-                    .extend_budget(
+                    .extend_budget_for_target(
                         &req.mission_id,
+                        req.unit_id.as_deref(),
                         req.additional_tokens.unwrap_or(0),
                         req.additional_wall_secs.unwrap_or(0),
                     )
@@ -1288,6 +1393,17 @@ impl MissionControlHandler for SchedulerControlAdapter {
                 self.scheduler
                     .cancel(&req.mission_id, req.unit_id.as_deref())
                     .await
+            }
+            MissionControlAction::Tick => {
+                if let Some(mission) = self.scheduler.store().get_mission(&req.mission_id)?
+                    && matches!(mission.status, MissionStatus::Pending | MissionStatus::Running)
+                {
+                    let _ = self.scheduler.tick_mission(&req.mission_id).await?;
+                }
+                self.scheduler
+                    .publish_snapshot(Some(&req.mission_id))
+                    .await
+                    .ok_or_else(|| DaemonError::Backend("missing mission snapshot".to_owned()))
             }
         }
     }

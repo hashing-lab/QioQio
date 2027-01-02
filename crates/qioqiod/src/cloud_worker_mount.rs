@@ -495,14 +495,33 @@ fn parse_yield_termination(yr: &Value) -> UnitTerminationReason {
 #[cfg(unix)]
 fn signal_pid_graceful(pid: u32, force_term: bool) {
     let sig = if force_term { "-TERM" } else { "-USR1" };
+    // Target the child's process group (`-pid`) on force_term so grandchild tools are also stopped.
+    let target = if force_term {
+        format!("-{pid}")
+    } else {
+        pid.to_string()
+    };
     let _ = std::process::Command::new("kill")
-        .arg(sig)
-        .arg(pid.to_string())
+        .args([sig, "--", &target])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 }
+
+#[cfg(unix)]
+fn signal_pgid_kill(pid: u32) {
+    let target = format!("-{pid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", "--", &target])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(unix))]
+fn signal_pgid_kill(_pid: u32) {}
 
 #[cfg(not(unix))]
 fn signal_pid_graceful(_pid: u32, _force_term: bool) {}
@@ -569,13 +588,28 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
         if ctx.untrusted_repo {
             cmd.arg("--untrusted-repo");
         }
+        let is_resume_continue = matches!(ctx.mode, UnitLaunchMode::ResumeContinue { .. });
         if ctx.unit.unit_token_budget > 0 {
-            cmd.arg("--max-tokens")
-                .arg(ctx.unit.unit_token_budget.to_string());
+            let remaining_tokens = if is_resume_continue {
+                ctx.unit
+                    .unit_token_budget
+                    .saturating_sub(ctx.unit.epoch_tokens_used)
+                    .max(1)
+            } else {
+                ctx.unit.unit_token_budget
+            };
+            cmd.arg("--max-tokens").arg(remaining_tokens.to_string());
         }
         if ctx.unit.unit_wall_budget_secs > 0 {
-            cmd.arg("--max-wall-secs")
-                .arg(ctx.unit.unit_wall_budget_secs.to_string());
+            let remaining_wall = if is_resume_continue {
+                ctx.unit
+                    .unit_wall_budget_secs
+                    .saturating_sub(ctx.unit.epoch_wall_secs_used)
+                    .max(1)
+            } else {
+                ctx.unit.unit_wall_budget_secs
+            };
+            cmd.arg("--max-wall-secs").arg(remaining_wall.to_string());
         }
         if let Some(ref rlog) = resume_log {
             cmd.arg("--resume").arg(rlog).arg("--resume-continue");
@@ -613,6 +647,8 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
 
         let started = Instant::now();
         let mut child = cmd.spawn().map_err(|err| {
@@ -655,6 +691,30 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                 },
             );
         }
+        struct ActiveChildGuard {
+            children: Arc<Mutex<HashMap<String, ActiveChildControl>>>,
+            unit_id: String,
+            pid: Option<u32>,
+            exited: bool,
+        }
+        impl Drop for ActiveChildGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.children.lock() {
+                    guard.remove(&self.unit_id);
+                }
+                if !self.exited
+                    && let Some(p) = self.pid
+                {
+                    signal_pgid_kill(p);
+                }
+            }
+        }
+        let mut child_guard = ActiveChildGuard {
+            children: Arc::clone(&self.active_children),
+            unit_id: ctx.unit.unit_id.clone(),
+            pid,
+            exited: false,
+        };
 
         let initial_persisted_seq = resume_log
             .as_deref()
@@ -731,6 +791,8 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
         let mut tokens_used: u64 = 0;
         let mut last_daemon_error: Option<String> = None;
         let mut was_paused = false;
+        let mut paused_started: Option<Instant> = None;
+        let mut paused_total = Duration::ZERO;
         let mut pause_channel_closed = false;
         let mut release_lock_deadline: Option<Instant> = None;
 
@@ -792,6 +854,9 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                         .await;
                         release_lock_deadline = Some(Instant::now() + Duration::from_secs(8));
                     } else if ps.paused && !ps.release_lock {
+                        if !was_paused {
+                            paused_started = Some(Instant::now());
+                        }
                         was_paused = true;
                         let _ = send_client_frame(
                             &stdin_arc,
@@ -799,6 +864,9 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                         )
                         .await;
                     } else if was_paused && !ps.paused {
+                        if let Some(p0) = paused_started.take() {
+                            paused_total = paused_total.saturating_add(p0.elapsed());
+                        }
                         was_paused = false;
                         let _ = send_client_frame(&stdin_arc, &ClientFrame::Resume).await;
                     }
@@ -812,6 +880,7 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
                     let _ = send_client_frame(&stdin_arc, &ClientFrame::ShutdownDaemon).await;
                     if let Some(p) = pid {
                         signal_pid_graceful(p, true);
+                        signal_pgid_kill(p);
                     }
                     let _ = child.kill().await;
                     break;
@@ -824,28 +893,34 @@ impl MissionUnitExecutor for ProcessMissionUnitExecutor {
             let mut guard = stdin_arc.lock().await;
             *guard = None;
         }
-        if let Ok(mut guard) = self.active_children.lock() {
-            guard.remove(&ctx.unit.unit_id);
-        }
 
         let status = match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
             Ok(res) => res.map_err(DaemonError::Io)?,
             Err(_) => {
                 if let Some(p) = pid {
                     signal_pid_graceful(p, true);
+                    signal_pgid_kill(p);
                 }
                 let _ = child.kill().await;
                 child.wait().await.map_err(DaemonError::Io)?
             }
         };
+        child_guard.exited = true;
+        drop(child_guard);
 
-        let active_wall_secs = started.elapsed().as_secs();
+        if let Some(p0) = paused_started.take() {
+            paused_total = paused_total.saturating_add(p0.elapsed());
+        }
+        let active_wall_secs = started.elapsed().saturating_sub(paused_total).as_secs();
         let stderr_buf = match stderr_task {
-            Some(handle) => tokio::time::timeout(Duration::from_secs(2), handle)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default(),
+            Some(mut handle) => match tokio::time::timeout(Duration::from_secs(2), &mut handle).await
+            {
+                Ok(Ok(buf)) => buf,
+                _ => {
+                    handle.abort();
+                    String::new()
+                }
+            },
             None => String::new(),
         };
 

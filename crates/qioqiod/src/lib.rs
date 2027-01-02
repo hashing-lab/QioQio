@@ -247,6 +247,7 @@ enum PendingRpcKind {
 }
 
 struct PendingRpc {
+    id: u64,
     kind: PendingRpcKind,
     tx: RpcWaiter,
 }
@@ -539,19 +540,34 @@ impl StdioDaemonProcessBackend {
         kind: PendingRpcKind,
         frame: &ClientFrame,
     ) -> Result<ServerFrame, HarnessDaemonError> {
+        static RPC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let rpc_id = RPC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            self.waiters.lock().await.push_back(PendingRpc { kind, tx });
+            self.waiters
+                .lock()
+                .await
+                .push_back(PendingRpc { id: rpc_id, kind, tx });
             if let Err(err) = self.send_frame(frame).await {
                 let mut guard = self.waiters.lock().await;
-                let _ = guard.pop_back();
+                if let Some(pos) = guard.iter().position(|w| w.id == rpc_id) {
+                    let _ = guard.remove(pos);
+                }
                 return Err(err);
             }
         }
-        tokio::time::timeout(std::time::Duration::from_secs(10), rx)
-            .await
-            .map_err(|_| HarnessDaemonError::Timeout("stdio child rpc timeout".to_owned()))?
-            .map_err(|_| HarnessDaemonError::TransportClosed)?
+        let timeout_secs = if kind == PendingRpcKind::Compact { 120 } else { 15 };
+        match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), rx).await {
+            Ok(Ok(res)) => res,
+            Ok(Err(_)) => Err(HarnessDaemonError::TransportClosed),
+            Err(_) => {
+                let mut guard = self.waiters.lock().await;
+                if let Some(pos) = guard.iter().position(|w| w.id == rpc_id) {
+                    let _ = guard.remove(pos);
+                }
+                Err(HarnessDaemonError::Timeout("stdio child rpc timeout".to_owned()))
+            }
+        }
     }
 }
 

@@ -79,6 +79,21 @@ pub trait MissionControlClient: Send + Sync {
     async fn control(&self, req: MissionControlParams) -> Result<Value, String>;
 }
 
+tokio::task_local! {
+    static APPROVED_MISSION_ESCALATION: bool;
+}
+
+/// 在已通过会话级 HITL 审批的作用域内执行只读模式下的 Mission 工具操作。
+pub async fn with_approved_mission_escalation<F: std::future::Future>(fut: F) -> F::Output {
+    APPROVED_MISSION_ESCALATION.scope(true, fut).await
+}
+
+pub fn is_mission_escalation_approved() -> bool {
+    APPROVED_MISSION_ESCALATION
+        .try_with(|v| *v)
+        .unwrap_or(false)
+}
+
 /// Enqueues a new Mission (or appends a unit to an existing `mission_id`) on the Mission Queue.
 pub struct MissionEnqueueTool {
     client: Arc<dyn MissionControlClient>,
@@ -126,6 +141,19 @@ impl Tool for MissionEnqueueTool {
     }
 
     async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        if ctx.is_cancelled() {
+            return Err(qioqio_core::CoreError::Cancelled);
+        }
+        if ctx.read_only && !is_mission_escalation_approved() {
+            let title_preview = args
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("<mission>");
+            return Ok(ToolOutput::err(format!(
+                "mission_approval_required: mission_enqueue ('{title_preview}') requested in read-only/Plan mode"
+            )));
+        }
         let title = args
             .get("title")
             .and_then(Value::as_str)
@@ -302,7 +330,20 @@ impl Tool for MissionControlTool {
         .with_tags(vec!["mission".to_owned(), "control".to_owned()])
     }
 
-    async fn execute(&self, args: Value, _ctx: &ToolContext) -> CoreResult<ToolOutput> {
+    async fn execute(&self, args: Value, ctx: &ToolContext) -> CoreResult<ToolOutput> {
+        if ctx.is_cancelled() {
+            return Err(qioqio_core::CoreError::Cancelled);
+        }
+        if ctx.read_only && !is_mission_escalation_approved() {
+            let act_preview = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("<action>");
+            return Ok(ToolOutput::err(format!(
+                "mission_approval_required: mission_control ('{act_preview}') requested in read-only/Plan mode"
+            )));
+        }
         let mission_id = args
             .get("mission_id")
             .and_then(Value::as_str)

@@ -295,6 +295,7 @@ pub enum MissionControlAction {
     Steer,
     ExtendBudget,
     Cancel,
+    Tick,
 }
 
 impl MissionControlAction {
@@ -305,6 +306,7 @@ impl MissionControlAction {
             "steer" => Some(Self::Steer),
             "extend_budget" => Some(Self::ExtendBudget),
             "cancel" => Some(Self::Cancel),
+            "tick" | "wakeup" => Some(Self::Tick),
             _ => None,
         }
     }
@@ -491,6 +493,11 @@ impl MissionControlIpcServer {
             }
         });
         Ok(Self { host, join })
+    }
+
+    #[must_use]
+    pub fn host(&self) -> std::sync::Arc<crate::server::DaemonSessionHost> {
+        std::sync::Arc::clone(&self.host)
     }
 
     pub async fn shutdown(self) {

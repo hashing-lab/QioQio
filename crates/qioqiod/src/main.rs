@@ -271,6 +271,7 @@ async fn main() -> ExitCode {
                 let mc_handler = Arc::new(SchedulerControlAdapter::new(Arc::clone(&scheduler)));
                 match MissionControlIpcServer::bind_and_spawn(&mc_ep, mc_handler).await {
                     Ok(srv) => {
+                        scheduler.attach_control_host(srv.host());
                         tracing::info!(endpoint = ?mc_ep, "mission-control IPC server listening");
                         mission_control_ipc = Some(srv);
                     }

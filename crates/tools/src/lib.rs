@@ -40,7 +40,7 @@ pub use fs_tools::{
 pub use mission::{
     MissionControlClient, MissionControlParams, MissionControlTool, MissionEnqueueParams,
     MissionEnqueueTool, MissionStatusParams, MissionStatusTool, VALID_MISSION_CONTROL_ACTIONS,
-    register_mission_tools,
+    is_mission_escalation_approved, register_mission_tools, with_approved_mission_escalation,
 };
 pub use mux_session::{
     AutoDetachConfig, BackgroundJobSnapshot, BashRunOrDetach, DEFAULT_MAX_WAIT_FOR_MS,

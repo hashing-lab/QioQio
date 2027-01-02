@@ -236,6 +236,7 @@ pub(super) struct BuiltinSession {
     pub(super) output: Arc<StdMutex<BuiltinOutput>>,
     pub(super) writer: Option<BuiltinWriter>,
     pub(super) process: BuiltinProcess,
+    pub(super) child_pgid: Option<u32>,
     pub(super) reader_tasks: Vec<JoinHandle<()>>,
     pub(super) is_pty: bool,
     pub(super) exit_code: Option<i32>,
@@ -294,6 +295,8 @@ impl Drop for BuiltinSession {
                     && let Some(child) = guard.take()
                 {
                     kill_unix_process_group(child.id());
+                } else if let Some(pgid) = self.child_pgid {
+                    kill_unix_process_group(pgid);
                 }
             }
             BuiltinProcess::Pipe(child_lock) => {
@@ -304,6 +307,8 @@ impl Drop for BuiltinSession {
                         kill_unix_process_group(pid);
                     }
                     let _ = child.start_kill();
+                } else if let Some(pgid) = self.child_pgid {
+                    kill_unix_process_group(pgid);
                 }
             }
         }
@@ -383,6 +388,11 @@ impl BuiltinSession {
         match &self.process {
             BuiltinProcess::Pty(child_lock) => {
                 let taken = child_lock.lock().ok().and_then(|mut g| g.take());
+                if taken.is_none()
+                    && let Some(pgid) = self.child_pgid
+                {
+                    kill_unix_process_group(pgid);
+                }
                 if let Some(mut child) = taken {
                     let pid = child.id();
                     let _ = child.cancel(Default::default()).await;
@@ -557,11 +567,23 @@ pub(super) fn spawn_builtin_shell_session(
         created_at_ms: now_ms(),
     };
 
+    let child_pgid = match &process {
+        BuiltinProcess::Pty(child_lock) => child_lock
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(PtyChild::id)),
+        BuiltinProcess::Pipe(child_lock) => child_lock
+            .try_lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(TokioChild::id)),
+    };
+
     Ok(BuiltinSession {
         info,
         output,
         writer: Some(writer),
         process,
+        child_pgid,
         reader_tasks,
         is_pty,
         exit_code: None,

@@ -657,28 +657,88 @@ impl MissionQueueStore {
         })
     }
 
-    /// Marks a `Suspended` unit as `queued` (`release_lock_on_pause = 0`) so `claim_next_ready_unit`
-    /// dispatches it only when `max_slots` and `resource_lock` permit (preserving lineage paths).
+    /// Marks a `Suspended` or `BudgetExhausted` unit as `queued` (`release_lock_on_pause = 0`) so
+    /// `claim_next_ready_unit` dispatches it only when `max_slots` and `resource_lock` permit
+    /// (preserving lineage paths).
     pub fn prepare_unit_for_resume(&self, unit_id: &str) -> DaemonResult<MissionUnitRecord> {
         self.with_immediate_tx(|tx| {
             let existing = Self::fetch_unit_tx(tx, unit_id)?.ok_or_else(|| {
                 DaemonError::InvalidTarget(format!("mission unit '{unit_id}' not found"))
             })?;
             let ts = now_ms();
-            let next_status = if existing.status == UnitStatus::Suspended {
+            let next_status = match existing.status {
+                UnitStatus::Suspended | UnitStatus::BudgetExhausted => "queued",
+                other => unit_status_to_str(other),
+            };
+            if existing.status == UnitStatus::BudgetExhausted {
+                tx.execute(
+                    "UPDATE mission_units
+                     SET status = ?2, release_lock_on_pause = 0,
+                         epoch_tokens_used = 0, epoch_wall_secs_used = 0,
+                         updated_at_ms = ?3
+                     WHERE unit_id = ?1",
+                    params![unit_id, next_status, i64::try_from(ts).unwrap_or(i64::MAX)],
+                )
+                .map_err(sql_err)?;
+            } else {
+                tx.execute(
+                    "UPDATE mission_units
+                     SET status = ?2, release_lock_on_pause = 0, updated_at_ms = ?3
+                     WHERE unit_id = ?1",
+                    params![unit_id, next_status, i64::try_from(ts).unwrap_or(i64::MAX)],
+                )
+                .map_err(sql_err)?;
+            }
+            Self::fetch_unit_tx(tx, unit_id)?
+                .ok_or_else(|| DaemonError::Backend("resumed unit missing".to_owned()))
+        })
+    }
+
+    /// Extends Tier 1 per-unit budget and re-queues a `BudgetExhausted` unit.
+    pub fn extend_unit_budget(
+        &self,
+        unit_id: &str,
+        additional_tokens: u64,
+        additional_wall_secs: u64,
+    ) -> DaemonResult<MissionUnitRecord> {
+        self.with_immediate_tx(|tx| {
+            let existing = Self::fetch_unit_tx(tx, unit_id)?.ok_or_else(|| {
+                DaemonError::InvalidTarget(format!("mission unit '{unit_id}' not found"))
+            })?;
+            let ts = now_ms();
+            let ts_i64 = i64::try_from(ts).unwrap_or(i64::MAX);
+            let add_tok = i64::try_from(additional_tokens).unwrap_or(i64::MAX);
+            let add_wall = i64::try_from(additional_wall_secs).unwrap_or(i64::MAX);
+            let next_status = if existing.status == UnitStatus::BudgetExhausted {
                 "queued"
             } else {
                 unit_status_to_str(existing.status)
             };
             tx.execute(
                 "UPDATE mission_units
-                 SET status = ?2, release_lock_on_pause = 0, updated_at_ms = ?3
+                 SET unit_token_budget = CASE WHEN unit_token_budget > 0 THEN unit_token_budget + ?2 ELSE ?2 END,
+                     unit_wall_budget_secs = CASE WHEN unit_wall_budget_secs > 0 THEN unit_wall_budget_secs + ?3 ELSE ?3 END,
+                     status = ?4,
+                     release_lock_on_pause = 0,
+                     updated_at_ms = ?5
                  WHERE unit_id = ?1",
-                params![unit_id, next_status, i64::try_from(ts).unwrap_or(i64::MAX)],
+                params![unit_id, add_tok, add_wall, next_status, ts_i64],
             )
             .map_err(sql_err)?;
+            Self::append_event_tx(
+                tx,
+                &existing.mission_id,
+                Some(unit_id),
+                "resumed",
+                &json!({
+                    "action": "extend_unit_budget",
+                    "additional_tokens": additional_tokens,
+                    "additional_wall_secs": additional_wall_secs,
+                }),
+                ts,
+            )?;
             Self::fetch_unit_tx(tx, unit_id)?
-                .ok_or_else(|| DaemonError::Backend("resumed unit missing".to_owned()))
+                .ok_or_else(|| DaemonError::Backend("extended unit missing".to_owned()))
         })
     }
 
@@ -691,9 +751,19 @@ impl MissionQueueStore {
         payload: Value,
     ) -> DaemonResult<MissionRecord> {
         self.with_immediate_tx(|tx| {
-            let _existing = Self::fetch_mission_tx(tx, mission_id)?.ok_or_else(|| {
+            let existing = Self::fetch_mission_tx(tx, mission_id)?.ok_or_else(|| {
                 DaemonError::InvalidTarget(format!("mission '{mission_id}' not found"))
             })?;
+            let is_terminal = matches!(
+                existing.status,
+                MissionStatus::Completed | MissionStatus::Failed | MissionStatus::Cancelled
+            );
+            if is_terminal && existing.status != to_status {
+                return Err(DaemonError::InvalidTarget(format!(
+                    "cannot transition terminal mission '{mission_id}' from {:?} to {:?}",
+                    existing.status, to_status
+                )));
+            }
             let ts = now_ms();
             tx.execute(
                 "UPDATE missions SET status = ?2, updated_at_ms = ?3 WHERE mission_id = ?1",
@@ -1107,10 +1177,18 @@ impl MissionQueueStore {
                 return Ok(mission);
             }
 
+            let has_budget_exhausted = units.iter().any(|u| u.status == UnitStatus::BudgetExhausted);
+            let all_cancelled = units.iter().all(|u| u.status == UnitStatus::Cancelled);
             let all_failed_or_cancelled = units.iter().all(|u| {
                 matches!(u.status, UnitStatus::Failed | UnitStatus::Cancelled)
             });
-            let next_status = if all_failed_or_cancelled && units.iter().any(|u| u.status == UnitStatus::Failed) {
+            let next_status = if has_budget_exhausted {
+                MissionStatus::Paused
+            } else if all_cancelled {
+                MissionStatus::Cancelled
+            } else if all_failed_or_cancelled
+                && units.iter().any(|u| u.status == UnitStatus::Failed)
+            {
                 MissionStatus::Failed
             } else {
                 MissionStatus::Completed
