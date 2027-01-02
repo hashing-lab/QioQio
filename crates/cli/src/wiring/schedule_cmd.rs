@@ -18,6 +18,8 @@ use crate::commands::{ScheduleArgs, ScheduleSubcommand};
 fn make_tool_ctx(workdir: &Path, home_override: Option<&Path>, offline_only: bool) -> ToolContext {
     let resolved = std::fs::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
     let mut ctx = ToolContext::new(SessionId::new(), AgentId::new(), resolved);
+    ctx.env
+        .insert("QIOQIO_SCHEDULE_TRUSTED_CLI".to_owned(), "1".to_owned());
     if let Some(home) = home_override {
         ctx.env
             .insert("QIOQIO_HOME".to_owned(), home.display().to_string());
@@ -80,6 +82,10 @@ fn insert_trigger_fields(
 
 /// 执行 `qioqio-harness schedule ...` 子命令并返回结构化 JSON 结果。
 pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
+    let history_limit = match &args.op {
+        ScheduleSubcommand::History { limit, .. } => Some(*limit),
+        _ => None,
+    };
     let mut map = Map::new();
     match args.op {
         ScheduleSubcommand::List { project, thread } => {
@@ -178,6 +184,7 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             work_mode,
             max_runs,
             max_retries,
+            retry_backoff_secs,
             webhook_url,
             model,
             provider,
@@ -203,6 +210,9 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             }
             if let Some(r) = max_retries {
                 map.insert("max_retries".into(), json!(r));
+            }
+            if let Some(b) = retry_backoff_secs {
+                map.insert("retry_backoff_secs".into(), json!(b));
             }
             if let Some(v) = webhook_url {
                 map.insert("webhook_url".into(), json!(v));
@@ -252,7 +262,16 @@ pub async fn exec_schedule_cli(args: ScheduleArgs) -> Result<Value> {
             map.insert("_limit".into(), json!(limit));
         }
     }
-    invoke_schedule(&args.workdir, None, false, Value::Object(map)).await
+    let mut val = invoke_schedule(&args.workdir, None, false, Value::Object(map)).await?;
+    if let Some(limit) = history_limit
+        && let Some(runs) = val
+            .get_mut("result")
+            .and_then(|r| r.get_mut("recentRuns"))
+            .and_then(Value::as_array_mut)
+    {
+        runs.truncate(limit);
+    }
+    Ok(val)
 }
 
 /// 格式化 `exec_schedule_cli` 的人类可读终端输出。

@@ -20,7 +20,7 @@ use qioqio_contract::{
     CreateScheduleRequest, MAX_SCHEDULE_RETRIES, MAX_SCHEDULED_TASKS, ScheduleRunRecord,
     ScheduleRunStatus, ScheduleSessionMode, ScheduleTrigger, ScheduleWorkMode, ScheduledTask,
     UpdateScheduleRequest, compute_next_run_ms, parse_datetime_or_delay_ms,
-    parse_relative_delay_secs, validate_webhook_url,
+    parse_relative_delay_secs, validate_schedule_id, validate_webhook_url,
 };
 use qioqio_core::{CoreError, CoreResult, Tool, ToolContext, ToolOutput, ToolSpec};
 use serde::{Deserialize, Serialize};
@@ -140,22 +140,87 @@ fn discover_gateway_target(home: &Path, ctx_env: &BTreeMap<String, String>) -> O
     })
 }
 
+tokio::task_local! {
+    static APPROVED_SCHEDULE_ESCALATION: bool;
+}
+
+/// 在已通过会话级 HITL 审批的作用域内执行 `schedule` 权限升级/外部 Webhook 操作。
+pub async fn with_approved_schedule_escalation<F: std::future::Future>(fut: F) -> F::Output {
+    APPROVED_SCHEDULE_ESCALATION.scope(true, fut).await
+}
+
+fn is_schedule_escalation_approved() -> bool {
+    APPROVED_SCHEDULE_ESCALATION
+        .try_with(|v| *v)
+        .unwrap_or(false)
+}
+
+#[derive(Debug)]
+enum LoopbackHttpError {
+    /// Daemon unreachable (connection refused / not listening) — safe to fall back to offline file.
+    Unreachable(#[allow(dead_code)] String),
+    /// Daemon accepted connection or request failed mid-flight — never silently clobber local file.
+    ProtocolOrTimeout(String),
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_chunked_body(raw: &str) -> Result<String, String> {
+    let mut rest = raw;
+    let mut out = String::new();
+    loop {
+        let Some((size_line, after_size)) = rest.split_once("\r\n") else {
+            return Err("malformed chunked HTTP response".to_owned());
+        };
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid HTTP chunk size '{size_hex}'"))?;
+        if size == 0 {
+            break;
+        }
+        if after_size.len() < size + 2 {
+            return Err("truncated chunked HTTP response".to_owned());
+        }
+        out.push_str(&after_size[..size]);
+        rest = &after_size[size + 2..];
+    }
+    Ok(out)
+}
+
+const MAX_LOOPBACK_HTTP_RESPONSE_BYTES: u64 = 4 * 1024 * 1024;
+
 async fn loopback_http_json(
     target: &GatewayTarget,
     method: &str,
     path: &str,
     body: Option<&Value>,
-) -> Result<(u16, Value), String> {
+) -> Result<(u16, Value), LoopbackHttpError> {
+    if path.bytes().any(|b| b == b'\r' || b == b'\n' || b == b' ' || b == 0) {
+        return Err(LoopbackHttpError::ProtocolOrTimeout(
+            "invalid characters in request path".to_owned(),
+        ));
+    }
     let mut stream = tokio::time::timeout(
         Duration::from_secs(3),
         TcpStream::connect(&target.host_port),
     )
     .await
-    .map_err(|_| "connect to qioqiod timed out".to_owned())?
-    .map_err(|e| format!("connect to qioqiod failed: {e}"))?;
+    .map_err(|_| LoopbackHttpError::Unreachable("connect to qioqiod timed out".to_owned()))?
+    .map_err(|e| LoopbackHttpError::Unreachable(format!("connect to qioqiod failed: {e}")))?;
 
     let payload_bytes = match body {
-        Some(v) => serde_json::to_vec(v).map_err(|e| e.to_string())?,
+        Some(v) => serde_json::to_vec(v)
+            .map_err(|e| LoopbackHttpError::ProtocolOrTimeout(e.to_string()))?,
         None => Vec::new(),
     };
     let mut req = format!(
@@ -171,34 +236,54 @@ async fn loopback_http_json(
     stream
         .write_all(req.as_bytes())
         .await
-        .map_err(|e| format!("write request failed: {e}"))?;
+        .map_err(|e| LoopbackHttpError::ProtocolOrTimeout(format!("write request failed: {e}")))?;
     if !payload_bytes.is_empty() {
         stream
             .write_all(&payload_bytes)
             .await
-            .map_err(|e| format!("write body failed: {e}"))?;
+            .map_err(|e| LoopbackHttpError::ProtocolOrTimeout(format!("write body failed: {e}")))?;
     }
     stream
         .flush()
         .await
-        .map_err(|e| format!("flush failed: {e}"))?;
+        .map_err(|e| LoopbackHttpError::ProtocolOrTimeout(format!("flush failed: {e}")))?;
 
     let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw))
+    let mut limited = stream.take(MAX_LOOPBACK_HTTP_RESPONSE_BYTES + 1);
+    tokio::time::timeout(Duration::from_secs(5), limited.read_to_end(&mut raw))
         .await
-        .map_err(|_| "read response from qioqiod timed out".to_owned())?
-        .map_err(|e| format!("read response failed: {e}"))?;
+        .map_err(|_| {
+            LoopbackHttpError::ProtocolOrTimeout("read response from qioqiod timed out".to_owned())
+        })?
+        .map_err(|e| LoopbackHttpError::ProtocolOrTimeout(format!("read response failed: {e}")))?;
+    if raw.len() as u64 > MAX_LOOPBACK_HTTP_RESPONSE_BYTES {
+        return Err(LoopbackHttpError::ProtocolOrTimeout(
+            "response from qioqiod exceeded 4 MiB limit".to_owned(),
+        ));
+    }
 
     let text = String::from_utf8_lossy(&raw);
-    let (head, body_str) = text
+    let (head, body_raw) = text
         .split_once("\r\n\r\n")
-        .ok_or_else(|| "malformed HTTP response from qioqiod".to_owned())?;
+        .ok_or_else(|| LoopbackHttpError::ProtocolOrTimeout("malformed HTTP response from qioqiod".to_owned()))?;
     let status: u16 = head
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .and_then(|code| code.parse().ok())
-        .ok_or_else(|| "missing HTTP status code from qioqiod".to_owned())?;
+        .ok_or_else(|| LoopbackHttpError::ProtocolOrTimeout("missing HTTP status code from qioqiod".to_owned()))?;
+    let is_chunked = head.lines().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.starts_with("transfer-encoding:") && lower.contains("chunked")
+    });
+    let decoded_owned;
+    let body_str = if is_chunked {
+        decoded_owned = decode_chunked_body(body_raw)
+            .map_err(LoopbackHttpError::ProtocolOrTimeout)?;
+        decoded_owned.as_str()
+    } else {
+        body_raw
+    };
     let json_val: Value = serde_json::from_str(body_str.trim()).unwrap_or_else(|_| {
         json!({ "raw": body_str.trim() })
     });
@@ -297,26 +382,89 @@ fn parse_trigger_args(args: &Value, now_ms: i64, tz_offset_secs: i32) -> Result<
     }
 }
 
-fn safe_work_mode_from_args(args: &Value) -> ScheduleWorkMode {
-    let requested = args
+fn parse_requested_work_mode(args: &Value) -> ScheduleWorkMode {
+    args.get("work_mode")
+        .or_else(|| args.get("workMode"))
+        .and_then(Value::as_str)
+        .and_then(ScheduleWorkMode::parse_loose)
+        .unwrap_or(ScheduleWorkMode::Act)
+}
+
+/// 检查 `schedule` 工具调用是否涉及需要用户审批的权限提升或外部 Webhook 回调。
+///
+/// 绝不静默降级权限：若需要审批，调用方将发起会话级 HITL 审批请求询问用户。
+pub fn schedule_escalation_reason(action: &str, args: &Value, ctx: &ToolContext) -> Option<String> {
+    if ctx
+        .env
+        .get("QIOQIO_SCHEDULE_TRUSTED_CLI")
+        .is_some_and(|v| v == "1")
+    {
+        return None;
+    }
+    if !matches!(action, "create" | "update") {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if let Some(raw_mode) = args
         .get("work_mode")
         .or_else(|| args.get("workMode"))
         .and_then(Value::as_str)
         .and_then(ScheduleWorkMode::parse_loose)
-        .unwrap_or(ScheduleWorkMode::Act);
-    // 安全护栏：仅当会话显式处于 Auto 模式时才允许模型创建 Auto 权限的定时任务
-    let allow_auto = std::env::var("QIOQIO_SCHEDULE_WORK_MODE")
-        .ok()
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("auto"));
-    if matches!(
-        requested,
-        ScheduleWorkMode::Auto | ScheduleWorkMode::FullAccess
-    ) && !allow_auto
     {
-        ScheduleWorkMode::Act
-    } else {
-        requested
+        let session_mode = ctx
+            .env
+            .get("QIOQIO_SCHEDULE_WORK_MODE")
+            .cloned()
+            .or_else(|| std::env::var("QIOQIO_SCHEDULE_WORK_MODE").ok())
+            .unwrap_or_default();
+        let session_allows_auto = session_mode.trim().eq_ignore_ascii_case("auto")
+            || session_mode.trim().eq_ignore_ascii_case("full_access")
+            || session_mode.trim().eq_ignore_ascii_case("full-access");
+        match raw_mode {
+            ScheduleWorkMode::FullAccess => {
+                reasons.push("schedule requests 'full_access' work mode".to_owned());
+            }
+            ScheduleWorkMode::Auto if !session_allows_auto => {
+                reasons.push("schedule requests 'auto' work mode above current session mode".to_owned());
+            }
+            _ => {}
+        }
     }
+    if let Some(url) = args
+        .get("webhook_url")
+        .or_else(|| args.get("webhookUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !is_loopback_webhook_url(url)
+    {
+        reasons.push(format!("schedule configures external webhook '{url}'"));
+    }
+    if reasons.is_empty() {
+        None
+    } else {
+        Some(reasons.join("; "))
+    }
+}
+
+fn is_loopback_webhook_url(raw: &str) -> bool {
+    let Some(rest) = raw
+        .strip_prefix("http://")
+        .or_else(|| raw.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        after_open.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 fn with_locked_schedules_file<F>(home: &Path, f: F) -> Result<Value, String>
@@ -338,23 +486,37 @@ where
         .map_err(|e| format!("lock schedule store failed: {e}"))?;
 
     let path = cfg_dir.join("schedules.json");
-    let mut doc: SchedulesFileDoc = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or(SchedulesFileDoc {
+    let mut doc: SchedulesFileDoc = match std::fs::read_to_string(&path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| {
+            format!("refusing to overwrite corrupt schedule storage '{}': {e}", path.display())
+        })?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => SchedulesFileDoc {
             version: 1,
             schedules: Vec::new(),
             recent_runs: Vec::new(),
-        });
+        },
+        Err(err) => {
+            return Err(format!("read schedule storage '{}' failed: {err}", path.display()));
+        }
+    };
 
     let res = f(&mut doc);
     if let Ok((_, dirty)) = &res
         && *dirty
     {
-        let tmp_path = cfg_dir.join(format!(".schedules.json.tmp.{}", std::process::id()));
+        let tmp_path = cfg_dir.join(format!(
+            ".schedules.json.tmp.{}.{}",
+            std::process::id(),
+            &Uuid::new_v4().to_string()[..8]
+        ));
         let bytes = serde_json::to_vec_pretty(&doc).map_err(|e| e.to_string())?;
         {
             let mut tmp = File::create(&tmp_path).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = tmp.set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
             tmp.write_all(&bytes).map_err(|e| e.to_string())?;
             tmp.sync_all().map_err(|e| e.to_string())?;
         }
@@ -371,6 +533,13 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
         .map(str::trim)
         .unwrap_or("list")
         .to_ascii_lowercase();
+    if !is_schedule_escalation_approved()
+        && let Some(reason) = schedule_escalation_reason(&action, args, ctx)
+    {
+        return Ok(ToolOutput::err(format!(
+            "schedule_approval_required: {reason}"
+        )));
+    }
     let now_ms = Utc::now().timestamp_millis();
     let explicit_tz = args
         .get("tz_offset_secs")
@@ -407,7 +576,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    q.push(format!("projectId={pid}"));
+                    q.push(format!("projectId={}", encode_query_component(pid)));
                 }
                 if let Some(tid) = args
                     .get("thread_id")
@@ -416,7 +585,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    q.push(format!("threadId={tid}"));
+                    q.push(format!("threadId={}", encode_query_component(tid)));
                 }
                 let path = if action == "history"
                     && let Some(id) = args
@@ -425,6 +594,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                 {
+                    validate_schedule_id(id).map_err(|e| CoreError::tool("schedule", e))?;
                     format!("/api/schedules/{id}")
                 } else if q.is_empty() {
                     "/api/schedules".to_owned()
@@ -509,7 +679,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     title,
                     prompt,
                     trigger,
-                    work_mode: safe_work_mode_from_args(args),
+                    work_mode: parse_requested_work_mode(args),
                     enabled,
                     tz_offset_secs,
                     max_runs: args
@@ -552,6 +722,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| CoreError::tool("schedule", "missing required 'id'"))?;
+                validate_schedule_id(id).map_err(|e| CoreError::tool("schedule", e))?;
                 let enabled = match action.as_str() {
                     "pause" => Some(false),
                     "resume" => Some(true),
@@ -565,6 +736,8 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     || args.get("interval").is_some()
                     || args.get("run_at").is_some()
                     || args.get("runAt").is_some()
+                    || args.get("run_at_ms").is_some()
+                    || args.get("runAtMs").is_some()
                 {
                     Some(
                         parse_trigger_args(args, now_ms, tz_offset_secs)
@@ -590,7 +763,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                         .get("work_mode")
                         .or_else(|| args.get("workMode"))
                         .and_then(Value::as_str)
-                        .map(|_| safe_work_mode_from_args(args)),
+                        .map(|_| parse_requested_work_mode(args)),
                     enabled,
                     tz_offset_secs: explicit_tz,
                     max_runs: args
@@ -632,6 +805,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| CoreError::tool("schedule", "missing required 'id'"))?;
+                validate_schedule_id(id).map_err(|e| CoreError::tool("schedule", e))?;
                 loopback_http_json(gw, "DELETE", &format!("/api/schedules/{id}"), None).await
             }
             "run_now" => {
@@ -641,6 +815,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| CoreError::tool("schedule", "missing required 'id'"))?;
+                validate_schedule_id(id).map_err(|e| CoreError::tool("schedule", e))?;
                 loopback_http_json(gw, "POST", &format!("/api/schedules/{id}/run"), None).await
             }
             other => {
@@ -653,21 +828,30 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
             }
         };
 
-        if let Ok((status, val)) = http_res {
-            if (200..300).contains(&status) {
-                let wrapped = json!({
-                    "action": action,
-                    "transport": "qioqiod",
-                    "result": val,
-                });
-                return Ok(ToolOutput::ok(serde_json::to_string(&wrapped)?));
+        match http_res {
+            Ok((status, val)) => {
+                if (200..300).contains(&status) {
+                    let wrapped = json!({
+                        "action": action,
+                        "transport": "qioqiod",
+                        "result": val,
+                    });
+                    return Ok(ToolOutput::ok(serde_json::to_string(&wrapped)?));
+                }
+                return Ok(ToolOutput::err(format!(
+                    "qioqiod returned HTTP {status}: {}",
+                    serde_json::to_string(&val).unwrap_or_default()
+                )));
             }
-            return Ok(ToolOutput::err(format!(
-                "qioqiod returned HTTP {status}: {}",
-                serde_json::to_string(&val).unwrap_or_default()
-            )));
+            Err(LoopbackHttpError::ProtocolOrTimeout(err)) => {
+                // Daemon accepted the connection or timed out mid-flight — fail explicitly
+                // instead of writing schedules.json behind qioqiod's back.
+                return Ok(ToolOutput::err(format!("qioqiod request failed: {err}")));
+            }
+            Err(LoopbackHttpError::Unreachable(_)) => {
+                // 连接 qioqiod 失败（可能已停止）→ 优雅回退至离线文件锁存储
+            }
         }
-        // 连接 qioqiod 失败（可能已停止）→ 优雅回退至离线文件锁存储
     }
 
     // 离线原子文件回退：读写 `<QIOQIO_HOME>/config/schedules.json`
@@ -804,7 +988,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                 title: title.to_owned(),
                 prompt: prompt.to_owned(),
                 trigger,
-                work_mode: safe_work_mode_from_args(args),
+                work_mode: parse_requested_work_mode(args),
                 enabled: enabled_req && next_run_at_ms.is_some(),
                 tz_offset_secs,
                 next_run_at_ms,
@@ -867,6 +1051,8 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                 || args.get("interval").is_some()
                 || args.get("run_at").is_some()
                 || args.get("runAt").is_some()
+                || args.get("run_at_ms").is_some()
+                || args.get("runAtMs").is_some()
             {
                 Some(parse_trigger_args(args, now_ms, tz_offset_secs)?)
             } else {
@@ -887,23 +1073,26 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
                     .unwrap_or(&task.trigger)
                     .validate_for_schedule(now_ms, next_enabled)?;
             }
-            if let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim)
-                && !title.is_empty()
-            {
+            if let Some(title) = args.get("title").and_then(Value::as_str).map(str::trim) {
+                if title.is_empty() {
+                    return Err("schedule title cannot be empty".to_owned());
+                }
                 task.title = title.to_owned();
             }
-            if let Some(prompt) = args.get("prompt").and_then(Value::as_str).map(str::trim)
-                && !prompt.is_empty()
-            {
+            if let Some(prompt) = args.get("prompt").and_then(Value::as_str).map(str::trim) {
+                if prompt.is_empty() {
+                    return Err("schedule prompt cannot be empty".to_owned());
+                }
                 task.prompt = prompt.to_owned();
             }
             let mut recompute = false;
             if let Some(trig) = new_trigger {
                 task.trigger = trig;
+                task.retry_count = 0;
                 recompute = true;
             }
             if args.get("work_mode").or_else(|| args.get("workMode")).is_some() {
-                task.work_mode = safe_work_mode_from_args(args);
+                task.work_mode = parse_requested_work_mode(args);
             }
             if let Some(max_runs_val) = args.get("max_runs").or_else(|| args.get("maxRuns")) {
                 task.max_runs = max_runs_val.as_u64().filter(|&m| m > 0);
@@ -969,6 +1158,7 @@ pub async fn exec_schedule_tool(args: &Value, ctx: &ToolContext) -> CoreResult<T
             }
             if next_enabled != task.enabled {
                 task.enabled = next_enabled;
+                task.retry_count = 0;
                 recompute = true;
             }
             if recompute {

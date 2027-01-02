@@ -415,22 +415,30 @@ impl DaemonSessionBackend for ControllerDaemonBackend {
     }
 
     async fn pause(&self, release_lock: bool) -> DaemonResult<()> {
+        let Some(tx) = &self.pause_tx else {
+            return Err(qioqio_daemon::DaemonError::Unsupported(
+                "current session does not support interactive pause".to_owned(),
+            ));
+        };
+        if tx.receiver_count() == 0 {
+            return Err(qioqio_daemon::DaemonError::Unsupported(
+                "current session profile has no pause-capable controller mounted".to_owned(),
+            ));
+        }
         if let Ok(mut g) = self.status.write() {
             *g = SessionStatus::Paused;
         }
-        if let Some(tx) = &self.pause_tx {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-                .unwrap_or(0);
-            let _ = tx.send(PauseState {
-                paused: true,
-                release_lock,
-                cancelled: false,
-                reason: Some("daemon_pause".to_owned()),
-                updated_at_ms: Some(now_ms),
-            });
-        }
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            .unwrap_or(0);
+        let _ = tx.send(PauseState {
+            paused: true,
+            release_lock,
+            cancelled: false,
+            reason: Some("daemon_pause".to_owned()),
+            updated_at_ms: Some(now_ms),
+        });
         Ok(())
     }
 

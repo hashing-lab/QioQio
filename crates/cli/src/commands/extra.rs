@@ -555,6 +555,9 @@ pub enum ScheduleSubcommand {
         max_runs: Option<u64>,
         #[arg(long = "max-retries")]
         max_retries: Option<u32>,
+        /// Base retry backoff in seconds (60..=3600)
+        #[arg(long = "retry-backoff-secs")]
+        retry_backoff_secs: Option<u64>,
         #[arg(long = "webhook")]
         webhook_url: Option<String>,
         #[arg(long)]

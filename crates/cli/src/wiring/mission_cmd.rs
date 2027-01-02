@@ -47,10 +47,28 @@ fn discover_qioqiod_ipc_endpoints() -> Vec<IpcEndpoint> {
     endpoints
 }
 
+fn should_notify_default_daemon_for_db(db_path: &Path) -> bool {
+    if std::env::var_os("QIOQIO_MISSION_CONTROL_IPC").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("QIOQIO_DAEMON_IPC").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    let qioqio_home = std::env::var("QIOQIO_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let default_db = default_missions_db_path(qioqio_home.as_deref(), home.as_deref());
+    let lhs = std::fs::canonicalize(db_path).unwrap_or_else(|_| db_path.to_path_buf());
+    let rhs = std::fs::canonicalize(&default_db).unwrap_or(default_db);
+    lhs == rhs
+}
+
 async fn try_notify_qioqiod_mission_control(
+    db_path: &Path,
     action: &str,
     req: &MissionControlParams,
 ) -> Option<MissionSummarySnapshot> {
+    if !should_notify_default_daemon_for_db(db_path) {
+        return None;
+    }
     let mid = req.mission_id.trim();
     if mid.is_empty() {
         return None;
@@ -167,10 +185,11 @@ impl MissionControlClient for LocalMissionControlClient {
             let snap = store.snapshot(Some(mid), Vec::new()).map_err(|e| e.to_string())?;
             let wake_req = MissionControlParams {
                 mission_id: mid.to_owned(),
-                action: "resume".to_owned(),
+                action: "tick".to_owned(),
                 ..MissionControlParams::default()
             };
-            let live_snap = try_notify_qioqiod_mission_control("resume", &wake_req).await;
+            let live_snap =
+                try_notify_qioqiod_mission_control(&self.db_path, "tick", &wake_req).await;
             return Ok(json!({
                 "mission_id": mid,
                 "unit": unit,
@@ -215,10 +234,11 @@ impl MissionControlClient for LocalMissionControlClient {
             .map_err(|e| e.to_string())?;
         let wake_req = MissionControlParams {
             mission_id: mission.mission_id.clone(),
-            action: "resume".to_owned(),
+            action: "tick".to_owned(),
             ..MissionControlParams::default()
         };
-        let live_snap = try_notify_qioqiod_mission_control("resume", &wake_req).await;
+        let live_snap =
+            try_notify_qioqiod_mission_control(&self.db_path, "tick", &wake_req).await;
         Ok(json!({
             "mission": mission,
             "units": units,
@@ -260,7 +280,9 @@ impl MissionControlClient for LocalMissionControlClient {
     async fn control(&self, req: MissionControlParams) -> Result<Value, String> {
         let action = MissionControlAction::parse(&req.action)
             .ok_or_else(|| format!("unknown mission control action '{}'", req.action))?;
-        if let Some(snap) = try_notify_qioqiod_mission_control(&req.action, &req).await {
+        if let Some(snap) =
+            try_notify_qioqiod_mission_control(&self.db_path, &req.action, &req).await
+        {
             return Ok(json!({
                 "mission_id": req.mission_id.trim(),
                 "action": req.action,
@@ -428,6 +450,7 @@ fn apply_store_control(
                 )?;
             }
         }
+        MissionControlAction::Tick => {}
     }
     let snap = store.snapshot(Some(mid), Vec::new())?;
     Ok(json!({
@@ -505,10 +528,11 @@ pub async fn exec_mission(args: MissionArgs) -> Result<Value> {
                 let snap = store.snapshot(Some(mid), Vec::new())?;
                 let wake_req = MissionControlParams {
                     mission_id: mid.to_owned(),
-                    action: "resume".to_owned(),
+                    action: "tick".to_owned(),
                     ..MissionControlParams::default()
                 };
-                let live_snap = try_notify_qioqiod_mission_control("resume", &wake_req).await;
+                let live_snap =
+                    try_notify_qioqiod_mission_control(&db_path, "tick", &wake_req).await;
                 return Ok(json!({
                     "mission_id": mid,
                     "unit": unit,
@@ -541,10 +565,11 @@ pub async fn exec_mission(args: MissionArgs) -> Result<Value> {
             let snap = store.snapshot(Some(&mission.mission_id), Vec::new())?;
             let wake_req = MissionControlParams {
                 mission_id: mission.mission_id.clone(),
-                action: "resume".to_owned(),
+                action: "tick".to_owned(),
                 ..MissionControlParams::default()
             };
-            let live_snap = try_notify_qioqiod_mission_control("resume", &wake_req).await;
+            let live_snap =
+                try_notify_qioqiod_mission_control(&db_path, "tick", &wake_req).await;
             Ok(json!({
                 "mission": mission,
                 "units": units,
@@ -563,7 +588,9 @@ pub async fn exec_mission(args: MissionArgs) -> Result<Value> {
                 release_lock,
                 ..MissionControlParams::default()
             };
-            if let Some(snap) = try_notify_qioqiod_mission_control("pause", &params).await {
+            if let Some(snap) =
+                try_notify_qioqiod_mission_control(&db_path, "pause", &params).await
+            {
                 return Ok(json!({
                     "mission_id": params.mission_id.trim(),
                     "action": params.action,
@@ -579,15 +606,24 @@ pub async fn exec_mission(args: MissionArgs) -> Result<Value> {
             additional_tokens,
             additional_wall_secs,
         } => {
+            let has_budget_ext = additional_tokens.unwrap_or(0) > 0
+                || additional_wall_secs.unwrap_or(0) > 0;
+            let ipc_action = if has_budget_ext {
+                "extend_budget"
+            } else {
+                "resume"
+            };
             let params = MissionControlParams {
                 mission_id,
                 unit_id,
-                action: "resume".to_owned(),
+                action: ipc_action.to_owned(),
                 additional_tokens,
                 additional_wall_secs,
                 ..MissionControlParams::default()
             };
-            if let Some(snap) = try_notify_qioqiod_mission_control("resume", &params).await {
+            if let Some(snap) =
+                try_notify_qioqiod_mission_control(&db_path, ipc_action, &params).await
+            {
                 return Ok(json!({
                     "mission_id": params.mission_id.trim(),
                     "action": params.action,
@@ -609,7 +645,9 @@ pub async fn exec_mission(args: MissionArgs) -> Result<Value> {
                 message: Some(message),
                 ..MissionControlParams::default()
             };
-            if let Some(snap) = try_notify_qioqiod_mission_control("steer", &params).await {
+            if let Some(snap) =
+                try_notify_qioqiod_mission_control(&db_path, "steer", &params).await
+            {
                 return Ok(json!({
                     "mission_id": params.mission_id.trim(),
                     "action": params.action,

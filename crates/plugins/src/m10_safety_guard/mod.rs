@@ -794,10 +794,15 @@ impl HarnessPlugin for SafetyGuardPlugin {
         } else {
             None
         };
-        let web_egress_retry = if matches!(
+        let web_egress_retry = if (matches!(
             tool_name.as_str(),
             "web_fetch" | "web_search" | "pyrit_auto_jailbreak"
-        ) && self.config.escalate_policy_blocks_to_hitl
+        ) && self.config.escalate_policy_blocks_to_hitl)
+            || (matches!(
+                tool_name.as_str(),
+                "schedule" | "mission_enqueue" | "mission_control"
+            ) && (self.config.require_hitl_for_high_risk
+                || self.config.escalate_policy_blocks_to_hitl))
         {
             Some((call.clone(), next.clone()))
         } else {
@@ -898,6 +903,54 @@ impl HarnessPlugin for SafetyGuardPlugin {
                         web_next.call(web_call),
                     )
                     .await?;
+                }
+            } else if web_call.name == "schedule"
+                && let Some(detail) = out.content.strip_prefix("schedule_approval_required: ")
+            {
+                let resp = self
+                    .hitl
+                    .request_approval(ApprovalRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        tool_name: "schedule".to_owned(),
+                        arguments: web_call.arguments.clone(),
+                        reason: format!(
+                            "High-risk action: {detail}. Allow once?"
+                        ),
+                    })
+                    .await?;
+                if resp.approved {
+                    out = crate::m04_state_blackboard::tools_schedule::with_approved_schedule_escalation(
+                        web_next.call(web_call),
+                    )
+                    .await?;
+                } else {
+                    out = ToolOutput::err(format!(
+                        "User denied schedule permission escalation ({detail})"
+                    ));
+                }
+            } else if matches!(web_call.name.as_str(), "mission_enqueue" | "mission_control")
+                && let Some(detail) = out.content.strip_prefix("mission_approval_required: ")
+            {
+                let resp = self
+                    .hitl
+                    .request_approval(ApprovalRequest {
+                        session_id: ctx.session_id.clone(),
+                        agent_id: ctx.agent_id.clone(),
+                        tool_name: web_call.name.clone(),
+                        arguments: web_call.arguments.clone(),
+                        reason: format!("High-risk action: {detail}. Allow once?"),
+                    })
+                    .await?;
+                if resp.approved {
+                    out = qioqio_tools::mission::with_approved_mission_escalation(
+                        web_next.call(web_call),
+                    )
+                    .await?;
+                } else {
+                    out = ToolOutput::err(format!(
+                        "User denied mission action in read-only mode ({detail})"
+                    ));
                 }
             }
         }
